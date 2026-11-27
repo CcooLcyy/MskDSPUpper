@@ -28,7 +28,12 @@ export default function ControlMappingsEditor({ mapping, fields, groupName = map
         const options = new Map(mapping.options.map((option) => [option.value, option]));
         selected.forEach((endpoint) => {
           const value = controlEndpointKey(endpoint);
-          if (!options.has(value)) options.set(value, { value, label: `${endpoint.module_name} / ${endpoint.conn_name} / ${endpoint.tag}（已有端点）`, endpoint });
+          if (!options.has(value)) options.set(value, {
+            value,
+            label: `${endpoint.module_name} / ${endpoint.conn_name} / ${endpoint.tag}（已有端点）`,
+            endpoint,
+            booleanSource: false,
+          });
         });
         const externalOptions = [...options.values()].filter((option) => option.endpoint.module_name !== mapping.moduleName || option.endpoint.conn_name !== groupName.trim());
         return <div key={controlMappingFieldKey(field)} style={{ marginBottom: 16 }}>
