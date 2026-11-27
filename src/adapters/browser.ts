@@ -510,6 +510,7 @@ function tagsForConnection(connId: number): string[] {
     agc.config.members.forEach((member) => {
       collectSignalTag(member.p_meas, tags);
       collectSignalTag(member.communication_state, tags);
+      collectSignalTag(member.maintenance_status, tags);
       collectValueSpec(member.p_set, tags);
     });
     return [...tags];

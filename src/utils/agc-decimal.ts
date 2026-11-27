@@ -152,6 +152,8 @@ export const normalizeAgcMemberDecimalFields = (member: AgcMemberConfig): AgcMem
     p_meas: member.p_meas ? normalizeAgcSignalDecimalFields(member.p_meas) : null,
     p_set: normalizeValueSpec(member.p_set),
     communication_state: member.communication_state ? { ...member.communication_state } : null,
+    maintenance_status: member.controllable && member.maintenance_status
+      ? normalizeAgcSignalDecimalFields(member.maintenance_status) : null,
     communication_timeout_ms: member.communication_timeout_ms ?? 0,
     measurement_validity_ms: member.controllable ? (member.measurement_validity_ms ?? 0) : 0,
   };

@@ -4,14 +4,13 @@ import type { AgcMemberConfig, DcEndpoint } from '../../adapters';
 import { PARAMETER_HELP } from '../help/parameter-help';
 import { controlEndpointKey } from '../../utils/control-mapping-editor';
 import type { AgcMemberEndpoints, AgcMemberPointKind } from '../../utils/agc-member-bindings';
-import { AGC_MEMBER_DIRECTION_BLOCKS } from '../../utils/agc-member-bindings';
+import { AGC_MEMBER_BOOLEAN_INPUTS } from '../../utils/agc-member-bindings';
 import type { ControlAllocationMode } from '../../utils/control-allocation';
 import { compareAgcDecimalTexts } from '../../utils/agc-decimal';
 import { getDecimalTextError, toDecimalInputText } from '../../utils/decimal-input';
 
 import ConnectionPointSelect from './ConnectionPointSelect';
-
-type PointOption = { value: string; label: string; endpoint: DcEndpoint };
+import type { ControlMappingPointOption } from './useControlMappings';
 
 /** 在成员弹窗中选择已有点位，协议点表负责工程量和读写配置。 */
 export default function AgcMemberEditor({
@@ -20,7 +19,7 @@ export default function AgcMemberEditor({
 }: {
   form: FormInstance<AgcMemberConfig>;
   allocationMode: ControlAllocationMode;
-  options: PointOption[];
+  options: ControlMappingPointOption[];
   endpoints: AgcMemberEndpoints;
   loading: boolean;
   error: string | null;
@@ -38,7 +37,8 @@ export default function AgcMemberEditor({
   const communicationTag = Form.useWatch(['communication_state', 'tag'], { form, preserve: true });
   const increaseBlockTag = Form.useWatch(['increase_block_input', 'tag'], { form, preserve: true });
   const decreaseBlockTag = Form.useWatch(['decrease_block_input', 'tag'], { form, preserve: true });
-  const configuredBlockTags = { increase_block_input: increaseBlockTag, decrease_block_input: decreaseBlockTag };
+  const maintenanceTag = Form.useWatch(['maintenance_status', 'tag'], { form, preserve: true });
+  const configuredBooleanTags = { increase_block_input: increaseBlockTag, decrease_block_input: decreaseBlockTag, maintenance_status: maintenanceTag };
   const communicationBound = Boolean(endpoints.communication_state?.length) || Boolean(communicationTag);
   const capacity = Form.useWatch('capacity_kw_decimal', form);
   const handleValuesChange = (changed: Partial<AgcMemberConfig>) => {
@@ -56,11 +56,13 @@ export default function AgcMemberEditor({
   const pointPicker = (kind: AgcMemberPointKind, label: string) => {
     const selected = endpoints[kind] ?? [];
     const multiple = selected.length > 1;
-    const choices = kind === 'communication_state'
-      ? options.filter(option => option.endpoint.tag === '__communication_state' || selected.some(endpoint => controlEndpointKey(endpoint) === option.value))
-      : options.filter(option => option.endpoint.tag !== '__communication_state' || selected.some(endpoint => controlEndpointKey(endpoint) === option.value));
-    const directionBlock = AGC_MEMBER_DIRECTION_BLOCKS.some(([key]) => key === kind);
-    return <Form.Item label={label} required={kind !== 'communication_state' && !directionBlock}>
+    const choices = options.filter((option) => {
+      if (kind === 'maintenance_status') return option.booleanSource;
+      return (option.endpoint.tag === '__communication_state') === (kind === 'communication_state')
+        || selected.some((endpoint) => controlEndpointKey(endpoint) === option.value);
+    });
+    const booleanInput = AGC_MEMBER_BOOLEAN_INPUTS.some(([key]) => key === kind);
+    return <Form.Item label={label} required={kind !== 'communication_state' && !booleanInput}>
       <ConnectionPointSelect label={label} options={choices} selected={selected}
         loading={loading} disabled={loading || Boolean(error) || submitting}
         onChange={(values) => onSelect(kind, values)} />
@@ -69,7 +71,7 @@ export default function AgcMemberEditor({
   };
   const routeLine = (kind: AgcMemberPointKind, input: boolean) => (endpoints[kind] ?? []).map((endpoint) => (
     <div key={`${kind}-${controlEndpointKey(endpoint)}`}>
-      {input ? `${endpoint.module_name} / ${endpoint.conn_name} / ${endpoint.tag} → ${name} ${AGC_MEMBER_DIRECTION_BLOCKS.find(([key]) => key === kind)?.[2] ?? (kind === 'base_tag' ? '增量基准' : kind === 'communication_state' ? '通信状态' : '测量输入')}`
+      {input ? `${endpoint.module_name} / ${endpoint.conn_name} / ${endpoint.tag} → ${name} ${AGC_MEMBER_BOOLEAN_INPUTS.find(([key]) => key === kind)?.[2] ?? (kind === 'base_tag' ? '增量基准' : kind === 'communication_state' ? '通信状态' : '测量输入')}`
         : `${name} 控制输出 → ${endpoint.module_name} / ${endpoint.conn_name} / ${endpoint.tag}`}
     </div>
   ));
@@ -148,20 +150,20 @@ export default function AgcMemberEditor({
           </Form.Item>}
         </div>
         {mode === 2 && deltaBase === 3 && pointPicker('base_tag', '增量基准点')}
-        {AGC_MEMBER_DIRECTION_BLOCKS.map(([kind, label, shortLabel]) => <div key={kind}>
+        {AGC_MEMBER_BOOLEAN_INPUTS.map(([kind, label, shortLabel]) => <div key={kind}>
           {pointPicker(kind, label)}
-          {configuredBlockTags[kind] && !endpoints[kind]?.length &&
+          {configuredBooleanTags[kind] && !endpoints[kind]?.length &&
             <Button type="link" size="small" onClick={() => onSelect(kind, [])}>清除{shortLabel}关联</Button>}
         </div>)}
         <Typography.Text type="secondary" className="agc-member-editor__note">
-          请选择产生布尔值的遥信点。置位时只禁止对应调节方向；不使用的方向留空。
+          检修状态置位时，成员退出有功分配。方向闭锁置位时，成员在对应方向退出调节。
         </Typography.Text>
       </details>}
       <div className="agc-member-editor__routes" aria-live="polite">
         <Typography.Text type="secondary">保存控制组时自动建立点位绑定</Typography.Text>
         {routeLine('p_meas', true)}
         {routeLine('communication_state', true)}
-        {controllable && AGC_MEMBER_DIRECTION_BLOCKS.map(([kind]) => routeLine(kind, true))}
+        {controllable && AGC_MEMBER_BOOLEAN_INPUTS.map(([kind]) => routeLine(kind, true))}
         {controllable && routeLine('p_set', false)}
         {controllable && mode === 2 && deltaBase === 3 && routeLine('base_tag', true)}
       </div>

@@ -181,6 +181,7 @@ function collectAgcTags(config: AgcGroupConfig | null | undefined): string[] {
     pushSignalTag(tags, member?.communication_state);
     pushSignalTag(tags, member?.increase_block_input);
     pushSignalTag(tags, member?.decrease_block_input);
+    pushSignalTag(tags, member?.maintenance_status);
     pushValueSpecTags(tags, member?.p_set);
   }
 

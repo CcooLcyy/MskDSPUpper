@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../adapters';
-import type { DcEndpoint, DcRoute } from '../../adapters';
+import type { DcConnectionInfo, DcEndpoint, DcRoute, Dlt645Point, ModbusPoint } from '../../adapters';
+import { POINT_TYPE_SINGLE } from '../../pages/IEC104/batch-edit';
+import { isExplicitReadFunction, MODBUS_DATA_TYPE, MODBUS_FUNCTION } from '../../pages/ModbusRTU/modbus-form-rules';
+import type { ConnectionPointOption } from '../../utils/connection-point-options';
 import type { ControlDataBusBinding } from '../../utils/control-auto-routing';
 import { buildControlMappingPlan, controlEndpointKey, controlMappingFieldKey, getControlMappingEndpoints } from '../../utils/control-mapping-editor';
 import type { ControlMappingField } from '../../utils/control-mapping-editor';
@@ -11,10 +14,44 @@ export interface ControlMappingDraft {
   edited: Record<string, DcEndpoint[]>;
 }
 
+export type ControlMappingPointOption = ConnectionPointOption & { booleanSource: boolean };
+
+const isModbusBooleanSource = (point: ModbusPoint) => point.data_type === MODBUS_DATA_TYPE.BOOL
+  && (point.function === MODBUS_FUNCTION.READ_COILS || isExplicitReadFunction(point.function));
+
+// DLT645 点表中的 BOOL、只读和读写枚举值。
+const isDlt645BooleanSource = (point: Pick<Dlt645Point, 'data_type' | 'access'>) =>
+  point.data_type === 1 && (point.access === 1 || point.access === 3);
+
+async function loadBooleanSourceTags(connection: DcConnectionInfo, iec104Links: ReturnType<typeof api.iec104ListLinks>) {
+  const { module_name: moduleName, conn_name: connName } = connection;
+  switch (moduleName) {
+    case 'ModbusRTU':
+    case 'ModbusTCP': {
+      const loadTable = moduleName === 'ModbusRTU' ? api.modbusRtuGetPointTable : api.modbusTcpGetPointTable;
+      return (await loadTable(connName)).points.filter(isModbusBooleanSource).map((point) => point.tag);
+    }
+    case 'DLT645': {
+      const { points, blocks } = await api.dlt645GetPointTable(connName);
+      return [...points, ...blocks.flatMap((block) => block.items)]
+        .filter(isDlt645BooleanSource).map((point) => point.tag);
+    }
+    case 'IEC104': {
+      // 主站（station_role = 1）把接收的单点遥信发布到 DataCenter。
+      const link = (await iec104Links).find(({ config }) => config?.conn_name === connName);
+      if (link?.config?.station_role !== 1) return [];
+      return (await api.iec104GetPointTable(connName)).points
+        .filter((point) => point.point_type === POINT_TYPE_SINGLE).map((point) => point.tag);
+    }
+    default:
+      return [];
+  }
+}
+
 export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBaseline = false) {
   const [groupName, setGroupName] = useState('');
   const [routes, setRoutes] = useState<DcRoute[]>([]);
-  const [options, setOptions] = useState<Array<{ value: string; label: string; endpoint: DcEndpoint }>>([]);
+  const [options, setOptions] = useState<ControlMappingPointOption[]>([]);
   const [edited, setEdited] = useState<Record<string, DcEndpoint[]>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -42,19 +79,28 @@ export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBa
       const [connections, existingRoutes] = await Promise.all([
         api.dcListConnections(), api.dcListRoutes(0, '', 0, ''),
       ]);
+      const iec104Links = moduleName === 'AGC' && connections.some((connection) => connection.module_name === 'IEC104')
+        ? api.iec104ListLinks() : Promise.resolve([]);
       const tagResults = await Promise.allSettled(connections
         .filter((connection) => connection.module_name !== moduleName || connection.conn_name !== nextGroupName)
         .map(async (connection) => {
-          const tags = await api.dcGetConnTags(connection.conn_id);
-          return tags.tags.map((tag) => {
+          const [tags, booleanSources] = await Promise.all([
+            api.dcGetConnTags(connection.conn_id),
+            moduleName === 'AGC' ? loadBooleanSourceTags(connection, iec104Links).catch((error: unknown) => {
+              console.warn('AGC 检修状态点类型读取失败', { 连接: connection.conn_name, 模块: connection.module_name, 错误: error });
+              return null;
+            }) : Promise.resolve([]),
+          ]);
+          const booleanTags = new Set(booleanSources ?? []);
+          return { metadataFailed: booleanSources === null, options: tags.tags.map((tag) => {
             const endpoint = { module_name: connection.module_name, conn_name: connection.conn_name, tag };
-            return { value: controlEndpointKey(endpoint), label: `${connection.module_name} / ${connection.conn_name} / ${tag}`, endpoint };
-          });
+            return { value: controlEndpointKey(endpoint), label: `${connection.module_name} / ${connection.conn_name} / ${tag}`, endpoint, booleanSource: booleanTags.has(tag) };
+          }) };
         }));
       if (request !== requestRef.current) return;
-      setOptions(tagResults.flatMap((result) => result.status === 'fulfilled' ? result.value : [])
+      setOptions(tagResults.flatMap((result) => result.status === 'fulfilled' ? result.value.options : [])
         .sort((left, right) => left.label.localeCompare(right.label, 'zh-CN')));
-      const failures = tagResults.filter((result) => result.status === 'rejected');
+      const failures = tagResults.filter((result) => result.status === 'rejected' || result.value.metadataFailed);
       if (failures.length > 0) {
         setWarning(`${failures.length} 个连接的点位加载失败，可刷新重试；已有映射仍完整显示。`);
         console.warn('控制组部分外部点位加载失败', { 模块: moduleName, 控制组: nextGroupName, 失败数量: failures.length });

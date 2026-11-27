@@ -79,6 +79,35 @@ test('AGC 成员两路闭锁独立绑定，清除增闭锁只移除该路入向�
   }), { [increaseKey]: [], [reboundKey]: [replacement] });
 });
 
+test('AGC 检修状态换绑分配新标签，清除或退出控制时移除旧入向路由', () => {
+  const originalMember = legacyMember({ maintenance_status: signal('旧检修状态', { unit: '' }) });
+  const oldField = field(originalMember.maintenance_status.tag, 'input');
+  const oldKey = controlMappingFieldKey(oldField);
+  const oldRoute = { src: endpoint('检修状态'), dst: local(oldField.tag) };
+  const newSource = endpoint('检修状态', '另一台设备');
+  const changedSignals = { p_meas: false, p_set: false, maintenance_status: true };
+  const signals = buildAgcMemberSignals({
+    memberName: originalMember.member_name, existingMembers: [], originalMember, changedSignals,
+  });
+  const newField = field(signals.maintenance_status.tag, 'input');
+  assert.notEqual(newField.tag, oldField.tag);
+  const member = { ...originalMember, ...signals };
+  const edited = buildAgcMemberBindingEdits({ member, originalMember, selected: { maintenance_status: [newSource] } });
+  const plan = buildControlMappingPlan({
+    moduleName: 'AGC', groupName: '控制组1', fields: [oldField, ...collectAgcMemberMappingFields([member])],
+    baselineRoutes: [oldRoute], edited,
+  });
+  assert.deepEqual(plan, { routes: [{ src: newSource, dst: local(newField.tag) }], removedRoutes: [oldRoute] });
+
+  const cleared = buildAgcMemberSignals({
+    memberName: originalMember.member_name, existingMembers: [], originalMember, changedSignals, maintenanceEnabled: false,
+  });
+  assert.equal(cleared.maintenance_status, null);
+  assert.deepEqual(buildAgcMemberBindingEdits({ member: { ...originalMember, ...cleared }, originalMember, selected: {} }), { [oldKey]: [] });
+  const disabledMember = { ...originalMember, controllable: false, p_set: null };
+  assert.deepEqual(buildAgcMemberBindingEdits({ member: disabledMember, originalMember, selected: {} })[oldKey], []);
+});
+
 // 验证新成员内部点名不会复用外部点名，且避免与组输入输出、成员信号和增量基准冲突。
 test('AGC 新成员信号采用恒等工程量并生成同组唯一 tag', () => {
   const original = buildAgcMemberSignals({ memberName: ' PCS / #1 ', existingMembers: [], changedSignals: { p_meas: true, p_set: true } });

@@ -6,13 +6,18 @@ export const AGC_MEMBER_DIRECTION_BLOCKS = [
   ['increase_block_input', '禁止增出力遥信（可选）', '禁止增出力'],
   ['decrease_block_input', '禁止减出力遥信（可选）', '禁止减出力'],
 ] as const;
-export type AgcDirectionBlockInput = typeof AGC_MEMBER_DIRECTION_BLOCKS[number][0];
-export type AgcMemberPointKind = 'p_meas' | 'p_set' | 'base_tag' | 'communication_state' | AgcDirectionBlockInput;
+export const AGC_MEMBER_BOOLEAN_INPUTS = [
+  ...AGC_MEMBER_DIRECTION_BLOCKS,
+  ['maintenance_status', '检修状态点（可选）', '检修状态'],
+] as const;
+export type AgcBooleanInput = typeof AGC_MEMBER_BOOLEAN_INPUTS[number][0];
+type AgcDirectionBlockInput = typeof AGC_MEMBER_DIRECTION_BLOCKS[number][0];
+export type AgcMemberPointKind = 'p_meas' | 'p_set' | 'base_tag' | 'communication_state' | AgcBooleanInput;
 export type AgcMemberEndpoints = Partial<Record<AgcMemberPointKind, DcEndpoint[]>>;
 
 const memberSignalTags = (member?: AgcMemberConfig) => [
   member?.p_meas?.tag, member?.p_set?.signal?.tag, member?.p_set?.base_tag, member?.communication_state?.tag,
-  ...AGC_MEMBER_DIRECTION_BLOCKS.map(([kind]) => member?.[kind]?.tag),
+  ...AGC_MEMBER_BOOLEAN_INPUTS.map(([kind]) => member?.[kind]?.tag),
 ];
 
 /** 成员只使用协议点表已经换算好的工程量，未换点的历史参数保持原样。 */
@@ -23,8 +28,9 @@ export function buildAgcMemberSignals(options: {
   groupTags?: string[];
   communicationEnabled?: boolean;
   directionBlocksEnabled?: Partial<Record<AgcDirectionBlockInput, boolean>>;
-  changedSignals: { p_meas: boolean; p_set: boolean; base_tag?: boolean; communication_state?: boolean } & Partial<Record<AgcDirectionBlockInput, boolean>>;
-}): { p_meas: AgcSignalSpec; p_set: AgcValueSpec; communication_state: AgcSignalSpec | null } & Record<AgcDirectionBlockInput, AgcSignalSpec | null> {
+  maintenanceEnabled?: boolean;
+  changedSignals: { p_meas: boolean; p_set: boolean; base_tag?: boolean; communication_state?: boolean } & Partial<Record<AgcBooleanInput, boolean>>;
+}): { p_meas: AgcSignalSpec; p_set: AgcValueSpec; communication_state: AgcSignalSpec | null } & Record<AgcBooleanInput, AgcSignalSpec | null> {
   const occupied = new Set(options.groupTags?.map((tag) => tag.trim()) ?? []);
   for (const member of options.existingMembers) {
     for (const tag of memberSignalTags(member)) {
@@ -72,10 +78,10 @@ export function buildAgcMemberSignals(options: {
     tag: tagFor(original?.tag, suffix),
     unit: '', scale: 1, offset: 0, scale_decimal: '1', offset_decimal: '0',
   } : null;
-  const directionInput = (kind: AgcDirectionBlockInput, label: string) => {
+  const booleanInput = (kind: AgcBooleanInput, label: string) => {
     const original = options.originalMember?.[kind];
-    const enabled = options.directionBlocksEnabled?.[kind] ?? Boolean(original?.tag);
-    if (!enabled) return null;
+    const enabled = kind === 'maintenance_status' ? options.maintenanceEnabled : options.directionBlocksEnabled?.[kind];
+    if (!(enabled ?? Boolean(original?.tag))) return null;
     // 新建或换绑使用新的目标标签，避免读取到旧路由保留在 DataCenter 的最后值。
     return options.changedSignals[kind]
       ? rawInput(null, `${label}_${crypto.randomUUID()}`, true)
@@ -83,8 +89,9 @@ export function buildAgcMemberSignals(options: {
   };
   return {
     communication_state: rawInput(options.originalMember?.communication_state, '通信状态', options.communicationEnabled),
-    increase_block_input: directionInput('increase_block_input', '禁止增出力'),
-    decrease_block_input: directionInput('decrease_block_input', '禁止减出力'),
+    increase_block_input: booleanInput('increase_block_input', '禁止增出力'),
+    decrease_block_input: booleanInput('decrease_block_input', '禁止减出力'),
+    maintenance_status: booleanInput('maintenance_status', '检修状态'),
     p_meas: signalFor(options.originalMember?.p_meas, options.changedSignals.p_meas, '有功功率测量'),
     p_set,
   };
@@ -97,7 +104,7 @@ export function collectAgcMemberMappingFields(members: AgcMemberConfig[]): Contr
     if (member.p_meas?.tag) fields.push({ label: `${member.member_name} 有功测量`, tag: member.p_meas.tag, direction: 'input' });
     if (member.communication_state?.tag) fields.push({ label: `${member.member_name} 通信状态`, tag: member.communication_state.tag, direction: 'input' });
     if (!member.controllable) continue;
-    for (const [kind, , label] of AGC_MEMBER_DIRECTION_BLOCKS) {
+    for (const [kind, , label] of AGC_MEMBER_BOOLEAN_INPUTS) {
       const tag = member[kind]?.tag;
       if (tag) fields.push({ label: `${member.member_name} ${label}`, tag, direction: 'input' });
     }
@@ -130,7 +137,7 @@ export function buildAgcMemberBindingEdits(options: {
   put('p_meas', options.member.p_meas?.tag, 'input');
   put('communication_state', options.member.communication_state?.tag, 'input');
   if (options.member.controllable) {
-    for (const [kind] of AGC_MEMBER_DIRECTION_BLOCKS) put(kind, options.member[kind]?.tag, 'input');
+    for (const [kind] of AGC_MEMBER_BOOLEAN_INPUTS) put(kind, options.member[kind]?.tag, 'input');
     put('p_set', options.member.p_set?.signal?.tag, 'output');
     if (options.member.p_set?.mode === 2 && options.member.p_set.delta_base === 3) {
       put('base_tag', options.member.p_set.base_tag, 'input');

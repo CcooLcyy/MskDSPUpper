@@ -72,11 +72,14 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
     add(member.p_meas?.tag); add(member.p_set?.signal?.tag);
     if (member.p_set?.mode === 2 && member.p_set.delta_base === 3) add(member.p_set.base_tag);
   });
-  const pointDetails = (label: string, signal: AgcSignalSpec | null | undefined) => {
+  const pointDetails = (label: string, signal: AgcSignalSpec | null | undefined, showBooleanValue = false) => {
     const point = signal?.tag ? updates[signal.tag] : undefined;
+    const maintenanceValue = point?.value?.type === 'Bool' && point.quality === 1 && (point.quality_flags ?? 0) === 0
+      ? (point.value.value ? '检修' : '未检修') : '未知';
     return <Descriptions size="small" column={1} title={label}>
       <Descriptions.Item label="本地点名">{signal?.tag || '未配置'}</Descriptions.Item>
-      <Descriptions.Item label="配置单位 / 缩放 / 偏移">{signal ? `${signal.unit || '未知'} / ${resolveAgcDecimalText(signal, 'scale', 'scale_decimal', '1')} / ${resolveAgcDecimalText(signal, 'offset', 'offset_decimal')}` : '—'}</Descriptions.Item>
+      {showBooleanValue ? <Descriptions.Item label="缓存值">{maintenanceValue}</Descriptions.Item>
+        : <Descriptions.Item label="配置单位 / 缩放 / 偏移">{signal ? `${signal.unit || '未知'} / ${resolveAgcDecimalText(signal, 'scale', 'scale_decimal', '1')} / ${resolveAgcDecimalText(signal, 'offset', 'offset_decimal')}` : '—'}</Descriptions.Item>}
       <Descriptions.Item label="点值时间">{timestamp(point)}</Descriptions.Item>
       <Descriptions.Item label="质量">{point ? qualityLabels[point.quality] ?? '未知' : '未知'}</Descriptions.Item>
     </Descriptions>;
@@ -131,7 +134,13 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
     {group.last_error && <Alert type="error" showIcon title="最近错误" description={group.last_error} />}
     <div className="agc-runtime-section-heading"><Text strong>成员运行</Text><Text type="secondary">{config.members.length} 个成员 · 缓存值对照</Text></div>
     <Table<AgcMemberConfig> className="agc-runtime-members" rowKey={(member, index) => `${member.member_name}-${index}`} columns={columns} dataSource={config.members} pagination={false} size="small" scroll={{ x: 800 }} locale={{ emptyText: '暂无成员配置' }} expandable={{
-      expandedRowRender: member => <div className="agc-runtime-point-details">{pointDetails('测量点', member.p_meas)}{member.communication_state?.tag && pointDetails('通信状态点', member.communication_state)}{member.controllable && pointDetails('已发布设定点', member.p_set?.signal)}<Text type="secondary">调节范围 {formatDecimalDisplay(resolveAgcDecimalText(member, 'min_kw', 'min_kw_decimal'))}～{formatDecimalDisplay(resolveAgcDecimalText(member, 'max_kw', 'max_kw_decimal'))} kW</Text></div>,
+      expandedRowRender: member => <div className="agc-runtime-point-details">
+        {pointDetails('测量点', member.p_meas)}
+        {member.communication_state?.tag && pointDetails('通信状态点', member.communication_state)}
+        {member.maintenance_status?.tag && pointDetails('检修状态点', member.maintenance_status, true)}
+        {member.controllable && pointDetails('已发布设定点', member.p_set?.signal)}
+        <Text type="secondary">调节范围 {formatDecimalDisplay(resolveAgcDecimalText(member, 'min_kw', 'min_kw_decimal'))}～{formatDecimalDisplay(resolveAgcDecimalText(member, 'max_kw', 'max_kw_decimal'))} kW</Text>
+      </div>,
       expandIcon: ({ expanded, onExpand, record }) => <Button type="link" size="small" aria-label={`${expanded ? '收起' : '展开'}成员 ${record.member_name}`} onClick={event => {
         console.info('AGC 成员运行详情切换', { 成员: record.member_name, 展开: !expanded }); onExpand(record, event);
       }}>{expanded ? '收起' : '展开'}</Button>,

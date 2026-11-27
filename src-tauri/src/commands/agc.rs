@@ -64,6 +64,8 @@ pub struct MemberConfigDto {
     pub increase_block_input: Option<SignalSpecDto>,
     #[serde(default)]
     pub decrease_block_input: Option<SignalSpecDto>,
+    #[serde(default)]
+    pub maintenance_status: Option<SignalSpecDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -245,6 +247,7 @@ impl From<MemberConfig> for MemberConfigDto {
             measurement_validity_ms: member.measurement_validity_ms,
             increase_block_input: member.increase_block_input.map(Into::into),
             decrease_block_input: member.decrease_block_input.map(Into::into),
+            maintenance_status: member.maintenance_status.map(Into::into),
         }
     }
 }
@@ -493,6 +496,7 @@ impl MemberConfigDto {
                 .decrease_block_input
                 .as_ref()
                 .map(SignalSpecDto::to_proto),
+            maintenance_status: self.maintenance_status.as_ref().map(SignalSpecDto::to_proto),
         }
     }
 }
@@ -588,9 +592,10 @@ fn validate_group_tag_uniqueness(config: &GroupConfigDto) -> Result<(), String> 
                 "禁止减出力",
                 &member.decrease_block_input,
             ),
+            ("maintenance_status", "检修状态", &member.maintenance_status),
         ] {
             if let Some(signal) = signal {
-                validate_member_direction_block(member, label, signal)?;
+                validate_member_boolean_input(member, label, signal)?;
                 if base_tags.contains(signal.tag.trim()) {
                     return Err(format!("{member_label} 的{label}标签不能与增量基准共用"));
                 }
@@ -674,7 +679,7 @@ fn validate_member_communication(member: &MemberConfigDto) -> Result<(), String>
     Ok(())
 }
 
-fn validate_member_direction_block(
+fn validate_member_boolean_input(
     member: &MemberConfigDto,
     label: &str,
     signal: &SignalSpecDto,
@@ -973,14 +978,17 @@ mod member_config_tests {
         assert_eq!(dto.measurement_validity_ms, 0);
         assert!(dto.increase_block_input.is_none());
         assert!(dto.decrease_block_input.is_none());
+        assert!(dto.maintenance_status.is_none());
         let legacy = MemberConfigDto::from(MemberConfig::default());
         assert!(legacy.increase_block_input.is_none());
         assert!(legacy.decrease_block_input.is_none());
+        assert!(legacy.maintenance_status.is_none());
         dto.communication_state = Some(signal("通信输入"));
         dto.communication_timeout_ms = 30000;
         dto.measurement_validity_ms = 10000;
         dto.increase_block_input = Some(signal("增闭锁"));
         dto.decrease_block_input = Some(signal("减闭锁"));
+        dto.maintenance_status = Some(signal("检修状态"));
         let decoded: MemberConfigDto = dto.to_proto().into();
         assert_eq!(
             decoded.communication_state.as_ref().unwrap().tag,
@@ -990,11 +998,13 @@ mod member_config_tests {
         assert_eq!(decoded.measurement_validity_ms, 10000);
         assert_eq!(decoded.increase_block_input.as_ref().unwrap().tag, "增闭锁");
         assert_eq!(decoded.decrease_block_input.as_ref().unwrap().tag, "减闭锁");
+        assert_eq!(decoded.maintenance_status.as_ref().unwrap().tag, "检修状态");
 
         let encoded = serde_json::to_value(&decoded).unwrap();
         for (cleared, retained) in [
             ("increase_block_input", "decrease_block_input"),
             ("decrease_block_input", "increase_block_input"),
+            ("maintenance_status", "increase_block_input"),
         ] {
             let mut json = encoded.clone();
             json[cleared] = serde_json::Value::Null;
@@ -1024,26 +1034,26 @@ mod member_config_tests {
     }
 
     #[test]
-    fn direction_block_input_requires_a_controllable_member_and_identity_values() {
+    fn boolean_input_requires_a_controllable_member_and_identity_values() {
         let mut dto = member();
         let mut block = signal("增闭锁");
-        assert!(validate_member_direction_block(&dto, "禁止增出力", &block).is_ok());
+        assert!(validate_member_boolean_input(&dto, "禁止增出力", &block).is_ok());
         block.scale = 2.0;
-        assert!(validate_member_direction_block(&dto, "禁止增出力", &block).is_err());
+        assert!(validate_member_boolean_input(&dto, "禁止增出力", &block).is_err());
         block.scale_decimal = "1.0".into();
-        assert!(validate_member_direction_block(&dto, "禁止增出力", &block).is_ok());
+        assert!(validate_member_boolean_input(&dto, "禁止增出力", &block).is_ok());
         block.offset_decimal = "0.1".into();
-        assert!(validate_member_direction_block(&dto, "禁止增出力", &block).is_err());
+        assert!(validate_member_boolean_input(&dto, "禁止增出力", &block).is_err());
         block.offset_decimal = "0".into();
         block.tag = " ".into();
-        assert!(validate_member_direction_block(&dto, "禁止增出力", &block).is_err());
+        assert!(validate_member_boolean_input(&dto, "禁止增出力", &block).is_err());
         block.tag = "增闭锁".into();
         dto.controllable = false;
-        assert!(validate_member_direction_block(&dto, "禁止增出力", &block).is_err());
+        assert!(validate_member_boolean_input(&dto, "禁止增出力", &block).is_err());
     }
 
     #[test]
-    fn direction_block_bindings_cannot_reuse_group_tags() {
+    fn boolean_input_bindings_cannot_reuse_group_tags() {
         let mut dto = member();
         dto.increase_block_input = Some(signal("增闭锁"));
         dto.decrease_block_input = Some(signal("减闭锁"));
@@ -1077,6 +1087,11 @@ mod member_config_tests {
             .unwrap_err()
             .contains("communication_state"));
         group.members[0].communication_state = None;
+        group.members[0].maintenance_status = Some(signal("有功量测"));
+        let err = validate_group_tag_uniqueness(&group).unwrap_err();
+        assert!(err.contains("maintenance_status"));
+        assert!(err.contains("p_meas"));
+        group.members[0].maintenance_status = None;
 
         group.p_cmd = Some(ValueSpecDto {
             signal: Some(signal("总命令")),

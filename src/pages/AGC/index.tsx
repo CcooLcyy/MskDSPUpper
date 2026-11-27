@@ -60,8 +60,8 @@ import {
   saveControlGroupWithOptionalRoutes,
 } from '../../utils/control-auto-routing';
 import AgcMemberEditor from '../../components/control/AgcMemberEditor';
-import { AGC_MEMBER_DIRECTION_BLOCKS, buildAgcMemberSignals, buildAgcMemberBindingEdits, collectAgcMemberMappingFields } from '../../utils/agc-member-bindings';
-import type { AgcDirectionBlockInput, AgcMemberEndpoints, AgcMemberPointKind } from '../../utils/agc-member-bindings';
+import { AGC_MEMBER_BOOLEAN_INPUTS, buildAgcMemberSignals, buildAgcMemberBindingEdits, collectAgcMemberMappingFields } from '../../utils/agc-member-bindings';
+import type { AgcBooleanInput, AgcMemberEndpoints, AgcMemberPointKind } from '../../utils/agc-member-bindings';
 import { controlEndpointKey, controlMappingFieldKey } from '../../utils/control-mapping-editor';
 import { RuntimeRestartError, formatErrorText, runWithRuntimeRestart } from '../../utils/runtime-restart';
 import { formatAutoRealtimeNumber, formatDecimalDisplay } from '../../utils/realtime-value';
@@ -200,6 +200,7 @@ const DEFAULT_MEMBER: AgcMemberConfig = {
   communication_state: null,
   increase_block_input: null,
   decrease_block_input: null,
+  maintenance_status: null,
   communication_timeout_ms: 30000,
   p_meas: { ...DEFAULT_SIGNAL },
   p_set: {
@@ -340,7 +341,7 @@ const findDuplicateGroupEndpointTags = (config: AgcGroupConfig): string[] => {
   config.members.forEach((member, index) => {
     const memberLabel = member.member_name.trim() || `member #${index + 1}`;
     collectTag(member.communication_state?.tag, `${memberLabel}.communication_state`);
-    for (const [kind] of AGC_MEMBER_DIRECTION_BLOCKS) collectTag(member[kind]?.tag, `${memberLabel}.${kind}`);
+    for (const [kind] of AGC_MEMBER_BOOLEAN_INPUTS) collectTag(member[kind]?.tag, `${memberLabel}.${kind}`);
     collectTag(member.p_meas?.tag, `${memberLabel}.p_meas`);
     collectTag(member.p_set?.signal?.tag, `${memberLabel}.p_set`);
     if (member.p_set?.mode === 2 && member.p_set.delta_base === 3) {
@@ -375,7 +376,7 @@ const findReservedGroupEndpointTags = (config: AgcGroupConfig): string[] => {
   config.members.forEach((member, index) => {
     const memberLabel = member.member_name.trim() || `member #${index + 1}`;
     collectTag(member.communication_state?.tag, `${memberLabel}.communication_state`);
-    for (const [kind] of AGC_MEMBER_DIRECTION_BLOCKS) collectTag(member[kind]?.tag, `${memberLabel}.${kind}`);
+    for (const [kind] of AGC_MEMBER_BOOLEAN_INPUTS) collectTag(member[kind]?.tag, `${memberLabel}.${kind}`);
     collectTag(member.p_meas?.tag, `${memberLabel}.p_meas`);
     collectTag(member.p_set?.signal?.tag, `${memberLabel}.p_set`);
     if (member.p_set?.mode === 2 && member.p_set.delta_base === 3) {
@@ -404,7 +405,7 @@ const collectObservedTags = (group: AgcGroupInfo | null): string[] => {
   collectTag(group.config.outputs?.p_total_error?.tag);
   group.config.members.forEach((member) => {
     collectTag(member.communication_state?.tag);
-    for (const [kind] of AGC_MEMBER_DIRECTION_BLOCKS) collectTag(member[kind]?.tag);
+    for (const [kind] of AGC_MEMBER_BOOLEAN_INPUTS) collectTag(member[kind]?.tag);
     collectTag(member.p_meas?.tag);
     collectTag(member.p_set?.signal?.tag);
     if (member.p_set?.mode === 2 && member.p_set.delta_base === 3) {
@@ -688,19 +689,19 @@ const AGC: React.FC = () => {
       if (!endpoints.length) memberForm.setFieldValue('communication_state', null);
       console.info('AGC 成员通信状态绑定草稿已更新', { 绑定数量: endpoints.length });
     }
-    const blockKind = AGC_MEMBER_DIRECTION_BLOCKS.find(([key]) => key === kind)?.[0];
-    const clearingUnroutedBlock = blockKind !== undefined && !endpoints.length && Boolean(
-      memberForm.getFieldValue([blockKind, 'tag']) && !memberInitialEndpoints[blockKind]?.length,
+    const booleanKind = AGC_MEMBER_BOOLEAN_INPUTS.find(([key]) => key === kind)?.[0];
+    const clearingUnroutedInput = booleanKind !== undefined && !endpoints.length && Boolean(
+      memberForm.getFieldValue([booleanKind, 'tag']) && !memberInitialEndpoints[booleanKind]?.length,
     );
-    if (blockKind) {
-      if (!endpoints.length) memberForm.setFieldValue(blockKind, null);
-      console.info('AGC 成员外部闭锁绑定草稿已更新', { 方向: kind, 绑定数量: endpoints.length });
+    if (booleanKind) {
+      if (!endpoints.length) memberForm.setFieldValue(booleanKind, null);
+      console.info('AGC 成员布尔输入绑定草稿已更新', { 字段: kind, 绑定数量: endpoints.length });
     }
     const initial = (memberInitialEndpoints[kind] ?? []).map(controlEndpointKey).sort();
     const selected = endpoints.map(controlEndpointKey).sort();
     setMemberEndpointChanges((previous) => {
       const next = { ...previous };
-      if (!clearingUnroutedBlock && JSON.stringify(initial) === JSON.stringify(selected)) delete next[kind];
+      if (!clearingUnroutedInput && JSON.stringify(initial) === JSON.stringify(selected)) delete next[kind];
       else next[kind] = endpoints;
       return next;
     });
@@ -1163,7 +1164,7 @@ const AGC: React.FC = () => {
       const kind: AgcMemberPointKind = field.direction === 'output' ? 'p_set'
         : field.tag === member.communication_state?.tag ? 'communication_state'
           : field.tag === member.p_meas?.tag ? 'p_meas'
-            : AGC_MEMBER_DIRECTION_BLOCKS.find(([key]) => field.tag === member[key]?.tag)?.[0] ?? 'base_tag';
+            : AGC_MEMBER_BOOLEAN_INPUTS.find(([key]) => field.tag === member[key]?.tag)?.[0] ?? 'base_tag';
       endpoints[kind] = mappings.getEndpoints(field);
     }
     setMemberDirty(false);
@@ -1215,16 +1216,17 @@ const AGC: React.FC = () => {
       if (communicationEnabled && (!Number.isInteger(communicationTimeout) || communicationTimeout < 1000 || communicationTimeout > 3600000)) {
         throw new Error('通信心跳超时须为 1000～3600000 毫秒');
       }
-      const blockEnabled = (kind: AgcDirectionBlockInput) => controllable && (
+      const booleanInputEnabled = (kind: AgcBooleanInput) => controllable && (
         memberEndpointChanges[kind] !== undefined ? Boolean(memberEndpoints[kind]?.length)
           : Boolean(originalMember?.[kind]?.tag || memberEndpoints[kind]?.length)
       );
       const signals = buildAgcMemberSignals({
         communicationEnabled,
         directionBlocksEnabled: {
-          increase_block_input: blockEnabled('increase_block_input'),
-          decrease_block_input: blockEnabled('decrease_block_input'),
+          increase_block_input: booleanInputEnabled('increase_block_input'),
+          decrease_block_input: booleanInputEnabled('decrease_block_input'),
         },
+        maintenanceEnabled: booleanInputEnabled('maintenance_status'),
         memberName: name, existingMembers: others, groupTags,
         originalMember: originalMember ? { ...originalMember, p_set: {
           ...valueSpec, signal: originalMember.p_set?.signal ?? null,
@@ -1236,6 +1238,7 @@ const AGC: React.FC = () => {
           communication_state: memberEndpointChanges.communication_state !== undefined,
           increase_block_input: memberEndpointChanges.increase_block_input !== undefined,
           decrease_block_input: memberEndpointChanges.decrease_block_input !== undefined,
+          maintenance_status: memberEndpointChanges.maintenance_status !== undefined,
         },
       });
       const weight = allocationMode === 'equal' ? '1' : allocationMode === 'proportional'
@@ -1247,6 +1250,7 @@ const AGC: React.FC = () => {
         communication_state: signals.communication_state,
         increase_block_input: signals.increase_block_input,
         decrease_block_input: signals.decrease_block_input,
+        maintenance_status: signals.maintenance_status,
         communication_timeout_ms: communicationTimeout,
         p_meas: signals.p_meas,
         p_set: controllable ? normalizeValueSpec(signals.p_set) : null,
@@ -1350,6 +1354,7 @@ const AGC: React.FC = () => {
             communication_state: member.communication_state?.tag ? { ...member.communication_state, tag: member.communication_state.tag.trim() } : null,
             increase_block_input: member.controllable ? normalizeSignal(member.increase_block_input) : null,
             decrease_block_input: member.controllable ? normalizeSignal(member.decrease_block_input) : null,
+            maintenance_status: member.controllable ? normalizeSignal(member.maintenance_status) : null,
             communication_timeout_ms: member.communication_state?.tag ? (member.communication_timeout_ms ?? 0) : 0,
             p_meas: normalizeSignal(member.p_meas),
             p_set: member.controllable ? normalizeValueSpec(member.p_set) : null,
@@ -2066,7 +2071,7 @@ const AGC: React.FC = () => {
                 </div>
                 {bindings('测量点', measurement)}
                 {member.communication_state?.tag && bindings('通信状态', communication)}
-                {member.controllable && AGC_MEMBER_DIRECTION_BLOCKS.map(([kind, , label]) => {
+                {member.controllable && AGC_MEMBER_BOOLEAN_INPUTS.map(([kind, , label]) => {
                   const tag = member[kind]?.tag;
                   return tag ? <div key={kind}>{bindings(label, mappings.getEndpoints({ label, tag, direction: 'input' }))}</div> : null;
                 })}
