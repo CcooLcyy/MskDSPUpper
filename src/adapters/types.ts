@@ -464,6 +464,7 @@ export interface VerticalSecurityCertificateFile {
 
 export interface VerticalSecurityDeployRequest {
   remote_target?: LowerUpdateRemoteTarget;
+  manager_addr?: string;
   script_content: string;
   upload_account: string;
   install_dir: string;

@@ -3,6 +3,9 @@ import { Alert, Button, Card, Checkbox, Input, Modal, Popconfirm, Select, Space,
 import { api } from '../../adapters';
 import type { VerticalSecurityOperatorKind as Kind, VerticalSecurityOperatorRow as Row, VerticalSecurityOperatorResult as Result } from '../../adapters';
 import type { VerticalSecurityNetworkSnapshot } from '../../adapters/types';
+import { isPlatformDesktop } from '../../auth/platform-auth-api';
+import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { getModuleOpsMaintenance, resolveModuleOpsMaintenance } from '../../utils/module-ops-maintenance';
 import { buildAutoConfig, getSecurityDspConnectionRevision, getSecurityDspTarget, resolveSecurityDspConnection, uploadAutoConfig } from '../../utils/vertical-security-auto-config';
 import './SecurityOperator.css';
 
@@ -39,6 +42,7 @@ const pages: { key: Kind; label: string; fields: Field[] }[] = [
   ] },
 ];
 type Draft = { result: Result | null; rows: Row[]; dirty: boolean; stale: boolean };
+type DspNetworkBinding = { snapshot: VerticalSecurityNetworkSnapshot; sameTarget: () => boolean };
 const emptyDraft = (): Draft => ({ result: null, rows: [], dirty: false, stale: false });
 const emptyPages = (): Record<Kind, Draft> => ({ network: emptyDraft(), routes: emptyDraft(), tunnels: emptyDraft(), policies: emptyDraft() });
 const cloneRows = (rows: Row[]): Row[] => rows.map(row => ({ ...row }));
@@ -60,7 +64,7 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
   sessionId: string; disabled?: boolean; onBusyChange?: (busy: boolean) => void;
   onAutoConfigured?: () => void | Promise<void>; autoConfigurationAvailable?: boolean;
 }) {
-  const [autoPlan, setAutoPlan] = useState<{ snapshot: VerticalSecurityNetworkSnapshot; connectionRevision: number; authMethod: 'password' | 'certificate'; sessionId: string; certificates: string[]; certificate: string; results: Record<Kind, Result> } | null>(null);
+  const [autoPlan, setAutoPlan] = useState<(DspNetworkBinding & { sessionId: string; certificates: string[]; certificate: string; results: Record<Kind, Result> }) | null>(null);
   const [kind, setKind] = useState<Kind>('network');
   const [drafts, setDrafts] = useState(emptyPages);
   const [busy, setBusy] = useState(false);
@@ -171,15 +175,33 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
       if (current()) { active.current = false; setBusy(false); onBusyChange?.(false); }
     }
   };
-  const readDspNetwork = async (current: () => boolean) => {
-    const connection = await resolveSecurityDspConnection(account => api.getLowerUpdateCredentials(account));
+  const readDspNetwork = async (current: () => boolean): Promise<DspNetworkBinding> => {
+    const selection = getModuleOpsConnectionChange();
+    const desktop = isPlatformDesktop();
+    const maintenance = desktop ? await getModuleOpsMaintenance() : null;
+    if (desktop && (!maintenance?.profile || maintenance.target.mode !== 'direct')) {
+      throw new Error('请先在模块运维连接直连 DSP，并配置设备维护凭据。');
+    }
+    const connection = maintenance
+      ? await resolveModuleOpsMaintenance(maintenance.target)
+      : await resolveSecurityDspConnection(account => api.getLowerUpdateCredentials(account));
     if (!current()) throw new Error('自动配置会话已变化，已停止。');
-    const connectionRevision = getSecurityDspConnectionRevision();
-    const snapshot = await api.getVerticalSecurityNetwork(connection);
-    if (!current() || connectionRevision !== getSecurityDspConnectionRevision() || getSecurityDspTarget()?.upload_account !== connection.upload_account) throw new Error('DSP 连接目标已变化，请重新点击自动配置。');
-    if (snapshot.upload_account !== connection.upload_account || !snapshot.fingerprint || typeof snapshot.fingerprint !== 'string') throw new Error('DSP 配置读取结果与当前目标不匹配，请重新读取。');
+    const { upload_account: uploadAccount, auth } = connection;
+    const authMethod = auth.method;
+    const legacyRevision = !desktop ? getSecurityDspConnectionRevision() : null;
+    const sameTarget = () => {
+      if (selection.pending || getModuleOpsConnectionChange() !== selection) return false;
+      if (desktop) return true;
+      const target = getSecurityDspTarget();
+      return legacyRevision === getSecurityDspConnectionRevision()
+        && target?.upload_account === uploadAccount && target.auth_method === authMethod;
+    };
+    if (!sameTarget()) throw new Error('DSP 连接目标已变化，请重新点击自动配置。');
+    const snapshot = await api.getVerticalSecurityNetwork({ upload_account: uploadAccount, auth });
+    if (!current() || !sameTarget()) throw new Error('DSP 连接目标已变化，请重新点击自动配置。');
+    if (snapshot.upload_account !== uploadAccount || !snapshot.fingerprint || typeof snapshot.fingerprint !== 'string') throw new Error('DSP 配置读取结果与当前目标不匹配，请重新读取。');
     buildAutoConfig(snapshot.addresses, '配置预检');
-    return { snapshot, connectionRevision, authMethod: connection.auth.method };
+    return { snapshot, sameTarget };
   };
   const prepareAutomatic = async () => {
     if (blocked || active.current || !mounted.current || currentSession.current !== sessionId) return;
@@ -191,10 +213,7 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
     try {
       // 每次都读取当前 DSP 的实际配置，不以本地业务地址缓存放行。
       const binding = await readDspNetwork(() => current() && !disabledRef.current);
-      const sameTarget = () => {
-        const target = getSecurityDspTarget();
-        return binding.connectionRevision === getSecurityDspConnectionRevision() && target?.upload_account === binding.snapshot.upload_account && target.auth_method === binding.authMethod;
-      };
+      const { sameTarget } = binding;
       const results = {} as Record<Kind, Result>;
       for (const item of pages) {
         if (!current() || disabledRef.current) return;
@@ -222,10 +241,7 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
     if (!autoPlan || !autoPlan.certificate || blocked || active.current || !mounted.current || currentSession.current !== sessionId) return;
     const token = generation.current;
     const current = () => mounted.current && generation.current === token && currentSession.current === sessionId;
-    const boundTarget = () => {
-      const target = getSecurityDspTarget();
-      return autoPlan.sessionId === sessionId && autoPlan.connectionRevision === getSecurityDspConnectionRevision() && target?.upload_account === autoPlan.snapshot.upload_account && target.auth_method === autoPlan.authMethod;
-    };
+    const boundTarget = () => autoPlan.sessionId === sessionId && autoPlan.sameTarget();
     setError(null); setNotice(null);
     active.current = true; setBusy(true); onBusyChange?.(true);
     let completed = false;

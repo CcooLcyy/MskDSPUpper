@@ -15,6 +15,10 @@ export function subscribeModuleOpsConnectionChange(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
+export function notifyModuleOpsConnectionChange() {
+  update(target.pending);
+}
+
 // 切页可能早于设备切换完成，配置页等待后端确认连接再读取目标。
 export async function changeModuleOpsConnection<T>(change: () => Promise<T>): Promise<T> {
   update(target.pending + 1);

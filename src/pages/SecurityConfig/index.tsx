@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { Link } from 'react-router-dom';
 import {
   Alert,
   Button,
@@ -8,10 +9,7 @@ import {
   Input,
   Modal,
   message,
-  Segmented,
-  Select,
   Space,
-  Switch,
   Tag,
 } from 'antd';
 import {
@@ -26,7 +24,6 @@ import {
 import './index.css';
 import { api } from '../../adapters';
 import type {
-  LowerUpdateRemoteTarget,
   VerticalSecurityDeployResult,
   VerticalSecurityStatusRequest,
   VerticalSecurityStatusResult,
@@ -35,28 +32,16 @@ import type {
 } from '../../adapters';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { getModuleOpsMaintenance, resolveModuleOpsMaintenance } from '../../utils/module-ops-maintenance';
+import type { ModuleOpsMaintenanceState } from '../../utils/module-ops-maintenance';
 import {
   buildVerticalSecurityScript,
   deployVerticalSecurityScript,
   isValidIpv4Address,
 } from '../../utils/vertical-security-script';
-import { clearSecurityDspConnection, getSecurityDspTarget, rememberSecurityDspConnection } from '../../utils/vertical-security-auto-config';
 import { getSecurityExecutionOutcome } from '../../utils/vertical-security-execution';
-import { lowerUpdateCredentialCoordinator } from '../../utils/lower-update-connection';
-
-type SecurityAuthMethod = 'password' | 'certificate';
 
 type SecurityConfigValues = {
-  device?: string;
-  uploadAccount: string;
-  installDir: string;
-  authMethod: SecurityAuthMethod;
-  sshPassword?: string;
-  remoteSshUser?: string;
-  remoteSshPassword?: string;
-  remoteSudoPassword?: string;
-  reuseSshPasswordForSudo: boolean;
-  sudoPassword?: string;
   localRtuAddress: string;
   localSecurityAddress: string;
   localGatewayAddress: string;
@@ -65,13 +50,10 @@ type SecurityConfigValues = {
   remoteGatewayAddress: string;
 };
 
-type ModuleOpsConnection =
-  | { mode: 'direct' }
-  | { mode: 'remote'; target: LowerUpdateRemoteTarget; name: string; unavailableReason?: string };
-
 type ModuleOpsConnectionView = {
   revision: number;
-  connection?: ModuleOpsConnection;
+  maintenance?: ModuleOpsMaintenanceState;
+  name?: string;
   error?: string;
 };
 
@@ -82,9 +64,6 @@ type PlatformDevice = {
   allow_ssh: boolean;
   services: string[];
 };
-
-const DIRECT_CONNECTION: ModuleOpsConnection = { mode: 'direct' };
-const SSH_USER_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
 const ADDRESS_RULES = [
   { required: true, whitespace: true, message: '请输入地址' },
@@ -99,16 +78,7 @@ const ADDRESS_RULES = [
     },
   },
 ];
-const DEVICE_OPTIONS = [{ value: 'MskDSP', label: 'MskDSP' }];
-const DEVICE_CONNECTION_DEFAULTS: Record<string, Partial<SecurityConfigValues>> = {
-  MskDSP: {
-    uploadAccount: 'megsky@192.168.1.219:10022',
-    authMethod: 'password',
-    reuseSshPasswordForSudo: true,
-  },
-};
 const SCRIPT_PREVIEW_FIELDS: Array<keyof SecurityConfigValues> = [
-  'device',
   'localRtuAddress',
   'localSecurityAddress',
   'localGatewayAddress',
@@ -186,16 +156,10 @@ const SecurityConfig: React.FC = () => {
   const [connectionView, setConnectionView] = useState<ModuleOpsConnectionView>();
   const currentView = !targetChange.pending && connectionView?.revision === targetChange.revision
     ? connectionView : undefined;
-  const moduleConnection = desktop ? currentView?.connection : DIRECT_CONNECTION;
-  const remote = moduleConnection?.mode === 'remote' ? moduleConnection : undefined;
-  const isDirect = moduleConnection?.mode === 'direct';
-  const connectionHint = currentView?.error ?? remote?.unavailableReason;
-  const [initialTarget] = useState(getSecurityDspTarget);
-  const selectedDevice = Form.useWatch('device', form);
-  const uploadAccount = Form.useWatch('uploadAccount', form) ?? '';
-  const authMethod = Form.useWatch('authMethod', form) ?? 'password';
-  const sshPassword = Form.useWatch('sshPassword', form) ?? '';
-  const reuseSshPasswordForSudo = Form.useWatch('reuseSshPasswordForSudo', form) ?? true;
+  const maintenance = currentView?.maintenance;
+  const target = maintenance?.target;
+  const remoteName = target?.mode === 'remote' ? currentView?.name || target.device_id : undefined;
+  const connectionHint = currentView?.error;
   const [isGenerating, setIsGenerating] = useState(false);
   const [deployment, setDeployment] = useState<{ result: VerticalSecurityDeployResult; remoteName?: string } | null>(null);
   const deployResult = deployment?.result;
@@ -203,14 +167,11 @@ const SecurityConfig: React.FC = () => {
   const [executionStatus, setExecutionStatus] = useState<VerticalSecurityStatusResult | null>(null);
   const [statusQueryError, setStatusQueryError] = useState<string | null>(null);
   const [isPollingStatus, setIsPollingStatus] = useState(false);
-  const [connectionOptionsOpen, setConnectionOptionsOpen] = useState(false);
   const [scriptPreview, setScriptPreview] = useState<string | null>(null);
   const statusPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusPollGenerationRef = useRef(0);
   const mountedRef = useRef(false);
   const deploymentGenerationRef = useRef(0);
-  const [credentialReadRevision, setCredentialReadRevision] = useState(0);
-  const credentialStateRef = useRef({ revision: 0, sshEdited: false, sudoEdited: false });
 
   useEffect(() => {
     if (!desktop || targetChange.pending) return;
@@ -218,110 +179,31 @@ const SecurityConfig: React.FC = () => {
     const revision = targetChange.revision;
     async function loadConnection() {
       try {
-        const status = await invoke<{
-          remote: boolean; device_id: string | null; endpoint: string | null; active: boolean;
-        }>('remote_connection_status');
+        const maintenance = await getModuleOpsMaintenance();
         if (!current) return;
-        if (!status.remote) {
-          setConnectionView({ revision, connection: DIRECT_CONNECTION });
+        const { target } = maintenance;
+        if (target.mode === 'direct') {
+          setConnectionView({ revision, maintenance });
           return;
         }
-        if (!status.device_id || !status.endpoint) throw new Error('当前平台设备身份不完整');
         const devices = await invoke<PlatformDevice[]>('remote_list_devices');
         if (!current) return;
-        const device = devices.find(item => item.device_id === status.device_id);
-        const unavailableReason = !status.active || !device?.online
+        const device = devices.find(item => item.device_id === target.device_id);
+        const error = !device?.online
           ? '平台设备离线或连接已失效，请在模块运维重新连接。'
           : !device.allow_ssh || !device.services.includes('ssh')
             ? '当前平台设备未开放或未授权 SSH。'
             : undefined;
-        setConnectionView({ revision, connection: {
-          mode: 'remote', target: { endpoint: status.endpoint, device_id: status.device_id },
-          name: device?.display_name || status.device_id, unavailableReason,
-        } });
+        setConnectionView({ revision, maintenance, name: device?.display_name, error });
       } catch (error) {
         if (!current) return;
-        console.warn('[DSP 纵密网络配置] 无法读取模块运维连接', error);
-        setConnectionView({ revision, error: '无法确认模块运维连接，请返回模块运维检查后重试。' });
+        console.warn('[DSP 纵密网络配置] 无法读取模块运维连接');
+        setConnectionView({ revision, error: String(error) });
       }
     }
     void loadConnection();
     return () => { current = false; };
   }, [desktop, targetChange]);
-
-  useEffect(() => {
-    form.setFieldsValue({ remoteSshUser: '', remoteSshPassword: '', remoteSudoPassword: '' });
-  }, [form, remote?.target.endpoint, remote?.target.device_id]);
-
-  useEffect(() => {
-    // Form 初次挂载尚未发布字段，不以这个瞬时空值清除已有目标。
-    if (!isDirect || !selectedDevice) return;
-    try {
-      rememberSecurityDspConnection({ upload_account: uploadAccount, auth: authMethod === 'certificate'
-        ? { method: 'certificate' } : { method: 'password', password: sshPassword } });
-    } catch {
-      messageApi.warning('无法关联 DSP 连接，请检查本地存储；自动配置前需要重新填写连接信息。');
-    }
-  }, [isDirect, selectedDevice, uploadAccount, authMethod, sshPassword, messageApi]);
-
-  useEffect(() => {
-    const account = uploadAccount.trim();
-    const match = /^([A-Za-z_][A-Za-z0-9_-]*)@([^@:\s]+):(\d+)$/.exec(account);
-    if (!isDirect || !selectedDevice || !match || Number(match[3]) < 1 || Number(match[3]) > 65535) return;
-    const needsSsh = authMethod === 'password';
-    const needsSudo = !needsSsh || !reuseSshPasswordForSudo;
-
-    let cancelled = false;
-    const state = credentialStateRef.current;
-    const revision = state.revision;
-    const savedRevision = lowerUpdateCredentialCoordinator.revision(account);
-    const isCurrent = () => !cancelled && state.revision === revision
-      && lowerUpdateCredentialCoordinator.revision(account) === savedRevision;
-
-    // 读取现有系统凭据；迟到结果不得覆盖手工输入或带到其他目标。
-    void api.getLowerUpdateCredentials(account).then(credentials => {
-      if (!isCurrent()) return;
-      const fields: Partial<SecurityConfigValues> = {};
-      if (needsSsh && !state.sshEdited && !form.getFieldValue('sshPassword') && credentials?.ssh_password) {
-        fields.sshPassword = credentials.ssh_password;
-      }
-      if (needsSudo && !state.sudoEdited && !form.getFieldValue('sudoPassword') && credentials?.sudo_password) {
-        fields.sudoPassword = credentials.sudo_password;
-      }
-      form.setFieldsValue(fields);
-    }).catch(() => {
-      if (isCurrent()) messageApi.warning('读取已保存密码失败，请手动输入');
-    });
-    return () => { cancelled = true; };
-  }, [isDirect, selectedDevice, uploadAccount, authMethod, reuseSshPasswordForSudo, credentialReadRevision, form, messageApi]);
-
-  const clearConnectionCredentials = () => {
-    const state = credentialStateRef.current;
-    state.revision += 1;
-    state.sshEdited = false;
-    state.sudoEdited = false;
-    form.setFieldsValue({ sshPassword: '', sudoPassword: '' });
-  };
-
-  const handleValuesChange = (changed: Partial<SecurityConfigValues>) => {
-    const state = credentialStateRef.current;
-    if ('uploadAccount' in changed || 'authMethod' in changed || 'device' in changed || 'remoteSshUser' in changed) {
-      deploymentGenerationRef.current += 1;
-      setIsGenerating(false);
-      stopStatusPolling(); setDeployment(null); setExecutionStatus(null); setStatusQueryError(null);
-    }
-    if ('remoteSshUser' in changed) form.setFieldsValue({ remoteSshPassword: '', remoteSudoPassword: '' });
-    if ('uploadAccount' in changed || 'authMethod' in changed) {
-      clearConnectionCredentials();
-    } else if ('reuseSshPasswordForSudo' in changed) {
-      state.revision += 1;
-      state.sudoEdited = false;
-      form.setFieldsValue({ sudoPassword: '', remoteSudoPassword: '' });
-    }
-    // 清空也算手工编辑，后续读取不能重新填回被用户删除的内容。
-    if ('sshPassword' in changed) state.sshEdited = true;
-    if ('sudoPassword' in changed) state.sudoEdited = true;
-  };
 
   const executionOutcome = useMemo(
     () => getSecurityExecutionOutcome(executionStatus, EXECUTION_STEPS.map(step => step.id), Boolean(statusQueryError)),
@@ -405,33 +287,20 @@ const SecurityConfig: React.FC = () => {
       const values = await form.validateFields(SCRIPT_PREVIEW_FIELDS);
       setScriptPreview(buildVerticalSecurityScript({
         ...values,
-        device: remote ? 'MskDSP' : values.device ?? '',
+        device: 'MskDSP',
       }));
     } catch {
       // 表单校验错误由 Form.Item 展示。
     }
   };
 
-  const handleDeviceChange = (device?: string) => {
-    clearConnectionCredentials();
-    if (!device) clearSecurityDspConnection();
-    const defaults = device ? DEVICE_CONNECTION_DEFAULTS[device] : undefined;
-    if (defaults) {
-      form.setFieldsValue(defaults);
-    }
-    setCredentialReadRevision(revision => revision + 1);
-  };
-
   const handleApply = async (values: SecurityConfigValues) => {
-    if (!moduleConnection || connectionHint || getModuleOpsConnectionChange().revision !== targetChange.revision) {
+    if (!target || connectionHint || getModuleOpsConnectionChange().revision !== targetChange.revision) {
       messageApi.error('请先在模块运维确认当前连接，再应用 DSP 网络配置。');
       return;
     }
-    const remoteSshUser = values.remoteSshUser?.trim() ?? '';
-    if (remote && (!SSH_USER_PATTERN.test(remoteSshUser) || !values.remoteSshPassword
-      || (!values.reuseSshPasswordForSudo && !values.remoteSudoPassword))) {
-      setConnectionOptionsOpen(true);
-      messageApi.error('请输入当前平台设备的 SSH 账号和所需密码。');
+    if (!maintenance?.profile) {
+      messageApi.error('请先在模块运维配置当前 DSP 的设备维护凭据。');
       return;
     }
     const generation = ++deploymentGenerationRef.current;
@@ -443,37 +312,31 @@ const SecurityConfig: React.FC = () => {
     setStatusQueryError(null);
 
     try {
-      const sshPassword = (remote ? values.remoteSshPassword : values.sshPassword) ?? '';
-      const certificate = !remote && values.authMethod === 'certificate';
-      const connection: VerticalSecurityStatusRequest = {
-        ...(remote ? { remote_target: remote.target } : {}),
-        upload_account: remote ? `${remoteSshUser}@remote:22` : values.uploadAccount,
-        auth: certificate
-          ? { method: 'certificate' }
-          : { method: 'password', password: sshPassword },
-        sudo_password: !certificate && values.reuseSshPasswordForSudo
-          ? sshPassword
-          : (remote ? values.remoteSudoPassword : values.sudoPassword) ?? '',
-      };
-      if (!remote) rememberSecurityDspConnection({ upload_account: connection.upload_account, auth: connection.auth });
+      const connection = await resolveModuleOpsMaintenance(target);
+      if (!current()) return;
+      if (getModuleOpsConnectionChange().revision !== targetChange.revision) {
+        throw new Error('模块运维的设备连接已变化，请确认目标后重新提交。');
+      }
       const result = await deployVerticalSecurityScript({
         ...values,
-        device: remote ? 'MskDSP' : values.device ?? '',
+        device: 'MskDSP',
       }, {
         uploadAccount: connection.upload_account,
-        installDir: values.installDir,
+        installDir: '',
         auth: connection.auth,
         sudoPassword: connection.sudo_password,
-        ...(connection.remote_target ? { remoteTarget: connection.remote_target } : {}),
+        ...(target.mode === 'remote'
+          ? { remoteTarget: { endpoint: target.endpoint, device_id: target.device_id } }
+          : { managerAddr: target.manager_addr }),
       });
       if (!current()) return;
       if (!result.success) {
         throw new Error(result.stderr || `远端服务执行失败，退出码：${result.exit_code ?? '未知'}`);
       }
-      setDeployment({ result, remoteName: remote?.name });
+      setDeployment({ result, remoteName });
       console.info('[DSP 纵密网络配置] 脚本已部署，执行进度与装置自动配置独立');
-      messageApi.success(remote
-        ? `已向 ${remote.name} 提交纵密服务启动请求，正在检查执行状态`
+      messageApi.success(remoteName
+        ? `已向 ${remoteName} 提交纵密服务启动请求，正在检查执行状态`
         : `纵密服务启动请求已提交: ${result.service_name}；脚本已部署，可继续纵密装置自动配置`);
       startStatusPolling(connection);
     } catch (error) {
@@ -487,14 +350,11 @@ const SecurityConfig: React.FC = () => {
     deploymentGenerationRef.current += 1;
     setIsGenerating(false);
     stopStatusPolling();
-    clearConnectionCredentials();
     form.resetFields();
-    setCredentialReadRevision(revision => revision + 1);
     setDeployment(null);
     setExecutionStatus(null);
     setStatusQueryError(null);
     setScriptPreview(null);
-    setConnectionOptionsOpen(false);
     messageApi.info('已重置地址输入');
   };
 
@@ -594,117 +454,29 @@ const SecurityConfig: React.FC = () => {
           className="security-config-form"
           form={form}
           layout="vertical"
-          autoComplete="off"
-          initialValues={{
-            ...DEVICE_CONNECTION_DEFAULTS.MskDSP,
-            authMethod: 'password',
-            reuseSshPasswordForSudo: true,
-            installDir: '/home/megsky',
-            device: 'MskDSP',
-            ...(initialTarget ? { uploadAccount: initialTarget.upload_account, authMethod: initialTarget.auth_method } : {}),
-          }}
           disabled={isGenerating}
           onFinish={handleApply}
-          onValuesChange={handleValuesChange}
-          onFinishFailed={() => setConnectionOptionsOpen(true)}
         >
           <Card className="security-config-target-card">
           <section className="security-config-target">
           <h2 className="security-config-section-title">配置目标</h2>
           <div className="security-config-target-row">
-          {isDirect && <div className="security-config-device">
-            <Form.Item
-              name="device"
-              label="目标设备"
-              rules={[{ required: true, message: '请选择目标设备' }]}
-            >
-              <Select
-                allowClear
-                options={DEVICE_OPTIONS}
-                placeholder="请选择目标设备"
-                onChange={handleDeviceChange}
-              />
-            </Form.Item>
-          </div>}
           <div className="security-config-target-summary">
-            <span>{remote ? `平台远程 · ${remote.name}` : isDirect ? 'SSH 直连 DSP' : connectionHint ? '当前连接未知' : '正在确认当前连接'}</span>
-            <span>连接方式跟随「模块运维」</span>
+            <span>{remoteName ? `平台远程 · ${remoteName}` : target?.mode === 'direct'
+              ? `直连 DSP · ${target.manager_addr}`
+              : connectionHint ? '当前连接未知' : desktop ? '正在确认当前连接' : '桌面版支持应用配置'}</span>
+            <span>连接和设备维护凭据跟随「模块运维」</span>
           </div>
           </div>
-          {connectionHint && <Alert className="security-config-network-alert" type="warning" showIcon message={connectionHint} />}
-          {moduleConnection && <details className="security-config-auth" open={connectionOptionsOpen} onToggle={event => setConnectionOptionsOpen(event.currentTarget.open)}>
-            <summary>连接认证与部署选项</summary>
-            <div className="security-config-grid">
-              {remote ? <Form.Item
-                key="remote-ssh-user"
-                name="remoteSshUser"
-                label="设备 SSH 用户名"
-                rules={[
-                  { required: true, whitespace: true, message: '请输入设备 SSH 用户名' },
-                  { pattern: SSH_USER_PATTERN, transform: value => value?.trim(), message: '请输入合法的 SSH 用户名' },
-                ]}
-              >
-                <Input autoComplete="username" />
-              </Form.Item> : <Form.Item
-                key="direct-ssh-account"
-                name="uploadAccount"
-                label="SSH 上传账号"
-                rules={[{ required: true, whitespace: true, message: '请输入 SSH 上传账号' }]}
-              >
-                <Input placeholder="例如 user@192.168.1.219:10022" />
-              </Form.Item>}
-              <Form.Item
-                name="installDir"
-                label="远端临时目录"
-                rules={[{ required: true, whitespace: true, message: '请输入远端临时目录' }]}
-              >
-                <Input placeholder="例如 /home/user" />
-              </Form.Item>
-              {!remote && <Form.Item
-                name="authMethod"
-                label="SSH 认证方式"
-                rules={[{ required: true, message: '请选择 SSH 认证方式' }]}
-              >
-                <Segmented
-                  block
-                  options={[
-                    { label: '密码', value: 'password' },
-                    { label: '证书', value: 'certificate' },
-                  ]}
-                />
-              </Form.Item>}
-              {(remote || authMethod === 'password') ? (
-                <Form.Item
-                  key={remote ? 'remote-ssh-password' : 'direct-ssh-password'}
-                  name={remote ? 'remoteSshPassword' : 'sshPassword'}
-                  preserve={!remote}
-                  label="SSH 密码"
-                  rules={[{ required: true, message: '请输入 SSH 密码' }]}
-                >
-                  <Input.Password autoComplete="current-password" placeholder="请输入 SSH 密码" />
-                </Form.Item>
-              ) : null}
-              <Form.Item label="sudo 密码">
-                <Space>
-                  <Form.Item name="reuseSshPasswordForSudo" valuePropName="checked" noStyle>
-                    <Switch disabled={!remote && authMethod === 'certificate'} />
-                  </Form.Item>
-                  <span>与 SSH 密码相同</span>
-                </Space>
-              </Form.Item>
-              {((!remote && authMethod === 'certificate') || !reuseSshPasswordForSudo) ? (
-                <Form.Item
-                  key={remote ? 'remote-sudo-password' : 'direct-sudo-password'}
-                  name={remote ? 'remoteSudoPassword' : 'sudoPassword'}
-                  preserve={!remote}
-                  label="独立 sudo 密码"
-                  rules={[{ required: true, message: '请输入 sudo 密码' }]}
-                >
-                  <Input.Password autoComplete="new-password" placeholder="请输入 sudo 密码" />
-                </Form.Item>
-              ) : null}
-            </div>
-          </details>}
+          {(connectionHint || (maintenance && !maintenance.profile)) && (
+            <Alert
+              className="security-config-network-alert"
+              type="warning"
+              showIcon
+              message={connectionHint ?? '当前 DSP 尚未配置设备维护凭据'}
+              action={<Link to="/module-ops">前往模块运维</Link>}
+            />
+          )}
           </section>
           </Card>
           <Card className="security-config-card">
@@ -758,7 +530,7 @@ const SecurityConfig: React.FC = () => {
                 htmlType="submit"
                 icon={<PlayCircleOutlined />}
                 loading={isGenerating}
-                disabled={!moduleConnection || Boolean(connectionHint) || (isDirect && !selectedDevice)}
+                disabled={!maintenance?.profile || Boolean(connectionHint)}
               >
                 应用 DSP 网络配置
               </Button>

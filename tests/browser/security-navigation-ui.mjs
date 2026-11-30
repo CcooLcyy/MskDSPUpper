@@ -135,6 +135,12 @@ try {
       invoke: async (command, args) => {
         mock.calls.push({ command, args });
         if (command === 'remote_connection_status') return mock.connection;
+        if (command === 'get_module_ops_maintenance') return {
+          target: mock.connection.remote
+            ? { mode: 'remote', endpoint: mock.connection.endpoint, device_id: mock.connection.device_id }
+            : { mode: 'direct', manager_addr: 'fixture-manager:50051' },
+          profile: null,
+        };
         if (command === 'remote_list_devices') return [{ device_id: 'fixture-dsp', display_name: '测试 DSP', online: true, allow_ssh: true, services: ['ssh', 'vertical-security'] }];
         if (command === 'get_vertical_security_login_target') return {
           mode: mock.connection.remote ? 'remote' : 'direct',
@@ -198,6 +204,7 @@ try {
   await assertPage(pages[2]);
   await page.getByRole('heading', { name: '配置目标', exact: true }).waitFor();
   await page.getByRole('heading', { name: '纵密业务地址', exact: true }).waitFor();
+  assert.equal(await page.getByRole('link', { name: '前往模块运维', exact: true }).getAttribute('href'), '/module-ops');
   assert.equal(await page.getByLabel('纵密用户名', { exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: /检查直连/ }).count(), 0);
   assert.equal((await calls()).some(call => /^(get_vertical_security_login_target|get_vertical_security_login_capabilities|get_vertical_security_certificate_profile|get_vertical_security_access_capabilities)$/.test(call.command)), false);
@@ -303,11 +310,10 @@ try {
 
   // 展开较长表单后仍使用主内容区滚动，不以居中布局裁切底部操作。
   await page.setViewportSize({ width: 820, height: 560 });
-  for (const expected of [pages[0], pages[2]]) {
-    await goDirect(expected);
-    const summary = page.locator(expected.path === '/security-login' ? '.security-login-certificate > summary' : '.security-config-auth > summary');
-    await summary.click();
-    const action = page.getByRole('button', { name: expected.path === '/security-login' ? '应用连接证书' : /应用 DSP 网络配置/ });
+  {
+    await goDirect(pages[0]);
+    await page.locator('.security-login-certificate > summary').click();
+    const action = page.getByRole('button', { name: '应用连接证书' });
     await action.scrollIntoViewIfNeeded();
     const content = page.locator('.ant-layout-content');
     const contentBox = await content.boundingBox();
@@ -315,9 +321,9 @@ try {
     assert.equal(await content.evaluate(element => element.scrollHeight > element.clientHeight && element.scrollTop > 0), true, '长表单通过主内容区滚动');
     assert.ok(actionBox.y >= contentBox.y && actionBox.y + actionBox.height <= contentBox.y + contentBox.height + 1, '展开后的底部操作可以完整滚入视口');
     assert.equal(await content.evaluate(element => element.scrollWidth <= element.clientWidth + 2), true, '高级表单展开后无横向溢出');
-    await capture(`expanded-${expected.path.slice(1)}-820`);
+    await capture('expanded-security-login-820');
   }
-  results.push('820×560窗口展开证书或SSH认证后，表单自然增高，底部操作可滚入视口且无横向溢出');
+  results.push('820×560窗口展开证书后，表单自然增高，底部操作可滚入视口且无横向溢出');
 
   await page.setViewportSize({ width: 1440, height: 1100 });
   for (const expected of [pages[0], pages[1]]) {

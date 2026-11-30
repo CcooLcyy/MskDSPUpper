@@ -35,24 +35,13 @@
 .security-config-target-summary { display: grid; gap: 6px; font-size: 13px; color: rgba(255,255,255,.65); }
 .security-config-target > .security-config-section-title,
 .security-config-business-heading > .security-config-section-title { font-size: 16px; }
-.security-config-auth summary, .security-config-maintenance summary { cursor: pointer; color: rgba(255,255,255,.65); }
-.security-config-auth[open] summary { margin-bottom: 20px; }
 .security-config-business-heading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
 .security-config-business-heading > span { font-size: 12px; color: rgba(255,255,255,.6); }
 .security-config-address-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .security-config-address-columns > .security-config-section { min-width: 0; }
 .security-config-address-columns .security-config-grid { grid-template-columns: 1fr; }
 .security-config-address-columns .security-config-section + .security-config-section { margin: 0; padding: 0; border: 0; }
-.security-config-maintenance { margin: 8px 0 20px; }
-.security-config-maintenance dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 24px; font-size: 12px; }
-.security-config-maintenance dd { margin: 0; font-family: Consolas, monospace; }
-
-.security-config-device {
-  flex: 0 1 300px;
-  min-width: 0;
-}
 .security-config-form .ant-form-item { margin-bottom: 20px; }
-.security-config-form .security-config-device .ant-form-item { margin-bottom: 0; }
 .security-config-form .ant-space { max-width: 100%; }
 
 .security-config-network-alert {

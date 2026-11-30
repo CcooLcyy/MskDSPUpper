@@ -75,7 +75,10 @@ try {
       transformCallback: () => ++next, unregisterCallback: () => {},
       invoke: async (command, args) => {
         state.calls.push(command);
-        if (command === 'remote_connection_status') return { remote: state.remote, device_id: state.remote ? 'fixture-device' : null, active: state.remote };
+        if (command === 'remote_connection_status') return {
+          remote: state.remote, device_id: state.remote ? 'fixture-device' : null, active: state.remote,
+          manager_addr: state.addresses.at(-1) ?? '127.0.0.1:17000',
+        };
         if (command === 'remote_select_device') state.remote = true;
         if (command === 'remote_use_direct') state.remote = false;
         if (command === 'set_manager_addr') state.addresses.push(args.addr);

@@ -11,6 +11,8 @@ use super::lower_update_runtime;
 #[path = "lower_update_vertical_security_network.rs"]
 mod vertical_security_network;
 pub use vertical_security_network::{VerticalSecurityNetworkRequestDto, VerticalSecurityNetworkResultDto};
+#[path = "lower_update_module_ops_maintenance.rs"]
+pub(crate) mod module_ops_maintenance;
 use super::lower_update_architecture::{self, LowerUpdateArchitectureDto};
 #[path = "lower_update_ssh_diagnostics.rs"]
 mod ssh_diagnostics;
@@ -143,6 +145,8 @@ const VERTICAL_SECURITY_INSTALL_PATH: &str = "/usr/local/libexec/mskdsp-vertical
 const VERTICAL_SECURITY_SERVICE_NAME: &str = "mskdsp-vertical-security.service";
 const VERTICAL_SECURITY_SERVICE_PATH: &str = "/etc/systemd/system/mskdsp-vertical-security.service";
 const VERTICAL_SECURITY_MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+const VERTICAL_SECURITY_TEMP_DIR_PREFIX: &str = "/tmp/mskdsp-vertical-security.";
+const VERTICAL_SECURITY_TEMP_DIR_MARKER: &str = "__MSKDSP_VERTICAL_SECURITY_TEMP_DIR__=";
 const LOWER_UPDATE_RUNTIME_QUERY_COMMAND: &str = lower_update_runtime::PROBE_COMMAND;
 pub const LOWER_UPDATE_DOWNLOAD_PROGRESS_EVENT: &str = "lower-update-download-progress";
 pub const LOWER_UPDATE_UPLOAD_PROGRESS_EVENT: &str = "lower-update-upload-progress";
@@ -467,9 +471,10 @@ pub struct LowerUpdateRuntimeInfoDto {
 #[derive(Serialize, Deserialize)]
 pub struct VerticalSecurityDeployRequestDto {
     pub remote_target: Option<LowerUpdateRemoteTargetDto>,
+    pub manager_addr: Option<String>,
     pub script_content: String,
     pub upload_account: String,
-    pub install_dir: String,
+    pub install_dir: Option<String>,
     pub auth: LowerUpdateSshAuthDto,
     pub sudo_password: String,
 }
@@ -2128,13 +2133,18 @@ fn build_password_root_shell_command(command: &str) -> String {
     format!("sudo -S -p '' -- sh -c {}", shell_quote(command))
 }
 
-fn sudo_password_stdin(password: &str) -> Result<Vec<u8>, String> {
+fn validate_sudo_password(password: &str) -> Result<(), String> {
     if password.is_empty() {
         return Err("sudo 密码不能为空".into());
     }
     if password.contains(['\r', '\n']) {
         return Err("sudo 密码不能包含换行".into());
     }
+    Ok(())
+}
+
+fn sudo_password_stdin(password: &str) -> Result<Vec<u8>, String> {
+    validate_sudo_password(password)?;
     let mut input = password.as_bytes().to_vec();
     input.push(b'\n');
     Ok(input)
@@ -4059,6 +4069,59 @@ async fn resolve_vertical_security_ssh_target(
     Ok(target)
 }
 
+fn parse_vertical_security_temp_dir(stdout: &str) -> Result<&str, String> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(VERTICAL_SECURITY_TEMP_DIR_MARKER))
+        .filter(|path| {
+            path.strip_prefix(VERTICAL_SECURITY_TEMP_DIR_PREFIX).is_some_and(|suffix| {
+                suffix.len() == 10 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+        })
+        .ok_or_else(|| "创建临时目录未返回有效路径".into())
+}
+
+async fn create_vertical_security_temp_dir(
+    target: &LowerUpdateUploadTarget,
+    auth: &LowerUpdateSshAuthDto,
+) -> Result<String, String> {
+    let template = shell_quote(&format!("{VERTICAL_SECURITY_TEMP_DIR_PREFIX}XXXXXXXXXX"));
+    let command = format!(
+        "set -e; dir=$(mktemp -d -- {template}); printf '%s%s\\n' \
+'{VERTICAL_SECURITY_TEMP_DIR_MARKER}' \"$dir\""
+    );
+    let output = tokio::time::timeout(
+        LOWER_UPDATE_PRECHECK_TIMEOUT,
+        execute_user_ssh_command(target, auth, &command),
+    )
+    .await
+    .map_err(|_| "创建纵密部署临时目录超时".to_string())??;
+    if output.exit_code != Some(0) {
+        return Err(format_remote_command_error("创建纵密部署临时目录失败", &output));
+    }
+    Ok(parse_vertical_security_temp_dir(&output.stdout)?.to_string())
+}
+
+async fn clear_vertical_security_temp_dir(
+    target: &LowerUpdateUploadTarget,
+    auth: &LowerUpdateSshAuthDto,
+    install_dir: &str,
+    script_path: &str,
+) {
+    let dir = shell_quote(install_dir);
+    let script = shell_quote(script_path);
+    let uploading = shell_quote(&format!("{script_path}.uploading"));
+    let command = format!("rm -f -- {script} {uploading} && rmdir -- {dir}");
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        execute_user_ssh_command(target, auth, &command),
+    )
+    .await;
+    if !matches!(output, Ok(Ok(output)) if output.exit_code == Some(0)) {
+        tracing::warn!(operation = "vertical_security_deploy", "未能清除纵密部署临时目录");
+    }
+}
+
 #[tauri::command]
 pub async fn deploy_vertical_security_script(
     state: State<'_, AppState>,
@@ -4078,35 +4141,52 @@ pub async fn deploy_vertical_security_script(
         return Err("纵密配置脚本不能包含 NUL 字符".into());
     }
 
-    let install_dir = normalize_install_dir(&request.install_dir)?;
-    let snapshot = state.conn_manager.runtime_refresh_snapshot();
-    let manager_addr = snapshot.connection.manager_addr();
-    let selected_remote = snapshot.connection.remote_connection();
+    let explicit_install_dir = request
+        .install_dir
+        .as_deref()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(normalize_install_dir)
+        .transpose()?;
+    let selection = state.conn_manager.connection_target();
+    let manager_addr = &selection.manager_addr;
+    let selected_remote = selection.remote.as_ref();
     validate_vertical_security_deploy_selection(
-        selected_remote.as_deref(),
+        selected_remote.map(Arc::as_ref),
         request.remote_target.as_ref(),
     )?;
+    if request
+        .manager_addr
+        .as_ref()
+        .is_some_and(|expected| selected_remote.is_some() || expected != manager_addr)
+    {
+        return Err("模块运维的直连地址已变化，请确认目标后重新提交".into());
+    }
     let require_current_connection = || {
-        vertical_security_deploy_selection_is_current(
-            &state.conn_manager,
-            &manager_addr,
-            selected_remote.as_ref(),
-        )
-        .then_some(())
-        .ok_or_else(|| "模块运维的 DSP 连接已变化，请确认目标后重新提交".to_string())
+        (matches!(selection.changes.has_changed(), Ok(false))
+            && vertical_security_deploy_selection_is_current(
+                &state.conn_manager,
+                manager_addr,
+                selected_remote,
+            ))
+            .then_some(())
+            .ok_or_else(|| "模块运维的 DSP 连接已变化，请确认目标后重新提交".to_string())
     };
     let target = resolve_vertical_security_ssh_target(
         &state,
         &request.upload_account,
         request.remote_target.as_ref(),
         &request.auth,
-        selected_remote.as_ref(),
+        selected_remote,
     )
     .await?;
     require_current_connection()?;
+    let automatic = explicit_install_dir.is_none();
+    let install_dir = match explicit_install_dir {
+        Some(dir) => dir,
+        None => create_vertical_security_temp_dir(&target, &request.auth).await?,
+    };
     let device_id = request.remote_target.as_ref().map(|remote| remote.device_id.as_str());
     let remote_path = remote_package_path(&install_dir, VERTICAL_SECURITY_SCRIPT_NAME);
-    let upload_command = build_vertical_security_upload_command(&install_dir);
 
     tracing::info!(
         operation = "vertical_security_deploy",
@@ -4117,63 +4197,25 @@ pub async fn deploy_vertical_security_script(
         "开始部署纵密配置脚本"
     );
 
-    let preflight = tokio::time::timeout(
-        LOWER_UPDATE_PRECHECK_TIMEOUT,
-        execute_user_ssh_command(
-            &target,
-            &request.auth,
-            &build_upload_preflight_command(&install_dir),
-        ),
+    let output = deploy_vertical_security_script_to_dir(
+        &target,
+        &request,
+        &install_dir,
+        &remote_path,
+        require_current_connection,
     )
-    .await
-    .map_err(|_| "上传纵密配置脚本前检查目录超时".to_string())??;
-    if preflight.exit_code != Some(0) {
-        return Err(format_remote_command_error(
-            "上传纵密配置脚本前检查目录失败",
-            &preflight,
-        ));
+    .await;
+    if automatic {
+        clear_vertical_security_temp_dir(&target, &request.auth, &install_dir, &remote_path).await;
     }
-    let available_bytes = parse_available_bytes(&preflight.stdout)?;
-    if available_bytes < request.script_content.as_bytes().len() as u64 {
-        return Err(format!(
-            "下位机磁盘空间不足: 需要 {} 字节，可用 {} 字节",
-            request.script_content.as_bytes().len(),
-            available_bytes
-        ));
-    }
-
-    require_current_connection()?;
-    let upload = tokio::time::timeout(
-        LOWER_UPDATE_INSTALL_TIMEOUT,
-        execute_user_ssh_command_with_stdin(
-            &target,
-            &request.auth,
-            &upload_command,
-            request.script_content.as_bytes(),
-        ),
-    )
-    .await
-    .map_err(|_| "上传纵密配置脚本整体超时".to_string())??;
-    if upload.exit_code != Some(0) {
-        return Err(format_remote_command_error("上传纵密配置脚本失败", &upload));
-    }
-
-    require_current_connection()?;
-    let install_command = build_vertical_security_install_command(&remote_path);
-    let output = tokio::time::timeout(
-        LOWER_UPDATE_INSTALL_TIMEOUT,
-        execute_root_ssh_command(
-            &target,
-            &request.auth,
-            &request.sudo_password,
-            &install_command,
-        ),
-    )
-    .await
-    .map_err(|_| "安装纵密配置服务超时，执行结果未确认，请核对原 DSP 状态后再重试".to_string())??;
+    let output = output?;
 
     let result = VerticalSecurityDeployResultDto {
-        remote_path,
+        remote_path: if automatic && output.exit_code == Some(0) {
+            VERTICAL_SECURITY_INSTALL_PATH.to_string()
+        } else {
+            remote_path
+        },
         service_name: VERTICAL_SECURITY_SERVICE_NAME.to_string(),
         exit_code: output.exit_code.map(|code| code as i32),
         stdout: output.stdout,
@@ -4204,6 +4246,71 @@ pub async fn deploy_vertical_security_script(
     }
 
     Ok(result)
+}
+
+async fn deploy_vertical_security_script_to_dir(
+    target: &LowerUpdateUploadTarget,
+    request: &VerticalSecurityDeployRequestDto,
+    install_dir: &str,
+    remote_path: &str,
+    require_current_connection: impl Fn() -> Result<(), String>,
+) -> Result<RemoteCommandOutput, String> {
+    require_current_connection()?;
+    let preflight = tokio::time::timeout(
+        LOWER_UPDATE_PRECHECK_TIMEOUT,
+        execute_user_ssh_command(
+            target,
+            &request.auth,
+            &build_upload_preflight_command(install_dir),
+        ),
+    )
+    .await
+    .map_err(|_| "上传纵密配置脚本前检查目录超时".to_string())??;
+    if preflight.exit_code != Some(0) {
+        return Err(format_remote_command_error(
+            "上传纵密配置脚本前检查目录失败",
+            &preflight,
+        ));
+    }
+    let available_bytes = parse_available_bytes(&preflight.stdout)?;
+    if available_bytes < request.script_content.as_bytes().len() as u64 {
+        return Err(format!(
+            "下位机磁盘空间不足: 需要 {} 字节，可用 {} 字节",
+            request.script_content.as_bytes().len(),
+            available_bytes
+        ));
+    }
+
+    require_current_connection()?;
+    let upload_command = build_vertical_security_upload_command(install_dir);
+    let upload = tokio::time::timeout(
+        LOWER_UPDATE_INSTALL_TIMEOUT,
+        execute_user_ssh_command_with_stdin(
+            target,
+            &request.auth,
+            &upload_command,
+            request.script_content.as_bytes(),
+        ),
+    )
+    .await
+    .map_err(|_| "上传纵密配置脚本整体超时".to_string())??;
+    if upload.exit_code != Some(0) {
+        return Err(format_remote_command_error("上传纵密配置脚本失败", &upload));
+    }
+
+    require_current_connection()?;
+    let install_command = build_vertical_security_install_command(remote_path);
+    tokio::time::timeout(
+        LOWER_UPDATE_INSTALL_TIMEOUT,
+        execute_root_ssh_command(
+            target,
+            &request.auth,
+            &request.sudo_password,
+            &install_command,
+        ),
+    )
+    .await
+    .map_err(|_| "安装纵密配置服务超时，执行结果未确认，请核对原 DSP 状态后再重试".to_string())?
 }
 
 #[tauri::command]
@@ -5882,6 +5989,25 @@ mod tests {
         assert!(command.contains("cat >"));
         assert!(command.contains("trap"));
         assert!(!command.contains("sudo"));
+    }
+
+    // 自动清理只接受本次 mktemp 返回的受限路径。
+    #[test]
+    fn vertical_security_temp_path_is_restricted_to_expected_directory() {
+        let marker = super::VERTICAL_SECURITY_TEMP_DIR_MARKER;
+        let path = "/tmp/mskdsp-vertical-security.aAbBcCdD12";
+        assert_eq!(
+            super::parse_vertical_security_temp_dir(&format!("banner\n{marker}{path}\n")).unwrap(),
+            path
+        );
+        for invalid in [
+            "/tmp",
+            "/home/msk/other",
+            "/tmp/mskdsp-vertical-security.x/../../",
+            "/tmp/mskdsp-vertical-security.short",
+        ] {
+            assert!(super::parse_vertical_security_temp_dir(&format!("{marker}{invalid}\n")).is_err());
+        }
     }
 
     #[test]
