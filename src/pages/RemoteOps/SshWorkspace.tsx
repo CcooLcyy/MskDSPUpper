@@ -241,7 +241,7 @@ export default function SshWorkspace({ target, canOpen }: { target: SshTarget | 
         <Button disabled={!sshSessionId || trustBusy} onClick={() => void trustHost(false)}>拒绝</Button>
       </Space>
     </>} />}
-    <Tabs destroyOnHidden={false} items={[
+    <Tabs className="remote-ops-tabs" destroyOnHidden={false} items={[
       { key: 'terminal', label: 'SSH 终端', children: <div ref={setTerminalElement} className="remote-ops-terminal" /> },
       { key: 'files', label: '远程文件', children: sshConnected && sshSessionId
         ? <RemoteFiles key={sshSessionId} sessionId={sshSessionId} />

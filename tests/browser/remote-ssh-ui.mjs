@@ -61,9 +61,10 @@ createRoot(document.getElementById('root')!).render(
 `);
 const aliases = {};
 for (const name of ['react-dom', 'react', 'react-router-dom', 'antd', '@ant-design/icons', '@tauri-apps/api', '@xterm/xterm', '@xterm/addon-fit']) aliases[name] = root + '/node_modules/' + name;
+const workspaceStyle = baseline ? '' : '<style>html, body, #root { height: 100%; margin: 0; } #root { display: flex; flex-direction: column; }</style>';
 const serveEntry = { name: 'ssh-regression-entry', configureServer(server) { server.middlewares.use('/__ssh-regression', (_req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.end(`<!doctype html><html><head><meta charset="utf-8"><script type="module">import RefreshRuntime from '/@react-refresh';RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>type=>type;window.__vite_plugin_react_preamble_installed__=true;</script></head><body><div id="root"></div><script type="module" src=${JSON.stringify('/@fs/' + entry.replaceAll('\\', '/'))}></script></body></html>`);
+  res.end(`<!doctype html><html><head><meta charset="utf-8">${workspaceStyle}<script type="module">import RefreshRuntime from '/@react-refresh';RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>type=>type;window.__vite_plugin_react_preamble_installed__=true;</script></head><body><div id="root"></div><script type="module" src=${JSON.stringify('/@fs/' + entry.replaceAll('\\', '/'))}></script></body></html>`);
 }); } };
 const server = await createServer({ configFile: false, root, plugins: [react(), serveEntry], resolve: { alias: aliases },
   server: { host: '127.0.0.1', port: 0, fs: { allow: [root, output] } }, logLevel: 'error' });
@@ -123,6 +124,25 @@ try {
   await page.locator('.xterm').waitFor({ timeout: 8000 });
   assert.equal(await page.locator('.xterm').count(), 1, '首次延迟挂载必须创建一个终端');
   results.push('首次延迟挂载与StrictMode初始化通过');
+  if (!baseline) {
+    const fillsViewport = () => page.waitForFunction(() => {
+      const viewport = document.getElementById('root')?.getBoundingClientRect();
+      const workspace = document.querySelector('.remote-ops-workspace')?.getBoundingClientRect();
+      const terminal = document.querySelector('.remote-ops-terminal');
+      const pane = terminal?.closest('[role="tabpanel"]')?.getBoundingClientRect();
+      const bounds = terminal?.getBoundingClientRect();
+      return viewport && workspace && pane && bounds && bounds.height > 0
+        && Math.abs(workspace.bottom - viewport.bottom) <= 1
+        && Math.abs(bounds.bottom - pane.bottom) <= 1;
+    });
+    const initialSize = page.viewportSize();
+    await fillsViewport();
+    await page.setViewportSize({ ...initialSize, height: initialSize.height + 240 });
+    await fillsViewport();
+    await page.setViewportSize(initialSize);
+    await fillsViewport();
+    results.push('终端填满工作区，随视口高度变化');
+  }
   await page.getByRole('textbox', { name: 'SSH 账号', exact: true }).fill('fixture-user');
   await page.getByLabel('SSH 密码', { exact: true }).fill('fixture-password');
   await page.getByRole('button', { name: /登\s*录/, exact: true }).click();
