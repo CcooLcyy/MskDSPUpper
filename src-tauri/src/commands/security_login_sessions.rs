@@ -1,7 +1,8 @@
 use super::{
-    admin, protocol, AdminRequest, AdminResult, PasswordChangeResult, SecurityLoginManager,
+    admin, protocol, target_changed, wait_target_change, AdminRequest, AdminResult,
+    PasswordChangeResult, SecurityLoginManager,
 };
-use crate::remote_access::{RemoteConnection, VerticalSecurityTunnel};
+use crate::remote_access::{wait_canceled, RemoteConnection, VerticalSecurityTunnel};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +29,14 @@ pub(super) struct ConnectionContext {
     pub kind: ConnectionKind,
     pub expires_at: Instant,
     pub remote: Option<Arc<RemoteConnection>>,
+    pub target_changes: Option<watch::Receiver<u64>>,
+}
+
+async fn wait_session_cancel(cancelled: &watch::Receiver<bool>, changes: Option<&watch::Receiver<u64>>) {
+    tokio::select! {
+        _ = wait_canceled(cancelled.clone()) => {},
+        _ = wait_target_change(changes) => {},
+    }
 }
 
 pub(super) struct StoredConnection {
@@ -89,17 +98,18 @@ impl SecurityLoginManager {
         {
             return Err("纵密连接身份或临时改密资料无效");
         }
-        if context.remote.as_ref().is_some_and(|remote| !remote.active()) {
-            return Err("平台远程连接已失效，请重新登录");
+        if target_changed(context.target_changes.as_ref()) || context.remote.as_ref().is_some_and(|remote| !remote.active()) {
+            return Err("模块运维的连接已变化或失效，请重新登录");
         }
         let id = connection_id()?;
-        let (cancel, mut cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(false);
         let (commands, mut receiver) = mpsc::channel::<ConnectionCommand>(1);
         let username = context.username.clone();
         let kind = context.kind;
         let device_version = context.device_version.clone();
         let deadline = context.expires_at;
         let remote = context.remote.clone();
+        let target_changes = context.target_changes.clone();
         {
             let mut inner = self.inner.lock();
             Self::prune(&mut inner);
@@ -136,7 +146,7 @@ impl SecurityLoginManager {
             let mut operator_state = super::operator::OperatorState::default();
             loop {
                 let command = tokio::select! { biased;
-                  _ = async { if !*cancelled.borrow() { let _ = cancelled.changed().await; } } => break,
+                  _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => break,
                   _ = tokio::time::sleep_until(deadline.into()) => { tracing::info!("纵密连接已到期，清除身份"); break; }
                   _ = stream.read(&mut unexpected) => { tracing::info!("纵密连接断开或收到未预期数据，清除身份"); break; }
                   command = receiver.recv() => match command {Some(command)=>command,None=>break},
@@ -157,7 +167,7 @@ impl SecurityLoginManager {
                                 .await
                             };
                             tokio::select! { biased;
-                              _ = async {if !*cancelled.borrow(){let _=cancelled.changed().await;}} => Err("改密连接已取消；若请求已发出，请先核实装置密码状态"),
+                              _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err("改密连接已取消；若请求已发出，请先核实装置密码状态"),
                               _ = tokio::time::sleep_until(deadline.into()) => Err("改密连接已到期；请先核实装置密码状态"),
                               outcome=tokio::time::timeout(Duration::from_secs(8),operation)=>outcome.unwrap_or(Err("改密应答超时，结果尚未确认，请先核实装置密码状态")),
                             }
@@ -181,7 +191,7 @@ impl SecurityLoginManager {
                             break;
                         }
                         let outcome = tokio::select! { biased;
-                          _ = async {if !*cancelled.borrow(){let _=cancelled.changed().await;}} => Err(admin::AdminError{message:"配置操作已取消；若上传已发送，请重新读取装置核对".into(),fatal:true}),
+                          _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err(admin::AdminError{message:"配置操作已取消；若上传已发送，请重新读取装置核对".into(),fatal:true}),
                           _ = tokio::time::sleep_until(deadline.into()) => Err(admin::AdminError{message:"配置会话已到期，结果未确认，请重新登录后读取核对".into(),fatal:true}),
                           _ = result.closed() => Err(admin::AdminError{message:"配置调用方已取消，关闭会话".into(),fatal:true}),
                           outcome=tokio::time::timeout(Duration::from_secs(60),super::operator::execute(&mut stream,&request,&mut operator_state,device_version.as_deref()))=>outcome.unwrap_or(Err(admin::AdminError{message:"配置操作超时，结果未确认；请重新登录读取核对，不自动重试上传".into(),fatal:true})),
@@ -217,7 +227,7 @@ impl SecurityLoginManager {
                             break;
                         }
                         let outcome = tokio::select! { biased;
-                          _ = async {if !*cancelled.borrow(){let _=cancelled.changed().await;}} => Err(admin::AdminError{message:"管理员操作已取消；若请求已发送，请核对装置状态".into(),fatal:true}),
+                          _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err(admin::AdminError{message:"管理员操作已取消；若请求已发送，请核对装置状态".into(),fatal:true}),
                           _ = tokio::time::sleep_until(deadline.into()) => Err(admin::AdminError{message:"管理员会话已到期；请核对装置状态".into(),fatal:true}),
                           _ = result.closed() => Err(admin::AdminError{message:"管理员调用方已取消，关闭会话".into(),fatal:true}),
                           outcome=tokio::time::timeout(Duration::from_secs(20),admin::execute(&mut stream,&request,&mut catalog))=>outcome.unwrap_or(Err(admin::AdminError{message:"管理员应答超时，结果未确认，请重新登录后核实".into(),fatal:true})),
@@ -452,6 +462,7 @@ mod tests {
             kind,
             expires_at: Instant::now() + Duration::from_secs(60),
             remote: None,
+            target_changes: None,
         }
     }
 
@@ -783,15 +794,17 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         assert!(!manager.connection_active(&id));
     }
-    // 已发出的管理员请求在用户取消或会话到期时不得续用，也不等待装置迟到应答。
+    // 已发出的请求在取消、到期或切换目标时停止等待，刷新同目标缓存不会撤销会话。
     #[tokio::test]
-    async fn security_admin_inflight_cancel_and_expiration_close_connection() {
-        for expire in [false, true] {
+    async fn security_admin_inflight_cancel_expiration_or_target_change_closes_connection() {
+        for reason in ["cancel", "expire", "switch"] {
             let manager = Arc::new(SecurityLoginManager::default());
+            let connection = crate::grpc::connection::ConnectionManager::new("fixture-a:17000".into());
             let (_cancel, _guard) = manager.begin("fixture-owner").unwrap();
             let (client, mut peer) = tokio::io::duplex(1024);
             let mut ctx = context(ConnectionKind::Authenticated);
-            if expire {
+            ctx.target_changes = Some(connection.connection_target().changes);
+            if reason == "expire" {
                 ctx.expires_at = Instant::now() + Duration::from_millis(80);
             }
             let id = manager.retain_connection(ctx, client, None, None).unwrap();
@@ -800,8 +813,14 @@ mod tests {
             let task = tokio::spawn(async move { m.run_admin(req).await });
             assert_eq!(peer.read_i32().await.unwrap(), 25);
             assert_eq!(peer.read_i32().await.unwrap(), 0);
-            if !expire {
-                manager.cancel("fixture-owner").unwrap();
+            match reason {
+                "cancel" => manager.cancel("fixture-owner").unwrap(),
+                "switch" => {
+                    connection.clear_runtime_cache();
+                    assert!(manager.connection_active(&id));
+                    assert!(connection.set_manager_addr("fixture-b:17000".into()));
+                }
+                _ => {}
             }
             assert!(tokio::time::timeout(Duration::from_secs(1), task)
                 .await

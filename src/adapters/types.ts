@@ -339,8 +339,8 @@ export interface VerticalSecurityAccessPathResult {
 }
 
 type VerticalSecurityLoginTarget =
-  | { mode: 'direct'; device_id?: never; platform_generation?: never }
-  | { mode: 'remote'; device_id: string; platform_generation: number };
+  | { mode: 'direct'; device_id?: never; connection_revision: number }
+  | { mode: 'remote'; device_id: string; connection_revision: number };
 
 export type VerticalSecurityLoginRequest = VerticalSecurityLoginTarget & {
   request_id: string;

@@ -22,15 +22,14 @@ const ROLE_HINTS = { 1: '管理装置账号与系统设置。', 2: '配置网络
 const BUILTIN_MODE_OPTIONS = [{ value: 'auto', label: '自动匹配旧版／新版' }, { value: 'old', label: '仅旧版配套证书' }, { value: 'new', label: '仅新版配套证书' }];
 type ActiveRequest = { identity: LoginIdentity; generation: number; cancelled: boolean };
 
-export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGeneration, accessBusy, onLockChange, onAuthenticatedChange, modeControls }: {
+export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionRevision, accessBusy, onAuthenticatedChange, connectionSummary }: {
   mode: VerticalSecurityAccessMode;
   deviceId?: string;
   deviceLabel?: string;
-  platformGeneration?: number;
+  connectionRevision: number;
   accessBusy: boolean;
-  onLockChange: (locked: boolean) => void;
   onAuthenticatedChange?: (authenticated: boolean) => void;
-  modeControls?: ReactNode;
+  connectionSummary?: ReactNode;
 }) {
   const [capabilities, setCapabilities] = useState<VerticalSecurityLoginCapabilities | null>(null);
   const [profile, setProfile] = useState<VerticalSecurityCertificateProfile | null>(null);
@@ -63,11 +62,8 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGen
   const autoRestartRef = useRef(false);
   const expectedRebootRef = useRef<string | null>(null);
   const locked = busy || certificateBusy || logoutBusy || autoRestartBusy || Boolean(session) || Boolean(getRetainedLogin());
-  const target = mode === 'direct'
-    ? { mode } as const
-    : deviceId && platformGeneration !== undefined
-      ? { mode, device_id: deviceId, platform_generation: platformGeneration } as const
-      : null;
+  const target = mode === 'direct' ? { mode, connection_revision: connectionRevision } as const
+    : deviceId ? { mode, device_id: deviceId, connection_revision: connectionRevision } as const : null;
   const allowed = !initializing && Boolean(target) && canAttemptLogin(mode, deviceId, capabilities, profile);
   const accountLockSeconds = getLoginLockSeconds(loginLocks, { mode, device_id: deviceId, username }, lockClock);
   const targetLocks = loginLocks.filter(lock => lock.mode === mode && lock.device_id === (mode === 'remote' ? deviceId : null));
@@ -75,7 +71,6 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGen
   const appliedBuiltinMode = getBuiltinCertificateMode(profile);
   const builtinSummary = appliedBuiltinMode === 'auto' ? '内置配套证书 · 自动匹配' : appliedBuiltinMode === 'old' ? '内置配套证书 · 仅旧版' : '内置配套证书 · 仅新版';
 
-  useEffect(() => { onLockChange(locked); }, [locked, onLockChange]);
   useEffect(() => { onAuthenticatedChange?.(Boolean(session)); }, [session, onAuthenticatedChange]);
 
   useEffect(() => {
@@ -101,7 +96,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGen
       if (invalidated && expectedRebootRef.current !== id) setError('纵密连接已失效或状态无法确认，请重新登录。');
     });
     const lockSnapshot = api.getVerticalSecurityLoginLocks().then(locks => ({ locks, sampledAt: performance.now() }));
-    void Promise.all([api.getVerticalSecurityLoginCapabilities(), api.getVerticalSecurityCertificateProfile(), checkRetainedLogin(), lockSnapshot]).then(([available, configured, restored, snapshot]) => {
+    void Promise.all([api.getVerticalSecurityLoginCapabilities(), api.getVerticalSecurityCertificateProfile(), checkRetainedLogin(connectionRevision), lockSnapshot]).then(([available, configured, restored, snapshot]) => {
       if (!current) return;
       const now = performance.now();
       setLoginLocks(restoreLoginLocks(snapshot.locks, snapshot.sampledAt)); setLockClock(now);
@@ -131,9 +126,8 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGen
       const active = activeRef.current;
       if (active) { active.cancelled = true; void api.cancelVerticalSecurityLogin(active.identity.request_id).catch(() => {}); }
       for (const input of inputs) if (input) input.value = '';
-      onLockChange(false);
     };
-  }, [onLockChange, mode, deviceId]);
+  }, [mode, deviceId, connectionRevision]);
 
   const clearSecrets = () => { setCertificatePassword(''); };
   const cleanupReturnedSession = async (value: VerticalSecurityLoginResult) => {
@@ -223,7 +217,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGen
           await rebootAuthenticatedAdmin(value);
         } else {
           sessionRef.current = value.session_id;
-          retainLogin(value);
+          retainLogin(value, target.connection_revision);
           setSession(value); setResult(value);
         }
       } else {
@@ -350,12 +344,12 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGen
 
   return <section className="security-login-workbench" aria-label="纵密登录工作台">
     {!session && <div className="security-login-context" aria-label={`当前连接：${mode === 'direct' ? '直连' : `平台远程 · ${deviceLabel || '尚未选择 DSP'}`}`}>
-      {modeControls && <div className="security-login-mode-controls">{modeControls}</div>}
+      {connectionSummary && <div className="security-login-mode-controls">{connectionSummary}</div>}
       <div className="security-login-target-summary"><span>纵密目标 <strong>11.22.33.44</strong></span><span>出口：DSP 108 口</span></div>
     </div>}
     {session ? <>
       <header className="security-admin-session" aria-label="当前纵密会话">
-        <div><h2>已登录纵密装置</h2><dl><div><dt>当前账号</dt><dd>{session.username}</dd></div><div><dt>当前角色</dt><dd>{ROLE_OPTIONS.find(item => item.value === session.role)?.label}</dd></div><div><dt>装置版本</dt><dd>{session.device_version || '未提供'}</dd></div><div><dt>装置地址</dt><dd>{session.target_ip}</dd></div>{session.mode === 'remote' && <div><dt>目标 DSP</dt><dd>{deviceLabel || session.device_id}</dd></div>}</dl></div>
+        <div><h2>已登录纵密装置</h2><dl><div><dt>当前账号</dt><dd>{session.username}</dd></div><div><dt>当前角色</dt><dd>{ROLE_OPTIONS.find(item => item.value === session.role)?.label}</dd></div><div><dt>装置版本</dt><dd>{session.device_version || '未提供'}</dd></div><div><dt>装置地址</dt><dd>{session.target_ip}</dd></div><div><dt>模块运维连接</dt><dd>{session.mode === 'remote' ? '平台远程' : '直连'}</dd></div>{deviceLabel && <div><dt>目标 DSP</dt><dd>{deviceLabel}</dd></div>}</dl></div>
         <Button icon={<LogoutOutlined />} loading={logoutBusy} disabled={adminBusy || autoRestartBusy} onClick={() => void logout()}>退出纵密登录</Button>
       </header>
       {error && <Alert className="security-access-notice" type="error" showIcon title={error} />}

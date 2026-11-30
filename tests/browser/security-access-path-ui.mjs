@@ -81,6 +81,7 @@ async function openFixture(options = {}) {
           if (mock.deferDevices) return new Promise(resolve => { mock.deviceListResolve = resolve; });
           return mock.devices;
         }
+        if (command === 'get_vertical_security_login_target') return { mode: 'direct', device_id: null, device_label: null, manager_addr: 'fixture:17000', connection_revision: 0, unavailable_reason: null };
         if (command === 'get_vertical_security_login_capabilities') return { direct_available: true, remote_available: false, password_change_available: false, reason: '虚构 TLS 能力，仅用于 UI 测试' };
         if (command === 'get_vertical_security_login_locks') return [];
         if (command === 'get_vertical_security_certificate_profile') { if (mock.profileFailure) throw new Error('fixture profile failure'); return profile(); }

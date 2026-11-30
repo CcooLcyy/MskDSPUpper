@@ -86,8 +86,7 @@ pub async fn remote_select_device(
 pub async fn remote_use_direct(state: State<'_, AppState>, address: String) -> Result<(), String> {
     // 先校验，再切模式，避免错误输入中断当前远程任务。
     let address = super::module_ops::validate_manager_addr(&address)?;
-    state.conn_manager.select_remote(None).await;
-    state.conn_manager.set_manager_addr(address);
+    state.conn_manager.select_direct(address).await;
     tracing::info!("已切换至直连，旧连接已取消");
     Ok(())
 }

@@ -268,7 +268,7 @@ pub async fn check_vertical_security_access(
     check_access(&state.security_login, request).await
 }
 
-fn validate_remote_device(device: &RemoteDevice) -> Result<(), &'static str> {
+pub(super) fn validate_remote_device(device: &RemoteDevice) -> Result<(), &'static str> {
     if !device.online {
         return Err("所选DSP当前离线");
     }
@@ -388,10 +388,9 @@ fn prepare_remote_connection(
     Ok(connection)
 }
 
-pub(super) async fn resolve_remote_vertical_security(
+async fn resolve_remote_vertical_security(
     auth: &std::sync::Arc<crate::platform_auth::PlatformAuthManager>,
     device_id: Option<&str>,
-    expected_generation: Option<u64>,
 ) -> Result<std::sync::Arc<RemoteConnection>, &'static str> {
     let id = device_id
         .filter(|id| !id.trim().is_empty() && id.len() <= 256)
@@ -399,9 +398,6 @@ pub(super) async fn resolve_remote_vertical_security(
     let (endpoint, _, generation) = auth
         .remote_credentials()
         .map_err(|_| "平台登录已失效，请重新登录")?;
-    if expected_generation.is_some_and(|expected| expected != generation) {
-        return Err("平台登录已切换，请刷新设备列表后重试");
-    }
     let device = remote_access::list_devices(auth)
         .await
         .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络")?
@@ -414,7 +410,7 @@ pub(super) async fn resolve_remote_vertical_security(
 
 async fn check_remote_access(state: &AppState, device_id: Option<String>) -> AccessResult {
     let mut result = remote_result(device_id.clone());
-    let preparation = resolve_remote_vertical_security(&state.platform_auth, device_id.as_deref(), None);
+    let preparation = resolve_remote_vertical_security(&state.platform_auth, device_id.as_deref());
     let connection = match preparation.await {
         Ok(connection) => connection,
         Err(message) => {
@@ -561,13 +557,6 @@ mod tests {
             services: vec!["vertical-security".into()],
             agent_version: "test".into(),
         };
-        // 发起登录前即拒绝旧代次，即使新平台可能也有同名 DSP。
-        assert_eq!(
-            resolve_remote_vertical_security(&auth, Some("same-id"), Some(generation.wrapping_add(1)))
-                .await
-                .err(),
-            Some("平台登录已切换，请刷新设备列表后重试")
-        );
         assert!(prepare_remote_connection(
             auth.clone(),
             "http://127.0.0.1:2",

@@ -127,6 +127,7 @@ try {
     const mock = window.__securityNavigationMock = {
       calls: [], unexpected: [],
       connection: { remote: false, device_id: null, endpoint: null, active: false },
+      connectionRevision: 1,
     };
     let callback = 0;
     window.__TAURI_INTERNALS__ = {
@@ -135,8 +136,16 @@ try {
         mock.calls.push({ command, args });
         if (command === 'remote_connection_status') return mock.connection;
         if (command === 'remote_list_devices') return [{ device_id: 'fixture-dsp', display_name: '测试 DSP', online: true, allow_ssh: true, services: ['ssh', 'vertical-security'] }];
+        if (command === 'get_vertical_security_login_target') return {
+          mode: mock.connection.remote ? 'remote' : 'direct',
+          device_id: mock.connection.device_id,
+          device_label: mock.connection.remote ? '测试 DSP' : null,
+          manager_addr: 'fixture-manager:50051',
+          connection_revision: mock.connectionRevision,
+          unavailable_reason: null,
+        };
         if (command === 'get_vertical_security_access_capabilities') return { remote_ip_available: false, remote_ip_reason: '虚构远程网络能力未接入' };
-        if (command === 'get_vertical_security_login_capabilities') return { direct_available: true, remote_available: false, password_change_available: false, reason: '虚构登录能力' };
+        if (command === 'get_vertical_security_login_capabilities') return { direct_available: true, remote_available: true, password_change_available: false, reason: '虚构登录能力' };
         if (command === 'get_vertical_security_login_locks') return [];
         if (command === 'get_vertical_security_certificate_profile') return { configured: false, client_certificate_path: null, trust_certificate_path: null, server_name: null };
         if (command === 'cancel_vertical_security_login' || command === 'logout_vertical_security' || command === 'close_vertical_security_access') return null;
@@ -162,7 +171,10 @@ try {
   await clearCalls();
   await menuItem('登录').click();
   await assertPage(pages[0]);
-  await page.getByLabel('纵密用户名', { exact: true }).waitFor();
+  await page.getByRole('combobox', { name: '纵密登录角色', exact: true }).waitFor();
+  await page.locator('.security-login-context').getByText('直连', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '刷新连接状态', exact: true }).waitFor();
+  assert.equal(await page.getByRole('radio', { name: /平台远程|直连/ }).count(), 0);
   await page.waitForFunction(() => window.__securityNavigationMock.calls.some(call => call.command === 'get_vertical_security_certificate_profile'));
   assert.equal(await page.getByRole('heading', { name: '网络连接检查', exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: /检查直连|检查远程通路|配置纵密访问通路/ }).count(), 0);
@@ -177,7 +189,7 @@ try {
   await page.waitForFunction(() => window.__securityNavigationMock.calls.some(call => call.command === 'get_vertical_security_access_capabilities'));
   assert.equal(await page.getByLabel('纵密用户名', { exact: true }).count(), 0);
   assert.equal(await page.locator('.security-login-workbench').count(), 0);
-  assert.equal((await calls()).some(call => /^(get_vertical_security_login_capabilities|get_vertical_security_certificate_profile|login_vertical_security_one_click)$/.test(call.command)), false);
+  assert.equal((await calls()).some(call => /^(get_vertical_security_login_target|get_vertical_security_login_capabilities|get_vertical_security_certificate_profile|login_vertical_security_one_click)$/.test(call.command)), false);
   await capture('access');
   results.push('访问通路子页真实网络检查、选中状态及标题正确，不挂载认证或加载登录能力及证书');
 
@@ -188,7 +200,7 @@ try {
   await page.getByRole('heading', { name: '纵密业务地址', exact: true }).waitFor();
   assert.equal(await page.getByLabel('纵密用户名', { exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: /检查直连/ }).count(), 0);
-  assert.equal((await calls()).some(call => /^(get_vertical_security_login_capabilities|get_vertical_security_certificate_profile|get_vertical_security_access_capabilities)$/.test(call.command)), false);
+  assert.equal((await calls()).some(call => /^(get_vertical_security_login_target|get_vertical_security_login_capabilities|get_vertical_security_certificate_profile|get_vertical_security_access_capabilities)$/.test(call.command)), false);
   await capture('config');
   results.push('网络配置子页保留真实业务地址表单，独立标题与选中状态正确');
 
@@ -249,15 +261,15 @@ try {
       assert.ok(heading.y + heading.height < workbenchBox.y, '页面标题始终在操作工作区上方');
       assert.ok(Math.abs(heading.x - frameBox.x) <= 1, '标题与居中工作区左侧对齐');
       if (expected.path === '/security-login') {
-        const controls = await page.locator('.security-login-mode-controls').boundingBox();
+        const controls = await page.locator('.security-login-context').boundingBox();
         const submit = await page.getByRole('button', { name: /登录纵密/ }).boundingBox();
         const certificate = await page.locator('.security-login-certificate > summary').boundingBox();
         const auth = await page.locator('.security-login-auth').boundingBox();
         const progress = await page.locator('.security-login-progress').boundingBox();
-        const username = await page.getByLabel('纵密用户名', { exact: true }).boundingBox();
+        const role = await page.locator('.ant-select').filter({ has: page.getByRole('combobox', { name: '纵密登录角色', exact: true }) }).boundingBox();
         assert.ok(heading.y + heading.height < controls.y, '连接方式放在页面标题下方');
         assert.ok(submit.y + submit.height <= certificate.y, '登录按钮紧跟表单，位于高级证书设置之前');
-        assert.ok(username.width <= 500, '宽屏不拉长登录输入框');
+        assert.ok(role.width <= 500, '宽屏不拉长角色选择框');
         assert.equal(await page.locator('.security-login-progress').evaluate(element => element.tagName), 'ASIDE', '进度作为轻量辅助区');
         if (width >= 1440) {
           assert.ok(progress.x >= auth.x + auth.width, '宽屏进度在认证区旁边');
@@ -312,21 +324,32 @@ try {
     await goDirect(expected);
     const targetSelect = page.getByRole('combobox', { name: '目标 DSP', exact: true });
     if (expected.path === '/security-login') {
-      await page.locator('.ant-segmented-item').filter({ hasText: '平台远程' }).click();
-      await targetSelect.waitFor();
+      await page.locator('.security-login-context').getByText('直连', { exact: true }).waitFor();
     } else {
-      await page.evaluate(() => { window.__securityNavigationMock.connection = { remote: true, device_id: 'fixture-dsp', active: true }; });
-      await page.getByRole('button', { name: '刷新连接状态', exact: true }).click();
+      await page.getByRole('button', { name: '检查直连', exact: true }).waitFor();
+    }
+    await page.evaluate(() => {
+      const mock = window.__securityNavigationMock;
+      mock.connection = { remote: true, device_id: 'fixture-dsp', active: true };
+      mock.connectionRevision += 1;
+    });
+    await page.getByRole('button', { name: '刷新连接状态', exact: true }).click();
+    if (expected.path === '/security-login') {
+      const context = page.locator('.security-login-context');
+      await context.getByText('平台远程', { exact: true }).waitFor();
+      await context.getByText('测试 DSP', { exact: false }).waitFor();
+      assert.equal(await context.getByRole('radio', { name: /平台远程|直连/ }).count(), 0);
+    } else {
       await page.getByText('目标 DSP：测试 DSP', { exact: true }).waitFor();
       await page.getByText('设备标识：fixture-dsp', { exact: true }).waitFor();
       await page.getByText('远程网络通道待接入', { exact: true }).waitFor();
-      assert.equal(await targetSelect.count(), 0);
     }
+    assert.equal(await targetSelect.count(), 0);
     const content = page.locator('.ant-layout-content');
     assert.equal(await content.evaluate(element => element.scrollWidth <= element.clientWidth + 2), true, '远程目标和不可用提示不撑破居中布局');
     await capture(`remote-${expected.path.slice(1)}-1440`);
   }
-  results.push('远程登录的设备选择、访问通路的继承目标与不可用提示保持正常布局');
+  results.push('远程登录和访问通路显示继承的模块运维目标及可用状态，布局完整');
 
   assert.deepEqual(await page.evaluate(() => window.__securityNavigationMock.unexpected), []);
   assert.equal((await calls()).some(call => /^(login_vertical_security_one_click|check_vertical_security_access|configure_vertical_security_access_path|deploy_vertical_security_script)$/.test(call.command)), false);

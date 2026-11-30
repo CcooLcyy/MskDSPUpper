@@ -259,7 +259,7 @@ mod tests {
             request_id: "fixture-lock-reply".into(),
             mode: LoginMode::Direct,
             device_id: None,
-            platform_generation: None,
+            connection_revision: 0,
             username: "fixture".into(),
             password: String::new(),
             role: 1,
@@ -271,6 +271,7 @@ mod tests {
             default_password: false,
             generation: 0,
             remote: None,
+            target_changes: None,
         };
         let (stream, mut peer) = tokio::io::duplex(64);
         let response = complete_login(
@@ -299,6 +300,7 @@ mod tests {
                 default_password: false,
                 generation: 0,
                 remote: None,
+                target_changes: None,
             },
         ).await;
         assert_eq!(retry.code, "account_locked");

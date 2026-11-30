@@ -132,7 +132,7 @@ fn request() -> LoginRequest {
         request_id: "fixture-flow".into(),
         mode: LoginMode::Direct,
         device_id: None,
-        platform_generation: None,
+        connection_revision: 0,
         username: "fixture".into(),
         password: String::new(),
         role: 1,
@@ -147,6 +147,7 @@ fn credentials(default_password: bool) -> AuthenticationContext {
         default_password,
         generation: 0,
         remote: None,
+        target_changes: None,
     }
 }
 

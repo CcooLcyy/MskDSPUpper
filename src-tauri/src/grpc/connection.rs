@@ -4,6 +4,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::sync::watch;
 use tonic::transport::Channel;
 
 /// 模块运行时地址信息
@@ -25,7 +26,15 @@ pub struct ConnectionManager {
     /// 运行时缓存代次，用于拒绝重连前发起的过期请求回写
     runtime_generation: AtomicU64,
     remote: RwLock<Option<Arc<RemoteConnection>>>,
+    target_revision: watch::Sender<u64>,
     remote_channels: tokio::sync::Mutex<HashMap<(u64, String), Channel>>,
+}
+
+pub(crate) struct ConnectionTarget {
+    pub manager_addr: String,
+    pub remote: Option<Arc<RemoteConnection>>,
+    pub revision: u64,
+    pub changes: watch::Receiver<u64>,
 }
 
 /// 独立缓存只向快照目标发请求，成功后再有条件发布到当前连接。
@@ -50,6 +59,7 @@ impl ConnectionManager {
             channels: RwLock::new(HashMap::new()),
             runtime_generation: AtomicU64::new(0),
             remote: RwLock::new(None),
+            target_revision: watch::Sender::new(0),
             remote_channels: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -57,7 +67,8 @@ impl ConnectionManager {
     /// 设置 ModuleManager 地址，返回地址是否发生变化
     pub fn set_manager_addr(&self, addr: String) -> bool {
         // 页面恢复现场地址不会隐式切走当前远程设备。
-        if self.is_remote() {
+        let remote = self.remote.read();
+        if remote.is_some() {
             return false;
         }
         let mut current = self.manager_addr.write();
@@ -68,12 +79,26 @@ impl ConnectionManager {
 
         tracing::info!(old_manager_addr = %*current, manager_addr = %addr, "更新 ModuleManager 地址");
         *current = addr;
+        self.target_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
         true
     }
 
     /// 获取 ModuleManager 地址
     pub fn manager_addr(&self) -> String {
         self.manager_addr.read().clone()
+    }
+
+    pub(crate) fn connection_target(&self) -> ConnectionTarget {
+        let remote = self.remote.read();
+        let manager_addr = self.manager_addr.read();
+        let changes = self.target_revision.subscribe();
+        let revision = *changes.borrow();
+        ConnectionTarget {
+            manager_addr: manager_addr.clone(),
+            remote: remote.clone(),
+            revision,
+            changes,
+        }
     }
 
     /// 从 ModuleManager 地址中提取 host 部分（不含端口）
@@ -268,9 +293,28 @@ impl ConnectionManager {
     pub fn remote_connection(&self) -> Option<Arc<RemoteConnection>> {
         self.remote.read().clone()
     }
+    pub async fn select_direct(&self, addr: String) {
+        {
+            let mut remote = self.remote.write();
+            let mut manager_addr = self.manager_addr.write();
+            let changed = remote.is_some() || *manager_addr != addr;
+            if let Some(old) = remote.take() {
+                old.cancel();
+            }
+            *manager_addr = addr;
+            if changed {
+                self.target_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
+            }
+            self.clear_runtime_cache();
+        }
+        self.remote_channels.lock().await.clear();
+    }
     pub async fn select_remote(&self, remote: Option<Arc<RemoteConnection>>) {
         {
             let mut current = self.remote.write();
+            if current.is_some() || remote.is_some() {
+                self.target_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
+            }
             let old = std::mem::replace(&mut *current, remote);
             if let Some(old) = old {
                 old.cancel();
@@ -299,6 +343,7 @@ impl ConnectionManager {
             if let Some(old) = current.replace(remote) {
                 old.cancel();
             }
+            self.target_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
             self.clear_runtime_cache();
         }
         self.remote_channels.lock().await.clear();

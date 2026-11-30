@@ -1,6 +1,6 @@
 //! 独立纵密登录、默认密码修改与只读初始化；未知应答不建立身份。
 use crate::{
-    remote_access::{self, wait_canceled, RemoteConnection, RemoteDevice, VerticalSecurityTunnel},
+    remote_access::{self, wait_canceled, RemoteConnection, VerticalSecurityTunnel},
     state::AppState,
 };
 use native_tls::{Certificate, Identity};
@@ -81,7 +81,7 @@ pub struct LoginRequest {
     request_id: String,
     mode: LoginMode,
     device_id: Option<String>,
-    platform_generation: Option<u64>,
+    connection_revision: u64,
     username: String,
     password: String,
     role: u8,
@@ -93,7 +93,7 @@ pub struct OneClickLoginRequest {
     request_id: String,
     mode: LoginMode,
     device_id: Option<String>,
-    platform_generation: Option<u64>,
+    connection_revision: u64,
     role: u8,
 }
 
@@ -303,6 +303,7 @@ impl SecurityLoginManager {
         inner.connections.retain(|_, entry| {
             let active = entry.context.expires_at > Instant::now()
                 && entry.context.generation == generation
+                && !target_changed(entry.context.target_changes.as_ref())
                 && entry.context.remote.as_ref().is_none_or(|remote| remote.active());
             if !active {
                 entry.close();
@@ -781,6 +782,19 @@ struct AuthenticationContext {
     default_password: bool,
     generation: u64,
     remote: Option<Arc<RemoteConnection>>,
+    target_changes: Option<watch::Receiver<u64>>,
+}
+
+fn target_changed(changes: Option<&watch::Receiver<u64>>) -> bool {
+    changes.is_some_and(|changes| changes.has_changed().unwrap_or(true))
+}
+
+async fn wait_target_change(changes: Option<&watch::Receiver<u64>>) {
+    if let Some(mut changes) = changes.cloned() {
+        let _ = changes.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn complete_login<S>(
@@ -818,6 +832,7 @@ where
             device_version: None,
             expires_at: Instant::now() + Duration::from_secs(300),
             remote: credentials.remote,
+            target_changes: credentials.target_changes,
         };
         match manager.retain_connection(context, stream, Some(credentials.old_digest), tunnel) {
             Ok(id) => {
@@ -872,6 +887,7 @@ where
             device_version: Some(info.version.clone()),
             expires_at: Instant::now() + Duration::from_secs(900),
             remote: credentials.remote,
+            target_changes: credentials.target_changes,
         };
         match manager.retain_connection(context, stream, None, tunnel) {
             Ok(id) => {
@@ -1120,6 +1136,9 @@ async fn connect_and_authenticate(
     if credentials.remote.as_ref().is_some_and(|remote| !remote.active()) {
         return result.failure(0, "remote_disconnected", "平台远程连接已失效，请刷新设备后重新登录");
     }
+    if target_changed(credentials.target_changes.as_ref()) {
+        return result.failure(0, "target_changed", "模块运维的连接已变化，请重新登录");
+    }
     {
         let inner = manager.inner.lock();
         if inner.config_generation != credentials.generation
@@ -1181,26 +1200,57 @@ pub fn get_vertical_security_login_capabilities() -> LoginCapabilities {
 }
 
 #[derive(Serialize)]
-pub struct LoginDevices {
-    platform_generation: u64,
-    devices: Vec<RemoteDevice>,
+pub struct LoginTarget {
+    mode: LoginMode,
+    device_id: Option<String>,
+    device_label: Option<String>,
+    manager_addr: String,
+    connection_revision: u64,
+    unavailable_reason: Option<&'static str>,
 }
 
 #[tauri::command]
-pub async fn list_vertical_security_login_devices(
+pub async fn get_vertical_security_login_target(
     state: tauri::State<'_, AppState>,
-) -> Result<LoginDevices, String> {
-    let (_, _, platform_generation) = state.platform_auth.remote_credentials()?;
+) -> Result<LoginTarget, String> {
+    let target = state.conn_manager.connection_target();
+    let mut view = LoginTarget {
+        mode: LoginMode::Direct,
+        device_id: None,
+        device_label: None,
+        manager_addr: target.manager_addr,
+        connection_revision: target.revision,
+        unavailable_reason: None,
+    };
+    if let Some(remote) = target.remote {
+        view.mode = LoginMode::Remote;
+        view.device_id = Some(remote.device.device_id.clone());
+        view.device_label = Some(remote.device.display_name.clone());
+        match validate_login_remote(&state, &remote).await {
+            Ok(label) => view.device_label = Some(label),
+            Err(reason) => view.unavailable_reason = Some(reason),
+        }
+    }
+    if target_changed(Some(&target.changes)) {
+        return Err("模块运维的连接已变化，请刷新连接状态".into());
+    }
+    Ok(view)
+}
+
+async fn validate_login_remote(state: &AppState, remote: &RemoteConnection) -> Result<String, &'static str> {
+    if !remote.active() {
+        return Err("模块运维的远程连接已失效，请重新连接 DSP");
+    }
     let devices = remote_access::list_devices(&state.platform_auth)
         .await
-        .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络".to_string())?;
-    if !state.platform_auth.remote_generation_valid(platform_generation) {
-        return Err("平台登录已切换，请重新刷新设备列表".into());
+        .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络")?;
+    if !remote.active() {
+        return Err("模块运维的远程连接已失效，请重新连接 DSP");
     }
-    Ok(LoginDevices {
-        platform_generation,
-        devices,
-    })
+    let device = devices.into_iter().find(|device| device.device_id == remote.device.device_id)
+        .ok_or("模块运维选中的 DSP 不可访问或已撤权")?;
+    super::security_access::validate_remote_device(&device)?;
+    Ok(device.display_name)
 }
 #[tauri::command]
 pub async fn get_vertical_security_certificate_profile(
@@ -1276,7 +1326,7 @@ pub async fn login_vertical_security_one_click(
             request_id: request.request_id,
             mode: request.mode,
             device_id: request.device_id,
-            platform_generation: request.platform_generation,
+            connection_revision: request.connection_revision,
             username: username.into(),
             password: password.into(),
             role: request.role,
@@ -1340,32 +1390,33 @@ async fn run_login(
     }
     let cancelled =
         LoginResult::new(&request).failure(0, "cancelled", "纵密登录已取消，连接已关闭");
-    let remote = match request.mode {
-        LoginMode::Direct if request.device_id.is_some() || request.platform_generation.is_some() => {
-            return Ok(result.failure(0, "invalid_target", "直连登录不应携带远程设备标识"));
-        }
-        LoginMode::Direct => None,
-        LoginMode::Remote => {
-            let Some(platform_generation) = request.platform_generation else {
-                return Ok(result.failure(0, "invalid_target", "请选择当前平台的 DSP；请刷新设备列表后重试"));
-            };
-            let resolved = tokio::select! { biased;
-                _ = wait_canceled(cancellation.clone()) => return Ok(cancelled),
-                resolved = super::security_access::resolve_remote_vertical_security(
-                    &state.platform_auth,
-                    request.device_id.as_deref(),
-                    Some(platform_generation),
-                ) => resolved,
-            };
-            match resolved {
-                Ok(remote) => {
-                    tracing::info!(device_id = %remote.device.device_id, "开始通过所选 DSP 登录纵密装置");
-                    Some(remote)
-                }
-                Err(message) => return Ok(result.failure(0, "remote_device_unavailable", message)),
-            }
-        }
+    let target = state.conn_manager.connection_target();
+    let stale_target = || LoginResult::new(&request).failure(
+        0,
+        "target_changed",
+        "模块运维的连接已变化，请刷新连接状态后重新登录",
+    );
+    let same_target = match (request.mode, request.device_id.as_deref(), target.remote.as_deref()) {
+        (LoginMode::Direct, None, None) => true,
+        (LoginMode::Remote, Some(id), Some(remote)) => id == remote.device.device_id.as_str(),
+        _ => false,
     };
+    if request.connection_revision != target.revision || !same_target {
+        return Ok(stale_target());
+    }
+    let remote = target.remote;
+    let target_changes = Some(target.changes);
+    if let Some(remote) = &remote {
+        let authorized = tokio::select! { biased;
+            _ = wait_canceled(cancellation.clone()) => return Ok(cancelled),
+            _ = wait_target_change(target_changes.as_ref()) => return Ok(stale_target()),
+            authorized = validate_login_remote(state, remote) => authorized,
+        };
+        if let Err(message) = authorized {
+            return Ok(result.failure(0, "remote_device_unavailable", message));
+        }
+        tracing::info!(device_id = %remote.device.device_id, "开始通过模块运维选中的 DSP 登录纵密装置");
+    }
     let account = AccountKey::from_result(&result, &request.username, remote.as_deref());
     let _account_guard = match manager.begin_account_authentication(account) {
         Ok(guard) => guard,
@@ -1408,6 +1459,7 @@ async fn run_login(
         default_password,
         generation,
         remote: remote.clone(),
+        target_changes: target_changes.clone(),
     };
     let remote_disconnected = || {
         LoginResult::new(&request).failure(
@@ -1423,6 +1475,7 @@ async fn run_login(
     };
     tokio::select! { biased;
         _ = wait_canceled(cancellation.clone()) => Ok(cancelled),
+        _ = wait_target_change(target_changes.as_ref()) => Ok(stale_target()),
         _ = async {
             match &remote {
                 Some(remote) => wait_canceled(remote.subscribe()).await,
@@ -1438,6 +1491,7 @@ async fn run_login(
                     let username = request.username.clone();
                     let role = request.role;
                     let remote = remote.clone();
+                    let target_changes = target_changes.clone();
                     async move {
                         let packet = match encode_login(&username, password, role) {
                             Ok(packet) => packet,
@@ -1450,6 +1504,7 @@ async fn run_login(
                             role,
                             generation,
                             remote,
+                            target_changes,
                         };
                         connect_and_authenticate(manager, attempt_result, profile, packet, credentials).await
                     }
@@ -1461,6 +1516,8 @@ async fn run_login(
             tracing::info!(code = response.code, state = response.state, "纵密登录尝试结束");
             if *cancellation.borrow() {
                 Ok(cancelled)
+            } else if target_changed(target_changes.as_ref()) {
+                Ok(stale_target())
             } else if remote.as_ref().is_some_and(|remote| !remote.active()) {
                 Ok(remote_disconnected())
             } else {
@@ -2129,7 +2186,7 @@ try {
             request_id: "fixture-1".into(),
             mode: LoginMode::Direct,
             device_id: None,
-            platform_generation: None,
+            connection_revision: 0,
             username: "fixture".into(),
             password: "fixture-secret".into(),
             role: 1,
