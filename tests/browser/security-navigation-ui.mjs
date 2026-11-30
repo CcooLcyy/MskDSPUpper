@@ -130,6 +130,7 @@ try {
       transformCallback: () => ++callback, unregisterCallback: () => {},
       invoke: async (command, args) => {
         mock.calls.push({ command, args });
+        if (command === 'remote_connection_status') return { remote: false, device_id: null, endpoint: null, active: false };
         if (command === 'remote_list_devices') return [{ device_id: 'fixture-dsp', display_name: '测试 DSP', online: true }];
         if (command === 'get_vertical_security_access_capabilities') return { remote_ip_available: false, remote_ip_reason: '虚构远程网络能力未接入' };
         if (command === 'get_vertical_security_login_capabilities') return { direct_available: true, remote_available: false, password_change_available: false, reason: '虚构登录能力' };

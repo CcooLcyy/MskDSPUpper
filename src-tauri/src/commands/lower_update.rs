@@ -23,7 +23,7 @@ mod remote_update_tests;
 #[cfg(test)]
 #[path = "lower_update_recovery_direct_tests.rs"]
 mod recovery_direct_tests;
-use crate::state::AppState;
+use crate::{grpc::connection::ConnectionManager, state::AppState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State};
@@ -271,6 +271,16 @@ pub(super) async fn resolve_update_target(
     remote: Option<&LowerUpdateRemoteTargetDto>,
     auth: &LowerUpdateSshAuthDto,
 ) -> Result<LowerUpdateUploadTarget, String> {
+    resolve_update_target_with_selection(state, upload_account, remote, auth, None).await
+}
+
+async fn resolve_update_target_with_selection(
+    state: &AppState,
+    upload_account: &str,
+    remote: Option<&LowerUpdateRemoteTargetDto>,
+    auth: &LowerUpdateSshAuthDto,
+    selected: Option<&Arc<RemoteConnection>>,
+) -> Result<LowerUpdateUploadTarget, String> {
     let mut target = parse_upload_account(upload_account)?;
     if let Some(remote) = remote {
         let (endpoint, _, _) = state.platform_auth.remote_credentials()?;
@@ -278,16 +288,28 @@ pub(super) async fn resolve_update_target(
         let devices = remote_access::list_devices(&state.platform_auth)
             .await.map_err(|error| remote_access::update_tunnel_end(Err(error)))?;
         let device = authorized_update_device(devices, &remote.device_id)?;
-        // 固定任务原设备，避免更新期间切换界面设备后将操作发送到另一台设备。
-        let connection = RemoteConnection::new(device, state.platform_auth.clone())
-            .map_err(|e| e.to_string())?;
-        if connection.endpoint != remote.endpoint {
-            return Err("平台登录已切换，已停止原设备操作".into());
-        }
-        let address = connection.adapter("ssh").await.map_err(|e| e.to_string())?;
-        let socket: std::net::SocketAddr = address.parse().map_err(|_| "远程 SSH 隧道地址无效")?;
-        target.host = socket.ip().to_string();
-        target.port = socket.port();
+        let connection = if let Some(selected) = selected {
+            if !selected.active()
+                || selected.endpoint != remote.endpoint
+                || selected.device.device_id != device.device_id
+            {
+                return Err("模块运维的 DSP 连接已变化，请确认目标后重新提交".into());
+            }
+            // 纵密下发使用选中连接的独立 SSH 流，切换连接时随之取消。
+            Arc::clone(selected)
+        } else {
+            // 固定原设备，避免后续切换界面设备改变任务目标。
+            let connection = RemoteConnection::new(device, state.platform_auth.clone())
+                .map_err(|e| e.to_string())?;
+            if connection.endpoint != remote.endpoint {
+                return Err("平台登录已切换，已停止原设备操作".into());
+            }
+            let address = connection.adapter("ssh").await.map_err(|e| e.to_string())?;
+            let socket: std::net::SocketAddr = address.parse().map_err(|_| "远程 SSH 隧道地址无效")?;
+            target.host = socket.ip().to_string();
+            target.port = socket.port();
+            connection
+        };
         target.remote = Some(RemoteUpdateIdentity { connection, verifier: state.remote_ssh.clone() });
     }
     Ok(target)
@@ -444,6 +466,7 @@ pub struct LowerUpdateRuntimeInfoDto {
 
 #[derive(Serialize, Deserialize)]
 pub struct VerticalSecurityDeployRequestDto {
+    pub remote_target: Option<LowerUpdateRemoteTargetDto>,
     pub script_content: String,
     pub upload_account: String,
     pub install_dir: String,
@@ -463,6 +486,7 @@ pub struct VerticalSecurityDeployResultDto {
 
 #[derive(Serialize, Deserialize)]
 pub struct VerticalSecurityStatusRequestDto {
+    pub remote_target: Option<LowerUpdateRemoteTargetDto>,
     pub upload_account: String,
     pub auth: LowerUpdateSshAuthDto,
     pub sudo_password: String,
@@ -4004,8 +4028,56 @@ pub async fn upload_lower_update_package(
     }
 }
 
+fn validate_vertical_security_deploy_selection(
+    selected: Option<&RemoteConnection>,
+    requested: Option<&LowerUpdateRemoteTargetDto>,
+) -> Result<(), String> {
+    match (selected, requested) {
+        (None, None) => Ok(()),
+        (Some(selected), Some(requested))
+            if selected.active()
+                && selected.endpoint == requested.endpoint
+                && selected.device.device_id == requested.device_id =>
+        {
+            Ok(())
+        }
+        _ => Err("模块运维的 DSP 连接与本次配置目标不匹配或已失效，请确认目标后重新提交".into()),
+    }
+}
+
+fn vertical_security_deploy_selection_is_current(
+    manager: &ConnectionManager,
+    manager_addr: &str,
+    selected: Option<&Arc<RemoteConnection>>,
+) -> bool {
+    let current = manager.runtime_refresh_snapshot();
+    // 缓存刷新会递增运行时代次，设备选择和管理地址才决定下发目标。
+    current.connection.manager_addr() == manager_addr
+        && match (selected, current.connection.remote_connection()) {
+            (None, None) => true,
+            (Some(expected), Some(current)) => Arc::ptr_eq(expected, &current) && current.active(),
+            _ => false,
+        }
+}
+
+async fn resolve_vertical_security_ssh_target(
+    state: &AppState,
+    upload_account: &str,
+    remote: Option<&LowerUpdateRemoteTargetDto>,
+    auth: &LowerUpdateSshAuthDto,
+    selected: Option<&Arc<RemoteConnection>>,
+) -> Result<LowerUpdateUploadTarget, String> {
+    let target =
+        resolve_update_target_with_selection(state, upload_account, remote, auth, selected).await?;
+    if remote.is_none() && target.host.eq_ignore_ascii_case("remote") && target.port == 22 {
+        return Err("平台远程 SSH 缺少平台和设备信息，请确认目标后重试".into());
+    }
+    Ok(target)
+}
+
 #[tauri::command]
 pub async fn deploy_vertical_security_script(
+    state: State<'_, AppState>,
     request: VerticalSecurityDeployRequestDto,
 ) -> Result<VerticalSecurityDeployResultDto, String> {
     let started_at = Instant::now();
@@ -4022,14 +4094,40 @@ pub async fn deploy_vertical_security_script(
         return Err("纵密配置脚本不能包含 NUL 字符".into());
     }
 
-    let target = parse_upload_account(&request.upload_account)?;
     let install_dir = normalize_install_dir(&request.install_dir)?;
+    let snapshot = state.conn_manager.runtime_refresh_snapshot();
+    let manager_addr = snapshot.connection.manager_addr();
+    let selected_remote = snapshot.connection.remote_connection();
+    validate_vertical_security_deploy_selection(
+        selected_remote.as_deref(),
+        request.remote_target.as_ref(),
+    )?;
+    let require_current_connection = || {
+        vertical_security_deploy_selection_is_current(
+            &state.conn_manager,
+            &manager_addr,
+            selected_remote.as_ref(),
+        )
+        .then_some(())
+        .ok_or_else(|| "模块运维的 DSP 连接已变化，请确认目标后重新提交".to_string())
+    };
+    let target = resolve_vertical_security_ssh_target(
+        &state,
+        &request.upload_account,
+        request.remote_target.as_ref(),
+        &request.auth,
+        selected_remote.as_ref(),
+    )
+    .await?;
+    require_current_connection()?;
+    let device_id = request.remote_target.as_ref().map(|remote| remote.device_id.as_str());
     let remote_path = remote_package_path(&install_dir, VERTICAL_SECURITY_SCRIPT_NAME);
     let upload_command = build_vertical_security_upload_command(&install_dir);
 
     tracing::info!(
         operation = "vertical_security_deploy",
         target = %log_detail(&request.upload_account),
+        device_id = ?device_id,
         remote_path = %remote_path,
         service = VERTICAL_SECURITY_SERVICE_NAME,
         "开始部署纵密配置脚本"
@@ -4060,6 +4158,7 @@ pub async fn deploy_vertical_security_script(
         ));
     }
 
+    require_current_connection()?;
     let upload = tokio::time::timeout(
         LOWER_UPDATE_INSTALL_TIMEOUT,
         execute_user_ssh_command_with_stdin(
@@ -4075,6 +4174,7 @@ pub async fn deploy_vertical_security_script(
         return Err(format_remote_command_error("上传纵密配置脚本失败", &upload));
     }
 
+    require_current_connection()?;
     let install_command = build_vertical_security_install_command(&remote_path);
     let output = tokio::time::timeout(
         LOWER_UPDATE_INSTALL_TIMEOUT,
@@ -4086,7 +4186,7 @@ pub async fn deploy_vertical_security_script(
         ),
     )
     .await
-    .map_err(|_| "安装纵密配置 systemd 服务整体超时".to_string())??;
+    .map_err(|_| "安装纵密配置服务超时，执行结果未确认，请核对原 DSP 状态后再重试".to_string())??;
 
     let result = VerticalSecurityDeployResultDto {
         remote_path,
@@ -4101,6 +4201,7 @@ pub async fn deploy_vertical_security_script(
         tracing::info!(
             operation = "vertical_security_deploy",
             target = %log_detail(&request.upload_account),
+            device_id = ?device_id,
             service = %result.service_name,
             exit_code = ?result.exit_code,
             elapsed_ms = started_at.elapsed().as_millis() as u64,
@@ -4110,6 +4211,7 @@ pub async fn deploy_vertical_security_script(
         tracing::warn!(
             operation = "vertical_security_deploy",
             target = %log_detail(&request.upload_account),
+            device_id = ?device_id,
             service = %result.service_name,
             exit_code = ?result.exit_code,
             elapsed_ms = started_at.elapsed().as_millis() as u64,
@@ -4129,9 +4231,18 @@ pub async fn get_vertical_security_network(
 
 #[tauri::command]
 pub async fn get_vertical_security_status(
+    state: State<'_, AppState>,
     request: VerticalSecurityStatusRequestDto,
 ) -> Result<VerticalSecurityStatusResultDto, String> {
-    let target = parse_upload_account(&request.upload_account)?;
+    // 查询固定的原部署目标，不受模块运维后来切换设备的影响。
+    let target = resolve_vertical_security_ssh_target(
+        &state,
+        &request.upload_account,
+        request.remote_target.as_ref(),
+        &request.auth,
+        None,
+    )
+    .await?;
     let output = tokio::time::timeout(
         LOWER_UPDATE_RUNTIME_QUERY_TIMEOUT,
         execute_root_ssh_command(
