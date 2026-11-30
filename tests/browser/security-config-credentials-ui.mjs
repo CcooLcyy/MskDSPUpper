@@ -53,7 +53,6 @@ try {
       transformCallback: () => ++callback, unregisterCallback: () => {},
       invoke: async (command, args) => {
         mock.calls.push({ command, args });
-        if (command === 'remote_connection_status') return { remote: false, device_id: null, endpoint: null, active: false };
         if (command === 'get_lower_update_credentials') return new Promise((resolve, reject) => {
           mock.pending.push({ id: ++mock.nextId, account: args.uploadAccount, resolve, reject });
         });

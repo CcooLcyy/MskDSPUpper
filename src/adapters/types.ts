@@ -465,7 +465,6 @@ export interface VerticalSecurityCertificateFile {
 }
 
 export interface VerticalSecurityDeployRequest {
-  remote_target?: LowerUpdateRemoteTarget;
   script_content: string;
   upload_account: string;
   install_dir: string;
@@ -493,7 +492,6 @@ export interface VerticalSecurityStepResult {
 }
 
 export interface VerticalSecurityStatusRequest {
-  remote_target?: LowerUpdateRemoteTarget;
   upload_account: string;
   auth: LowerUpdateSshAuth;
   sudo_password: string;

@@ -1,7 +1,6 @@
 import { save } from '@tauri-apps/plugin-dialog';
 import { api } from '../adapters';
 import type {
-  LowerUpdateRemoteTarget,
   LowerUpdateSshAuth,
   VerticalSecurityDeployResult,
   VerticalSecurityStatusRequest,
@@ -430,13 +429,11 @@ export async function deployVerticalSecurityScript(
     installDir: string;
     auth: LowerUpdateSshAuth;
     sudoPassword: string;
-    remoteTarget?: LowerUpdateRemoteTarget;
   },
 ): Promise<VerticalSecurityDeployResult> {
   const content = buildVerticalSecurityScript(values);
   return api.deployVerticalSecurityScript({
     script_content: content,
-    ...(connection.remoteTarget ? { remote_target: connection.remoteTarget } : {}),
     upload_account: connection.uploadAccount,
     install_dir: connection.installDir,
     auth: connection.auth,

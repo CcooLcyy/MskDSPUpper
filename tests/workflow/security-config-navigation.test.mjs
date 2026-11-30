@@ -33,6 +33,7 @@ test('纵密配置可以从侧边栏切换到独立页面', () => {
   // 允许清空密码，仍禁止内置非空密码。
   assert.doesNotMatch(pageText, /sshPassword:\s*'[^']+'/);
   assert.match(pageText, /onChange=\{handleDeviceChange\}/);
+  assert.match(pageText, /disabled=\{!selectedDevice\}/);
   assert.match(pageText, /label="本端 RTU 地址"/);
   assert.match(pageText, /isValidIpv4Address/);
   assert.match(pageText, /请输入合法 IPv4 地址/);

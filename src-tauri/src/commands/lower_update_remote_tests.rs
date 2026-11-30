@@ -62,65 +62,6 @@ fn fixed_device_never_falls_back_to_another_available_ssh_device() {
     );
 }
 
-// 下发必须与模块运维当前目标一致，直连请求不得进入平台远程模式。
-#[tokio::test]
-async fn vertical_security_deploy_requires_the_active_module_ops_target() {
-    let endpoint = "http://127.0.0.1:50000";
-    let auth = Arc::new(crate::platform_auth::PlatformAuthManager::test_session(endpoint.into()));
-    let device = remote_access::RemoteDevice {
-        device_id: "selected".into(),
-        display_name: "当前设备".into(),
-        online: true,
-        allow_grpc: true,
-        allow_ssh: true,
-        services: vec!["ssh".into()],
-        agent_version: "test".into(),
-    };
-    let selected = RemoteConnection::new(device, auth.clone()).unwrap();
-    let mut requested = LowerUpdateRemoteTargetDto {
-        endpoint: endpoint.into(),
-        device_id: "selected".into(),
-    };
-
-    assert!(validate_vertical_security_deploy_selection(None, None).is_ok());
-    assert!(validate_vertical_security_deploy_selection(None, Some(&requested)).is_err());
-    assert!(validate_vertical_security_deploy_selection(Some(&selected), None).is_err());
-    assert!(validate_vertical_security_deploy_selection(Some(&selected), Some(&requested)).is_ok());
-
-    requested.device_id = "different".into();
-    assert!(validate_vertical_security_deploy_selection(Some(&selected), Some(&requested)).is_err());
-    requested.device_id = "selected".into();
-    requested.endpoint = "http://127.0.0.1:50001".into();
-    assert!(validate_vertical_security_deploy_selection(Some(&selected), Some(&requested)).is_err());
-
-    requested.endpoint = endpoint.into();
-    let manager_addr = "dsp:17000";
-    let manager = ConnectionManager::new(manager_addr.into());
-    manager.select_remote(Some(selected.clone())).await;
-    let snapshot = manager.runtime_refresh_snapshot();
-    assert!(manager.publish_runtime_refresh(&snapshot).await);
-    assert!(vertical_security_deploy_selection_is_current(&manager, manager_addr, Some(&selected)));
-
-    let reselected = RemoteConnection::new(selected.device.clone(), auth).unwrap();
-    manager.select_remote(Some(reselected)).await;
-    assert!(validate_vertical_security_deploy_selection(Some(&selected), Some(&requested)).is_err());
-    assert!(!vertical_security_deploy_selection_is_current(&manager, manager_addr, Some(&selected)));
-}
-
-// 直连缓存刷新不改变下发目标，切换管理地址时必须拒绝旧下发。
-#[tokio::test]
-async fn vertical_security_deploy_tracks_the_direct_manager_address() {
-    let manager_addr = "dsp-a:17000";
-    let manager = ConnectionManager::new(manager_addr.into());
-    let snapshot = manager.runtime_refresh_snapshot();
-    assert!(manager.publish_runtime_refresh(&snapshot).await);
-    assert!(manager.runtime_generation() > snapshot.generation());
-    assert!(vertical_security_deploy_selection_is_current(&manager, manager_addr, None));
-
-    manager.set_manager_addr("dsp-b:17000".into());
-    assert!(!vertical_security_deploy_selection_is_current(&manager, manager_addr, None));
-}
-
 #[tokio::test]
 async fn invalidated_remote_connection_is_rejected_before_ssh_dial() {
     let auth = Arc::new(crate::platform_auth::PlatformAuthManager::test_session(

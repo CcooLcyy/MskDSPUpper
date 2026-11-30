@@ -49,20 +49,11 @@ test('导出和部署与业务预览生成内容一致', async () => {
     uploadAccount: 'fixture@192.0.2.5:22', installDir: '/fixture',
     auth: { method: 'certificate' }, sudoPassword: 'fixture-secret',
   });
-  const remoteTarget = { endpoint: 'https://fixture.example', device_id: 'fixture-a' };
-  await generator.deployVerticalSecurityScript(values, {
-    uploadAccount: 'fixture@remote:22', installDir: '/fixture',
-    auth: { method: 'password', password: 'fixture-secret' }, sudoPassword: 'fixture-secret', remoteTarget,
-  });
   const calls = generator.takeCalls();
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
   assert.equal(calls[0].content, expected);
-  for (const call of calls.slice(1)) {
-    assert.equal(call.script_content, expected);
-    assert.doesNotMatch(call.script_content, /fixture-secret|11\.22\.33\./);
-  }
-  assert.equal(calls[1].remote_target, undefined);
-  assert.deepEqual(calls[2].remote_target, remoteTarget);
+  assert.equal(calls[1].script_content, expected);
+  assert.doesNotMatch(calls[1].script_content, /fixture-secret|11\.22\.33\./);
 });
 
 // 拆分不放松业务地址校验，非法输入不能流入脚本。
