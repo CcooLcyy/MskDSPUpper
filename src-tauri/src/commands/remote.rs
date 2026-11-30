@@ -1,3 +1,6 @@
+use super::lower_update::module_ops_maintenance::{
+    resolve_module_ops_maintenance, ModuleOpsMaintenanceTarget,
+};
 use crate::{
     platform_auth::PlatformAuthManager,
     remote_access::{self, RemoteConnection, RemoteDevice},
@@ -109,13 +112,6 @@ pub enum SshEvent {
 enum SshInput {
     Data(Vec<u8>),
     Resize(u32, u32),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum SshTarget {
-    Direct { host: String, port: u16 },
-    Remote { device_id: String },
 }
 
 type Confirmation = Arc<Mutex<Option<oneshot::Sender<bool>>>>;
@@ -317,45 +313,30 @@ impl russh::client::Handler for HostVerifier {
 #[tauri::command]
 pub async fn remote_ssh_open(
     state: State<'_, AppState>,
-    target: SshTarget,
-    username: String,
-    password: String,
+    target: ModuleOpsMaintenanceTarget,
     cols: u32,
     rows: u32,
     events: Channel<SshEvent>,
 ) -> Result<String, String> {
-    if username.trim().is_empty() || username.len() > 128 || password.is_empty() {
-        return Err("请输入 SSH 账号和密码".into());
-    }
     let auth = state.platform_auth.clone();
     let (_, _, generation) = auth.remote_credentials()?;
-    let (address, identity, device_id, remote) = match target {
-        SshTarget::Direct { host, port } => {
-            let address = direct_ssh_address(&host, port)?;
-            (address.clone(), direct_host_identity(&address), address, None)
-        }
-        SshTarget::Remote { device_id } => {
-            let device = remote_access::list_devices(&auth)
-                .await
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|device| device.device_id == device_id)
-                .ok_or("设备无访问权限")?;
-            if !device.online {
-                return Err("设备当前离线".into());
-            }
-            if !device.allow_ssh {
-                return Err("当前平台账号无此设备的 SSH 权限".into());
-            }
-            if !device.services.iter().any(|service| service == "ssh") {
-                return Err("设备当前未开放 SSH 服务".into());
-            }
-            let remote = RemoteConnection::new(device, auth.clone())
-                .map_err(|error| error.to_string())?;
-            let address = remote.adapter("ssh").await.map_err(|error| error.to_string())?;
-            let identity = host_identity(&remote.endpoint, &device_id);
-            (address, identity, device_id, Some(remote))
-        }
+    let selection = state.conn_manager.connection_target();
+    let (username, host, port, password) = resolve_module_ops_maintenance(state.clone(), target)
+        .await?
+        .into_password_login()?;
+    if username.len() > 128 {
+        return Err("设备维护凭据中的 SSH 用户名过长".into());
+    }
+
+    let mut target_changes = selection.changes;
+    let remote = selection.remote;
+    let (address, identity, device_id) = if let Some(connection) = &remote {
+        let address = connection.adapter("ssh").await.map_err(|error| error.to_string())?;
+        let device_id = connection.device.device_id.clone();
+        (address, host_identity(&connection.endpoint, &device_id), device_id)
+    } else {
+        let address = direct_ssh_address(&host, port)?;
+        (address.clone(), direct_host_identity(&address), address)
     };
     let manager = state.remote_ssh.clone();
     let confirmation = Arc::new(Mutex::new(None));
@@ -382,6 +363,9 @@ pub async fn remote_ssh_open(
         "正在打开 SSH 终端"
     );
     let mut sessions = manager.sessions.lock();
+    if !matches!(target_changes.has_changed(), Ok(false)) {
+        return Err("模块运维的设备连接已变化，请重新连接".into());
+    }
     if !auth.remote_generation_valid(generation) {
         return Err("平台登录已切换，请重新连接".into());
     }
@@ -393,6 +377,7 @@ pub async fn remote_ssh_open(
     let task = tokio::spawn(async move {
         let result = tokio::select! {
             biased;
+            _ = target_changes.changed() => Err("模块运维的设备连接已变化".into()),
             _ = wait_ssh_target_canceled(auth, generation, remote) => Err("平台登录或 SSH 连接已失效".to_string()),
             result = ssh_session(address, username, password, cols, rows, handler, channels) => result,
         };

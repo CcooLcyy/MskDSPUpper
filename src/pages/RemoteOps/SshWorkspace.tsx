@@ -1,21 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Input, Space, Tabs, Typography } from 'antd';
+import { Alert, Button, Card, Space, Tabs, Typography } from 'antd';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
+import type { ModuleOpsMaintenanceTarget } from '../../utils/module-ops-maintenance';
 import { createSshOutputAcks } from '../../utils/remote-ssh-output';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
 import RemoteFiles from './RemoteFiles';
 
-export type SshTarget = { mode: 'direct'; host: string; port: number } | { mode: 'remote'; device_id: string };
 type HostKeyEvent = { type: 'host_key'; fingerprint: string; device_id: string };
 type SshEvent = HostKeyEvent | { type: 'connected' } | { type: 'data'; bytes: number[] }
   | { type: 'closed'; message: string };
 
-export default function SshWorkspace({ target, canOpen }: { target: SshTarget | null; canOpen: boolean }) {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMaintenanceTarget | null; canOpen: boolean }) {
   const [hostKey, setHostKey] = useState<HostKeyEvent | null>(null);
   const [sshSessionId, setSshSessionId] = useState<string | null>(null);
   const [sshConnected, setSshConnected] = useState(false);
@@ -48,7 +46,6 @@ export default function SshWorkspace({ target, canOpen }: { target: SshTarget | 
 
   const disconnect = useCallback(() => {
     invalidateSsh();
-    setPassword('');
     setHostKey(null);
     setSshConnected(false);
     setSshStarting(false);
@@ -128,7 +125,7 @@ export default function SshWorkspace({ target, canOpen }: { target: SshTarget | 
 
   async function openSsh() {
     const currentTerm = terminal.current;
-    if (opening.current || connected.current || !currentTerm || !terminalReady || !target || !canOpen || !username.trim() || !password) return;
+    if (opening.current || connected.current || !currentTerm || !terminalReady || !target || !canOpen) return;
     disconnect();
     const epoch = sessionEpoch.current;
     opening.current = true;
@@ -161,7 +158,7 @@ export default function SshWorkspace({ target, canOpen }: { target: SshTarget | 
           break;
         case 'closed': {
           finished = true;
-          const closedMessage = sshUiError(event.message, [password]);
+          const closedMessage = sshUiError(event.message);
           currentTerm.writeln(`\r\n${closedMessage}`);
           disconnect();
           if (event.message !== 'SSH 会话已结束') setSshError(closedMessage);
@@ -174,7 +171,7 @@ export default function SshWorkspace({ target, canOpen }: { target: SshTarget | 
     try {
       currentTerm.reset();
       const id = await invoke<string>('remote_ssh_open', {
-        target, username: username.trim(), password, cols: currentTerm.cols, rows: currentTerm.rows, events,
+        target, cols: currentTerm.cols, rows: currentTerm.rows, events,
       });
       if (epoch !== sessionEpoch.current) {
         void invoke('remote_ssh_close', { sessionId: id }).catch(() => {});
@@ -186,10 +183,8 @@ export default function SshWorkspace({ target, canOpen }: { target: SshTarget | 
     } catch (error) {
       if (epoch === sessionEpoch.current) {
         disconnect();
-        setSshError(`打开 SSH 失败：${sshUiError(error, [password])}`);
+        setSshError(`打开 SSH 失败：${sshUiError(error)}`);
       }
-    } finally {
-      if (epoch === sessionEpoch.current) setPassword('');
     }
   }
 
@@ -218,15 +213,11 @@ export default function SshWorkspace({ target, canOpen }: { target: SshTarget | 
 
   const statusText = !terminalReady ? '终端初始化中，请稍候'
     : hostKey ? sshSessionId ? '等待核对 SSH 主机指纹' : '正在准备身份确认，请稍候'
-      : sshConnected ? 'SSH 已连接' : sshStarting ? sshNotice : !target ? '请先设置 SSH 连接目标' : sshNotice;
+      : sshConnected ? 'SSH 已连接' : sshStarting || canOpen ? sshNotice : 'SSH 未连接';
 
   return <Card size="small" className="remote-ops-workspace">
     <div className="remote-ops-controls">
-      <Input aria-label="SSH 账号" placeholder="SSH 账号" value={username} autoComplete="off"
-        disabled={!target || !canOpen || sshConnected || sshStarting} onChange={event => setUsername(event.target.value)} className="remote-ops-username" />
-      <Input.Password aria-label="SSH 密码" placeholder="SSH 密码（仅本次连接）" value={password} autoComplete="new-password"
-        disabled={!target || !canOpen || sshConnected || sshStarting} onChange={event => setPassword(event.target.value)} onPressEnter={() => void openSsh()} className="remote-ops-password" />
-      <Button type="primary" loading={sshStarting} disabled={!target || !canOpen || !terminalReady || !username.trim() || !password || sshConnected}
+      <Button type="primary" loading={sshStarting} disabled={!target || !canOpen || !terminalReady || sshConnected}
         onClick={() => void openSsh()}>登录</Button>
       <Button disabled={!sshConnected && !sshStarting} onClick={disconnect}>断开</Button>
     </div>

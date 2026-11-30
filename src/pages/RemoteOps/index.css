@@ -41,18 +41,8 @@
   gap: 8px;
 }
 
-.remote-ops-port {
-  width: 110px;
-}
-
-.remote-ops-username {
-  width: 180px;
-  max-width: 100%;
-}
-
-.remote-ops-password {
-  width: 230px;
-  max-width: 100%;
+.remote-ops-identity {
+  overflow-wrap: anywhere;
 }
 
 .remote-ops-alert {

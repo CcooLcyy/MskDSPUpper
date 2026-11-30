@@ -55,6 +55,16 @@ pub struct ModuleOpsMaintenanceConnection {
     remote_target: Option<LowerUpdateRemoteTargetDto>,
 }
 
+impl ModuleOpsMaintenanceConnection {
+    pub(crate) fn into_password_login(self) -> Result<(String, String, u16, String), String> {
+        let LowerUpdateSshAuthDto::Password { password } = self.auth else {
+            return Err("远程运维需要设备 SSH 密码，请在模块运维配置".into());
+        };
+        let account = parse_upload_account(&self.upload_account)?;
+        Ok((account.user, account.host, account.port, password))
+    }
+}
+
 fn selected_target(
     manager: &ConnectionManager,
     expected: Option<&ModuleOpsMaintenanceTarget>,
@@ -267,6 +277,20 @@ mod tests {
         manager.set_manager_addr("dsp-a:17000".into());
         assert!(selected_target(&manager, Some(&target)).is_ok());
         assert!(require_current(&selection).is_err());
+    }
+
+    // 远程运维使用已保存的 SSH 地址、端口和设备密码。
+    #[test]
+    fn password_login_uses_saved_ssh_credentials() {
+        let connection = ModuleOpsMaintenanceConnection {
+            upload_account: "operator@dsp:2222".into(),
+            auth: LowerUpdateSshAuthDto::Password { password: "fixture-ssh".into() },
+            sudo_password: "fixture-sudo".into(),
+            remote_target: None,
+        };
+        let (user, host, port, password) = connection.into_password_login().unwrap();
+        assert_eq!((user.as_str(), host.as_str(), port), ("operator", "dsp", 2222));
+        assert_eq!(password, "fixture-ssh");
     }
 
     // 凭据索引隔离直连地址和平台设备，摘要只返回账号及认证选项。

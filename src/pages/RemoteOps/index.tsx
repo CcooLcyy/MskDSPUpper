@@ -1,53 +1,42 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { Alert, Card, InputNumber, Tag, Typography } from 'antd';
-import { invoke } from '@tauri-apps/api/core';
+import { Alert, Card, Tag, Typography } from 'antd';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
-import { validateManagerAddress } from '../../utils/network';
+import { getModuleOpsMaintenance, type ModuleOpsMaintenanceState } from '../../utils/module-ops-maintenance';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
 import SshWorkspace from './SshWorkspace';
-import type { SshTarget } from './SshWorkspace';
 import './index.css';
 
-interface ConnectionStatus {
-  remote: boolean;
-  device_id: string | null;
-  endpoint: string | null;
-  active: boolean;
-  manager_addr: string;
-}
-
-interface ConnectionRead {
+interface MaintenanceRead {
   revision: number;
-  status: ConnectionStatus | null;
+  settings: ModuleOpsMaintenanceState | null;
   error: string;
 }
 
 function RemoteOpsView({ platformAvailable }: { platformAvailable: boolean }) {
   const { pending, revision } = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
-  const [connection, setConnection] = useState<ConnectionRead | null>(null);
-  const [port, setPort] = useState<number | null>(10022);
+  const [maintenance, setMaintenance] = useState<MaintenanceRead | null>(null);
 
   useEffect(() => {
     if (pending) return;
     let current = true;
     let reading = false;
-    async function loadConnection() {
+    async function loadMaintenance() {
       if (reading) return;
       reading = true;
       try {
-        const status = await invoke<ConnectionStatus>('remote_connection_status');
-        if (current) setConnection({ revision, status, error: '' });
+        const settings = await getModuleOpsMaintenance();
+        if (current) setMaintenance({ revision, settings, error: '' });
       } catch (error) {
-        if (current) setConnection({ revision, status: null, error: sshUiError(error) });
+        if (current) setMaintenance({ revision, settings: null, error: sshUiError(error) });
       } finally {
         reading = false;
       }
     }
 
-    queueMicrotask(() => { if (current) void loadConnection(); });
-    const interval = window.setInterval(() => { void loadConnection(); }, 10000);
+    queueMicrotask(() => { if (current) void loadMaintenance(); });
+    const interval = window.setInterval(() => { void loadMaintenance(); }, 10000);
     return () => {
       current = false;
       window.clearInterval(interval);
@@ -55,39 +44,31 @@ function RemoteOpsView({ platformAvailable }: { platformAvailable: boolean }) {
   }, [pending, revision]);
 
   // 模块运维正在切换时，或新连接还未读到时，立即作废旧 SSH 目标。
-  const selected = !pending && connection?.revision === revision ? connection : null;
-  const status = selected?.status;
-  const directAddress = status && !status.remote ? validateManagerAddress(status.manager_addr) : null;
-  const host = directAddress?.ok ? directAddress.normalized.split(':')[0] : '';
-  let target: SshTarget | null = null;
-  if (status?.remote) {
-    if (status.active && status.device_id) {
-      target = { mode: 'remote', device_id: status.device_id };
-    }
-  } else if (host && port !== null && Number.isInteger(port) && port >= 1 && port <= 65535) {
-    target = { mode: 'direct', host, port };
-  }
-
-  const targetKey = JSON.stringify([revision, status?.endpoint, target]);
-  const canOpen = target?.mode === 'direct' || platformAvailable;
+  const selected = !pending && maintenance?.revision === revision ? maintenance : null;
+  const target = selected?.settings?.target ?? null;
+  const profile = selected?.settings?.profile ?? null;
+  const targetKey = JSON.stringify([revision, target, profile?.ssh_account, profile?.auth_method]);
+  const canOpen = profile?.auth_method === 'password' && (target?.mode === 'direct' || platformAvailable);
 
   return <div className="remote-ops-page">
     <Card size="small">
-      {!selected && <Typography.Text type="secondary">正在读取模块运维的连接</Typography.Text>}
-      {selected?.error && <Alert type="error" showIcon title={`读取模块运维连接失败：${selected.error}`} />}
-      {status && <div className="remote-ops-controls">
+      {!selected && <Typography.Text type="secondary">正在读取模块运维的设备维护凭据</Typography.Text>}
+      {selected?.error && <Alert type="error" showIcon title={`读取模块运维设备维护凭据失败：${selected.error}`} />}
+      {target && <div className="remote-ops-controls">
         <Typography.Text type="secondary">模块运维当前连接</Typography.Text>
-        <Tag>{status.remote ? '平台远程' : '直连'}</Tag>
-        <Typography.Text>{status.remote ? status.device_id : host}</Typography.Text>
-        {!status.remote && host && <>
-          <label htmlFor="remote-ops-ssh-port">SSH 端口</label>
-          <InputNumber<number> id="remote-ops-ssh-port" aria-label="SSH 端口" min={1} max={65535} precision={0}
-            value={port} onChange={setPort} className="remote-ops-port" />
+        <Tag>{target.mode === 'remote' ? '平台远程' : '直连'}</Tag>
+        <Typography.Text className="remote-ops-identity">{target.mode === 'remote' ? target.device_id : target.manager_addr}</Typography.Text>
+        {profile && <>
+          <Typography.Text type="secondary">SSH 账号</Typography.Text>
+          <Typography.Text className="remote-ops-identity">{profile.ssh_account}</Typography.Text>
         </>}
       </div>}
-      {status?.remote && (!platformAvailable || !target) && <Alert className="remote-ops-alert" type="warning" showIcon
-        title={platformAvailable ? '请先在模块运维连接目标设备' : '平台暂不可用，可在模块运维切换为直连'} />}
-      {status && !status.remote && !host && <Alert className="remote-ops-alert" type="warning" showIcon title="请先在模块运维连接目标设备" />}
+      {target?.mode === 'remote' && !platformAvailable && <Alert className="remote-ops-alert" type="warning" showIcon
+        title="平台暂不可用，可在模块运维切换为直连" />}
+      {target && !profile && <Alert className="remote-ops-alert" type="info" showIcon
+        title="请在模块运维的「设备维护凭据」配置 SSH 账号和密码" />}
+      {profile?.auth_method === 'certificate' && <Alert className="remote-ops-alert" type="warning" showIcon
+        title="远程运维需要使用设备密码登录，请在模块运维的「设备维护凭据」中配置" />}
     </Card>
     <SshWorkspace key={targetKey} target={target} canOpen={canOpen} />
   </div>;

@@ -82,13 +82,13 @@ try {
   await page.addInitScript(() => {
     const state = window.__sshMock = {
       calls: [], events: null, resolveOpen: null, rejectOpen: null, resolveTrust: null, deferTrust: false,
-      moduleOpsDirect: false,
+      moduleOpsDirect: false, credentialMethod: 'password',
     };
     let next = 0;
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => ++next, unregisterCallback: () => {},
       invoke: async (command, args) => {
-        state.calls.push({ command, sessionId: args?.sessionId, target: args?.target, path: args?.path });
+        state.calls.push({ command, sessionId: args?.sessionId, target: args?.target, path: args?.path, argKeys: Object.keys(args ?? {}) });
         if (command === 'remote_list_devices') {
           return [{ device_id: 'fixture-device', display_name: '测试设备', online: true, allow_grpc: true, allow_ssh: true, services: ['ModuleManager', 'ssh'] }];
         }
@@ -96,6 +96,17 @@ try {
           return state.moduleOpsDirect
             ? { remote: false, device_id: null, endpoint: null, active: false, manager_addr: '192.0.2.10:17000' }
             : { remote: true, device_id: 'fixture-device', endpoint: 'http://fixture', active: true, manager_addr: '192.0.2.10:17000' };
+        }
+        if (command === 'get_module_ops_maintenance') {
+          const target = state.moduleOpsDirect
+            ? { mode: 'direct', manager_addr: '192.0.2.10:17000' }
+            : { mode: 'remote', endpoint: 'http://fixture', device_id: 'fixture-device' };
+          const profile = state.credentialMethod ? {
+            ssh_account: state.moduleOpsDirect ? 'fixture-user@192.0.2.10:2222' : 'fixture-user',
+            auth_method: state.credentialMethod,
+            reuse_ssh_password_for_sudo: false,
+          } : null;
+          return { target, profile };
         }
         if (command === 'remote_ssh_open') {
           state.events = args.events;
@@ -115,10 +126,26 @@ try {
     };
   });
   await page.goto(`http://127.0.0.1:${address.port}/__ssh-regression`);
-  const openWorkspace = () => baseline ? page.getByRole('button', { name: 'SSH 终端', exact: true }).click()
-    : page.getByRole('link', { name: '打开远程运维' }).click();
+  const openWorkspace = async () => {
+    if (baseline) {
+      await page.getByRole('button', { name: 'SSH 终端', exact: true }).click();
+    } else {
+      await page.getByRole('link', { name: '打开远程运维' }).click();
+      await page.getByText('模块运维当前连接', { exact: true }).waitFor();
+    }
+  };
   const leaveWorkspace = () => baseline ? page.getByRole('button', { name: 'Close', exact: true }).click()
     : page.getByRole('link', { name: '离开远程运维' }).click();
+  const loginButton = page.getByRole('button', { name: /登\s*录/, exact: true });
+  const sshAccountInput = page.getByRole('textbox', { name: 'SSH 账号', exact: true });
+  const sshPasswordInput = page.getByLabel('SSH 密码', { exact: true });
+  async function loginToDevice() {
+    if (baseline) {
+      await sshAccountInput.fill('fixture-user');
+      await sshPasswordInput.fill('fixture-password');
+    }
+    await loginButton.click();
+  }
   // 真实 React、AntD 与 xterm，IPC 使用虚构设备和凭据。
   await openWorkspace();
   await page.locator('.xterm').waitFor({ timeout: 8000 });
@@ -143,9 +170,7 @@ try {
     await fillsViewport();
     results.push('终端填满工作区，随视口高度变化');
   }
-  await page.getByRole('textbox', { name: 'SSH 账号', exact: true }).fill('fixture-user');
-  await page.getByLabel('SSH 密码', { exact: true }).fill('fixture-password');
-  await page.getByRole('button', { name: /登\s*录/, exact: true }).click();
+  await loginToDevice();
   await page.waitForFunction(() => window.__sshMock.calls.some(call => call.command === 'remote_ssh_open'));
   await page.evaluate(() => window.__sshMock.events.onmessage({ type: 'host_key', device_id: 'fixture-device', fingerprint: 'SHA256:fixture-old' }));
   await page.getByText('SHA256:fixture-old', { exact: true }).waitFor();
@@ -160,12 +185,17 @@ try {
   results.push('登录触发、早到指纹等待ID绑定及确认通过');
   if (!baseline) {
     const firstOpen = await page.evaluate(() => window.__sshMock.calls.find(call => call.command === 'remote_ssh_open'));
-    assert.deepEqual(firstOpen.target, { mode: 'remote', device_id: 'fixture-device' });
+    assert.deepEqual(firstOpen.target, { mode: 'remote', endpoint: 'http://fixture', device_id: 'fixture-device' });
+    assert.deepEqual(firstOpen.argKeys.sort(), ['cols', 'events', 'rows', 'target']);
+    await page.getByText('fixture-user', { exact: true }).waitFor();
+    assert.equal(await sshAccountInput.count(), 0);
+    assert.equal(await sshPasswordInput.count(), 0);
     assert.equal(await page.getByRole('radio', { name: '平台远程', exact: true }).count(), 0);
     assert.equal(await page.getByRole('combobox', { name: '平台远程设备', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '刷新设备', exact: true }).count(), 0);
     const invoked = await page.evaluate(() => window.__sshMock.calls.map(call => call.command));
-    assert.equal(invoked.includes('remote_connection_status'), true);
+    assert.equal(invoked.includes('get_module_ops_maintenance'), true);
+    assert.equal(invoked.includes('resolve_module_ops_maintenance'), false);
     assert.equal(invoked.includes('remote_list_devices'), false);
     assert.equal(invoked.includes('remote_select_device'), false);
     await page.getByRole('tab', { name: '远程文件' }).click();
@@ -186,7 +216,7 @@ try {
     await page.getByLabel('远程目录路径', { exact: true }).fill('/slow');
     await page.getByRole('button', { name: '打开目录' }).click();
     await page.waitForFunction(() => window.__sshMock.resolveDirectory);
-    results.push('继承模块运维的平台设备，忽略陈旧查询参数，目录浏览、受限预览及页签保活通过');
+    results.push('继承模块运维的平台设备和维护账号，登录请求无用户名密码，目录浏览、受限预览及页签保活通过');
   }
   await leaveWorkspace();
   await page.locator('.xterm').waitFor({ state: 'detached' });
@@ -200,10 +230,9 @@ try {
     await page.getByRole('tab', { name: 'SSH 终端' }).click();
   }
   assert.equal(await page.locator('.xterm').count(), 1);
-  assert.equal(await page.getByLabel('SSH 密码', { exact: true }).inputValue(), '');
-  results.push('离页释放、重新打开与清除密码通过');
-  await page.getByLabel('SSH 密码', { exact: true }).fill('fixture-password');
-  await page.getByRole('button', { name: /登\s*录/, exact: true }).click();
+  if (baseline) assert.equal(await sshPasswordInput.inputValue(), '');
+  results.push(baseline ? '离页释放、重新打开与清除密码通过' : '离页释放并隔离旧目录响应');
+  await loginToDevice();
   await page.waitForFunction(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length === 2);
   await page.evaluate(() => window.__sshMock.rejectOpen('测试SSH目标不可达'));
   await page.getByText(/测试SSH目标不可达/).first().waitFor();
@@ -214,8 +243,7 @@ try {
   await page.locator('.xterm').waitFor({ state: 'detached' });
   await openWorkspace();
   await page.locator('.xterm').waitFor();
-  await page.getByLabel('SSH 密码', { exact: true }).fill('fixture-password');
-  await page.getByRole('button', { name: /登\s*录/, exact: true }).click();
+  await loginToDevice();
   await page.waitForFunction(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length === 3);
   await page.evaluate(() => {
     window.__sshMock.deferTrust = true;
@@ -229,8 +257,7 @@ try {
   await page.locator('.xterm').waitFor({ state: 'detached' });
   await openWorkspace();
   await page.locator('.xterm').waitFor();
-  await page.getByLabel('SSH 密码', { exact: true }).fill('fixture-password');
-  await page.getByRole('button', { name: /登\s*录/, exact: true }).click();
+  await loginToDevice();
   await page.waitForFunction(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length === 4);
   await page.evaluate(() => {
     window.__sshMock.resolveOpen('fixture-session-new');
@@ -262,7 +289,7 @@ try {
   });
   await openWorkspace();
   await page.getByText(baseline ? '终端初始化失败，请关闭窗口后重试' : '终端初始化失败，请重试', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: /登\s*录/, exact: true }).isDisabled(), true);
+  assert.equal(await loginButton.isDisabled(), true);
   if (baseline) await leaveWorkspace();
   await page.evaluate(() => { window.ResizeObserver = window.__sshMock.originalResizeObserver; });
   if (baseline) await openWorkspace();
@@ -275,20 +302,32 @@ try {
     await page.locator('.xterm').waitFor({ state: 'detached' });
     await page.getByRole('button', { name: '模块运维切换直连', exact: true }).click();
     await page.getByRole('button', { name: '模拟平台暂不可用' }).click();
+    await page.evaluate(() => { window.__sshMock.credentialMethod = null; });
     await openWorkspace();
-    const sshPort = page.getByRole('spinbutton', { name: 'SSH 端口', exact: true });
-    await sshPort.waitFor();
-    assert.equal(await sshPort.inputValue(), '10022');
+    await page.getByText('请在模块运维的「设备维护凭据」配置 SSH 账号和密码', { exact: true }).waitFor();
+    await page.getByText('SSH 未连接', { exact: true }).waitFor();
+    assert.equal(await loginButton.isDisabled(), true);
+    await leaveWorkspace();
+    await page.evaluate(() => { window.__sshMock.credentialMethod = 'certificate'; });
+    await openWorkspace();
+    await page.getByText('远程运维需要使用设备密码登录，请在模块运维的「设备维护凭据」中配置', { exact: true }).waitFor();
+    await page.getByText('SSH 未连接', { exact: true }).waitFor();
+    assert.equal(await loginButton.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length), 4);
+    results.push('未保存凭据或仅配置证书时提示在模块运维配置设备密码');
+    await leaveWorkspace();
+    await page.evaluate(() => { window.__sshMock.credentialMethod = 'password'; });
+    await openWorkspace();
+    await page.getByText('fixture-user@192.0.2.10:2222', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('spinbutton', { name: 'SSH 端口', exact: true }).count(), 0);
     assert.equal(await page.getByRole('radio', { name: '直连', exact: true }).count(), 0);
     const deviceAddress = page.getByRole('textbox', { name: '设备地址', exact: true });
     if (await deviceAddress.count()) assert.equal(await deviceAddress.isEditable(), false);
-    await sshPort.fill('2222');
-    await page.getByRole('textbox', { name: 'SSH 账号', exact: true }).fill('fixture-user');
-    await page.getByLabel('SSH 密码', { exact: true }).fill('fixture-password');
-    await page.getByRole('button', { name: /登\s*录/, exact: true }).click();
+    await loginToDevice();
     await page.waitForFunction(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length === 5);
     const directOpen = await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').at(-1));
-    assert.deepEqual(directOpen.target, { mode: 'direct', host: '192.0.2.10', port: 2222 });
+    assert.deepEqual(directOpen.target, { mode: 'direct', manager_addr: '192.0.2.10:17000' });
+    assert.deepEqual(directOpen.argKeys.sort(), ['cols', 'events', 'rows', 'target']);
     const invoked = await page.evaluate(() => window.__sshMock.calls.map(call => call.command));
     assert.equal(invoked.includes('remote_list_devices'), false);
     assert.equal(invoked.includes('remote_select_device'), false);
@@ -302,7 +341,7 @@ try {
     await page.getByRole('button', { name: '模拟平台登录失效' }).click();
     await page.locator('.xterm').waitFor({ state: 'detached' });
     await page.waitForFunction(() => window.__sshMock.calls.some(call => call.command === 'remote_ssh_close' && call.sessionId === 'fixture-direct-session'));
-    results.push('继承模块运维的直连主机，保留独立可编辑 SSH 端口，平台暂不可用时可读目录，登录失效时关闭会话通过');
+    results.push('展示保存的直连 SSH 账号与地址，平台暂不可用时可读目录，登录失效时关闭会话通过');
   }
   assert.deepEqual(failures, [], '页面不应存在未捕获异常');
   const report = { results, pageErrors: failures, output };
