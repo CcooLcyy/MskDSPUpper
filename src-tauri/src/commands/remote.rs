@@ -36,6 +36,7 @@ pub(super) const REMOTE_HOST_UNTRUSTED: &str =
 pub struct ConnectionStatus {
     remote: bool,
     device_id: Option<String>,
+    endpoint: Option<String>,
     active: bool,
 }
 #[tauri::command]
@@ -50,6 +51,7 @@ pub fn remote_connection_status(state: State<'_, AppState>) -> ConnectionStatus 
     ConnectionStatus {
         remote: remote.is_some(),
         device_id: remote.as_ref().map(|r| r.device.device_id.clone()),
+        endpoint: remote.as_ref().map(|r| r.endpoint.clone()),
         active: remote.as_ref().is_some_and(|r| r.active()),
     }
 }

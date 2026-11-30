@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire, Module } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import * as moduleOpsConnection from '../../src/utils/module-ops-connection.ts';
 import * as connection from '../../src/utils/vertical-security-auto-config.ts';
 import * as execution from '../../src/utils/vertical-security-execution.ts';
 
@@ -10,11 +11,16 @@ const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const filename = fileURLToPath(new URL('../../src/pages/SecurityConfig/index.tsx', import.meta.url));
 const steps = ['precheck', 'forwarding', 'local_security', 'ppp_policy', 'local_rtu', 'ppp0_wait', 'remote_security_route', 'dnat', 'snat', 'conntrack', 'save_config'];
-const addresses = { device: 'MskDSP', localRtuAddress: '30.19.80.177', localSecurityAddress: '30.19.80.189', localGatewayAddress: '30.19.80.190', remoteRtuAddress: '30.19.0.1', remoteSecurityAddress: '30.19.0.250', remoteGatewayAddress: '30.19.0.254' };
+const businessAddresses = { localRtuAddress: '30.19.80.177', localSecurityAddress: '30.19.80.189', localGatewayAddress: '30.19.80.190', remoteRtuAddress: '30.19.0.1', remoteSecurityAddress: '30.19.0.250', remoteGatewayAddress: '30.19.0.254' };
+const addresses = { device: 'MskDSP', ...businessAddresses };
 const snapshot = changes => ({ service_name: 'fixture.service', active_state: 'active', sub_state: 'running', result: 'success', exit_code: 0, restart_count: 0,
   steps: steps.map(step_id => ({ step_id, name: step_id, state: step_id === 'ppp0_wait' ? 'waiting' : 'success', updated_at: 100, message: '' })), ...changes });
 const tick = () => new Promise(setImmediate);
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+const platformConnection = (deviceId, name, changes = {}) => ({
+  status: { remote: true, device_id: deviceId, endpoint: `https://${deviceId}.fixture.example`, active: true },
+  devices: [{ device_id: deviceId, display_name: name, online: true, allow_ssh: true, services: ['ssh'], ...changes }],
+});
 
 // 执行真实配置页处理器；设备、Form和定时器为边界替身，不启动前端或远端服务。
 async function fixture(t, options = {}) {
@@ -28,6 +34,7 @@ async function fixture(t, options = {}) {
   };
   connection.clearSecurityDspConnection();
   if (options.target) connection.rememberSecurityDspConnection(options.target);
+  let moduleOps = options.moduleOps;
   const calls = [];
   const notices = [];
   const timers = new Map();
@@ -57,6 +64,7 @@ async function fixture(t, options = {}) {
   };
   const react = {
     useState(initial) { const id = cursor++; if (!(id in slots)) slots[id] = typeof initial === 'function' ? initial() : initial; return [slots[id], value => { slots[id] = typeof value === 'function' ? value(slots[id]) : value; }]; },
+    useSyncExternalStore(_subscribe, getSnapshot) { cursor++; return getSnapshot(); },
     useRef(initial) { const id = cursor++; return slots[id] ??= { current: initial }; },
     useMemo(callback, deps) { const id = cursor++; if (!slots[id] || deps.some((value, index) => value !== slots[id].deps[index])) slots[id] = { deps, value: callback() }; return slots[id].value; },
     useEffect(effect, deps) { const id = cursor++; if (!effects.has(id) || deps.some((value, index) => value !== effects.get(id).deps[index])) pendingEffects.push({ id, deps, effect }); },
@@ -69,11 +77,19 @@ async function fixture(t, options = {}) {
   const loaded = new Module(filename);
   loaded.require = name => {
     if (name === '__test_timers') return { setTimeout: callback => { const id = ++timerId; timers.set(id, callback); return id; }, clearTimeout: id => timers.delete(id) };
+    if (name === '@tauri-apps/api/core') return { invoke: async command => {
+      calls.push(['ipc', command]);
+      if (command === 'remote_connection_status') return moduleOps.status;
+      if (command === 'remote_list_devices') return moduleOps.devices;
+      throw new Error(`未预期的模块运维命令 ${command}`);
+    } };
     if (name === 'react') return react;
     if (name === 'react/jsx-runtime') return { jsx: element, jsxs: element, Fragment: 'Fragment' };
     if (name === 'antd') return widgets;
     if (name === '@ant-design/icons') return Object.fromEntries(['CheckCircleFilled', 'ClockCircleOutlined', 'CloseCircleFilled', 'FileTextOutlined', 'LoadingOutlined', 'MinusCircleOutlined', 'PlayCircleOutlined'].map(key => [key, key]));
     if (name === '../../adapters') return { api };
+    if (name === '../../auth/platform-auth-api') return { isPlatformDesktop: () => Boolean(options.moduleOps) };
+    if (name === '../../utils/module-ops-connection') return moduleOpsConnection;
     if (name === '../../utils/vertical-security-auto-config') return connection;
     if (name === '../../utils/vertical-security-execution') return execution;
     if (name === '../../utils/lower-update-connection') return { lowerUpdateCredentialCoordinator: { revision: () => 0 } };
@@ -100,14 +116,25 @@ async function fixture(t, options = {}) {
   const change = async values => { Object.assign(fields, values); formNode().props.onValuesChange(values); await settle(); };
   const apply = async values => { await change({ ...addresses, sshPassword: 'fixture-ssh', ...values }); await formNode().props.onFinish({ ...fields }); await settle(); };
   return { api, calls, notices, data, writes, timers, fields, nodes, formNode, render, settle, change, apply,
+    submitButton: () => nodes().find(node => node.type === 'Button' && node.props.htmlType === 'submit'),
+    changeModuleConnection: async next => {
+      await moduleOpsConnection.changeModuleOpsConnection(async () => { moduleOps = next; });
+      await settle();
+    },
     unmount: () => { for (const effect of effects.values()) effect.cleanup?.(); effects.clear(); },
     poll: async () => { const entry = timers.entries().next().value; assert.ok(entry, '应保留后续状态查询'); timers.delete(entry[0]); await entry[1](); await settle(); },
   };
 }
 
 test('脚本已部署但PPP等待时不标全部完成，读取当前DSP静态配置可独立进行且轮询不写业务缓存', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { moduleOps: { status: { remote: false, device_id: null, endpoint: null, active: false } } });
+  assert.ok(f.nodes().some(node => node.props.children === 'SSH 直连 DSP'));
+  assert.ok(f.nodes().some(node => node.props.name === 'uploadAccount'));
+  assert.equal(f.submitButton().props.disabled, false);
   await f.apply();
+  assert.deepEqual(f.calls.find(call => call[0] === 'status')[1], {
+    upload_account: f.fields.uploadAccount, auth: { method: 'password', password: 'fixture-ssh' }, sudo_password: 'fixture-ssh',
+  });
   assert.ok(f.nodes().some(node => node.props.message === '脚本已部署，等待 PPP 地址'));
   assert.equal(f.nodes().some(node => node.props.message === 'DSP 网络配置全部执行完成'), false);
   const request = await connection.resolveSecurityDspConnection(f.api.getLowerUpdateCredentials);
@@ -190,6 +217,8 @@ test('切换DSP目标会清除旧部署状态和轮询，不把旧设备进度�
   assert.equal(f.timers.size, 0);
   assert.equal(f.nodes().some(node => node.props.className === 'security-config-deploy-result'), false);
   assert.equal(connection.getSecurityDspTarget().upload_account, 'operator@192.0.2.40:10022');
+  await f.change({ device: undefined });
+  assert.equal(f.submitButton().props.disabled, true);
 });
 
 test('部署未返回时换目标，旧部署迟到成功不能启动旧目标轮询', async t => {
@@ -231,3 +260,61 @@ test('旧状态查询在换目标后返回全部成功，也不能恢复旧状�
   assert.equal(f.nodes().some(node => node.props.className === 'security-config-deploy-result'), false);
   assert.equal(f.notices.some(([kind, text]) => kind === 'success' && text === '纵密配置全部步骤执行完成'), false);
 });
+
+test('跟随模块运维的平台设备，连接切换后仍查询本次应用的原设备', async t => {
+  const initial = platformConnection('fixture-a', '平台设备 A');
+  const next = platformConnection('fixture-b', '平台设备 B');
+  const pending = deferred();
+  const f = await fixture(t, { moduleOps: initial, deploy: () => pending.promise });
+  assert.ok(f.nodes().some(node => node.props.children === '平台远程 · 平台设备 A'));
+  assert.ok(f.nodes().some(node => node.props.children === '连接方式跟随「模块运维」'));
+  assert.ok(f.nodes().some(node => node.props.name === 'remoteSshUser'));
+  assert.equal(f.nodes().some(node => node.type === 'Select' || node.type === 'Segmented'), false);
+  assert.equal(f.nodes().some(node => node.props.name === 'uploadAccount'), false);
+  assert.equal(f.submitButton().props.disabled, false);
+
+  await f.change({ remoteSshUser: 'operator', reuseSshPasswordForSudo: false });
+  await f.change({ ...businessAddresses, remoteSshPassword: 'fixture-platform-ssh', remoteSudoPassword: 'fixture-platform-sudo' });
+  const operation = f.formNode().props.onFinish({ ...f.fields });
+  const remoteTarget = { endpoint: initial.status.endpoint, device_id: initial.status.device_id };
+  assert.deepEqual(f.calls.find(call => call[0] === 'deploy')?.[2], {
+    uploadAccount: 'operator@remote:22', installDir: f.fields.installDir,
+    auth: { method: 'password', password: 'fixture-platform-ssh' }, sudoPassword: 'fixture-platform-sudo', remoteTarget,
+  });
+
+  await f.changeModuleConnection(next);
+  assert.ok(f.nodes().some(node => node.props.children === '平台远程 · 平台设备 B'));
+  assert.equal(f.fields.remoteSshPassword, '');
+  assert.equal(f.fields.remoteSudoPassword, '');
+  pending.resolve({ success: true, service_name: 'fixture.service', remote_path: '/fixture/script' });
+  await operation;
+  await f.settle();
+  await f.poll();
+  const statusRequests = f.calls.filter(call => call[0] === 'status').map(([, request]) => request);
+  const expectedStatus = {
+    upload_account: 'operator@remote:22', auth: { method: 'password', password: 'fixture-platform-ssh' },
+    sudo_password: 'fixture-platform-sudo', remote_target: remoteTarget,
+  };
+  assert.deepEqual(statusRequests, [expectedStatus, expectedStatus]);
+  const resultAlert = f.nodes().find(node => node.props.className === 'security-config-deploy-result');
+  assert.match(resultAlert?.props.description, /平台设备：平台设备 A。/);
+  assert.equal(f.calls.some(call => call[0] === 'credentials'), false);
+  assert.equal(f.writes.length, 0);
+});
+
+for (const [reason, changes, hint] of [
+  ['离线', { online: false }, '平台设备离线或连接已失效，请在模块运维重新连接。'],
+  ['无 SSH 权限', { allow_ssh: false }, '当前平台设备未开放或未授权 SSH。'],
+]) {
+  test(`平台设备${reason}时阻止应用，不读取直连凭据`, async t => {
+    const target = { upload_account: 'operator@192.0.2.20:10022', auth: { method: 'password', password: 'fixture-direct-ssh' } };
+    const f = await fixture(t, { target, moduleOps: platformConnection('fixture-a', '平台设备 A', changes) });
+    assert.ok(f.nodes().some(node => node.props.message === hint));
+    assert.equal(f.nodes().some(node => node.props.name === 'uploadAccount'), false);
+    assert.equal(f.submitButton().props.disabled, true);
+    await f.change({ remoteSshUser: 'operator' });
+    await f.apply({ remoteSshPassword: 'fixture-platform-ssh' });
+    assert.ok(f.notices.some(([kind, message]) => kind === 'error' && message.includes('请先在模块运维确认当前连接')));
+    assert.deepEqual(f.calls.filter(([kind]) => ['credentials', 'deploy', 'status'].includes(kind)), []);
+  });
+}

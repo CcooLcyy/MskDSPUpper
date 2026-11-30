@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useNavigate } from 'react-router-dom';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
+import { changeModuleOpsConnection } from '../../utils/module-ops-connection';
 
 interface Device {
   device_id: string;
@@ -89,7 +90,7 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
     onConnectionIntent?.();
     setBusy(true);
     try {
-      await invoke('remote_select_device', { deviceId: selected });
+      await changeModuleOpsConnection(() => invoke('remote_select_device', { deviceId: selected }));
       await loadStatus();
       if (!mounted.current) return;
       messages.success(`已选择远程设备：${device?.display_name ?? selected}`);
@@ -106,7 +107,7 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
     onConnectionIntent?.();
     setBusy(true);
     try {
-      await invoke('remote_use_direct', { address: directAddress });
+      await changeModuleOpsConnection(() => invoke('remote_use_direct', { address: directAddress }));
       await loadStatus();
     } catch (error) {
       if (mounted.current) messages.error(`切换直连失败：${error}`);
