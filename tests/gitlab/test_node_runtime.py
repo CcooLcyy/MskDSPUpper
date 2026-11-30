@@ -57,7 +57,7 @@ class NodeRuntimeTests(unittest.TestCase):
         self.assertEqual(first["source"], "download")
         self.assertEqual(second["source"], "cache")
         self.assertEqual(second["version"], RUNTIME.VERSION)
-        self.assertEqual(Path(first["directory"]).parent, self.cache.resolve())
+        self.assertTrue(Path(first["directory"]).parent.samefile(self.cache))
         self.assertEqual(len(self.downloads), 1)
         self.assertTrue((other / "keep").exists())
 
