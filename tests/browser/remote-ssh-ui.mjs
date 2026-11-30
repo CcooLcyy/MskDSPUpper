@@ -48,7 +48,10 @@ function Fixture() {
     <button onClick={() => setPhase('locked')}>模拟平台登录失效</button>
     <Routes>
       <Route path="/remote-ops" element={<><Link to="/other">离开远程运维</Link><RemoteOps /></>} />
-      <Route path="/other" element={<Link to="/remote-ops?device=fixture-device">打开远程运维</Link>} />
+      <Route path="/other" element={<>
+        <button onClick={() => { (window as any).__sshMock.moduleOpsDirect = true; }}>模块运维切换直连</button>
+        <Link to="/remote-ops?device=stale-fixture-device">打开远程运维</Link>
+      </>} />
     </Routes>
   </PlatformAuthContext.Provider>;
 }
@@ -76,17 +79,23 @@ try {
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => failures.push(error.message));
   await page.addInitScript(() => {
-    const state = window.__sshMock = { calls: [], events: null, resolveOpen: null, rejectOpen: null, resolveTrust: null, deferTrust: false };
+    const state = window.__sshMock = {
+      calls: [], events: null, resolveOpen: null, rejectOpen: null, resolveTrust: null, deferTrust: false,
+      moduleOpsDirect: false,
+    };
     let next = 0;
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => ++next, unregisterCallback: () => {},
       invoke: async (command, args) => {
         state.calls.push({ command, sessionId: args?.sessionId, target: args?.target, path: args?.path });
         if (command === 'remote_list_devices') {
-          if (state.deviceListUnavailable) throw new Error('fixture-device-list-error');
           return [{ device_id: 'fixture-device', display_name: '测试设备', online: true, allow_grpc: true, allow_ssh: true, services: ['ModuleManager', 'ssh'] }];
         }
-        if (command === 'remote_connection_status') return { remote: true, device_id: 'fixture-device', active: true };
+        if (command === 'remote_connection_status') {
+          return state.moduleOpsDirect
+            ? { remote: false, device_id: null, endpoint: null, active: false, manager_addr: '192.0.2.10:17000' }
+            : { remote: true, device_id: 'fixture-device', endpoint: 'http://fixture', active: true, manager_addr: '192.0.2.10:17000' };
+        }
         if (command === 'remote_ssh_open') {
           state.events = args.events;
           return new Promise((resolve, reject) => { state.resolveOpen = resolve; state.rejectOpen = reject; });
@@ -132,12 +141,13 @@ try {
   if (!baseline) {
     const firstOpen = await page.evaluate(() => window.__sshMock.calls.find(call => call.command === 'remote_ssh_open'));
     assert.deepEqual(firstOpen.target, { mode: 'remote', device_id: 'fixture-device' });
-    assert.equal(await page.evaluate(() => window.__sshMock.calls.some(call => call.command === 'remote_select_device')), false);
-    await page.evaluate(() => { window.__sshMock.deviceListUnavailable = true; });
-    await page.getByRole('button', { name: '刷新设备' }).click();
-    await page.getByText(/fixture-device-list-error/).waitFor();
-    assert.equal(await page.getByRole('button', { name: /断\s*开/, exact: true }).isEnabled(), true);
-    await page.evaluate(() => { window.__sshMock.deviceListUnavailable = false; });
+    assert.equal(await page.getByRole('radio', { name: '平台远程', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('combobox', { name: '平台远程设备', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: '刷新设备', exact: true }).count(), 0);
+    const invoked = await page.evaluate(() => window.__sshMock.calls.map(call => call.command));
+    assert.equal(invoked.includes('remote_connection_status'), true);
+    assert.equal(invoked.includes('remote_list_devices'), false);
+    assert.equal(invoked.includes('remote_select_device'), false);
     await page.getByRole('tab', { name: '远程文件' }).click();
     await page.getByRole('button', { name: 'logs' }).click();
     await page.getByRole('button', { name: 'status.log' }).click();
@@ -156,7 +166,7 @@ try {
     await page.getByLabel('远程目录路径', { exact: true }).fill('/slow');
     await page.getByRole('button', { name: '打开目录' }).click();
     await page.waitForFunction(() => window.__sshMock.resolveDirectory);
-    results.push('远程设备独立选择、目录浏览、受限预览及页签保活通过');
+    results.push('继承模块运维的平台设备，忽略陈旧查询参数，目录浏览、受限预览及页签保活通过');
   }
   await leaveWorkspace();
   await page.locator('.xterm').waitFor({ state: 'detached' });
@@ -241,16 +251,28 @@ try {
   await page.locator('.xterm').waitFor();
   results.push('初始化失败反馈及重试恢复通过');
   if (!baseline) {
+    await leaveWorkspace();
+    await page.locator('.xterm').waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: '模块运维切换直连', exact: true }).click();
     await page.getByRole('button', { name: '模拟平台暂不可用' }).click();
-    await page.getByText('平台暂不可用，可继续直连', { exact: true }).waitFor();
-    await page.getByText('直连', { exact: true }).click();
-    await page.getByLabel('设备地址', { exact: true }).fill('192.0.2.10');
+    await openWorkspace();
+    const sshPort = page.getByRole('spinbutton', { name: 'SSH 端口', exact: true });
+    await sshPort.waitFor();
+    assert.equal(await sshPort.inputValue(), '10022');
+    assert.equal(await page.getByRole('radio', { name: '直连', exact: true }).count(), 0);
+    const deviceAddress = page.getByRole('textbox', { name: '设备地址', exact: true });
+    if (await deviceAddress.count()) assert.equal(await deviceAddress.isEditable(), false);
+    await sshPort.fill('2222');
     await page.getByRole('textbox', { name: 'SSH 账号', exact: true }).fill('fixture-user');
     await page.getByLabel('SSH 密码', { exact: true }).fill('fixture-password');
     await page.getByRole('button', { name: /登\s*录/, exact: true }).click();
     await page.waitForFunction(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length === 5);
     const directOpen = await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').at(-1));
-    assert.deepEqual(directOpen.target, { mode: 'direct', host: '192.0.2.10', port: 10022 });
+    assert.deepEqual(directOpen.target, { mode: 'direct', host: '192.0.2.10', port: 2222 });
+    const invoked = await page.evaluate(() => window.__sshMock.calls.map(call => call.command));
+    assert.equal(invoked.includes('remote_list_devices'), false);
+    assert.equal(invoked.includes('remote_select_device'), false);
+    assert.equal(invoked.includes('remote_use_direct'), false);
     await page.evaluate(() => {
       window.__sshMock.resolveOpen('fixture-direct-session');
       window.__sshMock.events.onmessage({ type: 'connected' });
@@ -260,7 +282,7 @@ try {
     await page.getByRole('button', { name: '模拟平台登录失效' }).click();
     await page.locator('.xterm').waitFor({ state: 'detached' });
     await page.waitForFunction(() => window.__sshMock.calls.some(call => call.command === 'remote_ssh_close' && call.sessionId === 'fixture-direct-session'));
-    results.push('平台暂不可用时仍可直连和读目录，登录失效时关闭会话通过');
+    results.push('继承模块运维的直连主机，保留独立可编辑 SSH 端口，平台暂不可用时可读目录，登录失效时关闭会话通过');
   }
   assert.deepEqual(failures, [], '页面不应存在未捕获异常');
   const report = { results, pageErrors: failures, output };

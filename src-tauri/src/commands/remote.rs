@@ -30,7 +30,7 @@ pub use ssh_files::{DirectoryListing, TextPreview};
 use ssh_files::FileRequest;
 
 pub(super) const REMOTE_HOST_UNTRUSTED: &str =
-    "远程设备 SSH 主机身份尚未信任，请先在「远程运维」的「平台远程」核验并确认主机指纹";
+    "远程设备 SSH 主机身份尚未信任，请先在「模块运维」连接该平台设备，再到「远程运维」核验并确认主机指纹";
 
 #[derive(Serialize)]
 pub struct ConnectionStatus {

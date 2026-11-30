@@ -13,18 +13,8 @@
   gap: 8px;
 }
 
-.remote-ops-host {
-  width: 220px;
-  max-width: 100%;
-}
-
 .remote-ops-port {
   width: 110px;
-}
-
-.remote-ops-device {
-  width: 320px;
-  max-width: 100%;
 }
 
 .remote-ops-username {

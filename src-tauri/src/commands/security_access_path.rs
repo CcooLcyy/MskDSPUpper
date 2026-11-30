@@ -128,7 +128,7 @@ fn ssh_failure_result(error: &str) -> AccessPathResult {
         "远程设备 SSH 信任记录损坏，已拒绝更新",
     ] {
         if error == format!("SSH命令未完成（阶段：SSH连接）：{reason}") {
-            return not_started("DSP的SSH主机身份未通过核验，本次尚未执行访问通路配置。请在「远程运维」的「平台远程」核实设备身份并确认主机指纹；指纹变化时须核实原设备及信任记录。");
+            return not_started("DSP的SSH主机身份未通过核验，本次尚未执行访问通路配置。请在「模块运维」连接该平台设备，再到「远程运维」核实设备身份并确认主机指纹；指纹变化时须核实原设备及信任记录。");
         }
     }
     unavailable("SSH 或 sudo 执行未成功返回，未确认远端操作是否开始或停止，DSP 可能保留部分配置；请核对连接凭据与当前网络")
@@ -418,7 +418,7 @@ fn validate_remote_path(device_id: &str, auth: &LowerUpdateSshAuthDto) -> Result
     }
     if !matches!(auth, LowerUpdateSshAuthDto::Password { .. }) {
         return Err(
-            "平台远程配置通路仅支持SSH密码认证；首次访问请先在「远程运维」的「平台远程」确认设备主机指纹".into(),
+            "平台远程配置通路仅支持SSH密码认证；首次访问请先在「模块运维」连接该平台设备，再到「远程运维」确认设备主机指纹".into(),
         );
     }
     Ok(())

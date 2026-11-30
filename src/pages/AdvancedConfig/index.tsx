@@ -1265,7 +1265,7 @@ const AdvancedConfigPage: React.FC = () => {
               {!remoteSelectionReady ? <Text type="danger">正在确认设备连接方式，暂不能下发</Text> : null}
               {remoteSelection ? <Paragraph>
                 <Tag color="blue">平台远程设备：{remoteSelection.displayName}（{remoteSelection.device_id}）</Tag>
-                <Text type="secondary">通过平台隧道更新，仅支持密码认证。首次连接请先在「远程运维」选择「平台远程」，核验并信任设备指纹。</Text>
+                <Text type="secondary">通过平台隧道更新，仅支持密码认证。首次连接请先在「模块运维」连接该平台设备，再到「远程运维」核验并信任设备指纹。</Text>
               </Paragraph> : null}
               <Form layout="vertical" size="small">
                 {remoteSelection ? <Form.Item label="远程设备 SSH 用户" validateStatus={targetUploadAccountValidation.ok ? undefined : 'error'} help={targetUploadAccountValidation.ok ? '目标由平台设备固定，无需填写现场 IP 或隧道端口' : targetUploadAccountValidation.error}>

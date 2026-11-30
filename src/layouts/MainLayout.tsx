@@ -12,7 +12,6 @@ import {
   EllipsisOutlined,
   NodeIndexOutlined,
   SafetyCertificateOutlined,
-  CloudServerOutlined,
 } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import ControlHeaderViewSwitcher from '../components/control/ControlHeaderViewSwitcher';
@@ -38,8 +37,7 @@ interface MenuItemConfig {
   label: string;
   /** 该菜单项需要的运行能力；离线工作区缺少能力时会被隐藏。 */
   requires?: Capability;
-  desktopOnly?: boolean;
-  children?: Array<{ key: string; label: string; requires?: Capability }>;
+  children?: Array<{ key: string; label: string; requires?: Capability; desktopOnly?: boolean }>;
 }
 
 const menuItems: MenuItemConfig[] = [
@@ -50,17 +48,14 @@ const menuItems: MenuItemConfig[] = [
     requires: 'runtime.read',
   },
   {
-    key: '/module-ops',
+    key: '/ops',
     icon: <AppstoreOutlined />,
-    label: '模块运维',
+    label: '运维',
     requires: 'module.ops',
-  },
-  {
-    key: '/remote-ops',
-    icon: <CloudServerOutlined />,
-    label: '远程运维',
-    requires: 'module.ops',
-    desktopOnly: true,
+    children: [
+      { key: '/module-ops', label: '模块运维' },
+      { key: '/remote-ops', label: '远程运维', desktopOnly: true },
+    ],
   },
   {
     key: '/protocol',
@@ -130,15 +125,19 @@ const MainLayout: React.FC = () => {
   const desktop = isPlatformDesktop();
   const [collapsed, setCollapsed] = useState(false);
   // 分组只负责展开，页面级视图切换继续放在顶部。
-  const parentMenuKeys = new Set(['/protocol', '/alerts-logs', '/security']);
+  const parentMenuKeys = new Set(['/ops', '/protocol', '/alerts-logs', '/security']);
   const renderedMenuItems = useMemo(
     () =>
       menuItems
-        .filter((item) => (!item.requires || can(item.requires)) && (!item.desktopOnly || desktop))
+        .filter((item) => !item.requires || can(item.requires))
         .map((item) => ({
           ...item,
           ...(item.children
-            ? { children: item.children.filter((child) => !child.requires || can(child.requires)) }
+            ? {
+                children: item.children
+                  .filter((child) => (!child.requires || can(child.requires)) && (!child.desktopOnly || desktop))
+                  .map(({ key, label }) => ({ key, label })),
+              }
             : {}),
           ...(item.key === '/software-update'
             ? {

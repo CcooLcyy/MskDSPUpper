@@ -1,122 +1,101 @@
-import { useEffect, useState } from 'react';
-import { Alert, Button, Card, Input, InputNumber, Segmented, Select } from 'antd';
-import { ReloadOutlined } from '@ant-design/icons';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { Alert, Card, InputNumber, Tag, Typography } from 'antd';
 import { invoke } from '@tauri-apps/api/core';
-import { useSearchParams } from 'react-router-dom';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { validateManagerAddress } from '../../utils/network';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
 import SshWorkspace from './SshWorkspace';
 import type { SshTarget } from './SshWorkspace';
 import './index.css';
 
-interface PlatformDevice {
-  device_id: string;
-  display_name: string;
-  online: boolean;
-  allow_ssh: boolean;
-  services: string[];
+interface ConnectionStatus {
+  remote: boolean;
+  device_id: string | null;
+  endpoint: string | null;
+  active: boolean;
+  manager_addr: string;
 }
 
-type Mode = SshTarget['mode'];
+interface ConnectionRead {
+  revision: number;
+  status: ConnectionStatus | null;
+  error: string;
+}
 
-function RemoteOpsView({ platformAvailable, initialDevice }: { platformAvailable: boolean; initialDevice: string | null }) {
-  const [mode, setMode] = useState<Mode>(initialDevice ? 'remote' : 'direct');
-  const [host, setHost] = useState('11.22.33.1');
+function RemoteOpsView({ platformAvailable }: { platformAvailable: boolean }) {
+  const { pending, revision } = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
+  const [connection, setConnection] = useState<ConnectionRead | null>(null);
   const [port, setPort] = useState<number | null>(10022);
-  const [deviceId, setDeviceId] = useState(initialDevice ?? undefined);
-  const [devices, setDevices] = useState<PlatformDevice[]>([]);
-  const [deviceError, setDeviceError] = useState('');
-  const [loadingDevices, setLoadingDevices] = useState(false);
-  const [refreshVersion, setRefreshVersion] = useState(0);
-  const selectedDevice = devices.find(device => device.device_id === deviceId);
 
   useEffect(() => {
-    if (mode !== 'remote' || !platformAvailable) return;
-    let active = true;
-    let pending = false;
-
-    async function loadDevices() {
-      if (pending) return;
-      pending = true;
-      setLoadingDevices(true);
+    if (pending) return;
+    let current = true;
+    let reading = false;
+    async function loadConnection() {
+      if (reading) return;
+      reading = true;
       try {
-        const list = await invoke<PlatformDevice[]>('remote_list_devices');
-        if (!active) return;
-        const available = list.filter(device => device.online && device.allow_ssh && device.services.includes('ssh'));
-        setDevices(available);
-        setDeviceId(previous => available.some(device => device.device_id === previous) ? previous : undefined);
-        setDeviceError('');
+        const status = await invoke<ConnectionStatus>('remote_connection_status');
+        if (current) setConnection({ revision, status, error: '' });
       } catch (error) {
-        if (!active) return;
-        setDeviceError(`读取平台设备失败：${sshUiError(error)}`);
+        if (current) setConnection({ revision, status: null, error: sshUiError(error) });
       } finally {
-        if (active) setLoadingDevices(false);
-        pending = false;
+        reading = false;
       }
     }
 
-    queueMicrotask(() => { if (active) void loadDevices(); });
-    const timer = window.setInterval(() => { void loadDevices(); }, 10000);
+    queueMicrotask(() => { if (current) void loadConnection(); });
+    const interval = window.setInterval(() => { void loadConnection(); }, 10000);
     return () => {
-      active = false;
-      window.clearInterval(timer);
+      current = false;
+      window.clearInterval(interval);
     };
-  }, [mode, platformAvailable, refreshVersion]);
+  }, [pending, revision]);
 
-  const directTarget = host.trim() && port !== null && Number.isInteger(port) && port >= 1 && port <= 65535
-    ? { mode: 'direct' as const, host: host.trim(), port }
-    : null;
-  const target: SshTarget | null = mode === 'direct' ? directTarget : selectedDevice
-    ? { mode: 'remote', device_id: selectedDevice.device_id }
-    : null;
-  const targetKey = mode === 'direct' ? JSON.stringify([mode, host.trim(), port])
-    : JSON.stringify([mode, deviceId, Boolean(target)]);
-
-  function changeMode(value: Mode) {
-    setMode(value);
-    setDevices([]);
-    setDeviceError('');
-    setLoadingDevices(false);
+  // 模块运维正在切换时，或新连接还未读到时，立即作废旧 SSH 目标。
+  const selected = !pending && connection?.revision === revision ? connection : null;
+  const status = selected?.status;
+  const directAddress = status && !status.remote ? validateManagerAddress(status.manager_addr) : null;
+  const host = directAddress?.ok ? directAddress.normalized.split(':')[0] : '';
+  let target: SshTarget | null = null;
+  if (status?.remote) {
+    if (status.active && status.device_id) {
+      target = { mode: 'remote', device_id: status.device_id };
+    }
+  } else if (host && port !== null && Number.isInteger(port) && port >= 1 && port <= 65535) {
+    target = { mode: 'direct', host, port };
   }
+
+  const targetKey = JSON.stringify([revision, status?.endpoint, target]);
+  const canOpen = target?.mode === 'direct' || platformAvailable;
 
   return <div className="remote-ops-page">
     <Card size="small">
-      <div className="remote-ops-controls">
-        <Segmented<Mode> aria-label="连接方式" value={mode}
-          options={[{ value: 'direct', label: '直连' }, { value: 'remote', label: '平台远程' }]}
-          onChange={changeMode} />
-        {mode === 'direct' ? <>
-          <Input aria-label="设备地址" placeholder="设备地址" value={host} onChange={event => setHost(event.target.value)} className="remote-ops-host" />
-          <InputNumber<number> aria-label="SSH 端口" placeholder="SSH 端口" min={1} max={65535} precision={0} value={port} onChange={setPort} className="remote-ops-port" />
-        </> : <>
-          <Select<string> aria-label="平台远程设备" placeholder="选择在线且授权 SSH 的设备" value={deviceId}
-            loading={loadingDevices && platformAvailable} disabled={!platformAvailable}
-            className="remote-ops-device" notFoundContent="暂无可用设备"
-            onChange={setDeviceId}
-            options={devices.map(device => ({
-              value: device.device_id,
-              label: device.display_name && device.display_name !== device.device_id
-                ? `${device.display_name}（${device.device_id}）` : device.device_id,
-            }))} />
-          <Button icon={<ReloadOutlined />} disabled={!platformAvailable || loadingDevices}
-            onClick={() => setRefreshVersion(value => value + 1)}>刷新设备</Button>
+      {!selected && <Typography.Text type="secondary">正在读取模块运维的连接</Typography.Text>}
+      {selected?.error && <Alert type="error" showIcon title={`读取模块运维连接失败：${selected.error}`} />}
+      {status && <div className="remote-ops-controls">
+        <Typography.Text type="secondary">模块运维当前连接</Typography.Text>
+        <Tag>{status.remote ? '平台远程' : '直连'}</Tag>
+        <Typography.Text>{status.remote ? status.device_id : host}</Typography.Text>
+        {!status.remote && host && <>
+          <label htmlFor="remote-ops-ssh-port">SSH 端口</label>
+          <InputNumber<number> id="remote-ops-ssh-port" aria-label="SSH 端口" min={1} max={65535} precision={0}
+            value={port} onChange={setPort} className="remote-ops-port" />
         </>}
-      </div>
-      {mode === 'remote' && !platformAvailable && <Alert className="remote-ops-alert" type="warning" showIcon title="平台暂不可用，可继续直连" />}
-      {mode === 'remote' && platformAvailable && deviceError && <Alert className="remote-ops-alert" type="warning" showIcon title={deviceError} />}
+      </div>}
+      {status?.remote && (!platformAvailable || !target) && <Alert className="remote-ops-alert" type="warning" showIcon
+        title={platformAvailable ? '请先在模块运维连接目标设备' : '平台暂不可用，可在模块运维切换为直连'} />}
+      {status && !status.remote && !host && <Alert className="remote-ops-alert" type="warning" showIcon title="请先在模块运维连接目标设备" />}
     </Card>
-    <SshWorkspace key={targetKey} target={target} canOpen={mode === 'direct' || platformAvailable} />
+    <SshWorkspace key={targetKey} target={target} canOpen={canOpen} />
   </div>;
 }
 
 export default function RemoteOps() {
   const { snapshot } = usePlatformAuth();
-  const [params] = useSearchParams();
-  const initialDevice = params.get('device');
-
   if (!isPlatformDesktop() || snapshot.phase !== 'authenticated') return null;
 
-  return <RemoteOpsView key={initialDevice ?? ''} initialDevice={initialDevice}
-    platformAvailable={snapshot.status?.connection_state === 'online'} />;
+  return <RemoteOpsView platformAvailable={snapshot.status?.connection_state === 'online'} />;
 }

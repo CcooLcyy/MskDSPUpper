@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert, Badge, Button, Card, Segmented, Select, Tag, Typography, message } from 'antd';
 import { invoke } from '@tauri-apps/api/core';
-import { useNavigate } from 'react-router-dom';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { changeModuleOpsConnection } from '../../utils/module-ops-connection';
@@ -12,8 +11,6 @@ interface Device {
   display_name: string;
   online: boolean;
   allow_grpc: boolean;
-  allow_ssh: boolean;
-  services: string[];
 }
 interface ConnectionStatus { remote: boolean; device_id: string | null; active: boolean }
 
@@ -22,7 +19,6 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
   onConnectionIntent?: () => void;
   directControls?: ReactNode; actions?: ReactNode;
 }) {
-  const navigate = useNavigate();
   const { snapshot } = usePlatformAuth();
   const [connectionView, setConnectionView] = useState<'direct' | 'remote' | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
@@ -38,7 +34,6 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
   const platformAuthenticated = snapshot.phase === 'authenticated';
   const device = devices.find(d => d.device_id === selected);
   const connectedDevice = devices.find(d => d.device_id === status.device_id);
-  const deviceOnline = status.active && connectedDevice?.online === true;
   const remoteStatusValid = status.active && connectedDevice?.online !== false;
   const showRemote = (connectionView ?? (status.remote ? 'remote' : 'direct')) === 'remote';
 
@@ -146,8 +141,6 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
               }))} />
             <Button disabled={busy} onClick={() => void loadDevices()}>刷新设备</Button>
             <Button type="primary" loading={busy} disabled={!device?.online} onClick={() => void connectDevice()}>连接所选设备</Button>
-            {status.remote && status.device_id === selected && deviceOnline && connectedDevice?.allow_ssh && connectedDevice.services.includes('ssh') &&
-              <Button disabled={busy} onClick={() => navigate({ pathname: '/remote-ops', search: new URLSearchParams({ device: connectedDevice.device_id }).toString() })}>SSH 终端</Button>}
           </>}
       </div>
       <div className="module-ops-connection-actions">
