@@ -49,16 +49,13 @@ try {
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => failures.push(error.message));
   await page.addInitScript(() => {
-    const mock = window.__securityMock = {
-      calls: [], resolve: null, reject: null,
-      connection: { remote: false, device_id: null, endpoint: null, active: false },
-    };
+    const mock = window.__securityMock = { calls: [], resolve: null, reject: null };
     let callback = 0;
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => ++callback, unregisterCallback: () => {},
       invoke: async (command, args) => {
         mock.calls.push({ command, args });
-        if (command === 'remote_connection_status') return mock.connection;
+        if (command === 'remote_connection_status') return { remote: false, device_id: null, endpoint: null, active: false };
         if (command === 'get_vertical_security_access_capabilities') return { remote_ip_available: false, remote_ip_reason: '远程网络通道待接入（fixture）' };
         if (command === 'get_vertical_security_login_capabilities') return { direct_available: false, remote_available: false, password_change_available: false, reason: '此回归仅验证网络检查与配置（fixture）' };
         if (command === 'get_vertical_security_certificate_profile') return { configured: false, client_certificate_path: null, trust_certificate_path: null, server_name: null };
@@ -77,11 +74,6 @@ try {
   assert.equal(await page.locator('.security-login-workbench').count(), 0);
   assert.equal((await page.evaluate(() => window.__securityMock.calls)).some(call => /^(get_vertical_security_login_capabilities|get_vertical_security_certificate_profile|login_vertical_security_one_click)$/.test(call.command)), false, '访问通路页不得加载登录能力或证书');
   await page.getByRole('heading', { name: '纵密访问通路', level: 1, exact: true }).waitFor();
-  await page.locator('.security-access-connection-bar').getByText('101 口直连', { exact: true }).waitFor();
-  const directPath = page.locator('.security-access-path');
-  assert.equal(await directPath.getByText('DSP · 101 口', { exact: true }).isVisible(), true);
-  assert.equal(await directPath.getByText('DSP · 108 口', { exact: true }).isVisible(), true);
-  assert.equal(await directPath.getByText('11.22.33.44', { exact: true }).isVisible(), true);
   results.push('访问通路页独立显示标题和网络检查，不挂载认证界面或加载登录能力及证书');
   const ready = { mode: 'direct', target_ip: '11.22.33.44', device_id: null, state: 'ready', session_id: null, checked_at_ms: Date.UTC(2026, 9, 28, 9, 20, 0), steps: [
     { id: 'computer-network', name: '电脑网络', state: 'success', message: '虚构网卡维护地址符合要求' },
@@ -92,7 +84,7 @@ try {
   ] };
   await page.getByRole('button', { name: /检查直连/ }).click();
   await page.waitForFunction(() => window.__securityMock.resolve !== null);
-  assert.equal(await page.getByRole('radio', { name: /平台远程/ }).count(), 0, '访问通路不提供连接方式切换');
+  assert.equal(await page.getByRole('radio', { name: /平台远程/ }).isDisabled(), true);
   await page.getByRole('button', { name: '取消检查', exact: true }).click();
   await page.evaluate(value => { window.__securityMock.resolve(value); window.__securityMock.resolve = null; }, ready);
   await page.getByRole('button', { name: /检查直连/ }).waitFor();
@@ -149,22 +141,18 @@ try {
   await page.getByText('管理连接可用', { exact: true }).waitFor();
   assert.equal(await page.getByText('ICMP 无响应，仅供诊断', { exact: true }).isVisible(), true);
   results.push('ICMP 无响应但管理连接验证通过时，显示可用且保留诊断提示');
-  await page.evaluate(() => { window.__securityMock.connection = { remote: true, device_id: 'fixture-dsp', active: true }; });
-  await page.getByRole('button', { name: '刷新连接状态', exact: true }).click();
-  await page.locator('.security-access-connection-bar').getByText('平台远程', { exact: true }).waitFor();
+  await page.locator('.ant-segmented-item').filter({ hasText: '平台远程' }).click();
   await page.getByText('远程网络通道待接入', { exact: true }).waitFor();
-  await page.getByText('目标 DSP：测试 DSP', { exact: true }).waitFor();
-  assert.equal(await page.getByText('设备标识：fixture-dsp', { exact: true }).isVisible(), true);
-  assert.equal(await page.getByRole('combobox', { name: '目标 DSP', exact: true }).count(), 0);
+  const combo = page.getByRole('combobox', { name: '目标 DSP', exact: true });
+  await combo.click();
+  await page.getByText('测试 DSP · 在线', { exact: true }).click();
   assert.equal(await page.getByRole('button', { name: /检查远程通路/ }).isDisabled(), true);
   const calls = await page.evaluate(() => window.__securityMock.calls);
   assert.equal(calls.some(call => call.command === 'remote_select_device'), false, '独立页面不得修改全局业务目标');
   assert.equal(calls.filter(call => call.command === 'check_vertical_security_access').every(call => call.args.request.mode === 'direct'), true);
   await page.screenshot({ path: path.join(output, 'remote-pending.png'), fullPage: true });
-  results.push('继承模块运维的远程设备，IP 通道待接入时禁止远程检查');
-  await page.evaluate(() => { window.__securityMock.connection = { remote: false, device_id: null, active: false }; });
-  await page.getByRole('button', { name: '刷新连接状态', exact: true }).click();
-  await page.locator('.security-access-connection-bar').getByText('101 口直连', { exact: true }).waitFor();
+  results.push('远程设备可选但 IP 通道待接入，禁止模拟连接或切全局目标');
+  await page.locator('.ant-segmented-item').filter({ hasText: '101 口直连' }).click();
   await page.getByRole('button', { name: /检查直连/ }).click();
   await page.waitForFunction(() => window.__securityMock.resolve !== null);
   await page.getByRole('button', { name: '测试：配置页', exact: true }).click();

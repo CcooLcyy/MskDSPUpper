@@ -116,7 +116,7 @@ test('纵密配置可以从侧边栏切换到独立页面', () => {
 });
 
 
-test('纵密访问沿用模块运维连接并独立检查访问通路', () => {
+test('纵密访问使用独立工作台且不伪造远程通道', () => {
   const read = file => fs.readFileSync(path.join(repoRoot, file), 'utf8');
   const page = read('src/pages/SecurityAccess/index.tsx');
   assert.match(read('src/layouts/MainLayout.tsx'), /key: '\/security-access'/);
@@ -127,12 +127,10 @@ test('纵密访问沿用模块运维连接并独立检查访问通路', () => {
   assert.match(page, /api\.checkVerticalSecurityAccess/);
   assert.match(page, /远程网络通道待接入/);
   assert.match(page, /11\.22\.33\.44/);
-  assert.match(page, /remote_connection_status/);
-  assert.match(page, /subscribeConfigDraftTarget/);
   assert.match(page, /remote_list_devices/);
   assert.match(page, /generationRef/);
   assert.match(page, /ICMP/);
-  assert.doesNotMatch(page, /<Segmented\b|<Select\b|remote_select_device|remote_use_direct|HTTPS|443|管理服务|DSP 侧网络配置|返回纵密访问/);
+  assert.doesNotMatch(page, /remote_select_device|HTTPS|443|管理服务|DSP 侧网络配置|返回纵密访问/);
   assert.doesNotMatch(read('src/pages/SecurityConfig/index.tsx'), /返回纵密访问/);
 });
 

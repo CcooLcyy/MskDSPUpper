@@ -124,17 +124,14 @@ try {
   page.on('pageerror', error => failures.push(error.message));
   await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await page.addInitScript(() => {
-    const mock = window.__securityNavigationMock = {
-      calls: [], unexpected: [],
-      connection: { remote: false, device_id: null, endpoint: null, active: false },
-    };
+    const mock = window.__securityNavigationMock = { calls: [], unexpected: [] };
     let callback = 0;
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => ++callback, unregisterCallback: () => {},
       invoke: async (command, args) => {
         mock.calls.push({ command, args });
-        if (command === 'remote_connection_status') return mock.connection;
-        if (command === 'remote_list_devices') return [{ device_id: 'fixture-dsp', display_name: '测试 DSP', online: true, allow_ssh: true, services: ['ssh', 'vertical-security'] }];
+        if (command === 'remote_connection_status') return { remote: false, device_id: null, endpoint: null, active: false };
+        if (command === 'remote_list_devices') return [{ device_id: 'fixture-dsp', display_name: '测试 DSP', online: true }];
         if (command === 'get_vertical_security_access_capabilities') return { remote_ip_available: false, remote_ip_reason: '虚构远程网络能力未接入' };
         if (command === 'get_vertical_security_login_capabilities') return { direct_available: true, remote_available: false, password_change_available: false, reason: '虚构登录能力' };
         if (command === 'get_vertical_security_login_locks') return [];
@@ -182,7 +179,7 @@ try {
   results.push('访问通路子页真实网络检查、选中状态及标题正确，不挂载认证或加载登录能力及证书');
 
   await clearCalls();
-  await menuItem(pages[2].label).click();
+  await menuItem('网络配置').click();
   await assertPage(pages[2]);
   await page.getByRole('heading', { name: '配置目标', exact: true }).waitFor();
   await page.getByRole('heading', { name: '纵密业务地址', exact: true }).waitFor();
@@ -310,23 +307,13 @@ try {
   await page.setViewportSize({ width: 1440, height: 1100 });
   for (const expected of [pages[0], pages[1]]) {
     await goDirect(expected);
-    const targetSelect = page.getByRole('combobox', { name: '目标 DSP', exact: true });
-    if (expected.path === '/security-login') {
-      await page.locator('.ant-segmented-item').filter({ hasText: '平台远程' }).click();
-      await targetSelect.waitFor();
-    } else {
-      await page.evaluate(() => { window.__securityNavigationMock.connection = { remote: true, device_id: 'fixture-dsp', active: true }; });
-      await page.getByRole('button', { name: '刷新连接状态', exact: true }).click();
-      await page.getByText('目标 DSP：测试 DSP', { exact: true }).waitFor();
-      await page.getByText('设备标识：fixture-dsp', { exact: true }).waitFor();
-      await page.getByText('远程网络通道待接入', { exact: true }).waitFor();
-      assert.equal(await targetSelect.count(), 0);
-    }
+    await page.locator('.ant-segmented-item').filter({ hasText: '平台远程' }).click();
+    await page.getByRole('combobox', { name: '目标 DSP', exact: true }).waitFor();
     const content = page.locator('.ant-layout-content');
-    assert.equal(await content.evaluate(element => element.scrollWidth <= element.clientWidth + 2), true, '远程目标和不可用提示不撑破居中布局');
+    assert.equal(await content.evaluate(element => element.scrollWidth <= element.clientWidth + 2), true, '远程设备选择和不可用提示不撑破居中布局');
     await capture(`remote-${expected.path.slice(1)}-1440`);
   }
-  results.push('远程登录的设备选择、访问通路的继承目标与不可用提示保持正常布局');
+  results.push('登录和访问通路远程模式的设备选择与不可用提示保持正常布局');
 
   assert.deepEqual(await page.evaluate(() => window.__securityNavigationMock.unexpected), []);
   assert.equal((await calls()).some(call => /^(login_vertical_security_one_click|check_vertical_security_access|configure_vertical_security_access_path|deploy_vertical_security_script)$/.test(call.command)), false);
