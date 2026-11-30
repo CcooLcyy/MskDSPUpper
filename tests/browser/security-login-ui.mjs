@@ -57,7 +57,16 @@ async function openFixture(options = {}) {
       locks: (JSON.parse(sessionStorage.getItem('fixture-login-locks') || 'null') || initial.locks || []).map(lock => ({ ...lock, deadline: lock.deadline ?? Date.now() + lock.lock_seconds * 1000 })),
       configured: initial.configured !== false,
       configureError: null,
-      capabilities: { direct_available: true, remote_available: initial.remoteAvailable === true, password_change_available: initial.passwordChangeAvailable === true, reason: '虚构登录能力（fixture）' },
+      capabilities: { direct_available: true, remote_available: initial.remoteAvailable !== false, password_change_available: initial.passwordChangeAvailable === true, reason: '虚构登录能力（fixture）' },
+      platformGeneration: 7,
+      devices: [
+        { device_id: 'fixture-dsp', display_name: '测试 DSP', online: true, allow_ssh: true, services: ['vertical-security'] },
+        { device_id: 'fixture-offline', display_name: '离线 DSP', online: false, allow_ssh: true, services: ['vertical-security'] },
+        { device_id: 'fixture-unauthorized', display_name: '无权限 DSP', online: true, allow_ssh: false, services: ['vertical-security'] },
+        { device_id: 'fixture-no-service', display_name: '未开放纵密的 DSP', online: true, allow_ssh: true, services: ['ssh'] },
+      ],
+      deferDevices: false,
+      resolveDevices: null,
     };
     const profile = () => ({
       configured: mock.configured,
@@ -70,8 +79,9 @@ async function openFixture(options = {}) {
       transformCallback: () => ++callback, unregisterCallback: () => {},
       invoke: async (command, args) => {
         mock.calls.push({ command, args });
-        if (command === 'get_vertical_security_access_capabilities') return { remote_ip_available: initial.remoteAvailable === true, remote_ip_reason: '远程网络通道待接入（fixture）' };
-        if (command === 'remote_list_devices') return [{ device_id: 'fixture-dsp', display_name: '测试 DSP', online: true }];
+        if (command === 'list_vertical_security_login_devices') return mock.deferDevices
+          ? new Promise(resolve => { mock.resolveDevices = resolve; })
+          : { platform_generation: mock.platformGeneration, devices: mock.devices };
         if (command === 'get_vertical_security_login_capabilities') return mock.capabilities;
         if (command === 'get_vertical_security_login_locks') return mock.locks.map(({ deadline, ...lock }) => ({ ...lock, lock_seconds: Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) })).filter(lock => lock.lock_seconds > 0);
         if (command === 'get_vertical_security_certificate_profile') return profile();
@@ -87,6 +97,10 @@ async function openFixture(options = {}) {
         if (command === 'cancel_vertical_security_login' || command === 'close_vertical_security_access') return null;
         if (command === 'change_vertical_security_password') return new Promise((resolve, reject) => mock.changes.push({ resolve, reject, request: args.request }));
         if (command === 'is_vertical_security_login_active') return mock.deferActiveCheck ? new Promise((resolve, reject) => mock.activeChecks.push({ resolve, reject, connectionId: args.connectionId })) : mock.connectionActive;
+        if (command === 'run_vertical_security_admin' && args.request.action === 'list_certificates') return { certificates: [] };
+        if (command === 'run_vertical_security_admin' && args.request.action === 'export_csr') return { data: [1, 2, 3] };
+        if (command === 'plugin:dialog|save') return args.options.defaultPath;
+        if (command === 'save_vertical_security_file') return args.path;
         return null;
       },
     };
@@ -114,6 +128,7 @@ async function submitLogin() {
   const request = await page.evaluate(() => window.__securityLoginMock.login.at(-1).request);
   assert.equal('username' in request, false, '前端不发送用户名');
   assert.equal('password' in request, false, '前端不发送密码');
+  if (request.mode === 'direct') assert.equal('platform_generation' in request, false, '直连不传平台代次');
   return request;
 }
 async function resolveLogin(patch = {}) {
@@ -504,28 +519,68 @@ try {
   assert.equal(await page.getByText('纵密连接已失效或状态无法确认，请重新登录。', { exact: true }).count(), 0);
   results.push('旧会话迟到活性响应不影响新一键登录会话');
 
-  await openFixture({ remoteAvailable: true });
+  await openFixture();
   await page.locator('.ant-segmented-item').filter({ hasText: '平台远程' }).click();
-  await page.getByRole('combobox', { name: '目标 DSP', exact: true }).click();
-  await page.getByText('测试 DSP · 在线', { exact: true }).click();
+  const device = () => page.getByRole('combobox', { name: '目标 DSP', exact: true });
+  const refreshDevices = page.getByRole('button', { name: '刷新平台设备', exact: true });
+  const eligibleDevice = () => page.getByText('测试 DSP · 在线', { exact: true });
+  await device().click();
+  await eligibleDevice().waitFor();
+  assert.equal(await page.getByText(/离线 DSP|无权限 DSP|未开放纵密的 DSP/).count(), 0);
+  await eligibleDevice().click();
+  await loginButton().and(page.locator('button:enabled')).waitFor();
+  await page.evaluate(() => { window.__securityLoginMock.deferDevices = true; });
+  await refreshDevices.click();
+  await page.waitForFunction(() => window.__securityLoginMock.resolveDevices !== null);
+  assert.equal(await loginButton().isDisabled(), true, '刷新期间不能使用旧列表登录');
+  await page.evaluate(() => {
+    const mock = window.__securityLoginMock;
+    mock.resolveDevices({ platform_generation: mock.platformGeneration, devices: mock.devices.filter(device => device.device_id !== 'fixture-dsp') });
+    mock.deferDevices = false;
+  });
+  await page.getByText('暂无可用于远程纵密登录的 DSP', { exact: true }).waitFor();
+  await page.getByText('选择平台设备', { exact: true }).waitFor();
+  assert.equal(await loginButton().isDisabled(), true, '设备不再可选时不能沿旧设备发起登录');
+  assert.equal((await calls()).some(call => call.command === 'login_vertical_security_one_click'), false);
+  await refreshDevices.click();
+  await device().click();
+  await eligibleDevice().waitFor();
+  assert.equal(await loginButton().isDisabled(), true, '设备恢复可选后需要重新选择');
+  await eligibleDevice().click();
+  await loginButton().and(page.locator('button:enabled')).waitFor();
+  await page.evaluate(() => { window.__securityLoginMock.platformGeneration = 8; });
+  await refreshDevices.click();
+  await page.getByText('选择平台设备', { exact: true }).waitFor();
+  assert.equal(await loginButton().isDisabled(), true, '切换平台后，同 ID 的设备也需要重新选择');
+  await device().click();
+  await eligibleDevice().click();
   const remoteRequest = await submitLogin();
   assert.equal(remoteRequest.mode, 'remote');
   assert.equal(remoteRequest.device_id, 'fixture-dsp');
+  assert.equal(remoteRequest.platform_generation, 8);
   await resolveLogin();
   await page.getByText('fixture-version', { exact: true }).waitFor();
+  await page.locator('.security-admin-session').getByText('测试 DSP', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '导出 SM2 CSR', exact: true }).click();
+  await page.getByText('CSR 已保存。', { exact: true }).waitFor();
+  const remoteCalls = await calls();
+  const exported = remoteCalls.find(call => call.command === 'run_vertical_security_admin' && call.args.request.action === 'export_csr');
+  assert.equal(exported?.args.request.session_id, 'fixture-session');
+  assert.equal(remoteCalls.some(call => call.command === 'get_vertical_security_sim_ip'), false);
+  assert.equal(remoteCalls.find(call => call.command === 'plugin:dialog|save')?.args.options.defaultPath, 'SM2.csr');
   assert.equal((await calls()).some(call => call.command === 'remote_select_device'), false);
-  results.push('虚构远程能力可用时认证沿当前 DSP 路径，独立会话不切换全局目标');
+  results.push('远程登录绑定新代次及所选 DSP，管理员使用原会话导出 CSR，不查询全局设备');
 
-  await openFixture();
+  await openFixture({ remoteAvailable: false });
   await page.locator('.ant-segmented-item').filter({ hasText: '平台远程' }).click();
   await assertNoCredentialInputs();
-  const device = page.getByRole('combobox', { name: '目标 DSP', exact: true });
-  await device.click();
-  await page.getByText('测试 DSP · 在线', { exact: true }).click();
+  await device().click();
+  await eligibleDevice().click();
+  await page.getByText('当前环境暂不支持平台远程登录', { exact: true }).waitFor();
   assert.equal(await loginButton().isDisabled(), true);
   assert.equal((await calls()).some(call => call.command === 'login_vertical_security_one_click' || call.command === 'remote_select_device'), false);
   await page.screenshot({ path: path.join(output, 'remote-unavailable.png'), fullPage: true });
-  results.push('远程能力未接入时禁止登录，不发起认证或改动全局目标');
+  results.push('环境不支持远程能力时禁止登录，不发起认证或改动全局目标');
 
   }
   assert.deepEqual(failures, []);

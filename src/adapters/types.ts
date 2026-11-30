@@ -338,21 +338,21 @@ export interface VerticalSecurityAccessPathResult {
   steps: VerticalSecurityAccessPathStep[];
 }
 
-export interface VerticalSecurityLoginRequest {
+type VerticalSecurityLoginTarget =
+  | { mode: 'direct'; device_id?: never; platform_generation?: never }
+  | { mode: 'remote'; device_id: string; platform_generation: number };
+
+export type VerticalSecurityLoginRequest = VerticalSecurityLoginTarget & {
   request_id: string;
-  mode: VerticalSecurityAccessMode;
-  device_id?: string;
   username: string;
   password: string;
   role: VerticalSecurityRole;
-}
+};
 
-export interface VerticalSecurityOneClickLoginRequest {
+export type VerticalSecurityOneClickLoginRequest = VerticalSecurityLoginTarget & {
   request_id: string;
-  mode: VerticalSecurityAccessMode;
-  device_id?: string;
   role: 1 | 2;
-}
+};
 
 export interface VerticalSecurityLoginLock {
   mode: VerticalSecurityAccessMode;

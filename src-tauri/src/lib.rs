@@ -233,6 +233,7 @@ pub fn run() {
                 commands::security_access::close_vertical_security_access,
                 commands::security_access_path::configure_vertical_security_access_path,
                 commands::security_login::get_vertical_security_login_capabilities,
+                commands::security_login::list_vertical_security_login_devices,
                 commands::security_login::get_vertical_security_login_locks,
                 commands::security_login::get_vertical_security_certificate_profile,
                 commands::security_login::use_builtin_vertical_security_certificates,

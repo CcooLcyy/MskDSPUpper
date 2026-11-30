@@ -22,10 +22,11 @@ const ROLE_HINTS = { 1: '管理装置账号与系统设置。', 2: '配置网络
 const BUILTIN_MODE_OPTIONS = [{ value: 'auto', label: '自动匹配旧版／新版' }, { value: 'old', label: '仅旧版配套证书' }, { value: 'new', label: '仅新版配套证书' }];
 type ActiveRequest = { identity: LoginIdentity; generation: number; cancelled: boolean };
 
-export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy, onLockChange, onAuthenticatedChange, modeControls }: {
+export default function SecurityLogin({ mode, deviceId, deviceLabel, platformGeneration, accessBusy, onLockChange, onAuthenticatedChange, modeControls }: {
   mode: VerticalSecurityAccessMode;
   deviceId?: string;
   deviceLabel?: string;
+  platformGeneration?: number;
   accessBusy: boolean;
   onLockChange: (locked: boolean) => void;
   onAuthenticatedChange?: (authenticated: boolean) => void;
@@ -62,7 +63,12 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy,
   const autoRestartRef = useRef(false);
   const expectedRebootRef = useRef<string | null>(null);
   const locked = busy || certificateBusy || logoutBusy || autoRestartBusy || Boolean(session) || Boolean(getRetainedLogin());
-  const allowed = !initializing && canAttemptLogin(mode, deviceId, capabilities, profile);
+  const target = mode === 'direct'
+    ? { mode } as const
+    : deviceId && platformGeneration !== undefined
+      ? { mode, device_id: deviceId, platform_generation: platformGeneration } as const
+      : null;
+  const allowed = !initializing && Boolean(target) && canAttemptLogin(mode, deviceId, capabilities, profile);
   const accountLockSeconds = getLoginLockSeconds(loginLocks, { mode, device_id: deviceId, username }, lockClock);
   const targetLocks = loginLocks.filter(lock => lock.mode === mode && lock.device_id === (mode === 'remote' ? deviceId : null));
   const certificateMatch = getCertificateMatchPresentation(result);
@@ -168,7 +174,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy,
   };
 
   const login = async (requestedRole = role, restartAfterLogin = false) => {
-    if (!allowed || (!restartAfterLogin && locked) || accessBusy || activeRef.current
+    if (!target || !allowed || (!restartAfterLogin && locked) || accessBusy || activeRef.current
       || (restartAfterLogin && (!autoRestartRef.current || sessionRef.current))) return;
     const requestedUsername = getOneClickLoginUsername(requestedRole);
     if (getLoginLockSeconds(loginLocks, { mode, device_id: deviceId, username: requestedUsername }, performance.now()) > 0) {
@@ -176,7 +182,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy,
       if (restartAfterLogin) setError('四页配置已上传，但管理员账号仍在锁定等待期间；未发送重启命令，请解锁后登录管理员重启纵密设备。');
       return;
     }
-    const request: VerticalSecurityOneClickLoginRequest = { request_id: `vertical-login-${crypto.randomUUID()}`, mode, ...(mode === 'remote' ? { device_id: deviceId } : {}), role: requestedRole };
+    const request: VerticalSecurityOneClickLoginRequest = { ...target, request_id: `vertical-login-${crypto.randomUUID()}`, role: requestedRole };
     const identity: LoginIdentity = { ...request, username: requestedUsername };
     const active = { identity, generation: ++generationRef.current, cancelled: false };
     activeRef.current = active;
@@ -343,13 +349,13 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy,
   };
 
   return <section className="security-login-workbench" aria-label="纵密登录工作台">
-    {!session && <div className="security-login-context" aria-label={`当前连接：${mode === 'direct' ? '直连' : `平台远程 · ${deviceLabel || deviceId || '尚未选择 DSP'}`}`}>
+    {!session && <div className="security-login-context" aria-label={`当前连接：${mode === 'direct' ? '直连' : `平台远程 · ${deviceLabel || '尚未选择 DSP'}`}`}>
       {modeControls && <div className="security-login-mode-controls">{modeControls}</div>}
       <div className="security-login-target-summary"><span>纵密目标 <strong>11.22.33.44</strong></span><span>出口：DSP 108 口</span></div>
     </div>}
     {session ? <>
       <header className="security-admin-session" aria-label="当前纵密会话">
-        <div><h2>已登录纵密装置</h2><dl><div><dt>当前账号</dt><dd>{session.username}</dd></div><div><dt>当前角色</dt><dd>{ROLE_OPTIONS.find(item => item.value === session.role)?.label}</dd></div><div><dt>装置版本</dt><dd>{session.device_version || '未提供'}</dd></div><div><dt>装置地址</dt><dd>{session.target_ip}</dd></div></dl></div>
+        <div><h2>已登录纵密装置</h2><dl><div><dt>当前账号</dt><dd>{session.username}</dd></div><div><dt>当前角色</dt><dd>{ROLE_OPTIONS.find(item => item.value === session.role)?.label}</dd></div><div><dt>装置版本</dt><dd>{session.device_version || '未提供'}</dd></div><div><dt>装置地址</dt><dd>{session.target_ip}</dd></div>{session.mode === 'remote' && <div><dt>目标 DSP</dt><dd>{deviceLabel || session.device_id}</dd></div>}</dl></div>
         <Button icon={<LogoutOutlined />} loading={logoutBusy} disabled={adminBusy || autoRestartBusy} onClick={() => void logout()}>退出纵密登录</Button>
       </header>
       {error && <Alert className="security-access-notice" type="error" showIcon title={error} />}
@@ -376,7 +382,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy,
           </details>
           {initializing && <p role="status">正在读取登录能力与证书配置…</p>}
           {!initializing && capabilities?.reason && (mode === 'direct' ? capabilities.direct_available : capabilities.remote_available) && <p className="security-login-capability"><Typography.Text type="secondary">当前登录能力：{capabilities.reason}</Typography.Text></p>}
-          {!initializing && (!capabilities || !(mode === 'direct' ? capabilities.direct_available : capabilities.remote_available)) && <Alert className="security-access-notice" type="info" title={mode === 'remote' ? '远程纵密登录待网络通道接入' : '当前环境暂不支持纵密登录'} description={capabilities?.reason} />}
+          {!initializing && (!capabilities || !(mode === 'direct' ? capabilities.direct_available : capabilities.remote_available)) && <Alert className="security-access-notice" type="info" title={mode === 'remote' ? '当前环境暂不支持平台远程登录' : '当前环境暂不支持纵密登录'} description={capabilities?.reason} />}
           {!initializing && profile && !profile.configured && <p className="security-login-hint">请展开连接证书，配置后再登录。</p>}
         {error && <Alert className="security-access-notice" type="error" showIcon title={error} />}
         {notice && <Alert className="security-access-notice" type="info" showIcon title={notice} />}
@@ -394,6 +400,6 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy,
       })}</div>{certificateMatch ? <Alert className="security-access-notice" type={certificateMatch.legacy ? 'warning' : 'info'} showIcon title={certificateMatch.label} description={<>{certificateMatch.compatibility}{certificateMatch.legacy && <p>仅此固定纵密目标、精确配套旧证书允许受限日期与名称兼容；不代表账号已经通过认证。</p>}</>} /> : profile?.source === 'builtin' && <p className="security-login-hint">证书组别待 TLS 匹配确认。</p>}<p className="security-access-boundary">使用纵密装置账号与连接证书。网络检查与身份认证分别显示；ICMP 无响应不阻止尝试登录。</p></aside>
     </div>}
     {session?.state === 'authenticated' && session.role === 2 && session.session_id && <SecurityOperator key={session.session_id} sessionId={session.session_id} disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} autoConfigurationAvailable={mode === 'direct'} onAutoConfigured={completeAutoConfiguration} />}
-    {session?.state === 'authenticated' && session.role === 1 && session.session_id && <SecurityAdmin key={session.session_id} sessionId={session.session_id} disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} onRebootDevice={rebootCurrentDevice} />}
+    {session?.state === 'authenticated' && session.role === 1 && session.session_id && <SecurityAdmin key={session.session_id} sessionId={session.session_id} remote={session.mode === 'remote'} disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} onRebootDevice={rebootCurrentDevice} />}
   </section>;
 }

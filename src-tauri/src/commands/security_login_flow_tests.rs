@@ -46,7 +46,7 @@ async fn security_login_one_click_changes_once_and_only_relogs_on_confirmation()
         let manager = Arc::new(SecurityLoginManager::default());
         let (_cancel, _guard) = manager.begin("fixture-flow").unwrap();
         let (client, mut peer) = tokio::io::duplex(1024);
-        let challenge = complete_login(&manager, result(), credentials(true), client, accepted(false)).await;
+        let challenge = complete_login(&manager, result(), credentials(true), client, accepted(false), None).await;
         let challenge_id = challenge.challenge_id.clone().unwrap();
         let server = tokio::spawn(async move {
             let expected = protocol::encode_password_change("fixture", &protocol::password_digest("fixture", "Before@2468X"), MANAGED_PASSWORD).unwrap();
@@ -91,7 +91,7 @@ async fn security_login_one_click_cleanup_and_flow_permit_release() {
     assert!(manager.authentication.try_lock().is_err());
     let (_cancel, _guard) = manager.begin("fixture-flow").unwrap();
     let (client, mut peer) = tokio::io::duplex(1024);
-    let challenge = complete_login(&manager, result(), credentials(true), client, accepted(false)).await;
+    let challenge = complete_login(&manager, result(), credentials(true), client, accepted(false), None).await;
     let id = challenge.challenge_id.unwrap();
     let cleanup = LoginConnectionCleanup { manager: &manager, request_id: "fixture-flow", armed: true };
     drop(cleanup);
@@ -107,7 +107,7 @@ async fn security_login_one_click_expired_managed_password_closes_challenge() {
     let manager = Arc::new(SecurityLoginManager::default());
     let (_cancel, _guard) = manager.begin("fixture-flow").unwrap();
     let (client, mut peer) = tokio::io::duplex(1024);
-    let challenge = complete_login(&manager, result(), credentials(false), client, accepted(true)).await;
+    let challenge = complete_login(&manager, result(), credentials(false), client, accepted(true), None).await;
     let challenge_id = challenge.challenge_id.clone().unwrap();
     let mut responses = std::collections::VecDeque::from([
         result().failure(2, "credentials_rejected", "测试默认凭据拒绝"),
@@ -132,6 +132,7 @@ fn request() -> LoginRequest {
         request_id: "fixture-flow".into(),
         mode: LoginMode::Direct,
         device_id: None,
+        platform_generation: None,
         username: "fixture".into(),
         password: String::new(),
         role: 1,
@@ -145,6 +146,7 @@ fn credentials(default_password: bool) -> AuthenticationContext {
         old_digest: protocol::password_digest("fixture", "Before@2468X"),
         default_password,
         generation: 0,
+        remote: None,
     }
 }
 
@@ -212,6 +214,7 @@ async fn security_login_flow_default_and_expired_are_separate_challenges() {
             credentials(default),
             client,
             accepted(expired),
+            None,
         )
         .await;
         assert_eq!(response.state, "password_change_required");
@@ -239,6 +242,7 @@ async fn security_login_flow_change_is_single_use_and_requires_manual_relogin() 
         credentials(true),
         client,
         accepted(false),
+        None,
     )
     .await;
     let id = response.challenge_id.unwrap();
@@ -292,6 +296,7 @@ async fn security_login_flow_cancelled_result_cannot_retain_connection() {
         credentials(true),
         client,
         accepted(false),
+        None,
     )
     .await;
     assert_eq!(response.state, "failed");
@@ -324,6 +329,7 @@ async fn security_login_flow_initializes_before_authenticated_and_closes_on_logo
         credentials(false),
         client,
         accepted(false),
+        None,
     )
     .await;
     assert_eq!(response.state, "authenticated");
@@ -354,6 +360,7 @@ async fn security_login_flow_failed_initialization_has_no_identity() {
         credentials(false),
         client,
         accepted(false),
+        None,
     )
     .await;
     assert_eq!(response.code, "initialization_failed");
@@ -375,6 +382,7 @@ async fn security_login_flow_certificate_switch_cancels_inflight_change() {
         credentials(true),
         client,
         accepted(false),
+        None,
     )
     .await;
     let id = response.challenge_id.unwrap();
@@ -428,6 +436,7 @@ async fn security_login_flow_initializes_log_paths_and_java_trailing_columns() {
         credentials(false),
         client,
         accepted(false),
+        None,
     )
     .await;
     assert_eq!(response.state, "authenticated");

@@ -377,39 +377,45 @@ fn prepare_remote_connection(
     device: RemoteDevice,
 ) -> Result<std::sync::Arc<RemoteConnection>, &'static str> {
     if !auth.remote_generation_valid(generation) {
-        return Err("平台登录已切换，请刷新所选设备后重新检查");
+        return Err("平台登录已切换，请刷新设备列表后重试");
     }
     let connection =
         RemoteConnection::new(device, auth.clone()).map_err(|_| "平台登录已失效，请重新登录")?;
     if connection.endpoint != endpoint || !auth.remote_generation_valid(generation) {
         connection.cancel();
-        return Err("平台登录已切换，请刷新所选设备后重新检查");
+        return Err("平台登录已切换，请刷新设备列表后重试");
     }
     Ok(connection)
 }
 
+pub(super) async fn resolve_remote_vertical_security(
+    auth: &std::sync::Arc<crate::platform_auth::PlatformAuthManager>,
+    device_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<std::sync::Arc<RemoteConnection>, &'static str> {
+    let id = device_id
+        .filter(|id| !id.trim().is_empty() && id.len() <= 256)
+        .ok_or("请选择平台 DSP 设备")?;
+    let (endpoint, _, generation) = auth
+        .remote_credentials()
+        .map_err(|_| "平台登录已失效，请重新登录")?;
+    if expected_generation.is_some_and(|expected| expected != generation) {
+        return Err("平台登录已切换，请刷新设备列表后重试");
+    }
+    let device = remote_access::list_devices(auth)
+        .await
+        .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络")?
+        .into_iter()
+        .find(|device| device.device_id == id)
+        .ok_or("所选 DSP 不可访问或已撤权")?;
+    validate_remote_device(&device)?;
+    prepare_remote_connection(auth.clone(), &endpoint, generation, device)
+}
+
 async fn check_remote_access(state: &AppState, device_id: Option<String>) -> AccessResult {
     let mut result = remote_result(device_id.clone());
-    let preparation = async {
-        let (endpoint, _, generation) = state
-            .platform_auth
-            .remote_credentials()
-            .map_err(|_| "平台登录已失效，请重新登录")?;
-        let id = device_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty() && id.len() <= 256)
-            .ok_or("请选择平台DSP设备")?;
-        let device = remote_access::list_devices(&state.platform_auth)
-            .await
-            .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络")?
-            .into_iter()
-            .find(|device| device.device_id == id)
-            .ok_or("所选DSP不可访问或已撤权")?;
-        validate_remote_device(&device)?;
-        prepare_remote_connection(state.platform_auth.clone(), &endpoint, generation, device)
-    }
-    .await;
-    let connection = match preparation {
+    let preparation = resolve_remote_vertical_security(&state.platform_auth, device_id.as_deref(), None);
+    let connection = match preparation.await {
         Ok(connection) => connection,
         Err(message) => {
             result.steps[0] = step("platform-device", "平台设备", "failed", message);
@@ -555,6 +561,13 @@ mod tests {
             services: vec!["vertical-security".into()],
             agent_version: "test".into(),
         };
+        // 发起登录前即拒绝旧代次，即使新平台可能也有同名 DSP。
+        assert_eq!(
+            resolve_remote_vertical_security(&auth, Some("same-id"), Some(generation.wrapping_add(1)))
+                .await
+                .err(),
+            Some("平台登录已切换，请刷新设备列表后重试")
+        );
         assert!(prepare_remote_connection(
             auth.clone(),
             "http://127.0.0.1:2",

@@ -1,6 +1,7 @@
 //! 装置返回的账号锁定等待；不自行累计密码错误或推测锁定时长。
 
 use super::{LoginMode, LoginResult, SecurityLoginManager};
+use crate::remote_access::RemoteConnection;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
@@ -13,14 +14,20 @@ pub(super) struct AccountKey {
     pub(super) mode: LoginMode,
     pub(super) device_id: Option<String>,
     pub(super) username: String,
+    platform: Option<String>,
 }
 
 impl AccountKey {
-    pub(super) fn from_result(result: &LoginResult, username: &str) -> Self {
+    pub(super) fn from_result(
+        result: &LoginResult,
+        username: &str,
+        remote: Option<&RemoteConnection>,
+    ) -> Self {
         Self {
             mode: result.mode,
             device_id: result.device_id.clone(),
             username: username.into(),
+            platform: remote.map(|remote| remote.endpoint.clone()),
         }
     }
 }
@@ -62,10 +69,11 @@ impl LockoutState {
         }
     }
 
-    fn snapshot_at(&mut self, now: Instant) -> Vec<LoginLockStatus> {
+    fn snapshot_at(&mut self, now: Instant, platform: Option<&str>) -> Vec<LoginLockStatus> {
         self.deadlines.retain(|_, deadline| *deadline > now);
         let keys: Vec<_> = self.deadlines.keys().cloned().collect();
         keys.into_iter()
+            .filter(|key| key.mode == LoginMode::Direct || key.platform.as_deref() == platform)
             .filter_map(|key| {
                 self.remaining_at(&key, now).map(|seconds| LoginLockStatus {
                     mode: key.mode,
@@ -124,8 +132,8 @@ impl SecurityLoginManager {
         self.lockout.lock().record_at(key, seconds, Instant::now());
     }
 
-    pub(super) fn login_locks(&self) -> Vec<LoginLockStatus> {
-        self.lockout.lock().snapshot_at(Instant::now())
+    pub(super) fn login_locks(&self, platform: Option<&str>) -> Vec<LoginLockStatus> {
+        self.lockout.lock().snapshot_at(Instant::now(), platform)
     }
 }
 
@@ -148,6 +156,7 @@ mod tests {
             mode: LoginMode::Direct,
             device_id: None,
             username: username.into(),
+            platform: None,
         }
     }
 
@@ -184,21 +193,28 @@ mod tests {
         assert_eq!(state.remaining_at(&key("fixture"), at + Duration::from_secs(2)), None);
     }
 
-    // 锁定区分账号、直连与远程及远程目标；同一账号的角色不属于键。
+    // 锁定区分账号、直连、平台和远程设备；同一账号的角色不属于键。
     #[test]
     fn accounts_and_targets_are_isolated() {
         let mut state = LockoutState::default();
         let at = Instant::now();
         state.record_at(key("fixture"), Some(60), at);
         assert_eq!(state.remaining_at(&key("other"), at), None);
-        let remote = AccountKey { mode: LoginMode::Remote, device_id: Some("device-a".into()), username: "fixture".into() };
+        let remote = AccountKey {
+            mode: LoginMode::Remote,
+            device_id: Some("device-a".into()),
+            username: "fixture".into(),
+            platform: Some("http://platform-a.example".into()),
+        };
         assert_eq!(state.remaining_at(&remote, at), None);
         state.record_at(remote.clone(), Some(10), at);
-        assert_eq!(state.remaining_at(&AccountKey { device_id: Some("device-b".into()), ..remote }, at), None);
-        let snapshot = state.snapshot_at(at + Duration::from_secs(11));
+        assert_eq!(state.remaining_at(&AccountKey { device_id: Some("device-b".into()), ..remote.clone() }, at), None);
+        assert_eq!(state.remaining_at(&AccountKey { platform: Some("http://platform-b.example".into()), ..remote }, at), None);
+        assert_eq!(state.snapshot_at(at, Some("http://platform-a.example")).len(), 2);
+        let snapshot = state.snapshot_at(at, Some("http://platform-b.example"));
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].username, "fixture");
-        assert_eq!(snapshot[0].lock_seconds, 49);
+        assert_eq!(snapshot[0].lock_seconds, 60);
         assert_eq!(snapshot[0].device_id, None);
     }
 
@@ -225,7 +241,7 @@ mod tests {
         manager.cancel_all();
         manager.cancel("cancel-fixture").unwrap();
         SecurityLoginManager::advance_configuration(&mut manager.inner.lock());
-        assert!((1..=60).contains(&manager.login_locks()[0].lock_seconds));
+        assert!((1..=60).contains(&manager.login_locks(None)[0].lock_seconds));
         assert!(matches!(manager.account_lock_seconds(&key("fixture")), Some(1..=60)));
     }
 
@@ -243,6 +259,7 @@ mod tests {
             request_id: "fixture-lock-reply".into(),
             mode: LoginMode::Direct,
             device_id: None,
+            platform_generation: None,
             username: "fixture".into(),
             password: String::new(),
             role: 1,
@@ -253,6 +270,7 @@ mod tests {
             old_digest: zeroize::Zeroizing::new(String::new()),
             default_password: false,
             generation: 0,
+            remote: None,
         };
         let (stream, mut peer) = tokio::io::duplex(64);
         let response = complete_login(
@@ -261,6 +279,7 @@ mod tests {
             credentials,
             stream,
             Reply::Locked(Some(60)),
+            None,
         ).await;
         assert_eq!(response.code, "account_locked");
         assert_eq!(response.lock_seconds, Some(60));
@@ -279,6 +298,7 @@ mod tests {
                 old_digest: zeroize::Zeroizing::new(String::new()),
                 default_password: false,
                 generation: 0,
+                remote: None,
             },
         ).await;
         assert_eq!(retry.code, "account_locked");
