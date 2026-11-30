@@ -4,6 +4,7 @@ from contextlib import redirect_stderr
 import io
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 import sys
 import tempfile
 import threading
@@ -93,6 +94,46 @@ class UpperIdentityTests(unittest.TestCase):
         payload[0] = b"tampered!"
         with self.assertRaises(self.client.ClientError):
             self.client.confirm_manifest(base, data)
+
+
+class GitHubSourceTests(unittest.TestCase):
+    def setUp(self):
+        import platform_client
+        self.client = platform_client
+        self.sha = "a" * 40
+        self.environment = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="push", GITHUB_SHA=self.sha,
+                                GITHUB_RUN_ID="20", GITHUB_SERVER_URL="https://github.com",
+                                GITHUB_REPOSITORY="CcooLcyy/MskDSPUpper", GITHUB_REF_PROTECTED="false")
+
+    def test_ci_checks_the_actual_branch_head(self):
+        for branch in ("0.8.1", "topic/any/depth", "release/custom", "beta/0.8.1", "v0.8.1"):
+            with self.subTest(branch=branch):
+                ref = f"refs/heads/{branch}"
+                self.environment.update(GITHUB_REF_TYPE="branch", GITHUB_REF=ref)
+                metadata = dict(channel="ci", source_ref=branch, source_sha=self.sha)
+                observed = CompletedProcess([], 0, f"{self.sha}\t{ref}\n")
+                with patch.object(self.client.subprocess, "run", return_value=observed) as git:
+                    self.client.check_current_head(metadata, self.environment)
+                self.assertEqual(git.call_args.args[0][-1], ref)
+                self.client.validate_version(branch, "ci", "0.8.1-ci.20261130t000000+sha.aaaaaaa", self.sha, github=True)
+        moved = CompletedProcess([], 0, f"{'b' * 40}\t{ref}\n")
+        with patch.object(self.client.subprocess, "run", return_value=moved), self.assertRaises(self.client.ClientError):
+            self.client.check_current_head(metadata, self.environment)
+
+    def test_stable_requires_a_protected_tag_and_checks_only_its_commit(self):
+        ref = "refs/tags/v0.8.1"
+        metadata = dict(channel="stable", source_ref="v0.8.1", source_sha=self.sha)
+        self.environment.update(GITHUB_REF_TYPE="tag", GITHUB_REF=ref)
+        with self.assertRaises(self.client.ClientError):
+            self.client.check_current_head(metadata, self.environment)
+        self.environment["GITHUB_REF_PROTECTED"] = "true"
+        for output in (f"{self.sha}\t{ref}\n", f"{'b' * 40}\t{ref}\n{self.sha}\t{ref}^{{}}\n"):
+            with patch.object(self.client.subprocess, "run", return_value=CompletedProcess([], 0, output)) as git:
+                self.client.check_current_head(metadata, self.environment)
+            self.assertEqual(git.call_args.args[0][-2:], [ref, ref + "^{}"])
+        moved = CompletedProcess([], 0, f"{'b' * 40}\t{ref}\n")
+        with patch.object(self.client.subprocess, "run", return_value=moved), self.assertRaises(self.client.ClientError):
+            self.client.check_current_head(metadata, self.environment)
 
 
 class SafeDiagnosticsTests(unittest.TestCase):

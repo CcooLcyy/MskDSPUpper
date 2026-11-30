@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将冻结的上位机 CI/Beta/Stable 安装包续传入库并发布对应通道，不执行设备安装。"""
+"""将冻结的上位机 CI/Stable 安装包续传入库并发布对应通道，不执行设备安装。"""
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -18,8 +18,9 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from init_platform_proto import auth_environment
-from release_policy import resolve_source, validate_pipeline, validate_version
+from init_platform_proto import auth_environment, public_github_environment
+from release_policy import release_identity, validate_version
+from verify_stable_source import verify_stable_source
 
 
 class ClientError(ValueError):
@@ -68,18 +69,18 @@ def load_metadata(metadata_path, environ=None):
             or not repository_url(str(data["source_repository"]))):
         raise ClientError("上位机冻结身份、签名、文件或摘要不合法")
     try:
-        if resolve_source(data["source_ref"]) != data["channel"]:
+        context = release_identity(environment)
+        if data["channel"] != context["channel"]:
             raise ValueError("分支渠道不匹配")
-        validate_pipeline(environment, data["channel"])
-        validate_version(data["source_ref"], data["channel"], data["version"], data["source_sha"])
+        validate_version(data["source_ref"], data["channel"], data["version"], data["source_sha"],
+                         github=environment.get("GITHUB_ACTIONS") == "true")
     except (ValueError, TypeError):
         raise ClientError("冻结产物的分支、真实版本或受保护渠道不合法") from None
-    if (environment.get("CI_PIPELINE_SOURCE") not in ("push", "web")
-            or data["source_ref"] != (environment.get("CI_COMMIT_TAG") or environment.get("CI_COMMIT_BRANCH"))
-            or data["source_sha"] != environment.get("CI_COMMIT_SHA")
-            or str(data["pipeline_id"]) != environment.get("CI_PIPELINE_ID")
+    if (data["source_ref"] != context["ref"]
+            or data["source_sha"] != context["sha"]
+            or str(data["pipeline_id"]) != context["pipeline_id"]
             or not re.fullmatch(r"[1-9][0-9]*", str(data["pipeline_id"]))
-            or data["source_repository"].rstrip("/") != environment.get("CI_PROJECT_URL", "").rstrip("/")):
+            or data["source_repository"].rstrip("/") != context["repository"].rstrip("/")):
         raise ClientError("仅允许当前来源分支 push 或手动流水线发布自身冻结产物")
     archive = path.parent / data["file_name"]
     if (archive.is_symlink() or not archive.is_file() or archive.stat().st_size != data["size"]
@@ -90,40 +91,39 @@ def load_metadata(metadata_path, environ=None):
 
 def check_current_head(metadata, environ=None):
     environment = os.environ if environ is None else environ
-    _, git_environment = auth_environment(environment)
-    repository = metadata["source_repository"].rstrip("/")
+    github = environment.get("GITHUB_ACTIONS") == "true"
+    if github:
+        try:
+            context = release_identity(environment)
+        except ValueError as error:
+            raise ClientError(str(error)) from None
+        if (metadata["source_ref"] != context["ref"] or metadata["source_sha"] != context["sha"]
+                or metadata["channel"] != context["channel"]):
+            raise ClientError("远端来源检查必须使用当前 Actions 引用和提交")
+        repository = context["repository"]
+        git_environment = public_github_environment(environment)
+    else:
+        _, git_environment = auth_environment(environment)
+        repository = metadata["source_repository"].rstrip("/")
     if not repository.endswith(".git"):
         repository += ".git"
     if metadata["channel"] == "stable":
-        # 同时读取标签对象、annotated peeled 提交和匹配版本的 Beta HEAD。
-        # 只读取远端引用，不获取或移动标签，不以本地缓存代替远端身份。
-        tag = "refs/tags/" + metadata["source_ref"]
-        beta = "refs/heads/beta/" + metadata["version"]
-        refs = [tag, tag + "^{}", beta]
-    else:
-        refs = ["refs/heads/" + metadata["source_ref"]]
+        try:
+            verify_stable_source(repository, metadata["source_ref"], metadata["source_sha"], git_environment,
+                                 require_beta=not github)
+        except ValueError:
+            raise ClientError("远端正式标签或历史 GitLab 来源不匹配，拒绝发布") from None
+        print("已核对远端正式标签指向本次提交")
+        return
+    refs = ["refs/heads/" + metadata["source_ref"]]
     result = subprocess.run(["git", "ls-remote", "--exit-code", repository, *refs], env=git_environment,
                             capture_output=True, text=True, timeout=60, check=False)
-    if metadata["channel"] == "stable":
-        remote = {}
-        for line in result.stdout.splitlines():
-            values = line.split("\t")
-            if (len(values) != 2 or values[1] not in refs or values[1] in remote
-                    or not re.fullmatch(r"[a-f0-9]{40}", values[0])):
-                raise ClientError("正式标签和 Beta 引用结果无效，拒绝发布")
-            remote[values[1]] = values[0]
-        if (result.returncode or tag not in remote
-                or remote.get(tag + "^{}", remote.get(tag)) != metadata["source_sha"]
-                or remote.get(beta) != metadata["source_sha"]):
-            raise ClientError("正式标签或同版本 Beta HEAD 已变化、缺失或不匹配，拒绝发布")
-        print("已核对正式标签与同版本 Beta HEAD 指向本次提交")
-        return
     expected = metadata["source_sha"] + "\trefs/heads/" + metadata["source_ref"]
     if result.returncode or result.stdout.strip() != expected:
         raise ClientError("远端来源分支已变化或无法确认，拒绝发布旧构建")
 
 
-def validate_endpoint(endpoint, *, plaintext=False):
+def validate_endpoint(endpoint, *, plaintext=False, allowed_public_plaintext_endpoint=""):
     try:
         parsed = urlsplit("//" + endpoint)
         valid_port = parsed.port and 0 < parsed.port <= 65535
@@ -137,10 +137,11 @@ def validate_endpoint(endpoint, *, plaintext=False):
         try:
             address = ipaddress.ip_address(parsed.hostname)
             networks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7")
-            if not any(address in ipaddress.ip_network(network) for network in networks):
+            if (endpoint != allowed_public_plaintext_endpoint
+                    and not any(address in ipaddress.ip_network(network) for network in networks)):
                 raise ValueError()
         except ValueError:
-            raise ClientError("明文上传仅允许显式内网或回环 IP") from None
+            raise ClientError("明文上传仅允许内网、回环或显式配置的公网 IP 和端口") from None
     return endpoint
 
 
@@ -207,6 +208,33 @@ def confirm_manifest(base_url, metadata, *, timeout=30):
             digest.update(block)
     if size != metadata["size"] or digest.hexdigest() != metadata["sha256"]:
         raise ClientError("公开安装包大小或 SHA256 与本次产物不一致")
+
+
+def confirm_grpc_download(catalog, messages, package_id, metadata, *, timeout):
+    """从公开 gRPC 目录回读安装包，按冻结身份校验实际字节。"""
+    import grpc
+    expected_size = metadata["size"]
+    expected_sha256 = metadata["sha256"]
+    digest = hashlib.sha256()
+    received = 0
+    eof = False
+    request = messages.DownloadPackageRequest(package_id=package_id, offset=0)
+    try:
+        # 回读使用客户端可用的公开下载接口，避免携带发布令牌。
+        for chunk in catalog.DownloadPackage(request, timeout=timeout):
+            if (eof or chunk.offset != received or chunk.total_size != expected_size
+                    or chunk.sha256 != expected_sha256 or not (chunk.data or chunk.eof)):
+                raise ClientError("平台 gRPC 下载分块与冻结身份不一致")
+            received += len(chunk.data)
+            if received > expected_size:
+                raise ClientError("平台 gRPC 下载超过冻结大小")
+            digest.update(chunk.data)
+            eof = chunk.eof
+    except grpc.RpcError as error:
+        raise ClientError("平台 gRPC 下载验证失败：" + error.code().name) from None
+    if not eof or received != expected_size or digest.hexdigest() != expected_sha256:
+        raise ClientError("平台 gRPC 下载未完整结束，或安装包大小或 SHA256 不一致")
+    print("已通过平台 gRPC 核对下载包大小和 SHA256")
 
 
 def transfer(publisher, catalog, messages, archive, metadata, token, *, before_publish,
@@ -322,28 +350,35 @@ def upload(metadata, proto_root=Path(".ci/platform-proto"), timeout=60):
     archive, identity = load_metadata(metadata)
     check_current_head(identity)
     plaintext = os.environ.get("PLATFORM_GRPC_PLAINTEXT", "0") == "1"
-    endpoint = validate_endpoint(os.environ.get("PLATFORM_GRPC_ENDPOINT", ""), plaintext=plaintext)
+    endpoint = validate_endpoint(
+        os.environ.get("PLATFORM_GRPC_ENDPOINT", ""), plaintext=plaintext,
+        allowed_public_plaintext_endpoint=os.environ.get("PLATFORM_GRPC_PUBLIC_PLAINTEXT_ENDPOINT", ""),
+    )
     ca_file = os.environ.get("PLATFORM_GRPC_CA_FILE")
     if plaintext and ca_file:
         raise ClientError("明文连接不能配置 TLS CA 文件")
     public_base = os.environ.get("PLATFORM_PUBLIC_BASE_URL", "")
-    if not repository_url(public_base):
+    if public_base and not repository_url(public_base):
         raise ClientError("平台公开地址必须为无凭据 HTTP(S) 地址")
     with tempfile.TemporaryDirectory(prefix="upper-platform-grpc-") as temporary:
         generate_bindings(proto_root, temporary)
         import grpc
         with load_bindings(temporary) as (messages, services):
             if plaintext:
-                # 已验证的内网明文入口直连，避免继承构建代理后转发上传令牌。
+                # 明文入口直连，避免构建代理转发上传令牌。
                 channel = grpc.insecure_channel(endpoint, options=(("grpc.enable_http_proxy", 0),))
             else:
                 roots = Path(ca_file).read_bytes() if ca_file else None
                 channel = grpc.secure_channel(endpoint, grpc.ssl_channel_credentials(roots))
             with channel:
-                return transfer(services.SoftwarePublishServiceStub(channel), services.SoftwareCatalogServiceStub(channel),
-                                messages, archive, identity, os.environ.get("PLATFORM_UPLOAD_TOKEN", ""),
-                                before_publish=lambda: check_current_head(identity), timeout=timeout,
-                                after_publish=(lambda: confirm_manifest(public_base, identity, timeout=timeout)) if public_base else None)
+                catalog = services.SoftwareCatalogServiceStub(channel)
+                result = transfer(services.SoftwarePublishServiceStub(channel), catalog,
+                                  messages, archive, identity, os.environ.get("PLATFORM_UPLOAD_TOKEN", ""),
+                                  before_publish=lambda: check_current_head(identity), timeout=timeout,
+                                  after_publish=(lambda: confirm_manifest(public_base, identity, timeout=timeout)) if public_base else None)
+                if not public_base:
+                    confirm_grpc_download(catalog, messages, result["package_id"], identity, timeout=timeout)
+                return result
 
 
 class SafeArgumentParser(argparse.ArgumentParser):
