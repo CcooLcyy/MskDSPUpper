@@ -12,6 +12,7 @@ import {
   EllipsisOutlined,
   NodeIndexOutlined,
   SafetyCertificateOutlined,
+  CloudServerOutlined,
 } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import ControlHeaderViewSwitcher from '../components/control/ControlHeaderViewSwitcher';
@@ -24,6 +25,7 @@ import { useAppMode } from '../offline/app-mode-context.ts';
 import type { Capability } from '../offline/capabilities.ts';
 import OfflineModeControls from '../offline/ui/OfflineModeControls.tsx';
 import { PlatformAccountControl } from '../auth/PlatformAccountControl';
+import { isPlatformDesktop } from '../auth/platform-auth-api';
 import './MainLayout.css';
 import '../components/protocol/protocol-page.css';
 
@@ -36,6 +38,7 @@ interface MenuItemConfig {
   label: string;
   /** 该菜单项需要的运行能力；离线工作区缺少能力时会被隐藏。 */
   requires?: Capability;
+  desktopOnly?: boolean;
   children?: Array<{ key: string; label: string; requires?: Capability }>;
 }
 
@@ -51,6 +54,13 @@ const menuItems: MenuItemConfig[] = [
     icon: <AppstoreOutlined />,
     label: '模块运维',
     requires: 'module.ops',
+  },
+  {
+    key: '/remote-ops',
+    icon: <CloudServerOutlined />,
+    label: '远程运维',
+    requires: 'module.ops',
+    desktopOnly: true,
   },
   {
     key: '/protocol',
@@ -117,13 +127,14 @@ const MainLayout: React.FC = () => {
   const location = useLocation();
   const { hasAvailableUpdate } = useAppUpdate();
   const { can } = useAppMode();
+  const desktop = isPlatformDesktop();
   const [collapsed, setCollapsed] = useState(false);
   // 分组只负责展开，页面级视图切换继续放在顶部。
   const parentMenuKeys = new Set(['/protocol', '/alerts-logs', '/security']);
   const renderedMenuItems = useMemo(
     () =>
       menuItems
-        .filter((item) => !item.requires || can(item.requires))
+        .filter((item) => (!item.requires || can(item.requires)) && (!item.desktopOnly || desktop))
         .map((item) => ({
           ...item,
           ...(item.children
@@ -139,7 +150,7 @@ const MainLayout: React.FC = () => {
               }
             : {}),
         })),
-    [can, hasAvailableUpdate],
+    [can, desktop, hasAvailableUpdate],
   );
 
   const selectedKey = location.pathname;

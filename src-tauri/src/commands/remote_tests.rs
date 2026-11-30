@@ -1,6 +1,7 @@
 use super::*;
 use russh::client::Handler as _;
 use russh::keys::ssh_key::{private::Ed25519Keypair, PrivateKey};
+use russh_sftp::protocol::{File, FileAttributes, Handle, Name, Status, StatusCode};
 use std::sync::atomic::AtomicU32;
 use tokio::net::TcpListener;
 
@@ -60,6 +61,18 @@ fn host_identity_is_device_and_platform_scoped() {
     );
 }
 
+#[test]
+fn direct_ssh_addresses_have_a_separate_trust_namespace() {
+    let address = direct_ssh_address(" GateWay.local ", 22).unwrap();
+    assert_eq!(address, "gateway.local:22");
+    assert_eq!(direct_ssh_address("[::1]", 22).unwrap(), "[::1]:22");
+    assert_eq!(direct_ssh_address("::1", 22).unwrap(), "[::1]:22");
+    assert!(direct_ssh_address("gateway.local", 0).is_err());
+    assert!(direct_ssh_address("ssh://gateway.local", 22).is_err());
+    assert_ne!(direct_host_identity(&address), host_identity("https://platform", &address));
+    assert_ne!(direct_host_identity(&address), direct_host_identity("gateway.local:2222"));
+}
+
 #[tokio::test]
 async fn update_requires_terminal_trust_and_rejects_changed_or_other_device_keys() {
     let (manager, _, _, _) = fixture();
@@ -67,7 +80,7 @@ async fn update_requires_terminal_trust_and_rejects_changed_or_other_device_keys
     let untrusted = manager
         .verify_update_host_key("https://platform", "field", first_key.public_key())
         .await;
-    assert!(untrusted.unwrap_err().contains("远程终端"));
+    assert_eq!(untrusted.unwrap_err(), REMOTE_HOST_UNTRUSTED);
     let mut pins = HashMap::new();
     pins.insert(
         host_identity("https://platform", "field"),
@@ -151,6 +164,9 @@ async fn ssh_first_trust_requires_confirmation_and_changed_key_is_rejected() {
 
 struct Echo {
     width: Arc<AtomicU32>,
+    pending: HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
+    shell: Option<russh::ChannelId>,
+    sftp_rejected: bool,
 }
 impl russh::server::Handler for Echo {
     type Error = russh::Error;
@@ -167,10 +183,11 @@ impl russh::server::Handler for Echo {
     }
     async fn channel_open_session(
         &mut self,
-        _channel: russh::Channel<russh::server::Msg>,
+        channel: russh::Channel<russh::server::Msg>,
         reply: russh::server::ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        self.pending.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
     }
@@ -194,7 +211,26 @@ impl russh::server::Handler for Echo {
         channel: russh::ChannelId,
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        self.pending.remove(&channel);
+        self.shell = Some(channel);
         session.channel_success(channel)?;
+        Ok(())
+    }
+    async fn subsystem_request(
+        &mut self,
+        id: russh::ChannelId,
+        name: &str,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let channel = self.pending.remove(&id).unwrap();
+        assert_eq!(name, "sftp");
+        if !self.sftp_rejected {
+            self.sftp_rejected = true;
+            session.channel_failure(id)?;
+        } else {
+            session.channel_success(id)?;
+            russh_sftp::server::run(channel.into_stream(), TestDirectory::default()).await;
+        }
         Ok(())
     }
     async fn window_change_request(
@@ -215,6 +251,9 @@ impl russh::server::Handler for Echo {
         data: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if self.shell != Some(channel) {
+            return Ok(());
+        }
         if data == b"exit" {
             session.exit_status_request(channel, 0)?;
             session.data(channel, b"last".to_vec())?;
@@ -227,8 +266,57 @@ impl russh::server::Handler for Echo {
     }
 }
 
+#[derive(Default)]
+struct TestDirectory {
+    read: bool,
+}
+
+impl russh_sftp::server::Handler for TestDirectory {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        assert_eq!(path, ".");
+        Ok(Name { id, files: vec![File::dummy("/home/test")] })
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        assert_eq!(path, "/home/test");
+        Ok(Handle { id, handle: "dir".into() })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        assert_eq!(handle, "dir");
+        if std::mem::replace(&mut self.read, true) {
+            return Err(StatusCode::Eof);
+        }
+        let attrs = FileAttributes {
+            permissions: Some(0o100644),
+            size: Some(123),
+            atime: Some(1),
+            mtime: Some(2),
+            ..FileAttributes::empty()
+        };
+        let file = File { attrs, ..File::dummy("日志.log") };
+        Ok(Name { id, files: vec![File::dummy("."), file] })
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        assert_eq!(handle, "dir");
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
+}
+
 #[tokio::test]
-async fn real_localhost_ssh_supports_login_binary_output_resize_and_exit_tail() {
+async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() {
     let (manager, confirmation, events, mut output) = fixture();
     let private_key = key(3);
     let pin = private_key
@@ -255,6 +343,9 @@ async fn real_localhost_ssh_supports_login_binary_output_resize_and_exit_tail() 
             socket,
             Echo {
                 width: server_width,
+                pending: HashMap::new(),
+                shell: None,
+                sftp_rejected: false,
             },
         )
         .await
@@ -262,6 +353,7 @@ async fn real_localhost_ssh_supports_login_binary_output_resize_and_exit_tail() 
         .await;
     });
     let (input, rx) = mpsc::channel(8);
+    let (files, file_requests) = mpsc::channel(4);
     let handler = verifier(manager.clone(), confirmation, events.clone());
     let output_budget = Arc::new(Semaphore::new(8));
     let client = tokio::spawn(ssh_session(
@@ -271,9 +363,7 @@ async fn real_localhost_ssh_supports_login_binary_output_resize_and_exit_tail() 
         80,
         24,
         handler,
-        rx,
-        events,
-        output_budget.clone(),
+        SshChannels { input: rx, files: file_requests, events, output_budget: output_budget.clone() },
     ));
     assert!(matches!(
         timeout(Duration::from_secs(5), output.recv())
@@ -281,6 +371,13 @@ async fn real_localhost_ssh_supports_login_binary_output_resize_and_exit_tail() 
             .unwrap(),
         Some(SshEvent::Connected)
     ));
+    let (reply, response) = oneshot::channel();
+    files.send(FileRequest::ReadDir { path: None, reply }).await.unwrap();
+    let rejected = timeout(Duration::from_secs(3), response).await.unwrap().unwrap();
+    assert!(matches!(rejected, Err(error) if error.contains("拒绝了 SFTP 服务")));
+
+    let (reply, response) = oneshot::channel();
+    files.send(FileRequest::ReadDir { path: None, reply }).await.unwrap();
     input.send(SshInput::Resize(132, 40)).await.unwrap();
     input
         .send(SshInput::Data(vec![0, 1, 127, 255]))
@@ -289,6 +386,11 @@ async fn real_localhost_ssh_supports_login_binary_output_resize_and_exit_tail() 
     assert!(
         matches!(timeout(Duration::from_secs(3), output.recv()).await.unwrap(), Some(SshEvent::Data { bytes }) if bytes == [0, 1, 127, 255])
     );
+    let directory = timeout(Duration::from_secs(3), response).await.unwrap().unwrap().unwrap();
+    assert_eq!(serde_json::to_value(directory).unwrap(), serde_json::json!({
+        "path": "/home/test",
+        "entries": [{"name": "日志.log", "kind": "file", "size": 123, "modified_at": 2}]
+    }));
     assert_eq!(width.load(Ordering::SeqCst), 132);
     output_budget.add_permits(1);
     for byte in b'a'..=b'j' {
@@ -329,12 +431,14 @@ async fn real_localhost_ssh_supports_login_binary_output_resize_and_exit_tail() 
 async fn explicit_close_aborts_pending_ssh_session() {
     let (manager, confirmation, _, _) = fixture();
     let (tx, _) = mpsc::channel(8);
+    let (files, _) = mpsc::channel(4);
     let task = tokio::spawn(std::future::pending::<()>());
     let handle = task.abort_handle();
     manager.sessions.lock().insert(
         "one".into(),
         SshSession {
             input: tx,
+            files,
             confirmation,
             task,
             output_budget: Arc::new(Semaphore::new(8)),

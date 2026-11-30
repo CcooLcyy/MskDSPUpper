@@ -655,7 +655,7 @@ async fn connect_password_ssh_with_socket(
 ) -> Result<russh::client::Handle<PasswordSshHandler>, String> {
     observer.stage("SSH连接");
     if target.recovery_trust.is_some() {
-        observer.stage("直连原设备 SSH 连接与身份核验");
+        observer.stage("原设备 SSH 直连与身份核验");
     }
     if target
         .remote

@@ -13,6 +13,7 @@ import {
   ModbusTCPPage,
   ModuleOpsPage,
   OverviewPage,
+  RemoteOpsPage,
   RouteSuspense,
   SecurityAccessPage,
   SecurityLoginPage,
@@ -49,6 +50,14 @@ export const router = createBrowserRouter([
         element: (
           <RouteSuspense>
             <ModuleOpsPage />
+          </RouteSuspense>
+        ),
+      },
+      {
+        path: 'remote-ops',
+        element: (
+          <RouteSuspense>
+            <RemoteOpsPage />
           </RouteSuspense>
         ),
       },

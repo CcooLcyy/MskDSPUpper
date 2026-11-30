@@ -1265,7 +1265,7 @@ const AdvancedConfigPage: React.FC = () => {
               {!remoteSelectionReady ? <Text type="danger">正在确认设备连接方式，暂不能下发</Text> : null}
               {remoteSelection ? <Paragraph>
                 <Tag color="blue">平台远程设备：{remoteSelection.displayName}（{remoteSelection.device_id}）</Tag>
-                <Text type="secondary">通过平台隧道更新，仅支持密码认证。首次连接请先在远程 SSH 终端核验并信任设备指纹。</Text>
+                <Text type="secondary">通过平台隧道更新，仅支持密码认证。首次连接请先在「远程运维」选择「平台远程」，核验并信任设备指纹。</Text>
               </Paragraph> : null}
               <Form layout="vertical" size="small">
                 {remoteSelection ? <Form.Item label="远程设备 SSH 用户" validateStatus={targetUploadAccountValidation.ok ? undefined : 'error'} help={targetUploadAccountValidation.ok ? '目标由平台设备固定，无需填写现场 IP 或隧道端口' : targetUploadAccountValidation.error}>
@@ -1506,7 +1506,7 @@ const AdvancedConfigPage: React.FC = () => {
                 showIcon
                 title={isDeployingLowerUpdate ? '原任务正在执行，请查看进度' : '原任务尚未确认，请先处理原任务'}
                 description={deploymentTask?.remoteTarget
-                  ? `原设备：${deploymentTask.remoteTarget.device_id} · ${deploymentTask.remoteTarget.endpoint} · ${deploymentTask.uploadAccount}。请先查询原任务并确认结果；平台通道不可用时可在任务详情中选择直连原设备核验。`
+                  ? `原设备：${deploymentTask.remoteTarget.device_id} · ${deploymentTask.remoteTarget.endpoint} · ${deploymentTask.uploadAccount}。请先查询原任务并确认结果；平台通道不可用时可在任务详情中选择「直连」，连接原设备进行核验。`
                   : '原任务恢复记录无效，已暂停新安装，请检查本地恢复记录。'}
                 action={deploymentTask ? <Button onClick={openDeploymentDetails}>处理原任务</Button> : undefined}
               /> : null}

@@ -1,0 +1,86 @@
+.remote-ops-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.remote-ops-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-ops-host {
+  width: 220px;
+  max-width: 100%;
+}
+
+.remote-ops-port {
+  width: 110px;
+}
+
+.remote-ops-device {
+  width: 320px;
+  max-width: 100%;
+}
+
+.remote-ops-username {
+  width: 180px;
+  max-width: 100%;
+}
+
+.remote-ops-password {
+  width: 230px;
+  max-width: 100%;
+}
+
+.remote-ops-alert {
+  margin-top: 12px;
+}
+
+.remote-ops-terminal {
+  height: clamp(260px, calc(100vh - 320px), 720px);
+  min-width: 0;
+  padding: 8px;
+  background: #000;
+}
+
+.remote-ops-path {
+  flex: 1 1 220px;
+  width: auto;
+}
+
+.remote-ops-current-path {
+  display: block;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+
+.remote-ops-list {
+  margin: 12px 0;
+  overflow-x: auto;
+}
+
+.remote-ops-list .ant-btn-link {
+  height: auto;
+  padding: 0;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.remote-ops-preview {
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+
+.remote-ops-preview pre {
+  max-height: 320px;
+  padding: 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: var(--ant-color-bg-container);
+}

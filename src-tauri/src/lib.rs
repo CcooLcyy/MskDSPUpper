@@ -117,6 +117,8 @@ pub fn run() {
                 commands::remote::remote_ssh_resize,
                 commands::remote::remote_ssh_close,
                 commands::remote::remote_ssh_ack,
+                commands::remote::remote_ssh_read_dir,
+                commands::remote::remote_ssh_read_text,
                 commands::module_ops::get_module_info,
                 commands::module_ops::get_running_module_info,
                 commands::module_ops::start_module,

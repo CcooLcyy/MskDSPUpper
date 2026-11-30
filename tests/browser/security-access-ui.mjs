@@ -151,7 +151,7 @@ try {
   assert.equal(calls.filter(call => call.command === 'check_vertical_security_access').every(call => call.args.request.mode === 'direct'), true);
   await page.screenshot({ path: path.join(output, 'remote-pending.png'), fullPage: true });
   results.push('远程设备可选但 IP 通道待接入，禁止模拟连接或切全局目标');
-  await page.locator('.ant-segmented-item').filter({ hasText: '101 口直连' }).click();
+  await page.locator('.ant-segmented-item').filter({ hasText: '直连' }).click();
   await page.getByRole('button', { name: /检查直连/ }).click();
   await page.waitForFunction(() => window.__securityMock.resolve !== null);
   await page.getByRole('button', { name: '测试：配置页', exact: true }).click();

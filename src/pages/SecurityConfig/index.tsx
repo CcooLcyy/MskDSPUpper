@@ -529,7 +529,7 @@ const SecurityConfig: React.FC = () => {
               />
             </Form.Item>
           </div>
-          <div className="security-config-target-summary"><span>连接方式：SSH 直连 DSP</span><span>执行权限：设备 SSH 账号 + sudo</span></div>
+          <div className="security-config-target-summary"><span>连接方式：直连</span><span>执行权限：设备 SSH 账号 + sudo</span></div>
           </div>
           <details className="security-config-auth" open={connectionOptionsOpen} onToggle={event => setConnectionOptionsOpen(event.currentTarget.open)}>
             <summary>连接认证与部署选项</summary>

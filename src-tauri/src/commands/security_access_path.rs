@@ -123,12 +123,12 @@ fn ssh_failure_result(error: &str) -> AccessPathResult {
         return result;
     }
     for reason in [
-        "远程设备 SSH 主机身份尚未信任，请先在远程终端核验并确认主机指纹",
+        super::remote::REMOTE_HOST_UNTRUSTED,
         "设备 SSH 主机密钥已变化，已拒绝更新；请先核实设备身份",
         "远程设备 SSH 信任记录损坏，已拒绝更新",
     ] {
         if error == format!("SSH命令未完成（阶段：SSH连接）：{reason}") {
-            return not_started("DSP的SSH主机身份未通过核验，本次尚未执行访问通路配置。请先在远程终端核实设备身份并确认主机指纹；指纹变化时须核实原设备及信任记录。");
+            return not_started("DSP的SSH主机身份未通过核验，本次尚未执行访问通路配置。请在「远程运维」的「平台远程」核实设备身份并确认主机指纹；指纹变化时须核实原设备及信任记录。");
         }
     }
     unavailable("SSH 或 sudo 执行未成功返回，未确认远端操作是否开始或停止，DSP 可能保留部分配置；请核对连接凭据与当前网络")
@@ -418,7 +418,7 @@ fn validate_remote_path(device_id: &str, auth: &LowerUpdateSshAuthDto) -> Result
     }
     if !matches!(auth, LowerUpdateSshAuthDto::Password { .. }) {
         return Err(
-            "平台远程配置通路仅支持SSH密码认证；首次访问请先在远程终端确认设备主机指纹".into(),
+            "平台远程配置通路仅支持SSH密码认证；首次访问请先在「远程运维」的「平台远程」确认设备主机指纹".into(),
         );
     }
     Ok(())
@@ -467,11 +467,14 @@ mod tests {
     // 固定本机主机身份拒绝发生在命令发送前，明确未执行且不透传异常细节。
     #[test]
     fn remote_host_trust_rejection_reports_not_started() {
-        let error = "SSH命令未完成（阶段：SSH连接）：远程设备 SSH 主机身份尚未信任，请先在远程终端核验并确认主机指纹";
-        let result = ssh_failure_result(error);
+        let error = format!(
+            "SSH命令未完成（阶段：SSH连接）：{}",
+            super::super::remote::REMOTE_HOST_UNTRUSTED
+        );
+        let result = ssh_failure_result(&error);
         assert!(!result.applied);
         assert!(result.steps.iter().all(|step| step.state == "pending"));
-        assert!(result.message.contains("远程终端"));
+        assert!(result.message.contains("远程运维"));
         assert!(ssh_failure_result(&format!("{error} secret-output"))
             .steps
             .iter()

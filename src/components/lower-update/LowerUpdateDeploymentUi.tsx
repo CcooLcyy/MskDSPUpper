@@ -204,12 +204,12 @@ function LowerUpdateDeploymentTaskUi() {
           {succeeded && task.runtimeRefreshError ? <Button size="small" icon={<ReloadOutlined />} disabled={isRunning} onClick={() => void retryTask('reconnect')}>只重试业务连接</Button> : null}
           {task.remoteTarget && (task.stage === 'remote_unknown' || task.stage === 'rollback_failed' || missing) ? (
             <Space orientation="vertical" style={{ width: '100%' }}>
-              <Alert type="warning" title={missing ? '原任务不存在。结束前将再次核验原设备无安装任务且业务容器正常运行，并备份本地记录。结束会阻止原任务后续提交；不安装、不删除设备包或恢复材料，也不代表旧版本升级成功。' : task.stage === 'rollback_failed' ? '自动回退失败，原任务和恢复材料已保留。请人工检查设备后查询原任务，不能继续新建更新。' : '每次恢复只查询一次，执行中可稍后再次查询。出现通信错误请先检查具体原因；不要重复安装。首次连接请先在远程 SSH 终端确认设备指纹。'} />
+              <Alert type="warning" title={missing ? '原任务不存在。结束前将再次核验原设备无安装任务且业务容器正常运行，并备份本地记录。结束会阻止原任务后续提交；不安装、不删除设备包或恢复材料，也不代表旧版本升级成功。' : task.stage === 'rollback_failed' ? '自动回退失败，原任务和恢复材料已保留。请人工检查设备后查询原任务，不能继续新建更新。' : '每次恢复只查询一次，执行中可稍后再次查询。出现通信错误请先检查具体原因；不要重复安装。首次连接请先在「远程运维」选择「平台远程」，并确认设备指纹。'} />
               <Select
                 aria-label="原任务恢复连接方式"
                 value={recoveryMode}
                 disabled={isRunning}
-                options={[{ value: 'platform', label: '平台隧道' }, { value: 'direct', label: '直连原设备' }]}
+                options={[{ value: 'platform', label: '平台远程' }, { value: 'direct', label: '直连' }]}
                 onChange={(value) => { setRecoveryMode(value); setSshPassword(''); setSudoPassword(''); }}
               />
               {recoveryMode === 'direct' ? <>

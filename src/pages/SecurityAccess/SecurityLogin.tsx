@@ -343,7 +343,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, accessBusy,
   };
 
   return <section className="security-login-workbench" aria-label="纵密登录工作台">
-    {!session && <div className="security-login-context" aria-label={`当前连接：${mode === 'direct' ? '101 口直连' : `平台远程 · ${deviceLabel || deviceId || '尚未选择 DSP'}`}`}>
+    {!session && <div className="security-login-context" aria-label={`当前连接：${mode === 'direct' ? '直连' : `平台远程 · ${deviceLabel || deviceId || '尚未选择 DSP'}`}`}>
       {modeControls && <div className="security-login-mode-controls">{modeControls}</div>}
       <div className="security-login-target-summary"><span>纵密目标 <strong>11.22.33.44</strong></span><span>出口：DSP 108 口</span></div>
     </div>}
