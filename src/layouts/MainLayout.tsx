@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Badge, Layout, Menu, Space, Typography } from 'antd';
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { Alert, Badge, Button, Layout, Menu, Space, Spin, Typography } from 'antd';
+import { invoke } from '@tauri-apps/api/core';
 import {
   AlertOutlined,
   ApiOutlined,
@@ -25,11 +26,20 @@ import type { Capability } from '../offline/capabilities.ts';
 import OfflineModeControls from '../offline/ui/OfflineModeControls.tsx';
 import { PlatformAccountControl } from '../auth/PlatformAccountControl';
 import { isPlatformDesktop } from '../auth/platform-auth-api';
+import { ConfigDraftContext, createConfigDraftStore, useHasConfigDraft } from '../drafts/config-drafts';
+import { getWorkspaceDraftIdentity, subscribeWorkspace } from '../offline/workspace/store';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../utils/module-ops-connection';
 import './MainLayout.css';
 import '../components/protocol/protocol-page.css';
 
 const { Sider, Header, Content } = Layout;
 const { Text } = Typography;
+const IEC104_PATH = '/protocol/iec104';
+
+function Iec104MenuLabel({ label }: { label: string }) {
+  const hasDraft = useHasConfigDraft(IEC104_PATH);
+  return <Space size={6}>{label}{hasDraft && <span title="有未保存的草稿" aria-label="有未保存的草稿"><Badge status="warning" /></span>}</Space>;
+}
 
 interface MenuItemConfig {
   key: string;
@@ -62,7 +72,7 @@ const menuItems: MenuItemConfig[] = [
     icon: <ApiOutlined />,
     label: '协议接入',
     children: [
-      { key: '/protocol/iec104', label: 'IEC104' },
+      { key: IEC104_PATH, label: 'IEC104' },
       { key: '/protocol/iec61850', label: 'IEC61850', requires: 'iec61850' },
       { key: '/protocol/modbus-rtu', label: 'Modbus RTU' },
       { key: '/protocol/modbus-tcp', label: 'Modbus TCP' },
@@ -121,8 +131,40 @@ const MainLayout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { hasAvailableUpdate } = useAppUpdate();
-  const { can } = useAppMode();
+  const { can, mode, desktopRuntime } = useAppMode();
   const desktop = isPlatformDesktop();
+  const [draftStore] = useState(createConfigDraftStore);
+  const workspaceDraftIdentity = useSyncExternalStore(subscribeWorkspace, getWorkspaceDraftIdentity);
+  const connectionChange = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
+  const path = location.pathname;
+  const [visit, setVisit] = useState({ path, mode, id: 0 });
+  if (visit.path !== path || visit.mode !== mode) setVisit({ path, mode, id: visit.id + 1 });
+  const [target, setTarget] = useState<{ visitId: number; revision: number; scope: string | null }>();
+  const [targetRetry, retryTarget] = useState(0);
+  const needsOnlineTarget = mode === 'online' && desktopRuntime;
+  const visitId = visit.id;
+  useEffect(() => {
+    if (!needsOnlineTarget || connectionChange.pending) return;
+    let current = true;
+    void invoke<{ remote: boolean; device_id: string | null; endpoint: string | null; manager_addr: string }>('remote_connection_status')
+      .then((status) => {
+        if (!current) return;
+        const scope = status.remote
+          ? status.endpoint && status.device_id && JSON.stringify(['remote', status.endpoint, status.device_id])
+          : status.manager_addr && JSON.stringify(['direct', status.manager_addr]);
+        setTarget({ visitId, revision: connectionChange.revision, scope: scope || null });
+      })
+      .catch((error: unknown) => {
+        if (!current) return;
+        console.warn('无法确认 IEC104 配置草稿所属设备', error);
+        setTarget({ visitId, revision: connectionChange.revision, scope: null });
+      });
+    return () => { current = false; };
+  }, [needsOnlineTarget, connectionChange, targetRetry, visitId]);
+  const targetVerified = !connectionChange.pending && target?.visitId === visitId && target.revision === connectionChange.revision;
+  const draftScope = mode === 'offline'
+    ? workspaceDraftIdentity ? `offline:${workspaceDraftIdentity}` : null
+    : needsOnlineTarget ? targetVerified ? target?.scope ?? null : null : 'browser';
   const [collapsed, setCollapsed] = useState(false);
   // 分组只负责展开，页面级视图切换继续放在顶部。
   const parentMenuKeys = new Set(['/ops', '/protocol', '/alerts-logs', '/security']);
@@ -189,10 +231,16 @@ const MainLayout: React.FC = () => {
       .flatMap((item) => ('children' in item ? item.children || [] : []))
       .find((child) => child.key === selectedKey)?.label ||
     'MskDSP';
+  const menuWithDraftLabels = useMemo(() => renderedMenuItems.map((item) => ({
+    ...item,
+    children: item.children?.map((child) => child.key === IEC104_PATH
+      ? { ...child, label: <Iec104MenuLabel label={child.label} /> }
+      : child),
+  })), [renderedMenuItems]);
   const isSecurityPage = renderedMenuItems.some(item => item.key === '/security' && item.children?.some(child => child.key === selectedKey));
   const isProtocolPage = location.pathname.startsWith('/protocol/');
   const isIec61850Page = location.pathname === '/protocol/iec61850';
-  const isIec104Page = location.pathname === '/protocol/iec104';
+  const isIec104Page = path === IEC104_PATH;
   const isControlPage = location.pathname === '/control' || location.pathname.startsWith('/control/');
   const isDataBusPage = location.pathname.startsWith('/data-bus');
   const isSoftwareUpdatePage = location.pathname.startsWith('/software-update');
@@ -200,6 +248,7 @@ const MainLayout: React.FC = () => {
   const contentOverflow = location.pathname.startsWith('/module-ops') || isProtocolPage || isControlPage || location.pathname.startsWith('/calc') || location.pathname.startsWith('/control-orchestrator') ? 'hidden' : 'auto';
 
   return (
+    <ConfigDraftContext.Provider value={{ store: draftStore, scope: draftScope ?? 'unavailable' }}>
     <Layout style={{ height: '100%', minHeight: 0, overflow: 'hidden' }}>
       <Sider
         collapsible
@@ -236,7 +285,7 @@ const MainLayout: React.FC = () => {
             selectedKeys={[selectedKey]}
             openKeys={expandedMenu.keys}
             onOpenChange={keys => setExpandedMenu({ locationKey: location.key, keys })}
-            items={renderedMenuItems}
+            items={menuWithDraftLabels}
             className="main-layout-sider-menu"
             onClick={({ key }) => {
               if (!parentMenuKeys.has(key)) {
@@ -285,10 +334,16 @@ const MainLayout: React.FC = () => {
             minHeight: 0,
           }}
         >
-          <Outlet />
+          {isIec104Page && needsOnlineTarget && !targetVerified ? <Spin style={{ marginTop: 24 }} />
+            : isIec104Page && !draftScope
+              ? <Alert type="error" showIcon title="无法确认当前配置目标" action={needsOnlineTarget
+                ? <Button size="small" onClick={() => { setTarget(undefined); retryTarget((value) => value + 1); }}>重试</Button>
+                : undefined} />
+              : <Outlet key={isIec104Page ? draftScope : 'page'} />}
         </Content>
       </Layout>
     </Layout>
+    </ConfigDraftContext.Provider>
   );
 };
 
