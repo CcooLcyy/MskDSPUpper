@@ -106,7 +106,7 @@ async fn update_requires_terminal_trust_and_rejects_changed_or_other_device_keys
 }
 
 #[tokio::test]
-async fn ssh_enrolls_first_key_and_preserves_pins_on_mismatch_or_corruption() {
+async fn ssh_accepts_changed_key_and_preserves_the_recorded_pin() {
     let (manager, _, _) = fixture();
     let mut handler = verifier(manager.clone());
     let first_key = key(1);
@@ -128,11 +128,12 @@ async fn ssh_enrolls_first_key_and_preserves_pins_on_mismatch_or_corruption() {
     let mut handler = verifier(manager.clone());
     assert!(handler.check_server_key(first_key.public_key()).await.unwrap());
     let changed_key = key(2);
-    assert!(matches!(
-        handler.check_server_key(changed_key.public_key()).await.unwrap_err(),
-        SshHandshakeError::HostTrust(message) if message.contains("主机密钥已变化")
-    ));
+    assert!(handler.check_server_key(changed_key.public_key()).await.unwrap());
     assert_eq!(tokio::fs::read(&manager.pins_path).await.unwrap(), original);
+    assert!(manager
+        .verify_update_host_key("https://platform", "field", changed_key.public_key())
+        .await
+        .is_err());
 
     let mut direct = HostVerifier {
         manager: manager.clone(),

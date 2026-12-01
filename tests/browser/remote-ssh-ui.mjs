@@ -573,7 +573,7 @@ try {
     assert.equal(await page.getByText('SHA256:current-new', { exact: true }).isVisible(), true);
     results.push('历史基线的旧会话确认回调不会覆盖新指纹');
   } else {
-    const changedHostKey = '设备 SSH 主机密钥已变化，已拒绝连接；请核实设备身份后再处理信任记录';
+    const handshakeError = 'SSH 握手失败';
     const retry = page.getByRole('button', { name: '重试连接', exact: true });
     const connected = page.getByText('SSH 已连接', { exact: true });
     await page.evaluate(message => {
@@ -581,15 +581,15 @@ try {
       mock.previousSessionEvents = mock.events;
       mock.resolveOpen('fixture-session-old');
       mock.events.onmessage({ type: 'closed', message });
-    }, changedHostKey);
-    const mismatch = page.getByText(changedHostKey, { exact: true }).first();
-    await mismatch.waitFor();
+    }, handshakeError);
+    const failure = page.getByText(handshakeError, { exact: true }).first();
+    await failure.waitFor();
     await retry.waitFor();
     await page.evaluate(async () => {
       await new Promise(requestAnimationFrame);
       await new Promise(requestAnimationFrame);
     });
-    assert.equal(await mismatch.isVisible(), true);
+    assert.equal(await failure.isVisible(), true);
     assert.equal(await connected.count(), 0);
     assert.equal(await trust.count(), 0);
     assert.equal(await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length), 4);
@@ -608,7 +608,7 @@ try {
     assert.equal(await connected.isVisible(), true);
     assert.equal(await retry.count(), 0);
     assert.equal(await page.getByText('fixture-closed-old-session', { exact: true }).count(), 0);
-    results.push('主机密钥变化时显示拒绝原因并等待手动重试，旧会话关闭事件不会影响新连接');
+    results.push('SSH 握手失败时显示原因并等待手动重试，旧会话关闭事件不会影响新连接');
   }
   await leaveWorkspace();
   await page.locator('.xterm').waitFor({ state: 'detached' });

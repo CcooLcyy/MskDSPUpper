@@ -153,12 +153,12 @@ impl RemoteSshManager {
         }
     }
 
-    fn verify_or_record_host_key(
+    fn record_first_host_key(
         &self,
         identity: String,
         fingerprint: String,
     ) -> Result<(), SshHandshakeError> {
-        // 让读、比较和写均在同一把锁内完成，即使调用方取消连接。
+        // 让读取和首次写入在同一把锁内完成，即使调用方取消连接。
         let _guard = self.pins.blocking_lock();
         let mut pins: HashMap<String, String> = match std::fs::read(&self.pins_path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
@@ -167,13 +167,9 @@ impl RemoteSshManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(_) => return Err(SshHandshakeError::HostTrust("无法读取 SSH 主机信任记录")),
         };
-        if let Some(expected) = pins.get(&identity) {
-            if expected == &fingerprint {
-                return Ok(());
-            }
-            return Err(SshHandshakeError::HostTrust(
-                "设备 SSH 主机密钥已变化，已拒绝连接；请核实设备身份后再处理信任记录",
-            ));
+        // 远程运维接受服务端密钥，保留已记录的指纹供更新流程核验。
+        if pins.contains_key(&identity) {
+            return Ok(());
         }
 
         const SAVE_FAILED: SshHandshakeError =
@@ -286,7 +282,7 @@ impl russh::client::Handler for HostVerifier {
         let manager = Arc::clone(&self.manager);
         let identity = self.identity.clone();
         // russh 在验证初次密钥交换签名后调用此处，密码认证尚未开始。
-        tokio::task::spawn_blocking(move || manager.verify_or_record_host_key(identity, fingerprint))
+        tokio::task::spawn_blocking(move || manager.record_first_host_key(identity, fingerprint))
             .await
             .map_err(|_| SshHandshakeError::HostTrust("无法校验 SSH 主机信任记录"))??;
         Ok(true)
