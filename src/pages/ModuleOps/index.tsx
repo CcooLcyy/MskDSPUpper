@@ -18,7 +18,6 @@ import { api } from '../../adapters';
 import type { ModuleInfo, ModuleRunningInfo } from '../../adapters';
 import { invoke } from '@tauri-apps/api/core';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
-import { changeModuleOpsConnection } from '../../utils/module-ops-connection';
 import { createModuleOpsRequestScope } from '../../utils/module-ops-request';
 import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-events';
 import { validateManagerAddress } from '../../utils/network';
@@ -111,15 +110,7 @@ const ModuleOps: React.FC = () => {
           const address = normalizeManagerAddr(options.address);
           await saveManagerAddress(address);
           signal.throwIfAborted();
-          const status = desktop && direct
-            ? await invoke<{ remote: boolean; manager_addr: string }>('remote_connection_status') : undefined;
-          signal.throwIfAborted();
-          const setAddress = () => api.setManagerAddr(address, options.forceReconnect ?? false);
-          if (status && !status.remote && status.manager_addr !== address) {
-            await changeModuleOpsConnection(setAddress);
-          } else {
-            await setAddress();
-          }
+          await api.setManagerAddr(address, options.forceReconnect ?? false, signal);
           signal.throwIfAborted();
         }
         const runningInfo = await api.getRunningModuleInfo();
@@ -148,7 +139,7 @@ const ModuleOps: React.FC = () => {
         setConnecting(false);
       }
     }
-  }, [desktop, messageApi, normalizeManagerAddr, requests]);
+  }, [messageApi, normalizeManagerAddr, requests]);
 
   useEffect(() => {
     mounted.current = true;

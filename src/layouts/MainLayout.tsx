@@ -21,6 +21,7 @@ import { useAppUpdate } from '../components/app-update/app-update-context';
 import SoftwareUpdateHeaderViewSwitcher from '../components/app-update/SoftwareUpdateHeaderViewSwitcher';
 import { LowerUpdateDeploymentHeader } from '../components/lower-update/LowerUpdateDeploymentUi';
 import ProtocolHeaderViewSwitcher from '../components/protocol/ProtocolHeaderViewSwitcher';
+import RemoteOpsHost from '../components/remote/RemoteOpsHost';
 import { useAppMode } from '../offline/app-mode-context.ts';
 import type { Capability } from '../offline/capabilities.ts';
 import OfflineModeControls from '../offline/ui/OfflineModeControls.tsx';
@@ -35,6 +36,7 @@ import '../components/protocol/protocol-page.css';
 const { Sider, Header, Content } = Layout;
 const { Text } = Typography;
 const IEC104_PATH = '/protocol/iec104';
+const REMOTE_OPS_PATH = '/remote-ops';
 
 function Iec104MenuLabel({ label }: { label: string }) {
   const hasDraft = useHasConfigDraft(IEC104_PATH);
@@ -64,7 +66,7 @@ const menuItems: MenuItemConfig[] = [
     requires: 'module.ops',
     children: [
       { key: '/module-ops', label: '模块运维' },
-      { key: '/remote-ops', label: '远程运维', desktopOnly: true },
+      { key: REMOTE_OPS_PATH, label: '远程运维', desktopOnly: true },
     ],
   },
   {
@@ -244,6 +246,7 @@ const MainLayout: React.FC = () => {
   const isControlPage = location.pathname === '/control' || location.pathname.startsWith('/control/');
   const isDataBusPage = location.pathname.startsWith('/data-bus');
   const isSoftwareUpdatePage = location.pathname.startsWith('/software-update');
+  const isRemoteOpsPage = selectedKey === REMOTE_OPS_PATH;
   const suppressHeaderTitle = isProtocolPage || isControlPage;
   const contentOverflow = location.pathname.startsWith('/module-ops') || isProtocolPage || isControlPage || location.pathname.startsWith('/calc') || location.pathname.startsWith('/control-orchestrator') ? 'hidden' : 'auto';
 
@@ -334,6 +337,7 @@ const MainLayout: React.FC = () => {
             minHeight: 0,
           }}
         >
+          {navigableKeys.includes(REMOTE_OPS_PATH) && <RemoteOpsHost visible={isRemoteOpsPage} />}
           {isIec104Page && needsOnlineTarget && !targetVerified ? <Spin style={{ marginTop: 24 }} />
             : isIec104Page && !draftScope
               ? <Alert type="error" showIcon title="无法确认当前配置目标" action={needsOnlineTarget

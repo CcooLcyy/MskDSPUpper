@@ -26,6 +26,9 @@ const component = baseline ? snapshot.replaceAll('\\', '/') : componentPath;
 const entry = path.join(output, 'entry.tsx');
 const appModule = JSON.stringify('/@fs/' + component);
 const authModule = JSON.stringify('/@fs/' + root + '/src/auth/platform-auth-context.ts');
+const workspaceHostModule = JSON.stringify('/@fs/' + root + '/src/components/remote/RemoteOpsHost.tsx');
+const connectionModule = JSON.stringify('/@fs/' + root + '/src/utils/module-ops-connection.ts');
+const adapterModule = JSON.stringify('/@fs/' + root + '/src/adapters/tauri.ts');
 await fs.writeFile(entry, baseline ? `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -34,26 +37,39 @@ const callback = () => {};
 const connected = async () => {};
 createRoot(document.getElementById('root')!).render(<React.StrictMode><RemoteAccessPanel directAddress="192.0.2.1:17000" onModeChange={callback} onConnected={connected}/></React.StrictMode>);
 ` : `
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import RemoteOps from ${appModule};
+import RemoteOpsHost from ${workspaceHostModule};
 import { PlatformAuthContext } from ${authModule};
+import { changeModuleOpsConnection } from ${connectionModule};
+import { api } from ${adapterModule};
 function Fixture() {
   const [connectionState, setConnectionState] = useState('online');
   const [phase, setPhase] = useState('authenticated');
+  const persistent = new URLSearchParams(window.location.search).has('persistent');
+  const { pathname } = useLocation();
+  useEffect(() => {
+    if (persistent && pathname === '/other') void api.setManagerAddr('192.0.2.10:017000');
+  }, [pathname, persistent]);
+  function useDirect() {
+    const select = async () => { (window as any).__sshMock.moduleOpsDirect = true; };
+    void changeModuleOpsConnection(select);
+  }
   const snapshot = { phase, status: { connection_state: connectionState } };
   return <PlatformAuthContext.Provider value={{ controller: {} as any, snapshot: snapshot as any }}>
     <button onClick={() => setConnectionState('reconnecting')}>模拟平台暂不可用</button>
     <button onClick={() => setConnectionState('online')}>模拟平台恢复</button>
     <button onClick={() => setPhase('locked')}>模拟平台登录失效</button>
     <Routes>
-      <Route path="/remote-ops" element={<><Link to="/other">离开远程运维</Link><RemoteOps /></>} />
+      <Route path="/remote-ops" element={<><Link to="/other">离开远程运维</Link>{!persistent && <RemoteOps />}</>} />
       <Route path="/other" element={<>
-        <button onClick={() => { (window as any).__sshMock.moduleOpsDirect = true; }}>模块运维切换直连</button>
+        <button onClick={useDirect}>模块运维切换直连</button>
         <Link to="/remote-ops?device=stale-fixture-device">打开远程运维</Link>
       </>} />
     </Routes>
+    {persistent && <RemoteOpsHost visible={pathname === '/remote-ops'} />}
   </PlatformAuthContext.Provider>;
 }
 createRoot(document.getElementById('root')!).render(
@@ -144,7 +160,8 @@ try {
       },
     };
   });
-  await page.goto(`http://127.0.0.1:${address.port}/__ssh-regression`);
+  const fixtureUrl = `http://127.0.0.1:${address.port}/__ssh-regression`;
+  await page.goto(baseline ? fixtureUrl : fixtureUrl + '?persistent');
   const openWorkspace = async () => {
     if (baseline) {
       await page.getByRole('button', { name: 'SSH 终端', exact: true }).click();
@@ -163,6 +180,78 @@ try {
     await sshAccountInput.fill('fixture-user');
     await sshPasswordInput.fill('fixture-password');
     await loginButton.click();
+  }
+  if (!baseline) {
+    const sshCalls = () => page.evaluate(() => window.__sshMock.calls.filter(call =>
+      ['remote_ssh_open', 'remote_ssh_close', 'set_manager_addr'].includes(call.command)));
+    await page.waitForFunction(() => window.__sshMock.calls.some(call => call.command === 'remote_connection_status'));
+    assert.deepEqual(await sshCalls(), [], '首次打开远程运维前不建立 SSH');
+    await openWorkspace();
+    await page.waitForFunction(() => window.__sshMock.resolveOpen);
+    await page.evaluate(() => {
+      window.__sshMock.resolveOpen('fixture-navigation-session');
+      window.__sshMock.events.onmessage({ type: 'connected' });
+    });
+    await page.getByText('SSH 已连接', { exact: true }).waitFor();
+    await leaveWorkspace();
+    await page.locator('.remote-ops-page').waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('.xterm').count(), 1, '离开后保留原终端');
+    const resizeCount = () => page.evaluate(() => window.__sshMock.calls.filter(call =>
+      call.command === 'remote_ssh_resize' && call.sessionId === 'fixture-navigation-session').length);
+    const visibleResizeCount = await resizeCount();
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ ...originalViewport, width: originalViewport.width + 120 });
+    await page.evaluate(() => {
+      const bytes = Array.from(new TextEncoder().encode('output while hidden\r\n'));
+      window.__sshMock.events.onmessage({ type: 'data', bytes });
+    });
+    await page.waitForFunction(() => window.__sshMock.calls.some(call =>
+      call.command === 'remote_ssh_ack' && call.sessionId === 'fixture-navigation-session'));
+    assert.equal(await resizeCount(), visibleResizeCount);
+    await openWorkspace();
+    await page.getByText('SSH 已连接', { exact: true }).waitFor();
+    await page.waitForFunction(() =>
+      document.querySelector('.xterm-rows')?.textContent?.includes('output while hidden'));
+    await page.waitForFunction(previousCount => window.__sshMock.calls.filter(call =>
+      call.command === 'remote_ssh_resize' && call.sessionId === 'fixture-navigation-session').length > previousCount,
+    visibleResizeCount);
+    await page.setViewportSize(originalViewport);
+    await page.getByRole('tab', { name: '远程文件' }).click();
+    await page.getByRole('button', { name: '打开 logs', exact: true }).click();
+    await page.getByText('当前目录 /home/fixture/logs', { exact: true }).waitFor();
+    await leaveWorkspace();
+    await openWorkspace();
+    await page.getByText('当前目录 /home/fixture/logs', { exact: true }).waitFor();
+    assert.deepEqual((await sshCalls()).map(call => call.command), ['remote_ssh_open']);
+    results.push('跨路由切换保留 SSH、终端输出和当前文件目录，后台继续消费输出');
+
+    await leaveWorkspace();
+    await page.getByRole('button', { name: '模块运维切换直连', exact: true }).click();
+    await page.getByText('fixture-user@192.0.2.10:2222', { exact: true }).waitFor({ state: 'attached' });
+    await page.waitForFunction(() => window.__sshMock.calls.some(call =>
+      call.command === 'remote_ssh_close' && call.sessionId === 'fixture-navigation-session'));
+    assert.deepEqual((await sshCalls()).map(call => call.command), ['remote_ssh_open', 'remote_ssh_close']);
+    await openWorkspace();
+    await page.waitForFunction(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length === 2);
+    const directOpen = (await sshCalls()).at(-1);
+    assert.deepEqual(directOpen.target, { mode: 'direct', manager_addr: '192.0.2.10:17000' });
+    await page.evaluate(() => {
+      window.__sshMock.resolveOpen('fixture-navigation-direct');
+      window.__sshMock.events.onmessage({ type: 'connected' });
+    });
+    await page.getByText('SSH 已连接', { exact: true }).waitFor();
+    await leaveWorkspace();
+    await openWorkspace();
+    await page.getByText('SSH 已连接', { exact: true }).waitFor();
+    assert.deepEqual((await sshCalls()).map(call => call.command), ['remote_ssh_open', 'remote_ssh_close', 'remote_ssh_open']);
+    results.push('后台切换设备关闭旧会话，返回后才连接新目标，相同直连地址恢复不触发重连');
+    await leaveWorkspace();
+    await page.getByRole('button', { name: '模拟平台登录失效', exact: true }).click();
+    await page.waitForFunction(() => window.__sshMock.calls.some(call =>
+      call.command === 'remote_ssh_close' && call.sessionId === 'fixture-navigation-direct'));
+    await page.locator('.xterm').waitFor({ state: 'detached' });
+    results.push('在其他页面退出平台仍会释放后台 SSH 会话');
+    await page.goto(fixtureUrl);
   }
   if (!baseline) {
     await page.evaluate(() => {

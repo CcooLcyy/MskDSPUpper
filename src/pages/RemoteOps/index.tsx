@@ -14,7 +14,7 @@ interface MaintenanceRead {
   error: string;
 }
 
-function RemoteOpsView({ platformAvailable }: { platformAvailable: boolean }) {
+function RemoteOpsView({ platformAvailable, visible }: { platformAvailable: boolean; visible: boolean }) {
   const { pending, revision } = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
   const [maintenance, setMaintenance] = useState<MaintenanceRead | null>(null);
 
@@ -74,13 +74,13 @@ function RemoteOpsView({ platformAvailable }: { platformAvailable: boolean }) {
       {profile?.auth_method === 'certificate' && <Alert className="remote-ops-alert" type="warning" showIcon
         title="远程运维需要使用设备密码登录，请在模块运维的「设备维护凭据」中配置" />}
     </Card>
-    <SshWorkspace key={targetKey} target={target} canOpen={canOpen} />
+    <SshWorkspace key={targetKey} target={target} canOpen={canOpen} visible={visible} />
   </div>;
 }
 
-export default function RemoteOps() {
+export default function RemoteOps({ visible = true }: { visible?: boolean }) {
   const { snapshot } = usePlatformAuth();
   if (!isPlatformDesktop() || snapshot.phase !== 'authenticated') return null;
 
-  return <RemoteOpsView platformAvailable={snapshot.status?.connection_state === 'online'} />;
+  return <RemoteOpsView platformAvailable={snapshot.status?.connection_state === 'online'} visible={visible} />;
 }

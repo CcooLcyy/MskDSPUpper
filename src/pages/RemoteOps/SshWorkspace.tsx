@@ -15,7 +15,15 @@ type SshEvent = HostKeyEvent | { type: 'connected' } | { type: 'data'; bytes: nu
 
 const connectingNotice = { message: '正在连接并认证 SSH', ended: false };
 
-export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMaintenanceTarget | null; canOpen: boolean }) {
+export default function SshWorkspace({ target, canOpen, visible }: {
+  target: ModuleOpsMaintenanceTarget | null;
+  canOpen: boolean;
+  visible: boolean;
+}) {
+  const [connectionEnabled, setConnectionEnabled] = useState(false);
+  const shouldConnect = canOpen && (visible || connectionEnabled);
+  // 隐藏页面时继续使用现有会话，新目标等到页面可见后再连接。
+  if (shouldConnect !== connectionEnabled) setConnectionEnabled(shouldConnect);
   const [hostKey, setHostKey] = useState<HostKeyEvent | null>(null);
   const [sshSessionId, setSshSessionId] = useState<string | null>(null);
   const [sshConnected, setSshConnected] = useState(false);
@@ -83,7 +91,7 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
       const fit = new FitAddon();
       currentTerm.loadAddon(fit);
       currentTerm.open(terminalElement);
-      fit.fit();
+      if (terminalElement.clientWidth && terminalElement.clientHeight) fit.fit();
 
       observer = new ResizeObserver(() => {
         if (disposed || !terminalElement.clientWidth || !terminalElement.clientHeight) return;
@@ -187,10 +195,10 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
     queueMicrotask(() => {
       if (epoch !== sessionEpoch.current) return;
       resetSsh();
-      if (canOpen && terminal) void openSsh(terminal);
+      if (shouldConnect && terminal) void openSsh(terminal);
     });
     return invalidateSsh;
-  }, [canOpen, connectionRevision, invalidateSsh, resetSsh, terminal]);
+  }, [shouldConnect, connectionRevision, invalidateSsh, resetSsh, terminal]);
 
   async function trustHost(accept: boolean) {
     const current = session.current;

@@ -13,7 +13,6 @@ import {
   ModbusTCPPage,
   ModuleOpsPage,
   OverviewPage,
-  RemoteOpsPage,
   RouteSuspense,
   SecurityAccessPage,
   SecurityLoginPage,
@@ -55,11 +54,8 @@ export const router = createBrowserRouter([
       },
       {
         path: 'remote-ops',
-        element: (
-          <RouteSuspense>
-            <RemoteOpsPage />
-          </RouteSuspense>
-        ),
+        // 由主布局持续挂载，保留跨页面的 SSH 会话。
+        element: null,
       },
       {
         path: 'protocol/iec104',
