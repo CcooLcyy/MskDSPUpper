@@ -6,6 +6,7 @@ use russh_sftp::{
 };
 use serde::Serialize;
 use std::{future::Future, path::PathBuf, time::Duration};
+use tauri::ipc::Channel;
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -13,6 +14,7 @@ use tokio::{
 
 #[path = "remote_ssh_transfers.rs"]
 mod transfers;
+pub use transfers::DownloadProgress;
 
 const PREVIEW_LIMIT: usize = 128 * 1024;
 const READ_BLOCK: usize = 32 * 1024;
@@ -63,7 +65,8 @@ pub(super) enum FileRequest {
     Download {
         path: String,
         downloads: PathBuf,
-        reply: oneshot::Sender<Result<String, String>>,
+        progress: Channel<DownloadProgress>,
+        reply: oneshot::Sender<Result<PathBuf, String>>,
     },
     Upload {
         directory: String,
@@ -137,12 +140,13 @@ pub(super) async fn serve(ssh: &Handle<HostVerifier>, mut requests: mpsc::Receiv
             FileRequest::ReadText { path, reply } => {
                 send_result(reply, read_text(sftp, &path), Some(OPERATION_TIMEOUT)).await
             }
-            FileRequest::Download { path, downloads, reply } => {
-                let download = async {
-                    transfers::download(sftp, &path, &downloads)
-                        .await
-                        .map(|path| path.to_string_lossy().into_owned())
-                };
+            FileRequest::Download {
+                path,
+                downloads,
+                progress,
+                reply,
+            } => {
+                let download = transfers::download(sftp, &path, &downloads, progress);
                 send_result(reply, download, None).await
             }
             FileRequest::Upload { directory, paths, reply } => {

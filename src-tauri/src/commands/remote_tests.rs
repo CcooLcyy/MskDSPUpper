@@ -353,6 +353,10 @@ impl russh_sftp::server::Handler for TestDirectory {
         if start >= DOWNLOAD_BYTES.len() {
             return Err(StatusCode::Eof);
         }
+        if start == 0 {
+            // 让首个数据块跨过进度节流间隔，验证传输中的快照。
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         let end = start.saturating_add(len as usize).min(DOWNLOAD_BYTES.len());
         Ok(Data { id, data: DOWNLOAD_BYTES[start..end].to_vec() })
     }
@@ -449,11 +453,26 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     tokio::fs::create_dir(&downloads).await.unwrap();
     let existing = downloads.join("fixture.bin");
     tokio::fs::write(&existing, b"keep existing").await.unwrap();
+    let download_events = Arc::new(Mutex::new(Vec::new()));
+    let received_events = Arc::clone(&download_events);
+    let progress = Channel::new(move |body| {
+        if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+            let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let saving = event["saving"].as_bool() == Some(true);
+            received_events.lock().push(event);
+            if saving {
+                // 界面在保存前离开时，通知失败也应继续保存。
+                return Err(tauri::Error::WebviewNotFound);
+            }
+        }
+        Ok(())
+    });
     let (reply, response) = oneshot::channel();
     files
         .send(FileRequest::Download {
             path: "/fixture.bin".into(),
             downloads: downloads.clone(),
+            progress,
             reply,
         })
         .await
@@ -463,7 +482,35 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
         .unwrap()
         .unwrap()
         .unwrap();
-    let downloaded = PathBuf::from(downloaded);
+    {
+        let events = download_events.lock();
+        assert_eq!(events.first().unwrap(), &serde_json::json!({
+            "downloaded_bytes": 0,
+            "completed_files": 0,
+            "current_file": null,
+            "saving": false,
+        }));
+        assert!(events.contains(&serde_json::json!({
+            "downloaded_bytes": DOWNLOAD_BYTES.len(),
+            "completed_files": 0,
+            "current_file": {
+                "path": "/fixture.bin",
+                "downloaded_bytes": DOWNLOAD_BYTES.len(),
+                "total_bytes": DOWNLOAD_BYTES.len(),
+            },
+            "saving": false,
+        })));
+        assert_eq!(events.last().unwrap(), &serde_json::json!({
+            "downloaded_bytes": DOWNLOAD_BYTES.len(),
+            "completed_files": 1,
+            "current_file": null,
+            "saving": true,
+        }));
+        assert_eq!(
+            events.iter().filter(|event| event["saving"].as_bool() == Some(true)).count(),
+            1
+        );
+    }
     assert_eq!(tokio::fs::read(&existing).await.unwrap().as_slice(), b"keep existing");
     assert_eq!(tokio::fs::read(&downloaded).await.unwrap(), DOWNLOAD_BYTES);
     assert_eq!(

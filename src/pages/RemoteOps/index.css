@@ -69,6 +69,13 @@
   overflow-wrap: anywhere;
 }
 
+.remote-ops-download {
+  display: grid;
+  gap: 4px;
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+}
+
 .remote-ops-list {
   margin: 12px 0;
   overflow-x: auto;

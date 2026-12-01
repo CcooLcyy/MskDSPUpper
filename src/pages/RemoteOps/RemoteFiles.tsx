@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ComponentPropsWithRef } from 'react';
-import { Alert, Button, Dropdown, Empty, Input, Table, Typography } from 'antd';
+import { Alert, Button, Dropdown, Empty, Input, Progress, Spin, Table, Typography } from 'antd';
 import { DownloadOutlined, FileOutlined, FolderOutlined, ReloadOutlined, UploadOutlined, UpOutlined } from '@ant-design/icons';
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
 
@@ -9,7 +9,14 @@ type EntryKind = 'directory' | 'file' | 'symlink' | 'other';
 interface DirectoryEntry { name: string; kind: EntryKind; size: number | null; modified_at: number | null }
 interface DirectoryListing { path: string; entries: DirectoryEntry[] }
 interface TextPreview { text: string; truncated: boolean }
-type TransferKind = 'download' | 'upload';
+interface DownloadProgress {
+  downloaded_bytes: number;
+  completed_files: number;
+  current_file: { path: string; downloaded_bytes: number; total_bytes: number | null } | null;
+  saving: boolean;
+}
+type ActiveDownload = { kind: 'download'; path: string; name: string; directory: boolean; progress: DownloadProgress | null };
+type ActiveTransfer = ActiveDownload | { kind: 'upload' };
 type TransferFeedback = { type: 'success' | 'error'; title: string; path?: string };
 type RemoteFileRowProps = ComponentPropsWithRef<'tr'> & { downloadAction?: { disabled: boolean; run: () => void } };
 
@@ -42,6 +49,31 @@ function formatSize(bytes: number) {
   return `${unit === 0 ? value.toLocaleString('zh-CN') : fractionalSize.format(value)} ${sizeUnits[unit]}`;
 }
 
+function DownloadStatus({ transfer }: { transfer: ActiveDownload }) {
+  const { path, name, directory, progress } = transfer;
+  const saving = progress?.saving ?? false;
+  const file = saving ? null : progress?.current_file;
+  const knownSize = file?.total_bytes != null;
+  const currentPath = file?.path.startsWith(`${path}/`) ? file.path.slice(path.length + 1) : file?.path;
+
+  return <section className="remote-ops-download" aria-label="下载进度">
+    <div className="remote-ops-controls">
+      {!knownSize && <Spin size="small" aria-hidden />}
+      <Typography.Text strong role="status">{saving ? '正在保存' : '正在下载'} {name}</Typography.Text>
+    </div>
+    {(directory || !knownSize) && <Typography.Text type="secondary">
+      已下载 {formatSize(progress?.downloaded_bytes ?? 0)}
+      {directory && ` · 已完成 ${progress?.completed_files ?? 0} 个文件`}
+    </Typography.Text>}
+    {directory && currentPath && <Typography.Text type="secondary">当前文件 {currentPath}</Typography.Text>}
+    {file?.total_bytes != null && <>
+      <Typography.Text type="secondary">{formatSize(file.downloaded_bytes)} / {formatSize(file.total_bytes)}</Typography.Text>
+      <Progress status="active" aria-label={directory ? '当前文件下载进度' : '文件下载进度'}
+        percent={file.total_bytes === 0 ? 100 : Math.min(100, Math.floor(file.downloaded_bytes / file.total_bytes * 100))} />
+    </>}
+  </section>;
+}
+
 function RemoteFileRow({ downloadAction, ...rowProps }: RemoteFileRowProps) {
   const row = <tr {...rowProps} />;
   if (!downloadAction) return row;
@@ -65,12 +97,12 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
   const [preview, setPreview] = useState<(TextPreview & { path: string }) | null>(null);
   const [previewError, setPreviewError] = useState('');
   const [previewBusy, setPreviewBusy] = useState(false);
-  const [transferKind, setTransferKind] = useState<TransferKind | null>(null);
+  const [activeTransfer, setActiveTransfer] = useState<ActiveTransfer | null>(null);
   const [transferFeedback, setTransferFeedback] = useState<TransferFeedback | null>(null);
   const directoryGeneration = useRef(0);
   const previewGeneration = useRef(0);
   const transferToken = useRef<symbol | null>(null);
-  const listBusy = directoryBusy || transferKind !== null;
+  const listBusy = directoryBusy || activeTransfer !== null;
   const transferBlocked = listBusy || previewBusy;
 
   const readDirectory = useCallback(async (path: string | null) => {
@@ -121,11 +153,11 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
     }
   }
 
-  function startTransfer(kind: TransferKind) {
+  function startTransfer(transfer: ActiveTransfer) {
     if (transferToken.current || directoryBusy || previewBusy) return null;
     const token = Symbol();
     transferToken.current = token;
-    setTransferKind(kind);
+    setActiveTransfer(transfer);
     setTransferFeedback(null);
     return token;
   }
@@ -133,14 +165,18 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
   function endTransfer(token: symbol) {
     if (transferToken.current !== token) return;
     transferToken.current = null;
-    setTransferKind(null);
+    setActiveTransfer(null);
   }
 
-  async function download(path: string) {
-    const token = startTransfer('download');
+  async function download(path: string, entry: DirectoryEntry) {
+    const transfer: ActiveDownload = { kind: 'download', path, name: entry.name, directory: entry.kind === 'directory', progress: null };
+    const token = startTransfer(transfer);
     if (!token) return;
     try {
-      const localPath = await invoke<string>('remote_ssh_download', { sessionId, path });
+      const progress = new Channel<DownloadProgress>(value => {
+        if (transferToken.current === token) setActiveTransfer({ ...transfer, progress: value });
+      });
+      const localPath = await invoke<string>('remote_ssh_download', { sessionId, path, progress });
       if (transferToken.current === token) setTransferFeedback({ type: 'success', title: '已保存到系统下载目录', path: localPath });
     } catch (error) {
       if (transferToken.current === token) setTransferFeedback({ type: 'error', title: `下载失败：${sshUiError(error)}` });
@@ -150,7 +186,7 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
   }
 
   async function upload(directory: string, selectDirectory: boolean) {
-    const token = startTransfer('upload');
+    const token = startTransfer({ kind: 'upload' });
     if (!token) return;
     let requested = false;
     try {
@@ -196,8 +232,9 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
         onClick={() => { if (listing) void upload(listing.path, true); }}>上传文件夹</Button>
     </form>
     {listing && <Typography.Text className="remote-ops-current-path" type="secondary">当前目录 {listing.path}</Typography.Text>}
-    {transferKind && <Typography.Text className="remote-ops-current-path" type="secondary" role="status">
-      {transferKind === 'download' ? '正在下载，请稍候' : '正在处理上传，请稍候'}
+    {activeTransfer?.kind === 'download' && <DownloadStatus transfer={activeTransfer} />}
+    {activeTransfer?.kind === 'upload' && <Typography.Text className="remote-ops-current-path" type="secondary" role="status">
+      正在处理上传，请稍候
     </Typography.Text>}
     {transferFeedback && <Alert className="remote-ops-alert" type={transferFeedback.type} showIcon title={transferFeedback.title}
       description={transferFeedback.path && <Typography.Text className="remote-ops-identity" copyable>{transferFeedback.path}</Typography.Text>} />}
@@ -208,7 +245,7 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
       onRow={(entry): RemoteFileRowProps => {
         if (!listing || (entry.kind !== 'directory' && entry.kind !== 'file')) return {};
         const path = joinPath(listing.path, entry.name);
-        return { downloadAction: { disabled: transferBlocked, run: () => void download(path) } };
+        return { downloadAction: { disabled: transferBlocked, run: () => void download(path, entry) } };
       }}
       locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={listing ? '目录为空' : '暂无目录内容'} /> }}
       columns={[

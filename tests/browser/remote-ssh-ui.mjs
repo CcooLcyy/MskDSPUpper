@@ -100,6 +100,7 @@ try {
     const state = window.__sshMock = {
       calls: [], events: null, resolveOpen: null, rejectOpen: null, resolveTrust: null, deferTrust: false,
       moduleOpsDirect: false, credentialMethod: 'password', platformDefaultSshAccount: undefined,
+      downloads: new Map(),
     };
     let next = 0;
     window.__TAURI_INTERNALS__ = {
@@ -137,7 +138,12 @@ try {
           if (args.path === '/unavailable') throw new Error('fixture-directory-error');
           if (args.path === '/slow') return new Promise(resolve => { state.resolveDirectory = resolve; });
           return { path: args.path ?? '/home/fixture', entries: args.path === '/home/fixture/logs'
-            ? [{ name: 'status.log', kind: 'file', size: 1536, modified_at: 1 }]
+            ? [
+              { name: 'archive', kind: 'directory', size: null, modified_at: null },
+              { name: 'boot.log', kind: 'file', size: 384, modified_at: 1 },
+              { name: 'event.log', kind: 'file', size: 384, modified_at: 1 },
+              { name: 'status.log', kind: 'file', size: 1536, modified_at: 1 },
+            ]
             : [
               { name: 'logs', kind: 'directory', size: null, modified_at: null },
               { name: 'linked.log', kind: 'symlink', size: null, modified_at: null },
@@ -145,8 +151,7 @@ try {
         }
         if (command === 'remote_ssh_read_text') return { text: 'fixture log contents', truncated: true };
         if (command === 'remote_ssh_download') {
-          if (args.path === '/home/fixture/logs') return new Promise(resolve => { state.resolveDownload = resolve; });
-          return 'C:/fixture/Downloads/status.log';
+          return new Promise(resolve => state.downloads.set(args.path, { progress: args.progress, resolve }));
         }
         if (command === 'plugin:dialog|open') {
           if (state.deferDialog) return new Promise(resolve => { state.resolveDialog = resolve; });
@@ -360,10 +365,18 @@ try {
     const openLogs = page.getByRole('button', { name: '打开 logs', exact: true });
     const logsRow = page.getByRole('row').filter({ has: openLogs });
     const downloadItem = page.getByRole('menuitem', { name: '下载', exact: true });
+    const downloadProgress = page.getByRole('region', { name: '下载进度', exact: true });
     const requestedDownloads = () => page.evaluate(() => window.__sshMock.calls
       .filter(call => call.command === 'remote_ssh_download')
       .map(({ sessionId, path }) => ({ sessionId, path })));
+    const sendDownloadProgress = (path, progress) => page.evaluate(({ path, progress }) => {
+      window.__sshMock.downloads.get(path).progress.onmessage(progress);
+    }, { path, progress });
+    const completeDownload = (path, localPath) => page.evaluate(({ path, localPath }) => {
+      window.__sshMock.downloads.get(path).resolve(localPath);
+    }, { path, localPath });
     const folderDownload = { sessionId: 'fixture-session-1', path: '/home/fixture/logs' };
+    const fileDownload = { sessionId: 'fixture-session-1', path: `${folderDownload.path}/status.log` };
     await openLogs.waitFor();
     assert.equal(await openLogs.textContent(), 'logs');
     assert.equal(await page.getByRole('columnheader', { name: '操作', exact: true }).count(), 0);
@@ -373,15 +386,34 @@ try {
     await page.getByText('当前目录 /home/fixture', { exact: true }).waitFor();
     assert.deepEqual(await requestedDownloads(), []);
     await downloadItem.click();
-    await page.waitForFunction(() => window.__sshMock.resolveDownload);
-    await page.getByText('正在下载，请稍候', { exact: true }).waitFor();
+    await page.waitForFunction(path => window.__sshMock.downloads.has(path), folderDownload.path);
+    await downloadProgress.getByText('正在下载 logs', { exact: true }).waitFor();
     assert.equal(await fileUpload.isDisabled(), true);
     assert.equal(await openLogs.isDisabled(), true);
+    const folderProgress = {
+      downloaded_bytes: 1536, completed_files: 2,
+      current_file: { path: `${folderDownload.path}/archive/status.log`, downloaded_bytes: 768, total_bytes: 1536 },
+      saving: false,
+    };
+    await sendDownloadProgress(folderDownload.path, folderProgress);
+    await downloadProgress.getByText('已下载 1.5 KiB · 已完成 2 个文件', { exact: true }).waitFor();
+    await downloadProgress.getByText('当前文件 archive/status.log', { exact: true }).waitFor();
+    await downloadProgress.getByText('768 B / 1.5 KiB', { exact: true }).waitFor();
+    const folderFileBar = downloadProgress.getByRole('progressbar', { name: '当前文件下载进度', exact: true });
+    assert.equal(await folderFileBar.getAttribute('aria-valuenow'), '50');
     await page.getByRole('tab', { name: 'SSH 终端' }).click();
     await page.locator('.xterm').waitFor();
     await page.getByRole('tab', { name: '远程文件' }).click();
-    await page.evaluate(() => window.__sshMock.resolveDownload('C:/fixture/Downloads/logs'));
+    await downloadProgress.getByText('当前文件 archive/status.log', { exact: true }).waitFor();
+    await sendDownloadProgress(folderDownload.path, {
+      downloaded_bytes: 3840, completed_files: 4, current_file: null, saving: true,
+    });
+    await downloadProgress.getByText('正在保存 logs', { exact: true }).waitFor();
+    assert.equal(await downloadProgress.getByRole('progressbar').count(), 0);
+    assert.equal(await fileUpload.isDisabled(), true);
+    await completeDownload(folderDownload.path, 'C:/fixture/Downloads/logs');
     await page.getByText('C:/fixture/Downloads/logs', { exact: true }).waitFor();
+    assert.equal(await downloadProgress.count(), 0);
     assert.equal(await page.getByRole('button', { name: '下载 linked.log', exact: true }).count(), 0);
     assert.deepEqual(await requestedDownloads(), [folderDownload]);
     await openLogs.click();
@@ -399,11 +431,31 @@ try {
     await downloadItem.waitFor();
     assert.deepEqual(await requestedDownloads(), [folderDownload]);
     await downloadItem.click();
+    await page.waitForFunction(path => window.__sshMock.downloads.has(path), fileDownload.path);
+    await downloadProgress.getByText('正在下载 status.log', { exact: true }).waitFor();
+    await sendDownloadProgress(fileDownload.path, {
+      downloaded_bytes: 768, completed_files: 0,
+      current_file: { path: fileDownload.path, downloaded_bytes: 768, total_bytes: 1536 },
+      saving: false,
+    });
+    await downloadProgress.getByText('768 B / 1.5 KiB', { exact: true }).waitFor();
+    const fileBar = downloadProgress.getByRole('progressbar', { name: '文件下载进度', exact: true });
+    assert.equal(await fileBar.getAttribute('aria-valuenow'), '50');
+    await sendDownloadProgress(folderDownload.path, folderProgress);
+    await page.evaluate(async () => {
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    });
+    assert.equal(await downloadProgress.getByText('正在下载 status.log', { exact: true }).isVisible(), true);
+    assert.equal(await fileBar.getAttribute('aria-valuenow'), '50');
+    await sendDownloadProgress(fileDownload.path, {
+      downloaded_bytes: 1536, completed_files: 1, current_file: null, saving: true,
+    });
+    await downloadProgress.getByText('正在保存 status.log', { exact: true }).waitFor();
+    await completeDownload(fileDownload.path, 'C:/fixture/Downloads/status.log');
     await page.getByText('C:/fixture/Downloads/status.log', { exact: true }).waitFor();
-    assert.deepEqual(await requestedDownloads(), [
-      folderDownload,
-      { sessionId: 'fixture-session-1', path: '/home/fixture/logs/status.log' },
-    ]);
+    assert.equal(await downloadProgress.count(), 0);
+    assert.deepEqual(await requestedDownloads(), [folderDownload, fileDownload]);
     await fileUpload.click();
     await page.getByText('已上传 2 项', { exact: true }).waitFor();
     await page.evaluate(() => { window.__sshMock.failUpload = true; });
@@ -427,7 +479,7 @@ try {
     assert.equal(folderRequest.sessionId, filesRequest.sessionId);
     assert.equal(filesRefresh.path, filesRequest.directory);
     assert.equal(folderRefresh.path, filesRequest.directory);
-    results.push('单击名称打开目录或预览文件，右键选择下载后保存到系统下载目录，上传及刷新通过');
+    results.push('单击名称打开目录或预览文件，右键下载展示文件与目录进度并保存到系统下载目录，上传及刷新通过');
     await page.getByText('fixture log contents', { exact: true }).waitFor();
     await page.getByText('仅显示文件开头', { exact: true }).waitFor();
     await page.getByLabel('远程目录路径', { exact: true }).fill('/unavailable');

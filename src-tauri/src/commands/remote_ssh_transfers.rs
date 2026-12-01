@@ -3,12 +3,15 @@ use russh_sftp::{
     client::{error::Error as SftpError, RawSftpSession},
     protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
 };
+use serde::Serialize;
 use std::{
     collections::HashSet,
     fs::Metadata,
     io,
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
+use tauri::ipc::Channel;
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
@@ -19,14 +22,91 @@ const BLOCK: usize = 32 * 1024;
 const DOWNLOAD_PREFIX: &str = ".mskdsp-download-";
 const UPLOAD_PREFIX: &str = ".mskdsp-upload-";
 const WINDOWS_COMPONENT_LIMIT: usize = 255;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Default, Serialize)]
+pub struct DownloadProgress {
+    downloaded_bytes: u64,
+    completed_files: u64,
+    current_file: Option<DownloadFileProgress>,
+    saving: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct DownloadFileProgress {
+    path: String,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+struct DownloadReporter {
+    channel: Channel<DownloadProgress>,
+    progress: DownloadProgress,
+    last_sent: Instant,
+}
+
+impl DownloadReporter {
+    fn new(channel: Channel<DownloadProgress>) -> Self {
+        let mut reporter = Self {
+            channel,
+            progress: DownloadProgress::default(),
+            last_sent: Instant::now(),
+        };
+        reporter.send();
+        reporter
+    }
+
+    fn start_file(&mut self, path: &str, total_bytes: Option<u64>) {
+        self.progress.current_file = Some(DownloadFileProgress {
+            path: path.to_owned(),
+            downloaded_bytes: 0,
+            total_bytes,
+        });
+        self.send_if_due();
+    }
+
+    fn record_write(&mut self, bytes: u64, file_offset: u64) {
+        self.progress.downloaded_bytes += bytes;
+        self.progress
+            .current_file
+            .as_mut()
+            .expect("已开始下载当前文件")
+            .downloaded_bytes = file_offset;
+        self.send_if_due();
+    }
+
+    fn finish_file(&mut self) {
+        self.progress.completed_files += 1;
+        self.progress.current_file = None;
+        self.send_if_due();
+    }
+
+    fn start_saving(&mut self) {
+        self.progress.saving = true;
+        self.send();
+    }
+
+    fn send_if_due(&mut self) {
+        if self.last_sent.elapsed() >= PROGRESS_INTERVAL {
+            self.send();
+        }
+    }
+
+    fn send(&mut self) {
+        let _ = self.channel.send(self.progress.clone());
+        self.last_sent = Instant::now();
+    }
+}
 
 pub(super) async fn download(
     sftp: &RawSftpSession,
     remote: &str,
     downloads: &Path,
+    progress: Channel<DownloadProgress>,
 ) -> Result<PathBuf, FileError> {
     let name = remote_name(remote)?;
     validate_windows_component(name)?;
+    let mut reporter = DownloadReporter::new(progress);
     let parent = remote.rsplit_once('/').expect("已校验绝对远程路径").0;
     require_remote_directory(sftp, if parent.is_empty() { "/" } else { parent }).await?;
 
@@ -35,7 +115,10 @@ pub(super) async fn download(
         .await
         .map_err(|_| "创建本地下载暂存目录失败")??;
     let source = stage.path.join("payload");
-    let copied = download_tree(sftp, remote, &source, &stage.path).await;
+    let copied = download_tree(sftp, remote, &source, &stage.path, &mut reporter).await;
+    if copied.is_ok() {
+        reporter.start_saving();
+    }
     let name = name.to_owned();
     let saved = spawn_blocking(move || {
         let result = copied.and_then(|kind| publish_download(&stage, &source, &name, kind));
@@ -181,6 +264,7 @@ async fn download_tree(
     remote: &str,
     local: &Path,
     stage: &Path,
+    reporter: &mut DownloadReporter,
 ) -> Result<Kind, FileError> {
     let attrs = sftp
         .lstat(remote)
@@ -196,7 +280,7 @@ async fn download_tree(
         return Err("本地暂存路径超出下载目录或经过了链接".into());
     }
     match kind {
-        Kind::File => download_file(sftp, remote, local).await?,
+        Kind::File => download_file(sftp, remote, local, reporter).await?,
         Kind::Directory => {
             fs::create_dir(local)
                 .await
@@ -222,7 +306,7 @@ async fn download_tree(
                         validate_windows_component(&name)?;
                         let child = remote_child(remote, &name)?;
                         let destination = local.join(name);
-                        Box::pin(download_tree(sftp, &child, &destination, stage)).await?;
+                        Box::pin(download_tree(sftp, &child, &destination, stage, reporter)).await?;
                     }
                 }
                 Ok(())
@@ -234,7 +318,12 @@ async fn download_tree(
     Ok(kind)
 }
 
-async fn download_file(sftp: &RawSftpSession, remote: &str, local: &Path) -> Result<(), FileError> {
+async fn download_file(
+    sftp: &RawSftpSession,
+    remote: &str,
+    local: &Path,
+    reporter: &mut DownloadReporter,
+) -> Result<(), FileError> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -255,6 +344,7 @@ async fn download_file(sftp: &RawSftpSession, remote: &str, local: &Path) -> Res
         if before.file_type() != FileType::File {
             return Err("只能下载普通文件".into());
         }
+        reporter.start_file(remote, before.size);
         let mut offset = 0_u64;
         loop {
             match sftp.read(handle.as_str(), offset, BLOCK as u32).await {
@@ -269,6 +359,7 @@ async fn download_file(sftp: &RawSftpSession, remote: &str, local: &Path) -> Res
                     file.write_all(&response.data)
                         .await
                         .map_err(|error| local_error("写入本地文件失败", error))?;
+                    reporter.record_write(next - offset, next);
                     offset = next;
                 }
                 Ok(_) => return Err("远程返回的数据超过请求长度".into()),
@@ -293,7 +384,9 @@ async fn download_file(sftp: &RawSftpSession, remote: &str, local: &Path) -> Res
         Ok(())
     }
     .await;
-    finish_remote_handle(sftp, handle, result).await
+    finish_remote_handle(sftp, handle, result).await?;
+    reporter.finish_file();
+    Ok(())
 }
 
 async fn finish_remote_handle<T>(

@@ -29,7 +29,7 @@ use tokio::{
 
 #[path = "remote_ssh_files.rs"]
 mod ssh_files;
-pub use ssh_files::{DirectoryListing, TextPreview};
+pub use ssh_files::{DirectoryListing, DownloadProgress, TextPreview};
 use ssh_files::FileRequest;
 
 pub(super) const REMOTE_HOST_UNTRUSTED: &str =
@@ -651,18 +651,31 @@ pub async fn remote_ssh_download(
     state: State<'_, AppState>,
     session_id: String,
     path: String,
+    progress: Channel<DownloadProgress>,
 ) -> Result<String, String> {
     ssh_files::validate_path(&path)?;
     let downloads = dirs::download_dir().ok_or("无法找到系统下载目录")?;
     let (reply, response) = oneshot::channel();
-    request_file(
+    let saved_path = request_file(
         &state,
         &session_id,
-        FileRequest::Download { path, downloads, reply },
+        FileRequest::Download {
+            path,
+            downloads,
+            progress,
+            reply,
+        },
         response,
         None,
     )
-    .await
+    .await?;
+    let display_path = saved_path.to_string_lossy().into_owned();
+    drop(tokio::task::spawn_blocking(move || {
+        if let Err(error) = tauri_plugin_opener::reveal_item_in_dir(&saved_path) {
+            tracing::warn!(%error, "下载完成后打开保存目录失败");
+        }
+    }));
+    Ok(display_path)
 }
 
 #[tauri::command]
