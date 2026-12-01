@@ -60,12 +60,13 @@ type ModuleOpsConnectionView = {
 
 type NetworkReadResult =
   | { state: 'configured'; addresses: VerticalSecurityNetworkAddresses }
-  | { state: 'missing' };
+  | { state: 'missing' }
+  | { state: 'incomplete'; missing_file: 'service' | 'script' };
 
 type NetworkReadView = {
   revision: number;
-  state: 'filled' | 'edited' | 'missing' | 'failed' | 'cleared';
-  error?: string;
+  state: 'filled' | 'edited' | 'missing' | 'incomplete' | 'failed' | 'cleared';
+  description?: string;
 };
 
 const NETWORK_READ_ALERTS = {
@@ -73,7 +74,13 @@ const NETWORK_READ_ALERTS = {
   filled: { type: 'success', message: '已读取 DSP 业务地址' },
   edited: { type: 'info', message: '已读取 DSP 业务地址，保留当前编辑内容' },
   missing: { type: 'info', message: '当前 DSP 尚未配置纵密网络' },
+  incomplete: { type: 'warning', message: '当前 DSP 纵密网络配置不完整' },
   failed: { type: 'warning', message: '读取 DSP 业务地址失败' },
+} as const;
+
+const MISSING_NETWORK_FILE_DESCRIPTION = {
+  service: '设备缺少纵密 systemd 服务文件。',
+  script: '设备缺少纵密网络配置脚本。',
 } as const;
 
 type PlatformDevice = {
@@ -183,9 +190,8 @@ const SecurityConfig: React.FC = () => {
   const connectionHint = currentView?.error;
   const canReadNetwork = Boolean(maintenance?.profile && !connectionHint);
   const [networkRead, setNetworkRead] = useState<NetworkReadView>();
-  const networkReadState = canReadNetwork
-    ? networkRead?.revision === targetChange.revision ? networkRead.state : 'loading'
-    : undefined;
+  const currentNetworkRead = networkRead?.revision === targetChange.revision ? networkRead : undefined;
+  const networkReadState = canReadNetwork ? currentNetworkRead?.state ?? 'loading' : undefined;
   const networkReadAlert = networkReadState && networkReadState !== 'cleared'
     ? NETWORK_READ_ALERTS[networkReadState] : undefined;
   const formTargetRef = useRef<string | null>(null);
@@ -250,9 +256,12 @@ const SecurityConfig: React.FC = () => {
     const isCurrent = () => active && getModuleOpsConnectionChange().revision === revision;
     void invoke<NetworkReadResult>('read_module_ops_vertical_security_network', { target }).then(result => {
       if (!isCurrent()) return;
-      if (result.state === 'missing') {
+      if (result.state !== 'configured') {
         if (!addressesEdited.current) form.resetFields();
-        setNetworkRead({ revision, state: 'missing' });
+        const description = result.state === 'incomplete'
+          ? MISSING_NETWORK_FILE_DESCRIPTION[result.missing_file]
+          : undefined;
+        setNetworkRead({ revision, state: result.state, description });
         return;
       }
       if (addressesEdited.current) {
@@ -266,7 +275,7 @@ const SecurityConfig: React.FC = () => {
     }).catch(error => {
       if (!isCurrent()) return;
       if (!addressesEdited.current) form.resetFields();
-      setNetworkRead({ revision, state: 'failed', error: String(error) });
+      setNetworkRead({ revision, state: 'failed', description: String(error) });
     });
     return () => { active = false; };
   }, [canReadNetwork, form, target, targetKey, targetChange.revision]);
@@ -561,7 +570,7 @@ const SecurityConfig: React.FC = () => {
               className="security-config-network-alert"
               showIcon
               icon={networkReadState === 'loading' ? <LoadingOutlined /> : undefined}
-              description={networkReadState === 'failed' ? networkRead?.error : undefined}
+              description={currentNetworkRead?.description}
             />
           )}
           <div className="security-config-address-columns">

@@ -1,6 +1,6 @@
 //! 只读正式安装脚本的静态业务地址，不运行脚本，也不等待 PPP 就绪。
 use super::{
-    credential_target, execute_user_ssh_command,
+    credential_target, execute_root_ssh_command, execute_user_ssh_command,
     module_ops_maintenance::{
         load_resolved_profile, require_current, selected_target, ModuleOpsMaintenanceTarget,
     },
@@ -44,11 +44,21 @@ pub struct VerticalSecurityNetworkResultDto {
 pub enum ModuleOpsVerticalSecurityNetwork {
     Configured { addresses: VerticalSecurityNetworkAddressesDto },
     Missing,
+    Incomplete { missing_file: MissingInstalledFile },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingInstalledFile {
+    Service,
+    Script,
 }
 
 const MISSING_MARKER: &str = "__MSKDSP_VERTICAL_SECURITY_NOT_INSTALLED__";
-const PARTIAL_INSTALLATION: u32 = 41;
-const NO_PATH_ACCESS: u32 = 42;
+const MISSING_SERVICE: u32 = 41;
+const PATH_PROBE_FAILED: u32 = 42;
+const MISSING_SCRIPT: u32 = 43;
+const READ_FAILED: u32 = 44;
 
 const KEYS: [&str; 7] = [
     "TARGET_DEVICE",
@@ -83,19 +93,23 @@ fn module_ops_read_command() -> String {
 }}
 unit=0; path_state {unit} || unit=$?
 script=0; path_state {script} || script=$?
-if [ "$unit" = 2 ] || [ "$script" = 2 ]; then exit {no_access}; fi
+if [ "$unit" = 2 ] || [ "$script" = 2 ]; then exit {probe_failed}; fi
 if [ "$unit" = 1 ] && [ "$script" = 1 ]; then
     printf '%s\n' '{missing}'
     exit 0
 fi
-if [ "$unit" = 1 ] || [ "$script" = 1 ]; then exit {partial}; fi
-{read}"#,
+if [ "$unit" = 1 ]; then exit {missing_service}; fi
+if [ "$script" = 1 ]; then exit {missing_script}; fi
+test ! -L {script} || exit {read_failed}
+sh -c {read} || exit {read_failed}"#,
         unit = shell_quote(VERTICAL_SECURITY_SERVICE_PATH),
         script = shell_quote(VERTICAL_SECURITY_INSTALL_PATH),
-        no_access = NO_PATH_ACCESS,
+        probe_failed = PATH_PROBE_FAILED,
         missing = MISSING_MARKER,
-        partial = PARTIAL_INSTALLATION,
-        read = read_command(),
+        missing_service = MISSING_SERVICE,
+        missing_script = MISSING_SCRIPT,
+        read = shell_quote(&read_command()),
+        read_failed = READ_FAILED,
     )
 }
 
@@ -201,11 +215,16 @@ fn parse_module_ops_read_output(
         Some(0) => Ok(ModuleOpsVerticalSecurityNetwork::Configured {
             addresses: parse_addresses(&decode_script(&output.stdout)?)?,
         }),
-        Some(PARTIAL_INSTALLATION) => {
-            Err("DSP 的纵密脚本与服务安装不完整，无法读取业务地址".into())
-        }
-        Some(NO_PATH_ACCESS) => Err("无法检查 DSP 纵密脚本及服务的安装路径，请核对访问权限".into()),
-        _ => Err("无法读取 DSP 已安装的纵密脚本，请检查 SSH 连接和文件读取权限".into()),
+        Some(MISSING_SERVICE) => Ok(ModuleOpsVerticalSecurityNetwork::Incomplete {
+            missing_file: MissingInstalledFile::Service,
+        }),
+        Some(MISSING_SCRIPT) => Ok(ModuleOpsVerticalSecurityNetwork::Incomplete {
+            missing_file: MissingInstalledFile::Script,
+        }),
+        Some(PATH_PROBE_FAILED) => Err("无法检查 DSP 纵密脚本及服务的安装路径".into()),
+        Some(READ_FAILED) => Err("无法读取 DSP 已安装的纵密脚本或服务文件".into()),
+        Some(_) => Err("无法使用 sudo 读取 DSP 业务地址，请核对模块运维保存的 sudo 密码和设备提权权限".into()),
+        None => Err("SSH 未返回 DSP 业务地址读取的退出状态".into()),
     }
 }
 
@@ -229,7 +248,12 @@ pub async fn read_module_ops_vertical_security_network(
     let command = module_ops_read_command();
     let output = tokio::time::timeout(
         LOWER_UPDATE_RUNTIME_QUERY_TIMEOUT,
-        execute_user_ssh_command(&ssh_target, &connection.auth, &command),
+        execute_root_ssh_command(
+            &ssh_target,
+            &connection.auth,
+            &connection.sudo_password,
+            &command,
+        ),
     )
     .await;
     require_current(&selection)?;
@@ -316,9 +340,9 @@ mod tests {
         assert!(decode_script(&"00 ".repeat(VERTICAL_SECURITY_MAX_SCRIPT_BYTES + 1)).is_err());
     }
 
-    // 只有成功完成两处缺失检查才返回 missing，部分安装和读取错误均不得回退到空地址。
+    // 区分未安装、缺少一个文件，以及 sudo、路径探测、文件读取与 SSH 异常。
     #[test]
-    fn module_ops_read_returns_missing_only_after_a_successful_absence_probe() {
+    fn module_ops_read_distinguishes_incomplete_installations_and_read_errors() {
         let output = |exit_code, stdout: String| RemoteCommandOutput {
             exit_code,
             stdout,
@@ -328,11 +352,18 @@ mod tests {
             .unwrap();
         assert_eq!(serde_json::to_value(missing).unwrap(), serde_json::json!({"state": "missing"}));
 
+        for (code, missing_file) in [(MISSING_SERVICE, "service"), (MISSING_SCRIPT, "script")] {
+            let incomplete = parse_module_ops_read_output(output(Some(code), String::new())).unwrap();
+            assert_eq!(
+                serde_json::to_value(incomplete).unwrap(),
+                serde_json::json!({"state": "incomplete", "missing_file": missing_file})
+            );
+        }
         for (code, expected) in [
-            (Some(PARTIAL_INSTALLATION), "安装不完整"),
-            (Some(NO_PATH_ACCESS), "安装路径"),
-            (Some(1), "文件读取权限"),
-            (None, "文件读取权限"),
+            (Some(PATH_PROBE_FAILED), "安装路径"),
+            (Some(READ_FAILED), "服务文件"),
+            (Some(1), "sudo"),
+            (None, "SSH"),
         ] {
             let error = parse_module_ops_read_output(output(code, MISSING_MARKER.into())).unwrap_err();
             assert!(error.contains(expected));
@@ -347,7 +378,15 @@ mod tests {
         let command = module_ops_read_command();
         assert!(command.contains("LC_ALL=C stat --"));
         assert!(command.contains("No such file or directory"));
-        assert!(command.ends_with(read_command().as_str()));
+        let reject_symlink = format!(
+            "test ! -L {} || exit {READ_FAILED}",
+            shell_quote(VERTICAL_SECURITY_INSTALL_PATH),
+        );
+        let read = format!("sh -c {} || exit {READ_FAILED}", shell_quote(&read_command()));
+        assert!(command.ends_with(format!("{reject_symlink}\n{read}").as_str()));
+        for forbidden in ["systemctl", "chmod", "install ", "rm ", "mv ", "source "] {
+            assert!(!command.contains(forbidden), "提权回读仅执行固定的文件探测和读取");
+        }
 
         let stdout = generated_fixture().bytes()
             .map(|byte| format!("{byte:02x}"))

@@ -56,7 +56,7 @@ struct StoredProfile {
 pub struct ModuleOpsMaintenanceConnection {
     pub(super) upload_account: String,
     pub(super) auth: LowerUpdateSshAuthDto,
-    sudo_password: String,
+    pub(super) sudo_password: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) remote_target: Option<LowerUpdateRemoteTargetDto>,
 }

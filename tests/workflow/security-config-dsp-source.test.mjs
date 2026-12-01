@@ -279,15 +279,17 @@ test('切换目标后清除旧目标输入，并忽略旧目标迟到的回读�
   assert.equal(f.calls.length, 4);
 });
 
-for (const [message, read, errorText] of [
+for (const [message, read, description] of [
   ['当前 DSP 尚未配置纵密网络', () => ({ state: 'missing' })],
+  ['当前 DSP 纵密网络配置不完整', () => ({ state: 'incomplete', missing_file: 'service' }), '设备缺少纵密 systemd 服务文件。'],
+  ['当前 DSP 纵密网络配置不完整', () => ({ state: 'incomplete', missing_file: 'script' }), '设备缺少纵密网络配置脚本。'],
   ['读取 DSP 业务地址失败', () => Promise.reject('SSH 连接失败（fixture）'), 'SSH 连接失败（fixture）'],
 ]) {
-  test(message + '时仍可手动录入并预览', async t => {
+  test(`回读提示“${description ?? message}”时仍可手动录入并预览`, async t => {
     const f = await fixture(t, { read });
     const alert = f.nodes().find(node => node.props.message === message);
     assert.ok(alert);
-    if (errorText) assert.equal(alert.props.description, errorText);
+    assert.equal(alert.props.description, description);
     assert.deepEqual(f.fields, {});
     assert.equal(f.submitButton().props.disabled, false);
     await f.edit(businessAddresses);
