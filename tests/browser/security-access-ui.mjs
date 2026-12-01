@@ -6,6 +6,17 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 // 真实 React / AntD 页面与虚构 IPC fixture；不连接设备、不执行网络脚本。
 const root = fileURLToPath(new URL('../../', import.meta.url)).replaceAll('\\', '/').replace(/\/$/, '');
+const businessAddressFields = [
+  ['本端 RTU 地址', 'localRtuAddress', '10.10.1.10'],
+  ['本端纵密地址', 'localSecurityAddress', '10.10.1.20'],
+  ['本端网关地址', 'localGatewayAddress', '10.10.1.1'],
+  ['对端 RTU 地址', 'remoteRtuAddress', '10.20.1.10'],
+  ['对端纵密地址', 'remoteSecurityAddress', '10.20.1.20'],
+  ['对端网关地址', 'remoteGatewayAddress', '10.20.1.1'],
+];
+const savedBusinessAddresses = {
+  ...Object.fromEntries(businessAddressFields.map(([, field, value]) => [field, value])), device: 'MskDSP',
+};
 const output = process.env.SECURITY_ACCESS_UI_OUTPUT || await fs.mkdtemp(path.join(os.tmpdir(), 'mskdsp-security-ui-'));
 await fs.mkdir(output, { recursive: true });
 const { chromium } = await (process.env.MSKDSP_PLAYWRIGHT_MODULE
@@ -49,7 +60,7 @@ try {
   page = await browser.newPage({ viewport: { width: 1300, height: 1100 } });
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => failures.push(error.message));
-  await page.addInitScript(() => {
+  await page.addInitScript(savedAddresses => {
     const mock = window.__securityMock = {
       calls: [], resolve: null, reject: null,
       connection: { remote: false, device_id: null, endpoint: null, active: false },
@@ -64,6 +75,7 @@ try {
         if (command === 'get_module_ops_maintenance') return {
           target: { mode: 'direct', manager_addr: 'fixture-manager:17000' }, profile: mock.maintenanceProfile,
         };
+        if (command === 'read_module_ops_vertical_security_network') return { state: 'configured', addresses: savedAddresses };
         if (command === 'resolve_module_ops_maintenance') return {
           upload_account: mock.maintenanceProfile.ssh_account, auth: { method: 'password', password: 'fixture-password' },
           sudo_password: 'fixture-password',
@@ -78,7 +90,7 @@ try {
         return null;
       },
     };
-  });
+  }, savedBusinessAddresses);
   const address = server.httpServer.address();
   await page.goto(`http://127.0.0.1:${address.port}/__security-workbench`, { waitUntil: 'commit', timeout: 15000 });
   await page.getByRole('button', { name: /检查直连/ }).waitFor({ timeout: 45000 });
@@ -192,7 +204,7 @@ try {
   await page.screenshot({ path: path.join(output, 'network-config.png'), fullPage: true });
   results.push('独立配置页无重复返回入口、无内置密码、未自动下发');
   const fillBusinessAddresses = async () => {
-    for (const [label, value] of [['本端 RTU 地址', '10.10.1.10'], ['本端纵密地址', '10.10.1.20'], ['本端网关地址', '10.10.1.1'], ['对端 RTU 地址', '10.20.1.10'], ['对端纵密地址', '10.20.1.20'], ['对端网关地址', '10.20.1.1']]) {
+    for (const [label, , value] of businessAddressFields) {
       await page.getByLabel(label, { exact: true }).fill(value);
     }
   };
@@ -213,7 +225,9 @@ try {
   await maintenanceLink.waitFor();
   assert.equal(await maintenanceLink.getAttribute('href'), '/module-ops');
   assert.equal(await applyButton.isDisabled(), true);
-  assert.equal((await page.evaluate(() => window.__securityMock.calls)).some(call => call.command === 'deploy_vertical_security_script'), false, '认证缺失时应用不能下发');
+  const beforeMaintenance = await page.evaluate(() => window.__securityMock.calls);
+  assert.equal(beforeMaintenance.some(call => call.command === 'read_module_ops_vertical_security_network'), false, '维护凭据缺失时不回读');
+  assert.equal(beforeMaintenance.some(call => call.command === 'deploy_vertical_security_script'), false, '认证缺失时应用不能下发');
   await page.evaluate(() => {
     window.__securityMock.maintenanceProfile = {
       ssh_account: 'fixture-user@192.0.2.1:10022', auth_method: 'password', reuse_ssh_password_for_sudo: true,
@@ -221,7 +235,14 @@ try {
   });
   await page.getByRole('button', { name: '测试：访问页', exact: true }).click();
   await page.getByRole('button', { name: '测试：配置页', exact: true }).click();
-  await fillBusinessAddresses();
+  await page.getByText('已读取 DSP 业务地址', { exact: true }).waitFor();
+  for (const [label, , value] of businessAddressFields) {
+    assert.equal(await page.getByLabel(label, { exact: true }).inputValue(), value);
+  }
+  const afterRead = await page.evaluate(() => window.__securityMock.calls);
+  const read = afterRead.find(call => call.command === 'read_module_ops_vertical_security_network');
+  assert.deepEqual(read?.args, { target: { mode: 'direct', manager_addr: 'fixture-manager:17000' } });
+  assert.equal(afterRead.some(call => call.command === 'deploy_vertical_security_script'), false, '回读和回填仅更新表单');
   await applyButton.click();
   await page.waitForFunction(() => window.__securityMock.calls.some(call => call.command === 'get_vertical_security_status'));
   assert.equal(await page.getByRole('dialog').count(), 0, '应用直接下发，不打开预览或确认弹窗');
@@ -229,8 +250,11 @@ try {
   assert.equal(deployments.length, 1);
   assert.equal(deployments[0].args.request.manager_addr, 'fixture-manager:17000');
   assert.equal(deployments[0].args.request.install_dir, '', '应用由后端自动选择临时目录');
+  for (const [, , value] of businessAddressFields) {
+    assert.ok(deployments[0].args.request.script_content.includes("'" + value + "'"));
+  }
   await page.screenshot({ path: path.join(output, 'network-config-applied.png'), fullPage: true });
-  results.push('独立预览无需认证且不下发；应用校验认证后直接部署并查询状态，不弹配置预览（全程虚构IPC）');
+  results.push('独立预览无需认证且不下发。具备维护凭据后回填 DSP 的六个业务地址，点击应用才部署并查询状态（虚构 IPC）');
   await page.getByRole('button', { name: '测试：访问页', exact: true }).click();
   for (const width of [736, 375, 320]) {
     await page.setViewportSize({ width, height: 1300 });

@@ -264,6 +264,7 @@ pub fn run() {
                 commands::lower_update::deploy_vertical_security_script,
                 commands::lower_update::get_vertical_security_status,
                 commands::lower_update::get_vertical_security_network,
+                commands::lower_update::vertical_security_network::read_module_ops_vertical_security_network,
                 commands::lower_update::module_ops_maintenance::get_module_ops_maintenance,
                 commands::lower_update::module_ops_maintenance::save_module_ops_maintenance,
                 commands::lower_update::module_ops_maintenance::clear_module_ops_maintenance,

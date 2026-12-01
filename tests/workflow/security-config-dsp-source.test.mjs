@@ -59,6 +59,7 @@ async function fixture(t, options = {}) {
   let tree;
   const fields = {};
   const form = {
+    setFieldsValue: values => Object.assign(fields, values),
     resetFields: () => { for (const key of Object.keys(fields)) delete fields[key]; },
     validateFields: async keys => {
       calls.push(['validate', keys]);
@@ -84,7 +85,12 @@ async function fixture(t, options = {}) {
   const loaded = new Module(filename);
   loaded.require = name => {
     if (name === '__test_timers') return { setTimeout: callback => { const id = ++timerId; timers.set(id, callback); return id; }, clearTimeout: id => timers.delete(id) };
-    if (name === '@tauri-apps/api/core') return { invoke: async command => {
+    if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => {
+      if (command === 'read_module_ops_vertical_security_network') {
+        calls.push(['read', args.target]);
+        assert.deepEqual(args, { target: moduleOps.target });
+        return options.read ? options.read(args.target) : { state: 'missing' };
+      }
       calls.push(['ipc', command]);
       if (command === 'remote_list_devices') return moduleOps.devices;
       throw new Error('未预期的模块运维命令 ' + command);
@@ -136,10 +142,19 @@ async function fixture(t, options = {}) {
     Object.assign(fields, businessAddresses);
     return formNode().props.onFinish({ ...fields });
   };
-  return { calls, notices, writes, timers, nodes, settle, submit, unmount,
+  return { calls, notices, writes, timers, nodes, fields, settle, submit, unmount,
     apply: async () => { await submit(); await settle(); },
-    preview: async () => {
-      Object.assign(fields, businessAddresses);
+    edit: async values => {
+      Object.assign(fields, values);
+      formNode().props.onValuesChange(values, { ...fields });
+      await settle();
+    },
+    reset: async () => {
+      nodes().find(node => node.type === 'Button' && node.props.children === '重置').props.onClick();
+      await settle();
+    },
+    preview: async (values = businessAddresses) => {
+      Object.assign(fields, values);
       await nodes().find(node => node.type === 'Button' && node.props.children === '配置预览').props.onClick();
       await settle();
     },
@@ -158,11 +173,12 @@ test('直连部署复用模块运维凭据，PPP 等待和轮询期间不写本�
   assert.ok(f.nodes().some(node => node.props.children === '直连 DSP · 192.0.2.20:17000'));
   assert.deepEqual(f.nodes().filter(node => node.type === 'FormItem').map(node => node.props.name), Object.keys(businessAddresses));
   assert.equal(f.submitButton().props.disabled, false);
-  assert.deepEqual(f.calls, [['summary']]);
+  assert.deepEqual(f.calls, [['summary'], ['read', moduleOps.target]]);
 
   await f.apply();
   assert.deepEqual(f.calls, [
     ['summary'],
+    ['read', moduleOps.target],
     ['resolve', moduleOps.target],
     ['deploy', scriptAddresses, {
       uploadAccount: moduleOps.request.upload_account, auth: moduleOps.request.auth,
@@ -200,6 +216,86 @@ test('浏览器中可预览脚本，应用禁用且不读取运维凭据', async
   assert.ok(f.nodes().some(node => node.type === 'Modal' && node.props.open));
   assert.deepEqual(f.calls, [['validate', Object.keys(businessAddresses)], ['preview', scriptAddresses]]);
 });
+
+test('读取已保存的六个地址并回填，可直接预览且没有自动部署', async t => {
+  const moduleOps = directConnection();
+  const f = await fixture(t, { moduleOps, read: () => ({ state: 'configured', addresses: scriptAddresses }) });
+
+  assert.ok(f.nodes().some(node => node.props.message === '已读取 DSP 业务地址'));
+  assert.deepEqual(f.fields, businessAddresses);
+  assert.deepEqual(f.calls, [['summary'], ['read', moduleOps.target]]);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.timers.size, 0);
+
+  await f.preview({});
+  assert.deepEqual(f.calls.slice(2), [['validate', Object.keys(businessAddresses)], ['preview', scriptAddresses]]);
+});
+
+for (const [action, expectedAddresses] of [
+  ['编辑', { localRtuAddress: '192.0.2.99' }],
+  ['重置', {}],
+]) {
+  test('回读期间手动' + action + '地址，迟到的结果不修改当前输入', async t => {
+    const pending = deferred();
+    const f = await fixture(t, { read: () => pending.promise });
+    assert.ok(f.nodes().some(node => node.props.message === '正在读取 DSP 已保存的业务地址'));
+
+    if (action === '编辑') await f.edit(expectedAddresses);
+    else await f.reset();
+
+    pending.resolve({ state: 'configured', addresses: scriptAddresses });
+    await f.settle();
+    assert.ok(f.nodes().some(node => node.props.message === '已读取 DSP 业务地址，保留当前编辑内容'));
+    assert.deepEqual(f.fields, expectedAddresses);
+    assert.deepEqual(f.calls.map(([kind]) => kind), ['summary', 'read']);
+  });
+}
+
+test('切换目标后清除旧目标输入，并忽略旧目标迟到的回读结果', async t => {
+  const oldRead = deferred();
+  const nextRead = deferred();
+  const original = directConnection();
+  const next = directConnection('192.0.2.30:17000');
+  const nextAddresses = { ...businessAddresses, remoteRtuAddress: '192.0.2.101' };
+  const f = await fixture(t, {
+    moduleOps: original,
+    read: target => target.manager_addr === original.target.manager_addr ? oldRead.promise : nextRead.promise,
+  });
+
+  await f.edit({ localRtuAddress: '192.0.2.99' });
+  await f.changeModuleConnection(next);
+  assert.deepEqual(f.fields, {});
+  assert.ok(f.nodes().some(node => node.props.message === '正在读取 DSP 已保存的业务地址'));
+  assert.deepEqual(f.calls, [['summary'], ['read', original.target], ['summary'], ['read', next.target]]);
+
+  nextRead.resolve({ state: 'configured', addresses: { ...nextAddresses, device: 'MskDSP' } });
+  await f.settle();
+  assert.deepEqual(f.fields, nextAddresses);
+
+  oldRead.resolve({ state: 'configured', addresses: scriptAddresses });
+  await f.settle();
+  assert.deepEqual(f.fields, nextAddresses);
+  assert.ok(f.nodes().some(node => node.props.message === '已读取 DSP 业务地址'));
+  assert.equal(f.calls.length, 4);
+});
+
+for (const [message, read, errorText] of [
+  ['当前 DSP 尚未配置纵密网络', () => ({ state: 'missing' })],
+  ['读取 DSP 业务地址失败', () => Promise.reject('SSH 连接失败（fixture）'), 'SSH 连接失败（fixture）'],
+]) {
+  test(message + '时仍可手动录入并预览', async t => {
+    const f = await fixture(t, { read });
+    const alert = f.nodes().find(node => node.props.message === message);
+    assert.ok(alert);
+    if (errorText) assert.equal(alert.props.description, errorText);
+    assert.deepEqual(f.fields, {});
+    assert.equal(f.submitButton().props.disabled, false);
+    await f.edit(businessAddresses);
+    await f.preview({});
+    assert.deepEqual(f.calls.map(([kind]) => kind), ['summary', 'read', 'validate', 'preview']);
+    assert.deepEqual(f.calls.at(-1), ['preview', scriptAddresses]);
+  });
+}
 
 test('部署成功但状态没有运行步骤时仍显示正在执行', async t => {
   const f = await fixture(t, { status: () => snapshot({ steps: [] }) });
@@ -251,7 +347,7 @@ test('读取维护凭据期间切换运维目标会阻止原提交部署', async
   pending.resolve(original.request);
   await operation;
   await f.settle();
-  assert.deepEqual(f.calls, [['summary'], ['resolve', original.target], ['summary']]);
+  assert.deepEqual(f.calls, [['summary'], ['read', original.target], ['resolve', original.target], ['summary']]);
   assert.equal(f.timers.size, 0);
   assert.equal(f.submitButton().props.disabled, true);
   assert.ok(f.notices.some(([kind, text]) => kind === 'error' && text.includes('模块运维的设备连接已变化')));
@@ -287,6 +383,7 @@ test('平台远程部署后切换运维连接，查询继续使用本次部署�
   assert.deepEqual(f.calls, [
     ['summary'],
     ['ipc', 'remote_list_devices'],
+    ['read', initial.target],
     ['resolve', initial.target],
     ['deploy', scriptAddresses, {
       uploadAccount: initial.request.upload_account, auth: initial.request.auth,

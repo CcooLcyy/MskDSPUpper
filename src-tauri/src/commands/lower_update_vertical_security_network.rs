@@ -1,12 +1,17 @@
 //! 只读正式安装脚本的静态业务地址，不运行脚本，也不等待 PPP 就绪。
 use super::{
-    credential_target, execute_user_ssh_command, parse_upload_account, shell_quote,
-    LowerUpdateSshAuthDto, LOWER_UPDATE_RUNTIME_QUERY_TIMEOUT,
-    VERTICAL_SECURITY_INSTALL_PATH, VERTICAL_SECURITY_MAX_SCRIPT_BYTES,
-    VERTICAL_SECURITY_SERVICE_PATH,
+    credential_target, execute_user_ssh_command,
+    module_ops_maintenance::{
+        load_resolved_profile, require_current, selected_target, ModuleOpsMaintenanceTarget,
+    },
+    parse_upload_account, resolve_vertical_security_ssh_target, shell_quote, LowerUpdateSshAuthDto,
+    RemoteCommandOutput, LOWER_UPDATE_RUNTIME_QUERY_TIMEOUT, VERTICAL_SECURITY_INSTALL_PATH,
+    VERTICAL_SECURITY_MAX_SCRIPT_BYTES, VERTICAL_SECURITY_SERVICE_PATH,
 };
+use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tauri::State;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +39,17 @@ pub struct VerticalSecurityNetworkResultDto {
     pub addresses: VerticalSecurityNetworkAddressesDto,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModuleOpsVerticalSecurityNetwork {
+    Configured { addresses: VerticalSecurityNetworkAddressesDto },
+    Missing,
+}
+
+const MISSING_MARKER: &str = "__MSKDSP_VERTICAL_SECURITY_NOT_INSTALLED__";
+const PARTIAL_INSTALLATION: u32 = 41;
+const NO_PATH_ACCESS: u32 = 42;
+
 const KEYS: [&str; 7] = [
     "TARGET_DEVICE",
     "LOCAL_RTU_ADDRESS",
@@ -52,6 +68,34 @@ fn read_command() -> String {
         unit = shell_quote(VERTICAL_SECURITY_SERVICE_PATH),
         script = shell_quote(VERTICAL_SECURITY_INSTALL_PATH),
         limit = VERTICAL_SECURITY_MAX_SCRIPT_BYTES + 1,
+    )
+}
+
+fn module_ops_read_command() -> String {
+    // stat 默认读取链接本身。只有确定两处都不存在时，才允许按未安装处理。
+    format!(
+        r#"path_state() {{
+    if diagnostic=$(LC_ALL=C stat -- "$1" 2>&1); then return 0; fi
+    case "$diagnostic" in
+        *": No such file or directory") return 1 ;;
+        *) return 2 ;;
+    esac
+}}
+unit=0; path_state {unit} || unit=$?
+script=0; path_state {script} || script=$?
+if [ "$unit" = 2 ] || [ "$script" = 2 ]; then exit {no_access}; fi
+if [ "$unit" = 1 ] && [ "$script" = 1 ]; then
+    printf '%s\n' '{missing}'
+    exit 0
+fi
+if [ "$unit" = 1 ] || [ "$script" = 1 ]; then exit {partial}; fi
+{read}"#,
+        unit = shell_quote(VERTICAL_SECURITY_SERVICE_PATH),
+        script = shell_quote(VERTICAL_SECURITY_INSTALL_PATH),
+        no_access = NO_PATH_ACCESS,
+        missing = MISSING_MARKER,
+        partial = PARTIAL_INSTALLATION,
+        read = read_command(),
     )
 }
 
@@ -147,6 +191,57 @@ pub(super) async fn read(
     })
 }
 
+fn parse_module_ops_read_output(
+    output: RemoteCommandOutput,
+) -> Result<ModuleOpsVerticalSecurityNetwork, String> {
+    match output.exit_code {
+        Some(0) if output.stdout.trim() == MISSING_MARKER => {
+            Ok(ModuleOpsVerticalSecurityNetwork::Missing)
+        }
+        Some(0) => Ok(ModuleOpsVerticalSecurityNetwork::Configured {
+            addresses: parse_addresses(&decode_script(&output.stdout)?)?,
+        }),
+        Some(PARTIAL_INSTALLATION) => {
+            Err("DSP 的纵密脚本与服务安装不完整，无法读取业务地址".into())
+        }
+        Some(NO_PATH_ACCESS) => Err("无法检查 DSP 纵密脚本及服务的安装路径，请核对访问权限".into()),
+        _ => Err("无法读取 DSP 已安装的纵密脚本，请检查 SSH 连接和文件读取权限".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn read_module_ops_vertical_security_network(
+    state: State<'_, AppState>,
+    target: ModuleOpsMaintenanceTarget,
+) -> Result<ModuleOpsVerticalSecurityNetwork, String> {
+    let (selection, target) = selected_target(&state.conn_manager, Some(&target))?;
+    let connection = load_resolved_profile(&selection, target)?;
+    let ssh_target = resolve_vertical_security_ssh_target(
+        &state,
+        &connection.upload_account,
+        connection.remote_target.as_ref(),
+        &connection.auth,
+        selection.remote.as_ref(),
+    )
+    .await;
+    require_current(&selection)?;
+    let ssh_target = ssh_target?;
+    let command = module_ops_read_command();
+    let output = tokio::time::timeout(
+        LOWER_UPDATE_RUNTIME_QUERY_TIMEOUT,
+        execute_user_ssh_command(&ssh_target, &connection.auth, &command),
+    )
+    .await;
+    require_current(&selection)?;
+    let output = output
+        .map_err(|_| "读取 DSP 网络配置超时，请检查 SSH 连接".to_string())?
+        .map_err(|error| format!("读取 DSP 网络配置失败：{error}"))?;
+    let result = parse_module_ops_read_output(output)?;
+    require_current(&selection)?;
+    tracing::info!("完成当前 DSP 纵密业务地址只读查询");
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +314,66 @@ mod tests {
         }
         assert_eq!(decode_script("23 21 2f\n62 69 6e\n").unwrap(), b"#!/bin");
         assert!(decode_script(&"00 ".repeat(VERTICAL_SECURITY_MAX_SCRIPT_BYTES + 1)).is_err());
+    }
+
+    // 只有成功完成两处缺失检查才返回 missing，部分安装和读取错误均不得回退到空地址。
+    #[test]
+    fn module_ops_read_returns_missing_only_after_a_successful_absence_probe() {
+        let output = |exit_code, stdout: String| RemoteCommandOutput {
+            exit_code,
+            stdout,
+            stderr: "private device output".into(),
+        };
+        let missing = parse_module_ops_read_output(output(Some(0), format!("{MISSING_MARKER}\n")))
+            .unwrap();
+        assert_eq!(serde_json::to_value(missing).unwrap(), serde_json::json!({"state": "missing"}));
+
+        for (code, expected) in [
+            (Some(PARTIAL_INSTALLATION), "安装不完整"),
+            (Some(NO_PATH_ACCESS), "安装路径"),
+            (Some(1), "文件读取权限"),
+            (None, "文件读取权限"),
+        ] {
+            let error = parse_module_ops_read_output(output(code, MISSING_MARKER.into())).unwrap_err();
+            assert!(error.contains(expected));
+            assert!(!error.contains("private device output"));
+        }
+        assert!(parse_module_ops_read_output(output(Some(0), String::new())).is_err());
+    }
+
+    // 沿用正式脚本夹具，确认模块运维读回类型传递全部业务地址。
+    #[test]
+    fn module_ops_read_returns_the_configured_addresses_in_wire_format() {
+        let command = module_ops_read_command();
+        assert!(command.contains("LC_ALL=C stat --"));
+        assert!(command.contains("No such file or directory"));
+        assert!(command.ends_with(read_command().as_str()));
+
+        let stdout = generated_fixture().bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let result = parse_module_ops_read_output(RemoteCommandOutput {
+            exit_code: Some(0),
+            stdout,
+            stderr: String::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({
+                "state": "configured",
+                "addresses": {
+                    "device": "MskDSP",
+                    "localRtuAddress": "30.19.80.177",
+                    "localSecurityAddress": "30.19.80.189",
+                    "localGatewayAddress": "30.19.80.190",
+                    "remoteRtuAddress": "30.19.0.1",
+                    "remoteSecurityAddress": "30.19.0.250",
+                    "remoteGatewayAddress": "30.19.0.254"
+                }
+            })
+        );
     }
 
     #[test]

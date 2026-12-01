@@ -48,11 +48,11 @@ struct StoredProfile {
 
 #[derive(Serialize)]
 pub struct ModuleOpsMaintenanceConnection {
-    upload_account: String,
-    auth: LowerUpdateSshAuthDto,
+    pub(super) upload_account: String,
+    pub(super) auth: LowerUpdateSshAuthDto,
     sudo_password: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    remote_target: Option<LowerUpdateRemoteTargetDto>,
+    pub(super) remote_target: Option<LowerUpdateRemoteTargetDto>,
 }
 
 impl ModuleOpsMaintenanceConnection {
@@ -65,7 +65,7 @@ impl ModuleOpsMaintenanceConnection {
     }
 }
 
-fn selected_target(
+pub(super) fn selected_target(
     manager: &ConnectionManager,
     expected: Option<&ModuleOpsMaintenanceTarget>,
 ) -> Result<(ConnectionTarget, ModuleOpsMaintenanceTarget), String> {
@@ -84,7 +84,7 @@ fn selected_target(
     Ok((selection, target))
 }
 
-fn require_current(selection: &ConnectionTarget) -> Result<(), String> {
+pub(super) fn require_current(selection: &ConnectionTarget) -> Result<(), String> {
     if !matches!(selection.changes.has_changed(), Ok(false))
         || selection.remote.as_ref().is_some_and(|remote| !remote.active())
     {
@@ -252,12 +252,19 @@ pub async fn resolve_module_ops_maintenance(
         }
     }
 
+    load_resolved_profile(&selection, target)
+}
+
+pub(super) fn load_resolved_profile(
+    selection: &ConnectionTarget,
+    target: ModuleOpsMaintenanceTarget,
+) -> Result<ModuleOpsMaintenanceConnection, String> {
     let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
-    require_current(&selection)?;
+    require_current(selection)?;
     let mut profile = load_profile(&entry(&target)?, false)?
         .ok_or("请先在模块运维保存当前 DSP 的维护凭据")?;
     profile.validate(&target)?;
-    require_current(&selection)?;
+    require_current(selection)?;
     Ok(profile.into_connection(target))
 }
 

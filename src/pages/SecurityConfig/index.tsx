@@ -30,6 +30,7 @@ import type {
   VerticalSecurityStepResult,
   VerticalSecurityStepState,
 } from '../../adapters';
+import type { VerticalSecurityNetworkAddresses } from '../../adapters/types';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import { getModuleOpsMaintenance, resolveModuleOpsMaintenance } from '../../utils/module-ops-maintenance';
@@ -56,6 +57,24 @@ type ModuleOpsConnectionView = {
   name?: string;
   error?: string;
 };
+
+type NetworkReadResult =
+  | { state: 'configured'; addresses: VerticalSecurityNetworkAddresses }
+  | { state: 'missing' };
+
+type NetworkReadView = {
+  revision: number;
+  state: 'filled' | 'edited' | 'missing' | 'failed' | 'cleared';
+  error?: string;
+};
+
+const NETWORK_READ_ALERTS = {
+  loading: { type: 'info', message: '正在读取 DSP 已保存的业务地址' },
+  filled: { type: 'success', message: '已读取 DSP 业务地址' },
+  edited: { type: 'info', message: '已读取 DSP 业务地址，保留当前编辑内容' },
+  missing: { type: 'info', message: '当前 DSP 尚未配置纵密网络' },
+  failed: { type: 'warning', message: '读取 DSP 业务地址失败' },
+} as const;
 
 type PlatformDevice = {
   device_id: string;
@@ -158,8 +177,19 @@ const SecurityConfig: React.FC = () => {
     ? connectionView : undefined;
   const maintenance = currentView?.maintenance;
   const target = maintenance?.target;
+  const targetKey = target?.mode === 'direct' ? JSON.stringify(['direct', target.manager_addr])
+    : target?.mode === 'remote' ? JSON.stringify(['remote', target.endpoint, target.device_id]) : null;
   const remoteName = target?.mode === 'remote' ? currentView?.name || target.device_id : undefined;
   const connectionHint = currentView?.error;
+  const canReadNetwork = Boolean(maintenance?.profile && !connectionHint);
+  const [networkRead, setNetworkRead] = useState<NetworkReadView>();
+  const networkReadState = canReadNetwork
+    ? networkRead?.revision === targetChange.revision ? networkRead.state : 'loading'
+    : undefined;
+  const networkReadAlert = networkReadState && networkReadState !== 'cleared'
+    ? NETWORK_READ_ALERTS[networkReadState] : undefined;
+  const formTargetRef = useRef<string | null>(null);
+  const addressesEdited = useRef(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [deployment, setDeployment] = useState<{ result: VerticalSecurityDeployResult; remoteName?: string } | null>(null);
   const deployResult = deployment?.result;
@@ -167,7 +197,8 @@ const SecurityConfig: React.FC = () => {
   const [executionStatus, setExecutionStatus] = useState<VerticalSecurityStatusResult | null>(null);
   const [statusQueryError, setStatusQueryError] = useState<string | null>(null);
   const [isPollingStatus, setIsPollingStatus] = useState(false);
-  const [scriptPreview, setScriptPreview] = useState<string | null>(null);
+  const [scriptPreview, setScriptPreview] = useState<{ targetKey: string | null; script: string } | null>(null);
+  const visiblePreview = scriptPreview && scriptPreview.targetKey === targetKey ? scriptPreview.script : undefined;
   const statusPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusPollGenerationRef = useRef(0);
   const mountedRef = useRef(false);
@@ -204,6 +235,41 @@ const SecurityConfig: React.FC = () => {
     void loadConnection();
     return () => { current = false; };
   }, [desktop, targetChange]);
+
+  useEffect(() => {
+    if (!target || !targetKey) return;
+    if (formTargetRef.current && formTargetRef.current !== targetKey) {
+      form.resetFields();
+      addressesEdited.current = false;
+    }
+    formTargetRef.current = targetKey;
+    if (!canReadNetwork) return;
+
+    let active = true;
+    const revision = targetChange.revision;
+    const isCurrent = () => active && getModuleOpsConnectionChange().revision === revision;
+    void invoke<NetworkReadResult>('read_module_ops_vertical_security_network', { target }).then(result => {
+      if (!isCurrent()) return;
+      if (result.state === 'missing') {
+        if (!addressesEdited.current) form.resetFields();
+        setNetworkRead({ revision, state: 'missing' });
+        return;
+      }
+      if (addressesEdited.current) {
+        setNetworkRead({ revision, state: 'edited' });
+        return;
+      }
+      const values: Partial<SecurityConfigValues> = {};
+      for (const name of SCRIPT_PREVIEW_FIELDS) values[name] = result.addresses[name];
+      form.setFieldsValue(values);
+      setNetworkRead({ revision, state: 'filled' });
+    }).catch(error => {
+      if (!isCurrent()) return;
+      if (!addressesEdited.current) form.resetFields();
+      setNetworkRead({ revision, state: 'failed', error: String(error) });
+    });
+    return () => { active = false; };
+  }, [canReadNetwork, form, target, targetKey, targetChange.revision]);
 
   const executionOutcome = useMemo(
     () => getSecurityExecutionOutcome(executionStatus, EXECUTION_STEPS.map(step => step.id), Boolean(statusQueryError)),
@@ -285,17 +351,20 @@ const SecurityConfig: React.FC = () => {
   const handlePreview = async () => {
     try {
       const values = await form.validateFields(SCRIPT_PREVIEW_FIELDS);
-      setScriptPreview(buildVerticalSecurityScript({
-        ...values,
-        device: 'MskDSP',
-      }));
+      setScriptPreview({ targetKey, script: buildVerticalSecurityScript({ ...values, device: 'MskDSP' }) });
     } catch {
       // 表单校验错误由 Form.Item 展示。
     }
   };
 
+  const handleEditAddresses = () => {
+    addressesEdited.current = true;
+    setNetworkRead(previous => previous?.state === 'filled' ? { ...previous, state: 'edited' } : previous);
+  };
+
   const handleApply = async (values: SecurityConfigValues) => {
-    if (!target || connectionHint || getModuleOpsConnectionChange().revision !== targetChange.revision) {
+    if (!target || connectionHint || formTargetRef.current !== targetKey
+      || getModuleOpsConnectionChange().revision !== targetChange.revision) {
       messageApi.error('请先在模块运维确认当前连接，再应用 DSP 网络配置。');
       return;
     }
@@ -303,6 +372,7 @@ const SecurityConfig: React.FC = () => {
       messageApi.error('请先在模块运维配置当前 DSP 的设备维护凭据。');
       return;
     }
+    addressesEdited.current = true;
     const generation = ++deploymentGenerationRef.current;
     const current = () => mountedRef.current && deploymentGenerationRef.current === generation;
     setIsGenerating(true);
@@ -350,6 +420,8 @@ const SecurityConfig: React.FC = () => {
     deploymentGenerationRef.current += 1;
     setIsGenerating(false);
     stopStatusPolling();
+    addressesEdited.current = true;
+    setNetworkRead(previous => previous ? { revision: previous.revision, state: 'cleared' } : previous);
     form.resetFields();
     setDeployment(null);
     setExecutionStatus(null);
@@ -454,8 +526,9 @@ const SecurityConfig: React.FC = () => {
           className="security-config-form"
           form={form}
           layout="vertical"
-          disabled={isGenerating}
+          disabled={isGenerating || (desktop && !currentView)}
           onFinish={handleApply}
+          onValuesChange={handleEditAddresses}
         >
           <Card className="security-config-target-card">
           <section className="security-config-target">
@@ -482,6 +555,15 @@ const SecurityConfig: React.FC = () => {
           <Card className="security-config-card">
           <section className="security-config-business">
           <div className="security-config-business-heading"><h2 className="security-config-section-title">纵密业务地址</h2><span>本端 / 对端表示业务两端</span></div>
+          {networkReadAlert && (
+            <Alert
+              {...networkReadAlert}
+              className="security-config-network-alert"
+              showIcon
+              icon={networkReadState === 'loading' ? <LoadingOutlined /> : undefined}
+              description={networkReadState === 'failed' ? networkRead?.error : undefined}
+            />
+          )}
           <div className="security-config-address-columns">
           <section className="security-config-section" aria-labelledby="security-config-local-title">
             <h2 id="security-config-local-title" className="security-config-section-title">本端 · 现场</h2>
@@ -542,13 +624,13 @@ const SecurityConfig: React.FC = () => {
       </div>
       <Modal
         title="纵密配置脚本预览"
-        open={scriptPreview !== null}
+        open={visiblePreview !== undefined}
         onCancel={() => setScriptPreview(null)}
         footer={null}
         width={860}
         destroyOnHidden
       >
-        <pre className="security-config-script-preview">{scriptPreview}</pre>
+        <pre className="security-config-script-preview">{visiblePreview}</pre>
       </Modal>
     </div>
   );

@@ -9,7 +9,7 @@ use std::{
 
 use super::lower_update_runtime;
 #[path = "lower_update_vertical_security_network.rs"]
-mod vertical_security_network;
+pub(crate) mod vertical_security_network;
 pub use vertical_security_network::{VerticalSecurityNetworkRequestDto, VerticalSecurityNetworkResultDto};
 #[path = "lower_update_module_ops_maintenance.rs"]
 pub(crate) mod module_ops_maintenance;
