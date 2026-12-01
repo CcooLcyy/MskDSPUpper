@@ -415,7 +415,10 @@ async fn ssh_session(
     channels: SshChannels,
 ) -> Result<(), String> {
     let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(Duration::from_secs(180)),
+        // 交互式会话允许持续空闲，保活探测没有次数上限。
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 0,
         ..Default::default()
     });
     let stream = timeout(Duration::from_secs(15), TcpStream::connect(&address))
