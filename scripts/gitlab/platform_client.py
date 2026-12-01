@@ -47,7 +47,7 @@ def repository_url(value):
             and not any(char.isspace() or ord(char) < 32 for char in value) and "\\" not in value)
 
 
-def load_metadata(metadata_path, environ=None, *, expected_source=None):
+def load_metadata(metadata_path, environ=None):
     environment = os.environ if environ is None else environ
     path = Path(metadata_path).absolute()
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024:
@@ -69,7 +69,7 @@ def load_metadata(metadata_path, environ=None, *, expected_source=None):
             or not repository_url(str(data["source_repository"]))):
         raise ClientError("上位机冻结身份、签名、文件或摘要不合法")
     try:
-        context = expected_source if expected_source is not None else release_identity(environment)
+        context = release_identity(environment)
         if data["channel"] != context["channel"]:
             raise ValueError("分支渠道不匹配")
         validate_version(data["source_ref"], data["channel"], data["version"], data["source_sha"],
@@ -348,11 +348,7 @@ def transfer(publisher, catalog, messages, archive, metadata, token, *, before_p
 
 def upload(metadata, proto_root=Path(".ci/platform-proto"), timeout=60):
     archive, identity = load_metadata(metadata)
-    return publish_archive(archive, identity, lambda: check_current_head(identity), proto_root, timeout)
-
-
-def publish_archive(archive, identity, check_source, proto_root=Path(".ci/platform-proto"), timeout=60):
-    check_source()
+    check_current_head(identity)
     plaintext = os.environ.get("PLATFORM_GRPC_PLAINTEXT", "0") == "1"
     endpoint = validate_endpoint(
         os.environ.get("PLATFORM_GRPC_ENDPOINT", ""), plaintext=plaintext,
@@ -378,7 +374,7 @@ def publish_archive(archive, identity, check_source, proto_root=Path(".ci/platfo
                 catalog = services.SoftwareCatalogServiceStub(channel)
                 result = transfer(services.SoftwarePublishServiceStub(channel), catalog,
                                   messages, archive, identity, os.environ.get("PLATFORM_UPLOAD_TOKEN", ""),
-                                  before_publish=check_source, timeout=timeout,
+                                  before_publish=lambda: check_current_head(identity), timeout=timeout,
                                   after_publish=(lambda: confirm_manifest(public_base, identity, timeout=timeout)) if public_base else None)
                 if not public_base:
                     confirm_grpc_download(catalog, messages, result["package_id"], identity, timeout=timeout)
