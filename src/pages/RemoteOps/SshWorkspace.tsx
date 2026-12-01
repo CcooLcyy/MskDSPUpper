@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Space, Tabs, Typography } from 'antd';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
@@ -13,23 +13,23 @@ type HostKeyEvent = { type: 'host_key'; fingerprint: string; device_id: string }
 type SshEvent = HostKeyEvent | { type: 'connected' } | { type: 'data'; bytes: number[] }
   | { type: 'closed'; message: string };
 
+const connectingNotice = { message: '正在连接并认证 SSH', ended: false };
+
 export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMaintenanceTarget | null; canOpen: boolean }) {
   const [hostKey, setHostKey] = useState<HostKeyEvent | null>(null);
   const [sshSessionId, setSshSessionId] = useState<string | null>(null);
   const [sshConnected, setSshConnected] = useState(false);
-  const [sshStarting, setSshStarting] = useState(false);
-  const [sshNotice, setSshNotice] = useState('终端已就绪，请登录');
+  const [sshNotice, setSshNotice] = useState(connectingNotice);
   const [sshError, setSshError] = useState<string | null>(null);
+  const [connectionRevision, setConnectionRevision] = useState(0);
   const [trustBusy, setTrustBusy] = useState(false);
   const [terminalElement, setTerminalElement] = useState<HTMLDivElement | null>(null);
-  const [terminalReady, setTerminalReady] = useState(false);
+  const [terminal, setTerminal] = useState<Terminal | null>(null);
   const [terminalError, setTerminalError] = useState<string | null>(null);
   const [terminalRevision, setTerminalRevision] = useState(0);
-  const terminal = useRef<Terminal | null>(null);
   const session = useRef<string | null>(null);
   const sessionEpoch = useRef(0);
   const inputChain = useRef(Promise.resolve());
-  const opening = useRef(false);
   const confirming = useRef(false);
   const connected = useRef(false);
 
@@ -37,25 +37,30 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
     sessionEpoch.current += 1;
     const current = session.current;
     session.current = null;
-    opening.current = false;
     confirming.current = false;
     connected.current = false;
     inputChain.current = Promise.resolve();
     if (current) void invoke('remote_ssh_close', { sessionId: current }).catch(() => {});
   }, []);
 
-  const disconnect = useCallback(() => {
+  const resetSsh = useCallback(() => {
     invalidateSsh();
     setHostKey(null);
     setSshConnected(false);
-    setSshStarting(false);
     setSshSessionId(null);
     setTrustBusy(false);
     setSshError(null);
-    setSshNotice('SSH 已断开');
+    setSshNotice(connectingNotice);
   }, [invalidateSsh]);
 
-  useLayoutEffect(() => invalidateSsh, [invalidateSsh]);
+  const resizeSsh = useCallback(({ cols, rows }: Terminal) => {
+    const current = session.current;
+    if (!current || !connected.current) return;
+    const epoch = sessionEpoch.current;
+    void invoke('remote_ssh_resize', { sessionId: current, cols, rows }).catch(() => {
+      if (epoch === sessionEpoch.current) setSshError('SSH 窗口调整失败，请检查连接');
+    });
+  }, []);
 
   useEffect(() => {
     if (!terminalElement) return;
@@ -70,7 +75,6 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
       listener?.dispose();
       observer?.disconnect();
       term?.dispose();
-      if (terminal.current === term) terminal.current = null;
     };
 
     try {
@@ -80,19 +84,14 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
       currentTerm.loadAddon(fit);
       currentTerm.open(terminalElement);
       fit.fit();
-      terminal.current = currentTerm;
 
       observer = new ResizeObserver(() => {
         if (disposed || !terminalElement.clientWidth || !terminalElement.clientHeight) return;
         const previousCols = currentTerm.cols;
         const previousRows = currentTerm.rows;
         fit.fit();
-        const current = session.current;
-        const epoch = sessionEpoch.current;
-        if (current && connected.current && (currentTerm.cols !== previousCols || currentTerm.rows !== previousRows)) {
-          void invoke('remote_ssh_resize', { sessionId: current, cols: currentTerm.cols, rows: currentTerm.rows }).catch(() => {
-            if (epoch === sessionEpoch.current) setSshError('SSH 窗口调整失败，请检查连接');
-          });
+        if (currentTerm.cols !== previousCols || currentTerm.rows !== previousRows) {
+          resizeSsh(currentTerm);
         }
       });
       observer.observe(terminalElement);
@@ -109,37 +108,35 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
           }
         }).catch(() => {
           if (epoch !== sessionEpoch.current || session.current !== current) return;
-          disconnect();
-          setSshError('SSH 输入失败，连接已关闭，请重新登录');
+          resetSsh();
+          setSshError('SSH 输入失败，连接已关闭');
         });
       });
       setTerminalError(null);
-      setTerminalReady(true);
+      setTerminal(currentTerm);
     } catch {
       dispose();
-      setTerminalReady(false);
+      setTerminal(null);
       setTerminalError('终端初始化失败，请重试');
     }
     return dispose;
-  }, [disconnect, terminalElement, terminalRevision]);
+  }, [resetSsh, resizeSsh, terminalElement, terminalRevision]);
 
-  async function openSsh() {
-    const currentTerm = terminal.current;
-    if (opening.current || connected.current || !currentTerm || !terminalReady || !target || !canOpen) return;
-    disconnect();
+  const openSsh = useEffectEvent(async (currentTerm: Terminal) => {
+    if (!target) return;
     const epoch = sessionEpoch.current;
-    opening.current = true;
-    setSshStarting(true);
-    setSshNotice('正在连接并认证 SSH');
+    const { cols, rows } = currentTerm;
+    const syncTerminalSize = () => {
+      if (currentTerm.cols !== cols || currentTerm.rows !== rows) resizeSsh(currentTerm);
+    };
 
-    let finished = false;
     const outputAcks = createSshOutputAcks(
       id => { void invoke('remote_ssh_ack', { sessionId: id }).catch(() => {}); },
-      () => epoch === sessionEpoch.current && !finished,
+      () => epoch === sessionEpoch.current,
     );
     const events = new Channel<SshEvent>();
     events.onmessage = event => {
-      if (epoch !== sessionEpoch.current || finished) return;
+      if (epoch !== sessionEpoch.current) return;
 
       switch (event.type) {
         case 'host_key':
@@ -148,21 +145,18 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
           break;
         case 'connected':
           connected.current = true;
-          opening.current = false;
           setSshConnected(true);
-          setSshStarting(false);
-          if (currentTerm.element?.offsetWidth) currentTerm.focus();
+          syncTerminalSize();
           break;
         case 'data':
           currentTerm.write(new Uint8Array(event.bytes), outputAcks.consumed);
           break;
         case 'closed': {
-          finished = true;
           const closedMessage = sshUiError(event.message);
           currentTerm.writeln(`\r\n${closedMessage}`);
-          disconnect();
+          resetSsh();
           if (event.message !== 'SSH 会话已结束') setSshError(closedMessage);
-          setSshNotice(closedMessage);
+          setSshNotice({ message: closedMessage, ended: true });
           break;
         }
       }
@@ -170,9 +164,7 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
 
     try {
       currentTerm.reset();
-      const id = await invoke<string>('remote_ssh_open', {
-        target, cols: currentTerm.cols, rows: currentTerm.rows, events,
-      });
+      const id = await invoke<string>('remote_ssh_open', { target, cols, rows, events });
       if (epoch !== sessionEpoch.current) {
         void invoke('remote_ssh_close', { sessionId: id }).catch(() => {});
         return;
@@ -180,13 +172,25 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
       session.current = id;
       setSshSessionId(id);
       outputAcks.bind(id);
+      syncTerminalSize();
     } catch (error) {
       if (epoch === sessionEpoch.current) {
-        disconnect();
+        resetSsh();
         setSshError(`打开 SSH 失败：${sshUiError(error)}`);
       }
     }
-  }
+  });
+
+  useLayoutEffect(() => {
+    const epoch = sessionEpoch.current;
+    // 父页面按设备身份重新挂载。推迟到本次挂载稳定后再发起连接。
+    queueMicrotask(() => {
+      if (epoch !== sessionEpoch.current) return;
+      resetSsh();
+      if (canOpen && terminal) void openSsh(terminal);
+    });
+    return invalidateSsh;
+  }, [canOpen, connectionRevision, invalidateSsh, resetSsh, terminal]);
 
   async function trustHost(accept: boolean) {
     const current = session.current;
@@ -199,7 +203,7 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
       if (epoch === sessionEpoch.current) {
         setHostKey(null);
         setSshError(null);
-        setSshNotice(accept ? '主机身份已确认，正在认证 SSH' : '已拒绝主机身份，正在断开');
+        setSshNotice({ message: accept ? '主机身份已确认，正在认证 SSH' : '已拒绝主机身份，正在断开', ended: false });
       }
     } catch {
       if (epoch === sessionEpoch.current) setSshError('确认 SSH 主机失败，请重新连接后核对指纹');
@@ -211,20 +215,19 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
     }
   }
 
-  const statusText = !terminalReady ? '终端初始化中，请稍候'
+  const connectedToDevice = canOpen && sshConnected;
+  const statusText = !terminal ? '终端初始化中，请稍候' : !canOpen ? 'SSH 未连接'
     : hostKey ? sshSessionId ? '等待核对 SSH 主机指纹' : '正在准备身份确认，请稍候'
-      : sshConnected ? 'SSH 已连接' : sshStarting || canOpen ? sshNotice : 'SSH 未连接';
+      : connectedToDevice ? 'SSH 已连接' : sshNotice.message;
+  const connectionError = canOpen ? sshError : null;
+  const retryConnection = canOpen && !connectedToDevice && (Boolean(connectionError) || sshNotice.ended);
 
   return <Card size="small" className="remote-ops-workspace">
-    <div className="remote-ops-controls">
-      <Button type="primary" loading={sshStarting} disabled={!target || !canOpen || !terminalReady || sshConnected}
-        onClick={() => void openSsh()}>登录</Button>
-      <Button disabled={!sshConnected && !sshStarting} onClick={disconnect}>断开</Button>
-    </div>
-    <Alert className="remote-ops-alert" showIcon type={terminalError || sshError ? 'error' : sshConnected ? 'success' : 'info'}
-      title={terminalError || sshError || statusText}
-      action={terminalError && <Button size="small" onClick={() => setTerminalRevision(value => value + 1)}>重试</Button>} />
-    {hostKey && <Alert className="remote-ops-alert" type="warning" showIcon title="首次连接，请核对设备 SSH 主机指纹" description={<>
+    <Alert className="remote-ops-alert" showIcon type={terminalError || connectionError ? 'error' : connectedToDevice ? 'success' : 'info'}
+      title={terminalError || connectionError || statusText}
+      action={terminalError ? <Button size="small" onClick={() => setTerminalRevision(value => value + 1)}>重试</Button>
+        : retryConnection && <Button size="small" onClick={() => setConnectionRevision(value => value + 1)}>重试连接</Button>} />
+    {canOpen && hostKey && <Alert className="remote-ops-alert" type="warning" showIcon title="首次连接，请核对设备 SSH 主机指纹" description={<>
       <Typography.Paragraph copyable>{hostKey.fingerprint}</Typography.Paragraph>
       {!sshSessionId && <Typography.Paragraph>正在准备身份确认，请稍候</Typography.Paragraph>}
       <Space wrap>
@@ -234,9 +237,9 @@ export default function SshWorkspace({ target, canOpen }: { target: ModuleOpsMai
     </>} />}
     <Tabs className="remote-ops-tabs" destroyOnHidden={false} items={[
       { key: 'terminal', label: 'SSH 终端', children: <div ref={setTerminalElement} className="remote-ops-terminal" /> },
-      { key: 'files', label: '远程文件', children: sshConnected && sshSessionId
+      { key: 'files', label: '远程文件', children: connectedToDevice && sshSessionId
         ? <RemoteFiles key={sshSessionId} sessionId={sshSessionId} />
-        : <Typography.Text type="secondary">登录设备后可浏览远程文件</Typography.Text> },
+        : <Typography.Text type="secondary">SSH 连接建立后可浏览远程文件</Typography.Text> },
     ]} />
   </Card>;
 }
