@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   createRouteDirectionDraft, hasDraftSelection, changeDraftConnection,
@@ -6,6 +7,8 @@ import {
   filterTags, selectFilteredTags, matchSameNameTags,
   findInvalidConnectionGroups,
 } from '../../src/pages/DataBus/route-draft.ts';
+import { planIec104BatchRoutes } from '../../src/pages/DataBus/iec104-batch-routes.ts';
+import { MAX_IOA } from '../../src/pages/IEC104/ioa-category.ts';
 
 const connections = [1, 2, 3, 4].map((id) => ({ conn_id: id, module_name: 'ModbusTCP', conn_name: `设备${id}` }));
 const group = (id, src = 1, dst = 2) => ({ ...createRouteDirectionDraft(id, src, dst), sourceTags: ['功率', '电压'], destinationTags: ['P', 'U'] });
@@ -134,4 +137,113 @@ test('同名匹配精确生成配对预览且不修改输入', () => {
   assert.deepEqual(matchSameNameTags(src, dst), { sourceTags: ['U', 'P'], destinationTags: ['U', 'P'] });
   assert.deepEqual(matchSameNameTags(['A'], ['a']), { sourceTags: [], destinationTags: [] });
   assert.deepEqual(src, ['U', 'P', 'A', 'U']);
+});
+
+test('104 批量创建成功且没有待处理映射时清除暂存草稿', () => {
+  const page = readFileSync(new URL('../../src/pages/DataBus/index.tsx', import.meta.url), 'utf8');
+  const batchStart = page.indexOf('const createIec104Batch');
+  const batchEnd = page.indexOf('const draftRouteStatuses', batchStart);
+  assert.ok(batchStart >= 0 && batchEnd > batchStart);
+  const batch = page.slice(batchStart, batchEnd);
+  assert.match(batch, /await api\.dcUpsertRoutes\(newRoutes, false\);[\s\S]*if \(!remaining\.some\(hasDraftSelection\)\) \{\s*clear\(routeDraftKey\);\s*setRouteModalOpen\(false\);\s*\}/);
+});
+
+const iec104 = { conn_id: 5, module_name: 'IEC104', conn_name: '调度上送' };
+const baseIoa = 0x4001;
+const batchOptions = (overrides = {}) => ({
+  sourceTags: ['功率', '电压'],
+  devices: [{ connection: connections[0], tags: ['功率', '电压'] }],
+  destination: iec104,
+  points: [{ tag: 'P1', ioa: baseIoa }, { tag: 'U1', ioa: baseIoa + 1 }],
+  firstIoa: baseIoa,
+  stride: 16,
+  existingRoutes: [],
+  ...overrides,
+});
+
+test('104 批量按设备顺序和固定步长映射每台 11 个点位', () => {
+  const sourceTags = Array.from({ length: 11 }, (_, index) => `采集点${index + 1}`);
+  const devices = [connections[2], connections[0], connections[1]]
+    .map((connection) => ({ connection, tags: [...sourceTags].reverse() }));
+  const points = devices.flatMap((device, index) => sourceTags.map((sourceTag, offset) => ({
+    tag: `${device.connection.conn_name}_${sourceTag}`,
+    ioa: baseIoa + index * 16 + offset,
+  }))).reverse();
+  const rows = planIec104BatchRoutes(batchOptions({ sourceTags, devices, points }));
+
+  assert.equal(rows.length, 33);
+  assert.ok(rows.every((row) => row.status === 'ready'));
+  assert.deepEqual([rows[0], rows[10], rows[11], rows[21], rows[22]].map(({ connId, ioa }) => [connId, ioa]), [
+    [3, baseIoa], [3, baseIoa + 10], [1, baseIoa + 16], [1, baseIoa + 26], [2, baseIoa + 32],
+  ]);
+  assert.deepEqual(rows[11].route, {
+    src: { ...connections[0], tag: '采集点1' },
+    dst: { ...iec104, tag: '设备1_采集点1' },
+  });
+});
+
+test('104 批量保留缺失点的 IOA，且显式设备基址只覆盖该设备', () => {
+  const sourceTags = ['Power', '电压', '电流'];
+  const devices = [
+    { connection: connections[0], tags: sourceTags },
+    { connection: connections[1], tags: ['power', '电压', '电流'], startIoa: baseIoa + 0x100 },
+    { connection: connections[2], tags: sourceTags },
+  ];
+  const points = [0, 1, 2, 32, 33, 34, 0x100, 0x102]
+    .map((offset) => ({ tag: `104点位${offset}`, ioa: baseIoa + offset }));
+  const rows = planIec104BatchRoutes(batchOptions({ sourceTags, devices, points }));
+
+  assert.deepEqual(rows.slice(3, 7).map(({ connId, ioa, status }) => [connId, ioa, status]), [
+    [2, baseIoa + 0x100, 'missing-source'],
+    [2, baseIoa + 0x101, 'missing-target'],
+    [2, baseIoa + 0x102, 'ready'],
+    [3, baseIoa + 32, 'ready'],
+  ]);
+  assert.equal(rows[5].route.dst.tag, '104点位258');
+});
+
+test('104 批量将重叠行和点表内重复地址或标签标为冲突', () => {
+  const options = batchOptions({
+    devices: [
+      { connection: connections[0], tags: ['功率', '电压'] },
+      { connection: connections[1], tags: ['电压'], startIoa: baseIoa + 1 },
+    ],
+    points: [{ tag: 'P1', ioa: baseIoa }, { tag: 'U1', ioa: baseIoa + 1 }, { tag: 'U2', ioa: baseIoa + 2 }],
+  });
+  assert.deepEqual(planIec104BatchRoutes(options).map(({ status }) => status), ['ready', 'conflict', 'conflict', 'ready']);
+
+  const rows = planIec104BatchRoutes(batchOptions({
+    points: [
+      { tag: 'P1', ioa: baseIoa }, { tag: 'P2', ioa: baseIoa },
+      { tag: 'U1', ioa: baseIoa + 1 }, { tag: 'U1', ioa: baseIoa + 2 },
+    ],
+  }));
+  assert.deepEqual(rows.map(({ status }) => status), ['conflict', 'conflict']);
+  assert.ok(rows.every(({ route }) => route === undefined));
+});
+
+test('104 批量跳过相同路由并保护不同来源和反向路由', () => {
+  const alreadyMapped = {
+    src: { ...connections[0], conn_id: 99, tag: '功率' },
+    dst: { ...iec104, tag: 'P1' },
+  };
+  const otherSource = { src: { ...connections[1], tag: '功率' }, dst: alreadyMapped.dst };
+  const reverse = { src: { ...iec104, tag: 'U1' }, dst: { ...connections[0], tag: '电压' } };
+  const plan = (existingRoutes) => planIec104BatchRoutes(batchOptions({ existingRoutes }));
+
+  assert.deepEqual(plan([alreadyMapped, alreadyMapped, reverse]).map(({ status }) => status), ['existing', 'conflict']);
+  for (const routes of [[otherSource], [alreadyMapped, otherSource]]) {
+    const rows = plan(routes);
+    assert.deepEqual(rows.map(({ status }) => status), ['conflict', 'ready']);
+    assert.equal(rows[0].route, undefined);
+  }
+});
+
+test('104 批量禁止写入越界地址和无效步长生成的路由', () => {
+  const options = batchOptions({ firstIoa: MAX_IOA, points: [{ tag: 'P1', ioa: MAX_IOA }] });
+  const rows = planIec104BatchRoutes(options);
+  assert.deepEqual(rows.map(({ ioa, status }) => [ioa, status]), [[MAX_IOA, 'ready'], [MAX_IOA + 1, 'conflict']]);
+  for (const stride of [0, -1, 1.5, NaN]) {
+    assert.ok(planIec104BatchRoutes({ ...options, stride }).every(({ route, status }) => route === undefined && status === 'conflict'));
+  }
 });

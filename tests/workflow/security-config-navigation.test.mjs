@@ -27,13 +27,9 @@ test('纵密配置可以从侧边栏切换到独立页面', () => {
   assert.doesNotMatch(pageText, /101 \/ 108 维护访问参数|fixed_network/);
   assert.match(pageText, /id: 'forwarding'/);
   assert.match(pageText, /id: 'snat'/);
-  assert.match(pageText, /label="目标设备"/);
-  assert.match(pageText, /value: 'MskDSP', label: 'MskDSP'/);
-  assert.match(pageText, /uploadAccount: 'megsky@192\.168\.1\.219:10022'/);
-  // 允许清空密码，仍禁止内置非空密码。
-  assert.doesNotMatch(pageText, /sshPassword:\s*'[^']+'/);
-  assert.match(pageText, /onChange=\{handleDeviceChange\}/);
-  assert.match(pageText, /disabled=\{!selectedDevice\}/);
+  assert.match(pageText, />配置目标<\/h2>/);
+  assert.match(pageText, /<Link to="\/module-ops">前往模块运维<\/Link>/);
+  assert.match(routeText, /path: 'module-ops'/);
   assert.match(pageText, /label="本端 RTU 地址"/);
   assert.match(pageText, /isValidIpv4Address/);
   assert.match(pageText, /请输入合法 IPv4 地址/);
@@ -116,7 +112,7 @@ test('纵密配置可以从侧边栏切换到独立页面', () => {
 });
 
 
-test('纵密访问使用独立工作台且不伪造远程通道', () => {
+test('纵密访问沿用模块运维连接并独立检查访问通路', () => {
   const read = file => fs.readFileSync(path.join(repoRoot, file), 'utf8');
   const page = read('src/pages/SecurityAccess/index.tsx');
   assert.match(read('src/layouts/MainLayout.tsx'), /key: '\/security-access'/);
@@ -127,10 +123,12 @@ test('纵密访问使用独立工作台且不伪造远程通道', () => {
   assert.match(page, /api\.checkVerticalSecurityAccess/);
   assert.match(page, /远程网络通道待接入/);
   assert.match(page, /11\.22\.33\.44/);
+  assert.match(page, /remote_connection_status/);
+  assert.match(page, /subscribeModuleOpsConnectionChange/);
   assert.match(page, /remote_list_devices/);
   assert.match(page, /generationRef/);
   assert.match(page, /ICMP/);
-  assert.doesNotMatch(page, /remote_select_device|HTTPS|443|管理服务|DSP 侧网络配置|返回纵密访问/);
+  assert.doesNotMatch(page, /<Segmented\b|<Select\b|remote_select_device|remote_use_direct|HTTPS|443|管理服务|DSP 侧网络配置|返回纵密访问/);
   assert.doesNotMatch(read('src/pages/SecurityConfig/index.tsx'), /返回纵密访问/);
 });
 

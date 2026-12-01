@@ -1,5 +1,8 @@
 //! 独立纵密登录、默认密码修改与只读初始化；未知应答不建立身份。
-use crate::state::AppState;
+use crate::{
+    remote_access::{self, wait_canceled, RemoteConnection, VerticalSecurityTunnel},
+    state::AppState,
+};
 use native_tls::{Certificate, Identity};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -49,7 +52,6 @@ use lockout::{AccountKey, AuthenticationBlocked};
 const TARGET_IP: &str = "11.22.33.44";
 const TARGET_PORT: u16 = 8888;
 const MAX_CERT_BYTES: u64 = 4 * 1024 * 1024;
-const REMOTE_REASON: &str = "远程纵密网络通道待接入，平台在线或 SSH 可达不能代替纵密管理连接";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -79,6 +81,7 @@ pub struct LoginRequest {
     request_id: String,
     mode: LoginMode,
     device_id: Option<String>,
+    connection_revision: u64,
     username: String,
     password: String,
     role: u8,
@@ -90,6 +93,7 @@ pub struct OneClickLoginRequest {
     request_id: String,
     mode: LoginMode,
     device_id: Option<String>,
+    connection_revision: u64,
     role: u8,
 }
 
@@ -253,7 +257,7 @@ struct LoginInner {
 #[derive(Default)]
 pub struct SecurityLoginManager {
     inner: Mutex<LoginInner>,
-    // 固定直连目标的完整认证流程独占，包括换密码、重连和手动认证入口。
+    // 完整认证流程独占，包括换密码、重连和手动认证入口。
     authentication: tokio::sync::Mutex<()>,
     management_probe: tokio::sync::Mutex<()>,
     lockout: Mutex<lockout::LockoutState>,
@@ -297,8 +301,10 @@ impl SecurityLoginManager {
             .retain(|_, at| at.elapsed() < Duration::from_secs(300));
         let generation = inner.config_generation;
         inner.connections.retain(|_, entry| {
-            let active =
-                entry.context.expires_at > Instant::now() && entry.context.generation == generation;
+            let active = entry.context.expires_at > Instant::now()
+                && entry.context.generation == generation
+                && !target_changed(entry.context.target_changes.as_ref())
+                && entry.context.remote.as_ref().is_none_or(|remote| remote.active());
             if !active {
                 entry.close();
             }
@@ -775,6 +781,20 @@ struct AuthenticationContext {
     old_digest: Zeroizing<String>,
     default_password: bool,
     generation: u64,
+    remote: Option<Arc<RemoteConnection>>,
+    target_changes: Option<watch::Receiver<u64>>,
+}
+
+fn target_changed(changes: Option<&watch::Receiver<u64>>) -> bool {
+    changes.is_some_and(|changes| changes.has_changed().unwrap_or(true))
+}
+
+async fn wait_target_change(changes: Option<&watch::Receiver<u64>>) {
+    if let Some(mut changes) = changes.cloned() {
+        let _ = changes.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn complete_login<S>(
@@ -783,6 +803,7 @@ async fn complete_login<S>(
     credentials: AuthenticationContext,
     mut stream: S,
     reply: Reply,
+    tunnel: Option<VerticalSecurityTunnel>,
 ) -> LoginResult
 where
     S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -790,7 +811,7 @@ where
     if let Reply::Locked(seconds) = &reply {
         // 在结果可能被取消分支覆盖前保存装置状态，不受连接清理影响。
         manager.record_account_lock(
-            AccountKey::from_result(&result, &credentials.username),
+            AccountKey::from_result(&result, &credentials.username, credentials.remote.as_deref()),
             *seconds,
         );
     }
@@ -810,8 +831,10 @@ where
             kind: ConnectionKind::Challenge,
             device_version: None,
             expires_at: Instant::now() + Duration::from_secs(300),
+            remote: credentials.remote,
+            target_changes: credentials.target_changes,
         };
-        match manager.retain_connection(context, stream, Some(credentials.old_digest)) {
+        match manager.retain_connection(context, stream, Some(credentials.old_digest), tunnel) {
             Ok(id) => {
                 result.state = "password_change_required";
                 result.code = if credentials.default_password {
@@ -863,8 +886,10 @@ where
             kind: ConnectionKind::Authenticated,
             device_version: Some(info.version.clone()),
             expires_at: Instant::now() + Duration::from_secs(900),
+            remote: credentials.remote,
+            target_changes: credentials.target_changes,
         };
-        match manager.retain_connection(context, stream, None) {
+        match manager.retain_connection(context, stream, None, tunnel) {
             Ok(id) => {
                 result.success_step(3, "已读取固定账号与版本资料，并确认当前账号角色");
                 result.state = "authenticated";
@@ -885,6 +910,7 @@ where
 // 登录与连通检查共用此建连入口，证书候选选择结束前不发送账号。
 struct ManagementConnection {
     stream: tokio_native_tls::TlsStream<tokio::net::TcpStream>,
+    tunnel: Option<VerticalSecurityTunnel>,
     group: Option<&'static str>,
     legacy_compatibility: bool,
 }
@@ -906,15 +932,9 @@ impl ManagementError {
     }
 }
 
-async fn connect_management(
-    profile: Arc<LoadedProfile>,
-) -> Result<ManagementConnection, ManagementError> {
-    connect_management_via(profile, None).await
-}
-
 async fn connect_management_via(
     profile: Arc<LoadedProfile>,
-    remote: Option<&crate::remote_access::RemoteConnection>,
+    remote: Option<&RemoteConnection>,
 ) -> Result<ManagementConnection, ManagementError> {
     let Ok(now) = current_unix_time() else {
         return Err(ManagementError::profile(
@@ -940,34 +960,43 @@ async fn connect_management_via(
         ));
     }
     // 在此阶段尚未发送任何账号材料；候选切换只处理 TLS 证书阶段失败。
-    let (index, stream) = match select_tls_candidate(active.len(), |index| {
+    let (index, (stream, tunnel)) = match select_tls_candidate(active.len(), |index| {
         let connector = active[index].connector.clone();
         let server_name = active[index].server_name.clone();
         let group = active[index].group.unwrap_or("custom");
         async move {
             tracing::info!(certificate_group = group, phase = "connect", "开始连接纵密固定管理服务");
             let outcome = async {
-            let stream = tokio::time::timeout(
-                Duration::from_secs(10),
-                async {
-                    if let Some(remote) = remote {
-                        remote.vertical_security_socket().await.map_err(std::io::Error::other)
-                    } else {
-                        tokio::net::TcpStream::connect((TARGET_IP, TARGET_PORT)).await
-                    }
-                },
-            )
-            .await
-            .map_err(|_| TlsAttemptError::ConnectionTimeout(None))?
-            .map_err(|error| if error.kind() == std::io::ErrorKind::TimedOut { TlsAttemptError::ConnectionTimeout(error.raw_os_error()) } else { TlsAttemptError::ConnectionFailed(error.raw_os_error()) })?;
-            tracing::info!(certificate_group = group, phase = "tls", "纵密固定管理服务已连接，开始证书握手");
-            tokio::time::timeout(
-                Duration::from_secs(6),
-                connector.connect(&server_name, stream),
-            )
-            .await
-            .map_err(|_| TlsAttemptError::TlsTimeout)?
-            .map_err(|error| classify_tls_failure_text(&error.to_string()))
+                let (socket, tunnel) = if let Some(remote) = remote {
+                    let (socket, tunnel) = remote.vertical_security_socket().await.map_err(|_| {
+                        TlsAttemptError::ConnectionFailed(None)
+                    })?;
+                    (socket, Some(tunnel))
+                } else {
+                    let socket = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        tokio::net::TcpStream::connect((TARGET_IP, TARGET_PORT)),
+                    )
+                    .await
+                    .map_err(|_| TlsAttemptError::ConnectionTimeout(None))?
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::TimedOut {
+                            TlsAttemptError::ConnectionTimeout(error.raw_os_error())
+                        } else {
+                            TlsAttemptError::ConnectionFailed(error.raw_os_error())
+                        }
+                    })?;
+                    (socket, None)
+                };
+                tracing::info!(certificate_group = group, phase = "tls", "纵密固定管理服务已连接，开始证书握手");
+                let stream = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    connector.connect(&server_name, socket),
+                )
+                .await
+                .map_err(|_| TlsAttemptError::TlsTimeout)?
+                .map_err(|error| classify_tls_failure_text(&error.to_string()))?;
+                Ok::<_, TlsAttemptError>((stream, tunnel))
             }.await;
             if let Err(error) = &outcome {
                 tracing::warn!(certificate_group = group, phase = if error.is_tls() { "tls" } else { "connect" }, code = error.code(), system_code = ?error.system_code(), "纵密连接阶段失败，尚未发送账号");
@@ -984,6 +1013,7 @@ async fn connect_management_via(
     };
     Ok(ManagementConnection {
         stream,
+        tunnel,
         group: active[index].group,
         legacy_compatibility: active[index].legacy_compatibility,
     })
@@ -998,7 +1028,7 @@ pub(super) async fn probe_management_connection(
 
 pub(super) async fn probe_management_connection_via(
     manager: &SecurityLoginManager,
-    remote: Option<&crate::remote_access::RemoteConnection>,
+    remote: Option<&RemoteConnection>,
 ) -> Result<(), ManagementError> {
     run_management_probe(manager, || async {
         let profile = initialize_builtin_profile(manager, false, BuiltinMode::Auto)
@@ -1021,7 +1051,7 @@ pub(super) async fn probe_management_connection_via(
                 message: "证书配置已改变，请重新检查管理连接".into(),
             });
         }
-        Ok(connection.stream)
+        Ok((connection.stream, connection.tunnel))
     })
     .await
 }
@@ -1034,7 +1064,7 @@ async fn run_management_probe<S, F, Fut>(
 where
     S: tokio::io::AsyncWrite + Unpin,
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<S, ManagementError>>,
+    Fut: std::future::Future<Output = Result<(S, Option<VerticalSecurityTunnel>), ManagementError>>,
 {
     let _permit = manager.management_probe.try_lock().map_err(|_| {
         ManagementError::profile(
@@ -1042,7 +1072,7 @@ where
             "上次管理连接检查尚未结束，请稍后重试",
         )
     })?;
-    let stream = connect().await?;
+    let (stream, _tunnel) = connect().await?;
     close_probe_stream(stream).await;
     tracing::info!("纵密管理连接检查完成，探测连接已释放，未发送账号");
     Ok(())
@@ -1060,7 +1090,7 @@ async fn connect_and_authenticate(
     packet: Zeroizing<Vec<u8>>,
     credentials: AuthenticationContext,
 ) -> LoginResult {
-    let account = AccountKey::from_result(&result, &credentials.username);
+    let account = AccountKey::from_result(&result, &credentials.username, credentials.remote.as_deref());
     if let Some(seconds) = manager.account_lock_seconds(&account) {
         return lockout::locked_result(result, seconds);
     }
@@ -1072,7 +1102,7 @@ async fn connect_and_authenticate(
             return result.failure(2, "cancelled", "登录请求已取消或证书配置已改变，未发送认证请求");
         }
     }
-    let connection = match connect_management(profile).await {
+    let connection = match connect_management_via(profile, credentials.remote.as_deref()).await {
         Ok(connection) => connection,
         Err(error) => {
             if error.tcp_connected {
@@ -1103,6 +1133,12 @@ async fn connect_and_authenticate(
     if let Some(seconds) = manager.account_lock_seconds(&account) {
         return lockout::locked_result(result, seconds);
     }
+    if credentials.remote.as_ref().is_some_and(|remote| !remote.active()) {
+        return result.failure(0, "remote_disconnected", "平台远程连接已失效，请刷新设备后重新登录");
+    }
+    if target_changed(credentials.target_changes.as_ref()) {
+        return result.failure(0, "target_changed", "模块运维的连接已变化，请重新登录");
+    }
     {
         let inner = manager.inner.lock();
         if inner.config_generation != credentials.generation
@@ -1115,7 +1151,7 @@ async fn connect_and_authenticate(
     let reply = tokio::time::timeout(Duration::from_secs(8), exchange).await;
     // 只有合法应答可转交临时改密或已认证连接，其余分支关闭流。
     match reply {
-        Ok(Ok(reply)) => complete_login(manager, result, credentials, stream, reply).await,
+        Ok(Ok(reply)) => complete_login(manager, result, credentials, stream, reply, connection.tunnel).await,
         Ok(Err(message)) => {
             let mut result = result.failure(2, "invalid_response", message);
             result.state = "unverified_response";
@@ -1145,17 +1181,76 @@ async fn exchange_credentials_once<S: AsyncRead + tokio::io::AsyncWrite + Unpin>
 pub fn get_vertical_security_login_locks(
     state: tauri::State<'_, AppState>,
 ) -> Vec<LoginLockStatus> {
-    state.security_login.login_locks()
+    let platform = state
+        .platform_auth
+        .remote_credentials()
+        .ok()
+        .map(|(endpoint, _, _)| endpoint);
+    state.security_login.login_locks(platform.as_deref())
 }
 
 #[tauri::command]
 pub fn get_vertical_security_login_capabilities() -> LoginCapabilities {
     LoginCapabilities {
         direct_available: cfg!(windows),
-        remote_available: false,
+        remote_available: cfg!(windows),
         password_change_available: cfg!(windows),
-        reason: "支持直连一键登录、默认密码自动修改及重新认证；远程通道待接入",
+        reason: "Windows 桌面上位机支持直连和平台远程一键登录、默认密码自动修改及重新认证",
     }
+}
+
+#[derive(Serialize)]
+pub struct LoginTarget {
+    mode: LoginMode,
+    device_id: Option<String>,
+    device_label: Option<String>,
+    manager_addr: String,
+    connection_revision: u64,
+    unavailable_reason: Option<&'static str>,
+}
+
+#[tauri::command]
+pub async fn get_vertical_security_login_target(
+    state: tauri::State<'_, AppState>,
+) -> Result<LoginTarget, String> {
+    let target = state.conn_manager.connection_target();
+    let mut view = LoginTarget {
+        mode: LoginMode::Direct,
+        device_id: None,
+        device_label: None,
+        manager_addr: target.manager_addr,
+        connection_revision: target.revision,
+        unavailable_reason: None,
+    };
+    if let Some(remote) = target.remote {
+        view.mode = LoginMode::Remote;
+        view.device_id = Some(remote.device.device_id.clone());
+        view.device_label = Some(remote.device.display_name.clone());
+        match validate_login_remote(&state, &remote).await {
+            Ok(label) => view.device_label = Some(label),
+            Err(reason) => view.unavailable_reason = Some(reason),
+        }
+    }
+    if target_changed(Some(&target.changes)) {
+        return Err("模块运维的连接已变化，请刷新连接状态".into());
+    }
+    Ok(view)
+}
+
+async fn validate_login_remote(state: &AppState, remote: &RemoteConnection) -> Result<String, &'static str> {
+    if !remote.active() {
+        return Err("模块运维的远程连接已失效，请重新连接 DSP");
+    }
+    let devices = remote_access::list_devices(&state.platform_auth)
+        .await
+        .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络")?;
+    if !remote.active() {
+        return Err("模块运维的远程连接已失效，请重新连接 DSP");
+    }
+    let device = devices.into_iter().find(|device| device.device_id == remote.device.device_id)
+        .ok_or("模块运维选中的 DSP 不可访问或已撤权")?;
+    super::security_access::validate_remote_device(&device)?;
+    Ok(device.display_name)
 }
 #[tauri::command]
 pub async fn get_vertical_security_certificate_profile(
@@ -1215,7 +1310,7 @@ pub async fn login_vertical_security(
     state: tauri::State<'_, AppState>,
     request: LoginRequest,
 ) -> Result<LoginResult, String> {
-    run_login(&state.security_login, request, false).await
+    run_login(&state, request, false).await
 }
 
 #[tauri::command]
@@ -1226,11 +1321,12 @@ pub async fn login_vertical_security_one_click(
     let (username, password) = automatic_account(request.role)
         .ok_or_else(|| "一键登录仅支持系统管理员和安全操作员".to_string())?;
     run_login(
-        &state.security_login,
+        &state,
         LoginRequest {
             request_id: request.request_id,
             mode: request.mode,
             device_id: request.device_id,
+            connection_revision: request.connection_revision,
             username: username.into(),
             password: password.into(),
             role: request.role,
@@ -1255,11 +1351,12 @@ impl Drop for LoginConnectionCleanup<'_> {
 }
 
 async fn run_login(
-    manager: &Arc<SecurityLoginManager>,
+    state: &AppState,
     mut request: LoginRequest,
     automatic: bool,
 ) -> Result<LoginResult, String> {
     tracing::info!("开始独立纵密登录请求");
+    let manager = &state.security_login;
     let mut result = LoginResult::new(&request);
     let _authentication_guard = match manager.authentication.try_lock() {
         Ok(guard) => guard,
@@ -1278,15 +1375,10 @@ async fn run_login(
     let default_password = protocol::default_password(&request.username, &request.password);
     let old_digest = protocol::password_digest(&request.username, &request.password);
     request.password.zeroize();
-    let (mut cancellation, _guard) = match manager.begin(&request.request_id) {
+    let (cancellation, _guard) = match manager.begin(&request.request_id) {
         Ok(started) => started,
         Err(message) => return Ok(result.failure(0, "request_rejected", message)),
     };
-    if matches!(request.mode, LoginMode::Remote) {
-        result = result.failure(0, "remote_unavailable", REMOTE_REASON);
-        result.state = "unsupported";
-        return Ok(result);
-    }
     if !cfg!(windows) {
         result = result.failure(
             0,
@@ -1296,10 +1388,36 @@ async fn run_login(
         result.state = "unsupported";
         return Ok(result);
     }
-    if request.device_id.is_some() {
-        return Ok(result.failure(0, "invalid_target", "直连登录不应携带远程设备标识"));
+    let cancelled =
+        LoginResult::new(&request).failure(0, "cancelled", "纵密登录已取消，连接已关闭");
+    let target = state.conn_manager.connection_target();
+    let stale_target = || LoginResult::new(&request).failure(
+        0,
+        "target_changed",
+        "模块运维的连接已变化，请刷新连接状态后重新登录",
+    );
+    let same_target = match (request.mode, request.device_id.as_deref(), target.remote.as_deref()) {
+        (LoginMode::Direct, None, None) => true,
+        (LoginMode::Remote, Some(id), Some(remote)) => id == remote.device.device_id.as_str(),
+        _ => false,
+    };
+    if request.connection_revision != target.revision || !same_target {
+        return Ok(stale_target());
     }
-    let account = AccountKey::from_result(&result, &request.username);
+    let remote = target.remote;
+    let target_changes = Some(target.changes);
+    if let Some(remote) = &remote {
+        let authorized = tokio::select! { biased;
+            _ = wait_canceled(cancellation.clone()) => return Ok(cancelled),
+            _ = wait_target_change(target_changes.as_ref()) => return Ok(stale_target()),
+            authorized = validate_login_remote(state, remote) => authorized,
+        };
+        if let Err(message) = authorized {
+            return Ok(result.failure(0, "remote_device_unavailable", message));
+        }
+        tracing::info!(device_id = %remote.device.device_id, "开始通过模块运维选中的 DSP 登录纵密装置");
+    }
+    let account = AccountKey::from_result(&result, &request.username, remote.as_deref());
     let _account_guard = match manager.begin_account_authentication(account) {
         Ok(guard) => guard,
         Err(AuthenticationBlocked::Locked(seconds)) => {
@@ -1340,16 +1458,30 @@ async fn run_login(
         old_digest,
         default_password,
         generation,
+        remote: remote.clone(),
+        target_changes: target_changes.clone(),
     };
-    let cancelled =
-        LoginResult::new(&request).failure(0, "cancelled", "纵密登录已取消，连接已关闭");
+    let remote_disconnected = || {
+        LoginResult::new(&request).failure(
+            0,
+            "remote_disconnected",
+            "平台远程连接已失效，请刷新设备后重新登录",
+        )
+    };
     let mut cleanup = LoginConnectionCleanup {
         manager,
         request_id: &request.request_id,
         armed: true,
     };
     tokio::select! { biased;
-        _ = async { if !*cancellation.borrow() { let _ = cancellation.changed().await; } } => Ok(cancelled),
+        _ = wait_canceled(cancellation.clone()) => Ok(cancelled),
+        _ = wait_target_change(target_changes.as_ref()) => Ok(stale_target()),
+        _ = async {
+            match &remote {
+                Some(remote) => wait_canceled(remote.subscribe()).await,
+                None => std::future::pending().await,
+            }
+        } => Ok(remote_disconnected()),
         response = async {
             if automatic {
                 let (_, default) = automatic_account(request.role).expect("一键角色已校验");
@@ -1358,6 +1490,8 @@ async fn run_login(
                     let attempt_result = LoginResult::new(&request);
                     let username = request.username.clone();
                     let role = request.role;
+                    let remote = remote.clone();
+                    let target_changes = target_changes.clone();
                     async move {
                         let packet = match encode_login(&username, password, role) {
                             Ok(packet) => packet,
@@ -1369,6 +1503,8 @@ async fn run_login(
                             username,
                             role,
                             generation,
+                            remote,
+                            target_changes,
                         };
                         connect_and_authenticate(manager, attempt_result, profile, packet, credentials).await
                     }
@@ -1380,6 +1516,10 @@ async fn run_login(
             tracing::info!(code = response.code, state = response.state, "纵密登录尝试结束");
             if *cancellation.borrow() {
                 Ok(cancelled)
+            } else if target_changed(target_changes.as_ref()) {
+                Ok(stale_target())
+            } else if remote.as_ref().is_some_and(|remote| !remote.active()) {
+                Ok(remote_disconnected())
             } else {
                 cleanup.armed = false;
                 Ok(response)
@@ -2046,6 +2186,7 @@ try {
             request_id: "fixture-1".into(),
             mode: LoginMode::Direct,
             device_id: None,
+            connection_revision: 0,
             username: "fixture".into(),
             password: "fixture-secret".into(),
             role: 1,
@@ -2168,7 +2309,9 @@ try {
             assert!(validate_request_id(id).is_err());
         }
         assert!(validate_request_id(&"x".repeat(129)).is_err());
-        let base = serde_json::json!({"request_id":"fixture", "mode":"direct", "username":"fixture", "password":"fixture-secret", "role":1});
+        let mut base = serde_json::json!({"request_id":"fixture", "mode":"direct", "username":"fixture", "password":"fixture-secret", "role":1});
+        assert!(serde_json::from_value::<LoginRequest>(base.clone()).is_err());
+        base["connection_revision"] = serde_json::json!(7);
         for field in [
             "target_ip",
             "port",
@@ -2179,7 +2322,8 @@ try {
             input[field] = serde_json::json!("arbitrary");
             assert!(serde_json::from_value::<LoginRequest>(input).is_err());
         }
-        assert!(serde_json::from_value::<LoginRequest>(base).is_ok());
+        let request = serde_json::from_value::<LoginRequest>(base).unwrap();
+        assert_eq!(request.connection_revision, 7);
     }
 
     // 纯 fixture 验证该分支，不连接真实纵密装置。
@@ -2209,7 +2353,7 @@ try {
                 .await
                 .changed
         );
-        assert!(!get_vertical_security_login_capabilities().remote_available);
+        assert_eq!(get_vertical_security_login_capabilities().remote_available, cfg!(windows));
     }
 }
 
@@ -2223,7 +2367,7 @@ mod management_probe_tests {
     async fn security_management_probe_closes_without_credentials() {
         let (stream, mut peer) = tokio::io::duplex(256);
         let manager = SecurityLoginManager::default();
-        assert!(run_management_probe(&manager, || async { Ok(stream) })
+        assert!(run_management_probe(&manager, || async { Ok((stream, None)) })
             .await
             .is_ok());
         assert!(manager.management_probe.try_lock().is_ok());
@@ -2243,7 +2387,7 @@ mod management_probe_tests {
             run_management_probe(&owner, || async move {
                 let _stream = stream;
                 let _ = started.send(());
-                std::future::pending::<Result<tokio::io::DuplexStream, ManagementError>>().await
+                std::future::pending::<Result<(tokio::io::DuplexStream, Option<VerticalSecurityTunnel>), ManagementError>>().await
             })
             .await
         });
@@ -2252,7 +2396,7 @@ mod management_probe_tests {
         let result = run_management_probe(&manager, || async {
             called.store(true, std::sync::atomic::Ordering::SeqCst);
             let (stream, _) = tokio::io::duplex(32);
-            Ok(stream)
+            Ok((stream, None))
         })
         .await;
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
@@ -2264,7 +2408,7 @@ mod management_probe_tests {
         peer.read_to_end(&mut received).await.unwrap();
         assert!(received.is_empty());
         let (stream, _) = tokio::io::duplex(32);
-        assert!(run_management_probe(&manager, || async { Ok(stream) })
+        assert!(run_management_probe(&manager, || async { Ok((stream, None)) })
             .await
             .is_ok());
     }

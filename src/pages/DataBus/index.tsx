@@ -36,7 +36,7 @@ import {
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { api } from '../../adapters';
-import type { DcConnectionInfo, DcPointUpdate, DcRoute } from '../../adapters';
+import type { DcConnectionInfo, DcPointUpdate, DcRoute, Iec104Point } from '../../adapters';
 import { formatAutoRealtimeNumber, formatDecimalDisplay } from '../../utils/realtime-value';
 import { DATA_BUS_VIEW_QUERY_KEY, normalizeDataBusView } from '../../components/data-bus/data-bus-view';
 import ResizableSplit from '../../components/layout/ResizableSplit';
@@ -45,6 +45,9 @@ import { useAppMode } from '../../offline/app-mode-context';
 import { useConfigDraft, useHasConfigDraft } from '../../drafts/config-drafts';
 import { createRouteDirectionDraft, hasDraftSelection, changeDraftConnection, getDraftPairs, removeDraftPair, classifyDraftRoutes, filterTags, selectFilteredTags, matchSameNameTags, findInvalidConnectionGroups } from './route-draft';
 import type { RouteBatchMode, RouteDirectionDraft } from './route-draft';
+import { Iec104BatchRouteModal } from './Iec104BatchRouteModal';
+import type { Iec104BatchCreateRequest } from './Iec104BatchRouteModal';
+import { planIec104BatchRoutes } from './iec104-batch-routes';
 import './index.css';
 
 const { Text } = Typography;
@@ -92,6 +95,14 @@ function RouteSubmitGuard({ submitting }: { submitting: boolean }) {
   }, [blocker, messages]);
   return null;
 }
+
+type Iec104BatchDraft = {
+  groupId: number;
+  source: DcConnectionInfo;
+  destination: DcConnectionInfo;
+  sourceTags: string[];
+  points: Iec104Point[];
+};
 
 const ROUTE_TAG_DRAG_PREFIX = 'mskdsp-route-tag:';
 const ROUTE_TAG_POINTER_SEPARATOR = '\u0000';
@@ -162,6 +173,7 @@ const DataBus: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [realtimeLoading, setRealtimeLoading] = useState(false);
   const [routeModalOpen, setRouteModalOpen] = useState(false);
+  const [iec104Batch, setIec104Batch] = useState<Iec104BatchDraft | null>(null);
   const view = normalizeDataBusView(searchParams.get(DATA_BUS_VIEW_QUERY_KEY));
   const [monitorConnId, setMonitorConnId] = useState<number | 'all'>('all');
   const [monitorSearch, setMonitorSearch] = useState('');
@@ -416,6 +428,118 @@ const DataBus: React.FC = () => {
     if (routeDirty) {
       modal.confirm({ title: '放弃本次路由草稿？', content: '关闭后，所有映射组中尚未创建的点位配对将被丢弃。', okText: '放弃草稿', cancelText: '继续配置', okButtonProps: { danger: true }, onOk: discard });
     } else discard();
+  };
+
+  const openIec104Batch = async () => {
+    if (submittingRef.current || !activeRouteDirection || !routeSourceConn
+      || routeDestinationConn?.module_name !== 'IEC104'
+      || routeSourceConn.conn_id === routeDestinationConn.conn_id
+      || selectedSourceTags.length === 0) return;
+
+    submittingRef.current = true;
+    setRouteSubmitting(true);
+    try {
+      const [table, currentRoutes] = await Promise.all([
+        api.iec104GetPointTable(routeDestinationConn.conn_name),
+        api.dcListRoutes(0, '', 0, ''),
+      ]);
+      if (!table.points.length) {
+        messageApi.warning('目标 IEC104 连接尚未配置点表');
+        return;
+      }
+      setRoutes(currentRoutes);
+      setIec104Batch({
+        groupId: activeRouteDirection.id,
+        source: routeSourceConn,
+        destination: routeDestinationConn,
+        sourceTags: selectedSourceTags,
+        points: table.points,
+      });
+    } catch (error) {
+      messageApi.error(`读取 IEC104 点表或现有路由失败：${error}`);
+    } finally {
+      submittingRef.current = false;
+      setRouteSubmitting(false);
+    }
+  };
+
+  const createIec104Batch = async (request: Iec104BatchCreateRequest) => {
+    if (!iec104Batch || submittingRef.current) return;
+    submittingRef.current = true;
+    setRouteSubmitting(true);
+    try {
+      const [table, currentRoutes, currentConnections] = await Promise.all([
+        api.iec104GetPointTable(iec104Batch.destination.conn_name),
+        api.dcListRoutes(0, '', 0, ''),
+        api.dcListConnections(),
+      ]);
+      const connectionsById = new Map(connections.map((conn) => [conn.conn_id, conn]));
+      const currentById = new Map(currentConnections.map((conn) => [conn.conn_id, conn]));
+      const requireConnection = (id: number) => {
+        const previous = connectionsById.get(id);
+        const current = currentById.get(id);
+        if (!previous || !current || previous.module_name !== current.module_name || previous.conn_name !== current.conn_name) {
+          throw new Error('连接目录已变化，请返回并刷新连接后重新配置');
+        }
+        return current;
+      };
+      const destination = requireConnection(iec104Batch.destination.conn_id);
+      const devices = await Promise.all(request.deviceIds.map(async (id) => {
+        const connection = requireConnection(id);
+        const { tags } = await api.dcGetConnTags(id);
+        return { connection, tags, startIoa: request.startIoas.get(id) };
+      }));
+      const rows = planIec104BatchRoutes({
+        sourceTags: iec104Batch.sourceTags,
+        devices,
+        destination,
+        points: table.points,
+        firstIoa: request.firstIoa,
+        stride: request.stride,
+        existingRoutes: currentRoutes,
+      });
+      setRoutes(currentRoutes);
+      const previewChanged = rows.length !== request.previewRows.length || rows.some((row, index) => {
+        const preview = request.previewRows[index];
+        return row.connId !== preview.connId || row.ioa !== preview.ioa || row.sourceTag !== preview.sourceTag
+          || row.targetTag !== preview.targetTag || row.status !== preview.status;
+      });
+      if (previewChanged) {
+        setIec104Batch({ ...iec104Batch, points: table.points });
+        setAllConnTags((tags) => new Map([...tags, ...devices.map(({ connection, tags }) => [connection.conn_id, tags] as const)]));
+        throw new Error('点表或路由已变化，请核对更新后的预览再创建');
+      }
+      const newRoutes = rows.flatMap(({ status, route }) => status === 'ready' && route ? [route] : []);
+      if (rows.some(({ status }) => status === 'conflict') || newRoutes.length === 0) {
+        throw new Error('请处理映射冲突并确认有可创建的路由');
+      }
+      console.info('数据总线按样板批量创建 IEC104 路由', {
+        destination: destination.conn_name,
+        deviceCount: devices.length,
+        routeCount: newRoutes.length,
+      });
+      try {
+        await api.dcUpsertRoutes(newRoutes, false);
+      } catch (error) {
+        await refreshRoutes();
+        throw new Error(`创建结果未确认，请核对刷新后的路由：${error}`);
+      }
+      messageApi.success(`已创建 ${newRoutes.length} 条 IEC104 路由`);
+      const remaining = routeDirections.map((draft) =>
+        draft.id === iec104Batch.groupId && !draft.destinationTags.length
+          ? { ...draft, sourceTags: [] }
+          : draft);
+      setRouteDirections(remaining);
+      setIec104Batch(null);
+      if (!remaining.some(hasDraftSelection)) {
+        clear(routeDraftKey);
+        setRouteModalOpen(false);
+      }
+      await refreshRoutes();
+    } finally {
+      submittingRef.current = false;
+      setRouteSubmitting(false);
+    }
   };
 
   const draftRouteStatuses = useMemo(
@@ -844,7 +968,7 @@ const DataBus: React.FC = () => {
     <Modal
       title={<Space>批量新增路由{routeDirty && <Tag color="warning">未保存 · 草稿已暂存</Tag>}</Space>}
       className="route-mapping-modal"
-      open={routeModalOpen}
+      open={routeModalOpen && !iec104Batch}
       onOk={() => void handleRouteSubmit()}
       okText={readyRoutes.length > 0 ? `创建 ${readyRoutes.length} 条新路由` : '创建路由'}
       cancelText="取消"
@@ -910,6 +1034,15 @@ const DataBus: React.FC = () => {
             options={[{ label: '一对一批量配对', value: 'ordered' }, { label: '自定义映射', value: 'custom' }]}
           />
           <Text type="secondary">{routeBatchMode === 'ordered' ? '两侧点位按顺序一对一配对。' : '逐行选择点位，可重复使用源点或目标点。'}</Text>
+          {routeBatchMode === 'ordered' && routeDestinationConn?.module_name === 'IEC104' && (
+            <Button
+              disabled={!routeSourceConn || routeSourceConn.conn_id === routeDestinationConn.conn_id
+                || selectedSourceTags.length === 0 || routeSubmitting}
+              onClick={() => void openIec104Batch()}
+            >
+              按样板批量映射
+            </Button>
+          )}
         </div>
 
         <div className="route-connection-pickers">
@@ -1074,6 +1207,19 @@ const DataBus: React.FC = () => {
       </div>
       </ConfigProvider>
     </Modal>
+    {iec104Batch && (
+      <Iec104BatchRouteModal
+        source={iec104Batch.source}
+        sourceTags={iec104Batch.sourceTags}
+        destination={iec104Batch.destination}
+        connections={connections.filter((conn) => !isControlOrchestratorConnection(conn))}
+        points={iec104Batch.points}
+        existingRoutes={routes}
+        allConnTags={allConnTags}
+        onCancel={() => setIec104Batch(null)}
+        onCreate={createIec104Batch}
+      />
+    )}
     <Modal title="更换连接将影响已选点位" closable={{ 'aria-label': '关闭' }} open={connectionChange !== null} onCancel={() => setConnectionChange(null)} footer={[
       <Button key="cancel" onClick={() => setConnectionChange(null)}>取消</Button>,
       <Button key="replace" danger onClick={() => applyConnectionChange(false)}>更换并清空本侧</Button>,

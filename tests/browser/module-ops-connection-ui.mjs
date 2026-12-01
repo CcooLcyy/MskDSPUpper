@@ -33,14 +33,17 @@ saveAppSetting:(key,value)=>invoke('save_app_setting',{key,value}),
 startModule:moduleInfo=>invoke('start_module',{moduleInfo}),stopModule:moduleInfo=>invoke('stop_module',{moduleInfo})};`);
 await fs.writeFile(entry, `import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import {MemoryRouter} from 'react-router-dom';
 import ModuleOps from ${JSON.stringify('/@fs/' + component)};
 import {AppModeContext} from ${JSON.stringify('/@fs/' + root + '/src/offline/app-mode-context.ts')};
+import {PlatformAuthContext} from ${JSON.stringify('/@fs/' + root + '/src/auth/platform-auth-context.ts')};
 const context={can:()=>false};
+const platformAuth = { snapshot: { phase: 'authenticated' } };
 function Fixture(){const [shown,setShown]=useState(true);return <AppModeContext.Provider value={context as any}><button onClick={()=>setShown(false)}>卸载测试页面</button>{shown&&<ModuleOps/>}</AppModeContext.Provider>}
-createRoot(document.getElementById('root')!).render(<React.StrictMode><Fixture/></React.StrictMode>);
+createRoot(document.getElementById('root')!).render(<React.StrictMode><MemoryRouter><PlatformAuthContext.Provider value={platformAuth as any}><Fixture/></PlatformAuthContext.Provider></MemoryRouter></React.StrictMode>);
 `);
 const aliases = {};
-for (const name of ['react-dom', 'react', 'antd', '@tauri-apps/api', '@xterm/xterm', '@xterm/addon-fit']) aliases[name] = root + '/node_modules/' + name;
+for (const name of ['react-dom', 'react', 'react-router-dom', 'antd', '@tauri-apps/api', '@xterm/xterm', '@xterm/addon-fit']) aliases[name] = root + '/node_modules/' + name;
 const server = await createServer({ configFile: false, root, plugins: [react(), {
   name: 'module-ops-api-fixture', enforce: 'pre', resolveId(id, importer) {
     const resolved = id.startsWith('.') && importer ? path.resolve(path.dirname(importer), id).replaceAll('\\', '/') : id.replace(/^\/@fs\//, '');
@@ -72,7 +75,10 @@ try {
       transformCallback: () => ++next, unregisterCallback: () => {},
       invoke: async (command, args) => {
         state.calls.push(command);
-        if (command === 'remote_connection_status') return { remote: state.remote, device_id: state.remote ? 'fixture-device' : null, active: state.remote };
+        if (command === 'remote_connection_status') return {
+          remote: state.remote, device_id: state.remote ? 'fixture-device' : null, active: state.remote,
+          manager_addr: state.addresses.at(-1) ?? '127.0.0.1:17000',
+        };
         if (command === 'remote_select_device') state.remote = true;
         if (command === 'remote_use_direct') state.remote = false;
         if (command === 'set_manager_addr') state.addresses.push(args.addr);
@@ -166,9 +172,9 @@ try {
   await page.getByText('测试远程设备', { exact: true }).click();
   await page.getByRole('button', { name: '连接所选设备', exact: true }).click();
   await page.waitForFunction(() => window.__moduleOpsMock.calls.includes('remote_select_device'));
-  await page.getByText('现场直连', { exact: true }).click();
+  await page.getByText('直连', { exact: true }).click();
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'pending'; });
-  await page.getByRole('button', { name: '切换至现场直连', exact: true }).click();
+  await page.getByRole('button', { name: '切换至直连', exact: true }).click();
   await page.waitForFunction(() => window.__moduleOpsMock.pending.length === 1);
   assert.equal(await page.getByRole('radio', { name: '平台远程', exact: true }).isEnabled(), true);
   await page.getByText('平台远程', { exact: true }).click();

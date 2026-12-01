@@ -340,21 +340,21 @@ export interface VerticalSecurityAccessPathResult {
   steps: VerticalSecurityAccessPathStep[];
 }
 
-export interface VerticalSecurityLoginRequest {
+type VerticalSecurityLoginTarget =
+  | { mode: 'direct'; device_id?: never; connection_revision: number }
+  | { mode: 'remote'; device_id: string; connection_revision: number };
+
+export type VerticalSecurityLoginRequest = VerticalSecurityLoginTarget & {
   request_id: string;
-  mode: VerticalSecurityAccessMode;
-  device_id?: string;
   username: string;
   password: string;
   role: VerticalSecurityRole;
-}
+};
 
-export interface VerticalSecurityOneClickLoginRequest {
+export type VerticalSecurityOneClickLoginRequest = VerticalSecurityLoginTarget & {
   request_id: string;
-  mode: VerticalSecurityAccessMode;
-  device_id?: string;
   role: 1 | 2;
-}
+};
 
 export interface VerticalSecurityLoginLock {
   mode: VerticalSecurityAccessMode;
@@ -465,6 +465,8 @@ export interface VerticalSecurityCertificateFile {
 }
 
 export interface VerticalSecurityDeployRequest {
+  remote_target?: LowerUpdateRemoteTarget;
+  manager_addr?: string;
   script_content: string;
   upload_account: string;
   install_dir: string;
@@ -492,6 +494,7 @@ export interface VerticalSecurityStepResult {
 }
 
 export interface VerticalSecurityStatusRequest {
+  remote_target?: LowerUpdateRemoteTarget;
   upload_account: string;
   auth: LowerUpdateSshAuth;
   sudo_password: string;

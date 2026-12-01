@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const autoConfig = await import('../../src/utils/vertical-security-auto-config.ts');
+const moduleConnection = await import('../../src/utils/module-ops-connection.ts');
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const filename = fileURLToPath(new URL('../../src/pages/SecurityAccess/SecurityOperator.tsx', import.meta.url));
@@ -15,7 +16,7 @@ const kinds = ['network', 'routes', 'tunnels', 'policies'];
 const initialReads = (sessionId = 'session-a') => kinds.map(kind => ({ session_id: sessionId, action: 'read', kind }));
 
 // 执行真实组件事件，只替换 React 渲染器及设备 IPC 边界；不连接设备。
-function fixture(implementation = async request => response(request.kind, request.rows), initialProps = {}) {
+function fixture(implementation = async request => response(request.kind, request.rows), initialProps = {}, maintenance) {
   const slots = [], effects = new Set(), calls = [], busyChanges = [], networkCalls = [];
   let networkImplementation = async request => ({ upload_account: request.upload_account, fingerprint: 'dsp-current-config', addresses: automaticAddresses });
   let cursor = 0, tree, props = { sessionId: 'session-a', onBusyChange: value => busyChanges.push(value), ...initialProps };
@@ -28,7 +29,28 @@ function fixture(implementation = async request => response(request.kind, reques
   const element = (type, p) => ({ type, props: p ?? {} });
   const widgets = Object.fromEntries(['Alert', 'Button', 'Card', 'Checkbox', 'Input', 'Modal', 'Popconfirm', 'Select', 'Space', 'Table', 'Tabs', 'Tag'].map(name => [name, name]));
   const loaded = new Module(filename);
-  loaded.require = name => name === 'react' ? react : name === 'react/jsx-runtime' ? { jsx: element, jsxs: element, Fragment: 'Fragment' } : name === 'antd' ? widgets : name === '../../adapters' ? { api: { getLowerUpdateCredentials: async () => null, getVerticalSecurityNetwork: request => { networkCalls.push(request); return networkImplementation(request); }, runVerticalSecurityOperator: request => { calls.push(request); return implementation(request); } } } : name.endsWith('vertical-security-auto-config') ? autoConfig : name.endsWith('.css') ? {} : require(name);
+  loaded.require = name => {
+    if (name === 'react') return react;
+    if (name === 'react/jsx-runtime') return { jsx: element, jsxs: element, Fragment: 'Fragment' };
+    if (name === 'antd') return widgets;
+    if (name === '../../adapters') return { api: {
+      getLowerUpdateCredentials: async () => null,
+      getVerticalSecurityNetwork: request => { networkCalls.push(request); return networkImplementation(request); },
+      runVerticalSecurityOperator: request => { calls.push(request); return implementation(request); },
+    } };
+    if (name.endsWith('platform-auth-api')) return { isPlatformDesktop: () => Boolean(maintenance) };
+    if (name.endsWith('module-ops-connection')) return moduleConnection;
+    if (name.endsWith('module-ops-maintenance')) return {
+      getModuleOpsMaintenance: async () => maintenance.state,
+      resolveModuleOpsMaintenance: async target => {
+        assert.deepEqual(target, maintenance.state.target);
+        return maintenance.connection;
+      },
+    };
+    if (name.endsWith('vertical-security-auto-config')) return autoConfig;
+    if (name.endsWith('.css')) return {};
+    return require(name);
+  };
   loaded._compile(ts.transpileModule(readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText, filename);
   const render = next => { props = { ...props, ...next }; cursor = 0; tree = loaded.exports.default(props); return tree; };
   const walk = node => Array.isArray(node) ? node.flatMap(walk) : node && typeof node === 'object' ? [node, ...walk(node.props?.children)] : [];
@@ -366,6 +388,26 @@ test('策略没有可引用隧道时显示前置条件且不能确认草稿', as
 
 
 const automaticAddresses = { device: 'MskDSP', localRtuAddress: '30.19.80.177', localSecurityAddress: '30.19.80.189', localGatewayAddress: '30.19.80.190', remoteRtuAddress: '30.19.0.1', remoteSecurityAddress: '30.19.0.250', remoteGatewayAddress: '30.19.0.254' };
+
+test('桌面自动配置通过当前直连 DSP 的维护凭据读取真实脚本', async () => {
+  const upload_account = 'fixture@192.0.2.2:10022';
+  const auth = { method: 'certificate' };
+  const f = fixture(undefined, {}, {
+    state: {
+      target: { mode: 'direct', manager_addr: '192.0.2.2:17000' },
+      profile: { ssh_account: upload_account, auth_method: 'certificate', reuse_ssh_password_for_sudo: false },
+    },
+    connection: { upload_account, auth, sudo_password: 'fixture-sudo' },
+  });
+  try {
+    await f.settle();
+    f.button('自动配置').props.onClick();
+    await f.settle();
+    assert.deepEqual(f.networkCalls, [{ upload_account, auth }]);
+    assert.equal(f.modal().props.title, '自动配置纵密装置');
+  } finally { f.unmount(); }
+});
+
 function automaticStorage() {
   const original = globalThis.localStorage;
   const values = new Map();

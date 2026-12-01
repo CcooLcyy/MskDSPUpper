@@ -74,9 +74,9 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
       </div>}
     >
       <Typography.Paragraph type="secondary">
-        出厂前通过现场直连保存。配置在断电、重启及软件升级后自动保留，下位机会重新接入平台，无需重建容器。
+        出厂前通过直连保存。配置在断电、重启及软件升级后自动保留，下位机会重新接入平台，无需重建容器。
       </Typography.Paragraph>
-      {!desktop || !canRead ? <Alert type="info" title="请在桌面上位机的在线直连模式配置设备平台接入" showIcon /> : <>
+      {!desktop || !canRead ? <Alert type="info" title="请通过桌面上位机直连设备后配置平台接入" showIcon /> : <>
         <Descriptions size="small" column={1} className="device-platform-access-details">
           <Descriptions.Item label="平台地址">{FACTORY_PLATFORM_TARGET}</Descriptions.Item>
           <Descriptions.Item label="当前现场设备">{status?.manager_address ?? '请先连接并读取配置'}</Descriptions.Item>

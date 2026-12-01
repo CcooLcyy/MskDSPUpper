@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
-import { changeConfigDraftTarget } from '../drafts/config-draft-target.ts';
+import { changeModuleOpsConnection } from '../utils/module-ops-connection.ts';
 import type {
   AgcControlProfile,
   AgcGroupConfig,
@@ -175,8 +175,18 @@ export const api = {
     return invoke<LowerUpdateCachedPackage>('import_local_lower_update', { packagePath });
   },
 
-  setManagerAddr: (addr: string, forceReconnect = false) =>
-    changeConfigDraftTarget(() => invoke<void>('set_manager_addr', { addr, forceReconnect })),
+  setManagerAddr: async (addr: string, forceReconnect = false, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    if (!forceReconnect) {
+      const status = await invoke<{ remote: boolean; manager_addr: string }>('remote_connection_status');
+      signal?.throwIfAborted();
+      // 页面恢复已生效的地址时无需通知会话和草稿失效。
+      if (status.remote) return;
+      const address = addr.match(/^([^:]+):\s*(\+?\d+)\s*$/);
+      if (address && status.manager_addr === `${address[1].trim()}:${Number(address[2])}`) return;
+    }
+    await changeModuleOpsConnection(() => invoke<void>('set_manager_addr', { addr, forceReconnect }));
+  },
   getModuleInfo: () => invoke<ModuleInfo[]>('get_module_info'),
   getRunningModuleInfo: () => invoke<ModuleRunningInfo[]>('get_running_module_info'),
   startModule: (moduleInfo: ModuleInfo) => invoke<void>('start_module', { moduleInfo }),

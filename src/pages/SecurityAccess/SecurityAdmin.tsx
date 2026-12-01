@@ -14,9 +14,10 @@ function operationErrorMessage(reason: unknown) {
   return '纵密管理员操作失败，请核实装置状态后重试。';
 }
 
-export default function SecurityAdmin({ sessionId, disabled = false, onBusyChange, onRebootDevice }: {
+export default function SecurityAdmin({ sessionId, disabled = false, remote = false, onBusyChange, onRebootDevice }: {
   sessionId: string;
   disabled?: boolean;
+  remote?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onRebootDevice?: () => Promise<void>;
 }) {
@@ -100,12 +101,14 @@ export default function SecurityAdmin({ sessionId, disabled = false, onBusyChang
     if (!current()) return;
     if (!value.data?.length) throw new Error('装置未返回 CSR 文件，未保存。');
     let ip: string | null = null;
-    try { ip = await api.getVerticalSecuritySimIp(); } catch { /* SIM IP 获取失败不阻止保存已获得的 CSR。 */ }
+    if (!remote) {
+      try { ip = await api.getVerticalSecuritySimIp(); } catch { /* SIM IP 获取失败不阻止保存已获得的 CSR。 */ }
+    }
     if (!current()) return;
     const octets = ip?.split('.').map(Number);
     const validIp = ip && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip) && octets?.every(part => part <= 255)
       && octets[0] > 0 && octets[0] < 224 && octets[0] !== 127 && !(octets[0] === 169 && octets[1] === 254) ? ip : null;
-    if (!validIp) setWarning('无法获取当前 DSP 的 SIM IP，CSR 将使用 SM2.csr 文件名。');
+    if (!validIp && !remote) setWarning('无法获取当前 DSP 的 SIM IP，CSR 将使用 SM2.csr 文件名。');
     const path = await api.saveVerticalSecurityFile({ name: validIp ? `${validIp}_SM2.csr` : 'SM2.csr', data: value.data });
     if (current()) setNotice(path ? 'CSR 已保存。' : '已取消保存 CSR。');
   });

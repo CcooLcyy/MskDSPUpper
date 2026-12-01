@@ -103,7 +103,7 @@ async fn manager(stall: bool) -> (ConnectionManager, Server) {
     (connection, Server(server.abort_handle()))
 }
 
-// 正常现场直连仍返回两类列表，并解析模块监听通配地址。
+// 正常直连仍返回两类列表，并解析模块监听通配地址。
 #[tokio::test]
 async fn direct_module_lists_still_return_successfully() {
     let (connection, _server) = manager(false).await;
@@ -116,7 +116,7 @@ async fn direct_module_lists_still_return_successfully() {
     );
 }
 
-// 服务已经接受 gRPC，但不返回可用模块列表时，现场直连应在五秒预算后退出。
+// 服务已经接受 gRPC，但不返回可用模块列表时，直连应在五秒预算后退出。
 #[tokio::test]
 async fn direct_available_list_has_bounded_rpc_wait() {
     let (connection, _server) = manager(true).await;
@@ -125,7 +125,7 @@ async fn direct_available_list_has_bounded_rpc_wait() {
         .await
         .expect("可用模块列表未在六秒内退出")
         .unwrap_err();
-    assert!(error.to_string().contains("现场直连") && error.to_string().contains("超时"));
+    assert!(error.to_string().contains("直连") && error.to_string().contains("超时"));
 }
 
 // 服务不返回运行模块列表时，同样应超时，且不能覆盖之前的地址缓存。
@@ -138,7 +138,7 @@ async fn direct_running_list_has_bounded_rpc_wait() {
         .await
         .expect("运行模块列表未在六秒内退出")
         .unwrap_err();
-    assert!(error.to_string().contains("现场直连") && error.to_string().contains("超时"));
+    assert!(error.to_string().contains("直连") && error.to_string().contains("超时"));
     assert_eq!(
         connection.get_module_addr("old").as_deref(),
         Some("127.0.0.1:1")
@@ -160,5 +160,5 @@ async fn direct_silent_peer_has_bounded_total_wait() {
         .await
         .expect("静默连接未在六秒内退出")
         .unwrap_err();
-    assert!(error.to_string().contains("现场直连") && error.to_string().contains("超时"));
+    assert!(error.to_string().contains("直连") && error.to_string().contains("超时"));
 }

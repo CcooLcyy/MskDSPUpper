@@ -76,7 +76,7 @@ export function removeDraftPair(draft: RouteDirectionDraft, kind: RouteBatchMode
   return { ...draft, customMappings: remaining.length ? remaining : [{ id: 0 }] };
 }
 
-const endpointKey = (endpoint: DcRoute['src']): string =>
+export const endpointKey = (endpoint: DcRoute['src']): string =>
   JSON.stringify([endpoint.module_name, endpoint.conn_name, endpoint.tag]);
 const routeKey = (route: DcRoute): string => JSON.stringify([endpointKey(route.src), endpointKey(route.dst)]);
 
