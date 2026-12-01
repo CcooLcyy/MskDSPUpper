@@ -1,6 +1,6 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { Alert, Button, Empty, Input, Table, Typography } from 'antd';
-import { FileOutlined, FolderOutlined, ReloadOutlined, UploadOutlined, UpOutlined } from '@ant-design/icons';
+import { useCallback, useLayoutEffect, useRef, useState, type ComponentPropsWithRef } from 'react';
+import { Alert, Button, Dropdown, Empty, Input, Table, Typography } from 'antd';
+import { DownloadOutlined, FileOutlined, FolderOutlined, ReloadOutlined, UploadOutlined, UpOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
@@ -11,6 +11,7 @@ interface DirectoryListing { path: string; entries: DirectoryEntry[] }
 interface TextPreview { text: string; truncated: boolean }
 type TransferKind = 'download' | 'upload';
 type TransferFeedback = { type: 'success' | 'error'; title: string; path?: string };
+type RemoteFileRowProps = ComponentPropsWithRef<'tr'> & { downloadAction?: { disabled: boolean; run: () => void } };
 
 const entryKinds: Record<EntryKind, string> = {
   directory: '目录',
@@ -40,6 +41,21 @@ function formatSize(bytes: number) {
   }
   return `${unit === 0 ? value.toLocaleString('zh-CN') : fractionalSize.format(value)} ${sizeUnits[unit]}`;
 }
+
+function RemoteFileRow({ downloadAction, ...rowProps }: RemoteFileRowProps) {
+  const row = <tr {...rowProps} />;
+  if (!downloadAction) return row;
+
+  return <Dropdown trigger={['contextMenu']} autoFocus destroyOnHidden
+    menu={{
+      items: [{ key: 'download', label: '下载', icon: <DownloadOutlined aria-hidden />, disabled: downloadAction.disabled }],
+      onClick: downloadAction.run,
+    }}>
+    {row}
+  </Dropdown>;
+}
+
+const fileTableComponents = { body: { row: RemoteFileRow } };
 
 export default function RemoteFiles({ sessionId }: { sessionId: string }) {
   const [listing, setListing] = useState<DirectoryListing | null>(null);
@@ -188,37 +204,30 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
     {directoryError && <Alert className="remote-ops-alert" type="error" showIcon title={directoryError} />}
     <Table<DirectoryEntry> key={listing?.path ?? ''} className="remote-ops-list" size="small" rowKey="name" loading={directoryBusy}
       dataSource={listing?.entries ?? []} pagination={{ defaultPageSize: 50, showSizeChanger: false, hideOnSinglePage: true }}
+      components={fileTableComponents}
+      onRow={(entry): RemoteFileRowProps => {
+        if (!listing || (entry.kind !== 'directory' && entry.kind !== 'file')) return {};
+        const path = joinPath(listing.path, entry.name);
+        return { downloadAction: { disabled: transferBlocked, run: () => void download(path) } };
+      }}
       locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={listing ? '目录为空' : '暂无目录内容'} /> }}
       columns={[
         {
           title: '名称', dataIndex: 'name',
           render: (name: string, entry) => {
             if (!listing || (entry.kind !== 'directory' && entry.kind !== 'file')) return name;
-            return <Button type="link" icon={entry.kind === 'directory' ? <FolderOutlined /> : <FileOutlined />}
-              disabled={transferBlocked} aria-label={`下载 ${name}`} title="下载到系统下载目录"
-              onClick={() => void download(joinPath(listing.path, name))}>{name}</Button>;
+            const isDirectory = entry.kind === 'directory';
+            const path = joinPath(listing.path, name);
+            return <Button type="link" icon={isDirectory ? <FolderOutlined /> : <FileOutlined />}
+              disabled={listBusy} aria-label={`${isDirectory ? '打开' : '预览'} ${name}`}
+              title={isDirectory ? '打开文件夹，右键下载' : '预览文件，右键下载'}
+              onClick={() => { if (isDirectory) openDirectory(path); else void readPreview(path); }}>{name}</Button>;
           },
         },
         { title: '类型', dataIndex: 'kind', width: 100, render: (kind: EntryKind) => entryKinds[kind] },
         { title: '大小', dataIndex: 'size', width: 120, render: (size: number | null) =>
           size === null ? '—' : <span title={`${size.toLocaleString('zh-CN')} B`}>{formatSize(size)}</span> },
         { title: '修改时间', dataIndex: 'modified_at', width: 180, render: (mtime: number | null) => mtime === null ? '—' : dateFormat.format(mtime * 1000) },
-        {
-          title: '操作', key: 'actions', width: 88,
-          render: (_, entry) => {
-            if (!listing) return null;
-            const path = joinPath(listing.path, entry.name);
-            if (entry.kind === 'directory') {
-              return <Button type="link" disabled={listBusy} aria-label={`打开 ${entry.name}`}
-                onClick={() => openDirectory(path)}>打开</Button>;
-            }
-            if (entry.kind === 'file') {
-              return <Button type="link" disabled={listBusy} aria-label={`预览 ${entry.name}`}
-                onClick={() => void readPreview(path)}>预览</Button>;
-            }
-            return null;
-          },
-        },
       ]} />
     {previewBusy && <Typography.Text type="secondary">正在读取文件预览</Typography.Text>}
     {previewError && <Alert className="remote-ops-alert" type="error" showIcon title={previewError} />}

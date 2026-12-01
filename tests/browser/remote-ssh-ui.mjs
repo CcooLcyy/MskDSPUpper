@@ -269,7 +269,21 @@ try {
     const fileUpload = page.getByRole('button', { name: '上传文件', exact: true });
     const folderUpload = page.getByRole('button', { name: '上传文件夹', exact: true });
     const openLogs = page.getByRole('button', { name: '打开 logs', exact: true });
-    await page.getByRole('button', { name: '下载 logs', exact: true }).click();
+    const logsRow = page.getByRole('row').filter({ has: openLogs });
+    const downloadItem = page.getByRole('menuitem', { name: '下载', exact: true });
+    const requestedDownloads = () => page.evaluate(() => window.__sshMock.calls
+      .filter(call => call.command === 'remote_ssh_download')
+      .map(({ sessionId, path }) => ({ sessionId, path })));
+    const folderDownload = { sessionId: 'fixture-session-1', path: '/home/fixture/logs' };
+    await openLogs.waitFor();
+    assert.equal(await openLogs.textContent(), 'logs');
+    assert.equal(await page.getByRole('columnheader', { name: '操作', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: '下载 logs', exact: true }).count(), 0);
+    await logsRow.getByRole('cell', { name: '目录', exact: true }).click({ button: 'right' });
+    await downloadItem.waitFor();
+    await page.getByText('当前目录 /home/fixture', { exact: true }).waitFor();
+    assert.deepEqual(await requestedDownloads(), []);
+    await downloadItem.click();
     await page.waitForFunction(() => window.__sshMock.resolveDownload);
     await page.getByText('正在下载，请稍候', { exact: true }).waitFor();
     assert.equal(await fileUpload.isDisabled(), true);
@@ -280,15 +294,25 @@ try {
     await page.evaluate(() => window.__sshMock.resolveDownload('C:/fixture/Downloads/logs'));
     await page.getByText('C:/fixture/Downloads/logs', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: '下载 linked.log', exact: true }).count(), 0);
+    assert.deepEqual(await requestedDownloads(), [folderDownload]);
     await openLogs.click();
+    await page.getByText('当前目录 /home/fixture/logs', { exact: true }).waitFor();
     await page.getByText('1.5 KiB', { exact: true }).waitFor();
-    await page.getByRole('button', { name: '下载 status.log', exact: true }).click();
+    assert.deepEqual(await requestedDownloads(), [folderDownload]);
+    const previewStatus = page.getByRole('button', { name: '预览 status.log', exact: true });
+    assert.equal(await previewStatus.textContent(), 'status.log');
+    assert.equal(await page.getByRole('button', { name: '下载 status.log', exact: true }).count(), 0);
+    await previewStatus.click();
+    await page.getByText('fixture log contents', { exact: true }).waitFor();
+    await page.getByText('仅显示文件开头', { exact: true }).waitFor();
+    assert.deepEqual(await requestedDownloads(), [folderDownload]);
+    await previewStatus.click({ button: 'right' });
+    await downloadItem.waitFor();
+    assert.deepEqual(await requestedDownloads(), [folderDownload]);
+    await downloadItem.click();
     await page.getByText('C:/fixture/Downloads/status.log', { exact: true }).waitFor();
-    const downloads = await page.evaluate(() => window.__sshMock.calls
-      .filter(call => call.command === 'remote_ssh_download')
-      .map(({ sessionId, path }) => ({ sessionId, path })));
-    assert.deepEqual(downloads, [
-      { sessionId: 'fixture-session-1', path: '/home/fixture/logs' },
+    assert.deepEqual(await requestedDownloads(), [
+      folderDownload,
       { sessionId: 'fixture-session-1', path: '/home/fixture/logs/status.log' },
     ]);
     await fileUpload.click();
@@ -296,7 +320,7 @@ try {
     await page.evaluate(() => { window.__sshMock.failUpload = true; });
     await folderUpload.click();
     await page.getByText(/fixture-partial-upload/).waitFor();
-    await page.getByRole('button', { name: '预览 status.log', exact: true }).click();
+    await previewStatus.click();
     const transfers = await page.evaluate(() => window.__sshMock.calls.filter(call =>
       call.command === 'plugin:dialog|open' || call.command === 'remote_ssh_upload' || call.command === 'remote_ssh_read_dir'));
     assert.deepEqual(transfers.slice(-6).map(call => call.command), [
@@ -314,7 +338,7 @@ try {
     assert.equal(folderRequest.sessionId, filesRequest.sessionId);
     assert.equal(filesRefresh.path, filesRequest.directory);
     assert.equal(folderRefresh.path, filesRequest.directory);
-    results.push('文件和目录默认下载，显示易读大小，上传文件及目录采用对应选择模式并刷新当前目录');
+    results.push('单击名称打开目录或预览文件，右键选择下载后保存到系统下载目录，上传及刷新通过');
     await page.getByText('fixture log contents', { exact: true }).waitFor();
     await page.getByText('仅显示文件开头', { exact: true }).waitFor();
     await page.getByLabel('远程目录路径', { exact: true }).fill('/unavailable');
