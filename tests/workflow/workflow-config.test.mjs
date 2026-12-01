@@ -8,6 +8,7 @@ const read = (file) => fs.readFileSync(path.join(repoRoot, file), 'utf8').replac
 const exists = (file) => fs.existsSync(path.join(repoRoot, file));
 const workflow = read('.github/workflows/ci.yml');
 const packager = read('scripts/workflow/build-platform-package.ps1');
+const packageVerifier = read('scripts/gitlab/verify_signed_package.py');
 
 function job(name) {
   const lines = workflow.split('\n');
@@ -64,9 +65,10 @@ test('签名打包依赖验证通过，并行路径还要求正式 EXE 编译成
   for (const name of ['verify', 'checks']) {
     const validation = job(name);
     assert.doesNotMatch(validation, /^    (?:needs|environment):/m);
-    assert.match(validation, /^    if: github.event_name != 'push' \|\| !github.event.deleted$/m);
     assert.doesNotMatch(validation, /TAURI_SIGNING_PRIVATE_KEY|PLATFORM_UPLOAD_TOKEN/);
   }
+  assert.match(job('verify'), /!inputs\.recover_v081 && \(github\.event_name != 'push' \|\| !github\.event\.deleted\)/);
+  assert.match(job('checks'), /^    if: github.event_name != 'push' \|\| !github.event.deleted$/m);
 });
 
 test('任意上游分支推送和显式手动运行预编译正式 EXE，并把同次尝试的产物交给签名打包', () => {
@@ -75,7 +77,7 @@ test('任意上游分支推送和显式手动运行预编译正式 EXE，并把�
   assertJobGate(prebuild,
     "github.repository == 'CcooLcyy/MskDSPUpper' && github.ref_type == 'branch'",
     "&& (github.event_name == 'push' && !github.event.deleted",
-    "|| github.event_name == 'workflow_dispatch' && inputs.parallel_package && inputs.rust_test_mode == 'normal')",
+    "|| github.event_name == 'workflow_dispatch' && inputs.parallel_package && !inputs.recover_v081 && inputs.rust_test_mode == 'normal')",
   );
   assert.doesNotMatch(prebuild, /^    (?:needs|environment):|TAURI_SIGNING_PRIVATE_KEY|PLATFORM_UPLOAD_TOKEN/m);
   assertOrder(prebuild, 'run: npm ci', 'run: ./scripts/workflow/build-platform-package.ps1 -Prebuild');
@@ -144,7 +146,8 @@ test('上游分支和标签推送须经签名验证才发布', () => {
   assert.match(publish, /^    needs: \[package, verify_package\]$/m);
   assert.match(publish, /^    environment: upper-ci$/m);
   assertJobGate(publish,
-    "${{ success() && github.repository == 'CcooLcyy/MskDSPUpper' && github.event_name == 'push' && !github.event.deleted }}",
+    "${{ !cancelled() && needs.package.result == 'success' && needs.verify_package.result == 'success'",
+    "&& github.repository == 'CcooLcyy/MskDSPUpper' && github.event_name == 'push' && !github.event.deleted }}",
   );
   assert.doesNotMatch(workflow, /refs\/heads\/main|github\.ref_name\s*\}\}/);
 
@@ -166,16 +169,29 @@ test('上游分支和标签推送须经签名验证才发布', () => {
 test('独立验证所有安装包的 SHA256 和更新签名', () => {
   const validation = job('verify_package');
   assert.match(validation, /^    needs: package$/m);
-  assert.doesNotMatch(validation, /^    if:/m);
+  assert.match(validation, /!cancelled\(\) && needs\.package\.result == 'success'/);
   assert.doesNotMatch(validation, /^    environment:|TAURI_SIGNING_PRIVATE_KEY|PLATFORM_UPLOAD_TOKEN/m);
   const download = stepUsing(validation, 'actions/download-artifact', 'package/platform/');
   assert.match(download, /^          name: \$\{\{ needs\.package\.outputs\.artifact_name \}\}$/m);
   assertOrder(validation, 'actions/download-artifact@', 'sudo apt-get install -y minisign');
-  assert.match(validation, /hashlib\.file_digest\(contents, "sha256"\)\.hexdigest\(\) != metadata\["sha256"\]/);
-  assert.match(validation, /signature != metadata\["signature"\]/);
-  assert.match(validation, /Path\("src-tauri\/tauri\.conf\.json"\)/);
-  assert.match(validation, /config\["plugins"\]\["updater"\]\["pubkey"\]/);
-  assert.match(validation, /subprocess\.run\(\["minisign", "-Vm", str\(installer\), "-p", str\(key\), "-x", str\(sig\)\], check=True\)/);
+  assert.match(validation, /--config src-tauri\/tauri\.conf\.json --sha "\$GITHUB_SHA" --run-id "\$GITHUB_RUN_ID"/);
+  assert.match(packageVerifier, /hashlib\.file_digest\(contents, "sha256"\)\.hexdigest\(\) != metadata\["sha256"\]/);
+  assert.match(packageVerifier, /signature != metadata\["signature"\]/);
+  assert.match(packageVerifier, /config\["plugins"\]\["updater"\]\["pubkey"\]/);
+  assert.match(packageVerifier, /subprocess\.run\(\["minisign", "-Vm", str\(installer\), "-p", str\(key\), "-x", str\(sig\)\], check=True\)/);
+});
+
+test('v0.8.1 补发仅使用原标签的产物和更新公钥', () => {
+  const recovery = job('recover_v081');
+  assertJobGate(recovery,
+    "github.event_name == 'workflow_dispatch' && inputs.recover_v081",
+    "&& github.repository == 'CcooLcyy/MskDSPUpper' && github.ref == 'refs/heads/0.8.1'",
+  );
+  assert.match(recovery, /^      group: upper-platform-stable$/m);
+  assertOrder(recovery, 'verify_stable_source.py', 'artifacts/$ARTIFACT_ID/zip');
+  assertOrder(recovery, 'sha256sum --check', 'unzip');
+  assertOrder(recovery, '--config frozen-source/src-tauri/tauri.conf.json', 'secrets.PLATFORM_UPLOAD_TOKEN');
+  assertOrder(recovery, 'expected_source=source', 'publish_archive(archive, identity, check_source)');
 });
 
 test('平台发布按通道串行，新提交不能取消正在发布的作业', () => {
