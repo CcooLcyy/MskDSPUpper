@@ -10,8 +10,11 @@ fn security_login_one_click_accounts_and_request_are_fixed() {
         assert!(protocol::validate_new_password(MANAGED_PASSWORD, &protocol::password_digest(username, password), username).is_ok());
     }
     assert!(automatic_account(3).is_none());
-    let base = serde_json::json!({"request_id":"fixture", "mode":"direct", "role":1});
-    assert!(serde_json::from_value::<OneClickLoginRequest>(base.clone()).is_ok());
+    let mut base = serde_json::json!({"request_id":"fixture", "mode":"direct", "role":1});
+    assert!(serde_json::from_value::<OneClickLoginRequest>(base.clone()).is_err());
+    base["connection_revision"] = serde_json::json!(7);
+    let request = serde_json::from_value::<OneClickLoginRequest>(base.clone()).unwrap();
+    assert_eq!(request.connection_revision, 7);
     for field in ["username", "password", "target_ip"] {
         let mut value = base.clone();
         value[field] = serde_json::json!("override");

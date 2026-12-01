@@ -2309,7 +2309,9 @@ try {
             assert!(validate_request_id(id).is_err());
         }
         assert!(validate_request_id(&"x".repeat(129)).is_err());
-        let base = serde_json::json!({"request_id":"fixture", "mode":"direct", "username":"fixture", "password":"fixture-secret", "role":1});
+        let mut base = serde_json::json!({"request_id":"fixture", "mode":"direct", "username":"fixture", "password":"fixture-secret", "role":1});
+        assert!(serde_json::from_value::<LoginRequest>(base.clone()).is_err());
+        base["connection_revision"] = serde_json::json!(7);
         for field in [
             "target_ip",
             "port",
@@ -2320,7 +2322,8 @@ try {
             input[field] = serde_json::json!("arbitrary");
             assert!(serde_json::from_value::<LoginRequest>(input).is_err());
         }
-        assert!(serde_json::from_value::<LoginRequest>(base).is_ok());
+        let request = serde_json::from_value::<LoginRequest>(base).unwrap();
+        assert_eq!(request.connection_revision, 7);
     }
 
     // 纯 fixture 验证该分支，不连接真实纵密装置。
