@@ -12,7 +12,6 @@ fn key(seed: u8) -> PrivateKey {
 }
 fn fixture() -> (
     Arc<RemoteSshManager>,
-    Confirmation,
     Channel<SshEvent>,
     mpsc::Receiver<SshEvent>,
 ) {
@@ -27,7 +26,6 @@ fn fixture() -> (
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let manager = Arc::new(RemoteSshManager::new(path));
-    let confirmation = Arc::new(Mutex::new(None));
     let (tx, rx) = mpsc::channel(32);
     let events = Channel::new(move |body| {
         if let tauri::ipc::InvokeResponseBody::Json(json) = body {
@@ -35,19 +33,12 @@ fn fixture() -> (
         }
         Ok(())
     });
-    (manager, confirmation, events, rx)
+    (manager, events, rx)
 }
-fn verifier(
-    manager: Arc<RemoteSshManager>,
-    confirmation: Confirmation,
-    events: Channel<SshEvent>,
-) -> HostVerifier {
+fn verifier(manager: Arc<RemoteSshManager>) -> HostVerifier {
     HostVerifier {
         manager,
         identity: host_identity("https://platform", "field"),
-        device_id: "field".into(),
-        confirmation,
-        events,
     }
 }
 
@@ -77,7 +68,7 @@ fn direct_ssh_addresses_have_a_separate_trust_namespace() {
 
 #[tokio::test]
 async fn update_requires_terminal_trust_and_rejects_changed_or_other_device_keys() {
-    let (manager, _, _, _) = fixture();
+    let (manager, _, _) = fixture();
     let first_key = key(1);
     let untrusted = manager
         .verify_update_host_key("https://platform", "field", first_key.public_key())
@@ -115,56 +106,60 @@ async fn update_requires_terminal_trust_and_rejects_changed_or_other_device_keys
 }
 
 #[tokio::test]
-async fn ssh_first_trust_requires_confirmation_and_changed_key_is_rejected() {
-    let (manager, confirmation, events, mut output) = fixture();
-    let mut handler = verifier(manager.clone(), confirmation.clone(), events.clone());
+async fn ssh_enrolls_first_key_and_preserves_pins_on_mismatch_or_corruption() {
+    let (manager, _, _) = fixture();
+    let mut handler = verifier(manager.clone());
     let first_key = key(1);
-    let check = tokio::spawn(async move {
-        handler
-            .check_server_key(first_key.public_key())
-            .await
-            .unwrap()
-    });
-    assert!(matches!(
-        timeout(Duration::from_secs(3), output.recv())
-            .await
-            .unwrap(),
-        Some(SshEvent::HostKey { .. })
-    ));
     assert!(!manager.pins_path.exists());
-    confirmation.lock().take().unwrap().send(false).unwrap();
-    assert!(!check.await.unwrap());
-    assert!(!manager.pins_path.exists());
-
-    let mut handler = verifier(manager.clone(), confirmation.clone(), events.clone());
-    let first_key = key(1);
-    let check = tokio::spawn(async move {
-        handler
-            .check_server_key(first_key.public_key())
+    assert!(handler.check_server_key(first_key.public_key()).await.unwrap());
+    let original = tokio::fs::read(&manager.pins_path).await.unwrap();
+    assert!(manager
+        .verify_update_host_key("https://platform", "field", first_key.public_key())
+        .await
+        .is_ok());
+    assert_eq!(
+        manager
+            .verify_update_host_key("https://platform", "other", first_key.public_key())
             .await
-            .unwrap()
-    });
-    assert!(matches!(
-        timeout(Duration::from_secs(3), output.recv())
-            .await
-            .unwrap(),
-        Some(SshEvent::HostKey { .. })
-    ));
-    confirmation.lock().take().unwrap().send(true).unwrap();
-    assert!(check.await.unwrap());
-    assert!(manager.pins_path.exists());
-    let mut handler = verifier(manager.clone(), confirmation.clone(), events);
-    assert!(handler.check_server_key(key(1).public_key()).await.unwrap());
-    assert!(
-        output.try_recv().is_err(),
-        "固定设备身份的重连不应重复询问信任"
+            .unwrap_err(),
+        REMOTE_HOST_UNTRUSTED
     );
-    assert!(!handler.check_server_key(key(2).public_key()).await.unwrap());
-    assert!(matches!(output.recv().await, Some(SshEvent::Closed { .. })));
-    let _ = std::fs::remove_file(&manager.pins_path);
+
+    let mut handler = verifier(manager.clone());
+    assert!(handler.check_server_key(first_key.public_key()).await.unwrap());
+    let changed_key = key(2);
+    assert!(matches!(
+        handler.check_server_key(changed_key.public_key()).await.unwrap_err(),
+        SshHandshakeError::HostTrust(message) if message.contains("主机密钥已变化")
+    ));
+    assert_eq!(tokio::fs::read(&manager.pins_path).await.unwrap(), original);
+
+    let mut direct = HostVerifier {
+        manager: manager.clone(),
+        identity: direct_host_identity("gateway.local:10022"),
+    };
+    assert!(direct.check_server_key(changed_key.public_key()).await.unwrap());
+    let pins: HashMap<String, String> = serde_json::from_slice(
+        &tokio::fs::read(&manager.pins_path).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pins.len(), 2);
+    assert!(manager
+        .verify_update_host_key("https://platform", "field", first_key.public_key())
+        .await
+        .is_ok());
+
+    tokio::fs::write(&manager.pins_path, b"invalid json").await.unwrap();
+    assert!(matches!(
+        handler.check_server_key(first_key.public_key()).await.unwrap_err(),
+        SshHandshakeError::HostTrust(message) if message.contains("信任记录损坏")
+    ));
+    assert_eq!(tokio::fs::read(&manager.pins_path).await.unwrap().as_slice(), b"invalid json");
+    let _ = tokio::fs::remove_file(&manager.pins_path).await;
 }
 
 struct Echo {
+    pins_path: PathBuf,
     width: Arc<AtomicU32>,
     pending: HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
     shell: Option<russh::ChannelId>,
@@ -177,6 +172,7 @@ impl russh::server::Handler for Echo {
         user: &str,
         password: &str,
     ) -> Result<russh::server::Auth, Self::Error> {
+        assert!(self.pins_path.is_file(), "发送密码前应持久化主机指纹");
         Ok(if user == "test" && password == "test-password" {
             russh::server::Auth::Accept
         } else {
@@ -374,16 +370,9 @@ impl russh_sftp::server::Handler for TestDirectory {
 
 #[tokio::test]
 async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() {
-    let (manager, confirmation, events, mut output) = fixture();
+    let (manager, events, mut output) = fixture();
     let private_key = key(3);
-    let pin = private_key
-        .public_key()
-        .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
-        .to_string();
-    let pins = HashMap::from([(host_identity("https://platform", "field"), pin)]);
-    tokio::fs::write(&manager.pins_path, serde_json::to_vec(&pins).unwrap())
-        .await
-        .unwrap();
+    let pins_path = manager.pins_path.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let width = Arc::new(AtomicU32::new(0));
@@ -399,6 +388,7 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
             config,
             socket,
             Echo {
+                pins_path,
                 width: server_width,
                 pending: HashMap::new(),
                 shell: None,
@@ -411,7 +401,7 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     });
     let (input, rx) = mpsc::channel(8);
     let (files, file_requests) = mpsc::channel(4);
-    let handler = verifier(manager.clone(), confirmation, events.clone());
+    let handler = verifier(manager.clone());
     let output_budget = Arc::new(Semaphore::new(8));
     let client = tokio::spawn(ssh_session(
         address,
@@ -558,7 +548,7 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
 
 #[tokio::test]
 async fn explicit_close_aborts_pending_ssh_session() {
-    let (manager, confirmation, _, _) = fixture();
+    let (manager, _, _) = fixture();
     let (tx, _) = mpsc::channel(8);
     let (files, _) = mpsc::channel(4);
     let task = tokio::spawn(std::future::pending::<()>());
@@ -568,7 +558,6 @@ async fn explicit_close_aborts_pending_ssh_session() {
         SshSession {
             input: tx,
             files,
-            confirmation,
             task,
             output_budget: Arc::new(Semaphore::new(8)),
         },

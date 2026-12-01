@@ -33,7 +33,7 @@ pub use ssh_files::{DirectoryListing, DownloadProgress, TextPreview};
 use ssh_files::FileRequest;
 
 pub(super) const REMOTE_HOST_UNTRUSTED: &str =
-    "远程设备 SSH 主机身份尚未信任，请先在「模块运维」连接该平台设备，再到「远程运维」核验并确认主机指纹";
+    "远程设备 SSH 主机身份尚未信任，请先在「模块运维」连接该平台设备，再到「远程运维」建立 SSH 连接";
 
 #[derive(Serialize)]
 pub struct ConnectionStatus {
@@ -97,10 +97,6 @@ pub async fn remote_use_direct(state: State<'_, AppState>, address: String) -> R
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SshEvent {
-    HostKey {
-        fingerprint: String,
-        device_id: String,
-    },
     Connected,
     Data {
         bytes: Vec<u8>,
@@ -114,11 +110,9 @@ enum SshInput {
     Resize(u32, u32),
 }
 
-type Confirmation = Arc<Mutex<Option<oneshot::Sender<bool>>>>;
 struct SshSession {
     input: mpsc::Sender<SshInput>,
     files: mpsc::Sender<FileRequest>,
-    confirmation: Confirmation,
     task: JoinHandle<()>,
     output_budget: Arc<Semaphore>,
 }
@@ -158,6 +152,41 @@ impl RemoteSshManager {
             None => Err(REMOTE_HOST_UNTRUSTED.into()),
         }
     }
+
+    fn verify_or_record_host_key(
+        &self,
+        identity: String,
+        fingerprint: String,
+    ) -> Result<(), SshHandshakeError> {
+        // 让读、比较和写均在同一把锁内完成，即使调用方取消连接。
+        let _guard = self.pins.blocking_lock();
+        let mut pins: HashMap<String, String> = match std::fs::read(&self.pins_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                SshHandshakeError::HostTrust("SSH 主机信任记录损坏，已拒绝连接")
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(_) => return Err(SshHandshakeError::HostTrust("无法读取 SSH 主机信任记录")),
+        };
+        if let Some(expected) = pins.get(&identity) {
+            if expected == &fingerprint {
+                return Ok(());
+            }
+            return Err(SshHandshakeError::HostTrust(
+                "设备 SSH 主机密钥已变化，已拒绝连接；请核实设备身份后再处理信任记录",
+            ));
+        }
+
+        const SAVE_FAILED: SshHandshakeError =
+            SshHandshakeError::HostTrust("无法保存 SSH 主机信任记录");
+        let parent = self.pins_path.parent().ok_or(SAVE_FAILED)?;
+        std::fs::create_dir_all(parent).map_err(|_| SAVE_FAILED)?;
+        pins.insert(identity, fingerprint);
+        let bytes = serde_json::to_vec_pretty(&pins).map_err(|_| SAVE_FAILED)?;
+        let temporary = self.pins_path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&temporary, bytes).map_err(|_| SAVE_FAILED)?;
+        std::fs::rename(temporary, &self.pins_path).map_err(|_| SAVE_FAILED)
+    }
+
     pub fn new(path: PathBuf) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
@@ -168,14 +197,12 @@ impl RemoteSshManager {
     }
     pub fn close_all(&self) {
         for (session_id, session) in self.sessions.lock().drain() {
-            session.confirmation.lock().take();
             session.task.abort();
             tracing::info!(session_id, "SSH 会话已主动关闭");
         }
     }
     fn close(&self, id: &str) {
         if let Some(session) = self.sessions.lock().remove(id) {
-            session.confirmation.lock().take();
             session.task.abort();
             tracing::info!(session_id = id, "SSH 会话已主动关闭");
         }
@@ -233,12 +260,22 @@ async fn wait_ssh_target_canceled(
 struct HostVerifier {
     manager: Arc<RemoteSshManager>,
     identity: String,
-    device_id: String,
-    confirmation: Confirmation,
-    events: Channel<SshEvent>,
 }
+
+#[derive(Debug)]
+enum SshHandshakeError {
+    Transport,
+    HostTrust(&'static str),
+}
+
+impl From<russh::Error> for SshHandshakeError {
+    fn from(_: russh::Error) -> Self {
+        Self::Transport
+    }
+}
+
 impl russh::client::Handler for HostVerifier {
-    type Error = russh::Error;
+    type Error = SshHandshakeError;
     async fn check_server_key(
         &mut self,
         key: &russh::keys::ssh_key::PublicKey,
@@ -246,67 +283,13 @@ impl russh::client::Handler for HostVerifier {
         let fingerprint = key
             .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
             .to_string();
-        let _guard = self.manager.pins.lock().await;
-        let mut pins: HashMap<String, String> = match tokio::fs::read(&self.manager.pins_path).await
-        {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(pins) => pins,
-                Err(_) => return Ok(false),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(_) => return Ok(false),
-        };
-        if let Some(expected) = pins.get(&self.identity) {
-            if expected != &fingerprint {
-                tracing::warn!(device_id = self.device_id, "SSH 主机指纹变化，已拒绝连接");
-                let _ = self.events.send(SshEvent::Closed {
-                    message: "设备 SSH 主机密钥已变化，已拒绝连接；请核实设备身份后再处理信任记录"
-                        .into(),
-                });
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-        let (reply, answer) = oneshot::channel();
-        *self.confirmation.lock() = Some(reply);
-        if self
-            .events
-            .send(SshEvent::HostKey {
-                fingerprint: fingerprint.clone(),
-                device_id: self.device_id.clone(),
-            })
-            .is_err()
-        {
-            return Ok(false);
-        }
-        if !matches!(
-            timeout(Duration::from_secs(120), answer).await,
-            Ok(Ok(true))
-        ) {
-            tracing::info!(device_id = self.device_id, "SSH 首次主机身份未获确认");
-            return Ok(false);
-        }
-        pins.insert(self.identity.clone(), fingerprint);
-        let Some(parent) = self.manager.pins_path.parent() else {
-            return Ok(false);
-        };
-        if tokio::fs::create_dir_all(parent).await.is_err() {
-            return Ok(false);
-        }
-        let Ok(bytes) = serde_json::to_vec_pretty(&pins) else {
-            return Ok(false);
-        };
-        // 文件只包含已明确确认的主机指纹，无账号密码或终端正文。
-        let temporary = self
-            .manager
-            .pins_path
-            .with_extension(format!("tmp.{}", std::process::id()));
-        if tokio::fs::write(&temporary, bytes).await.is_err() {
-            return Ok(false);
-        }
-        Ok(tokio::fs::rename(temporary, &self.manager.pins_path)
+        let manager = Arc::clone(&self.manager);
+        let identity = self.identity.clone();
+        // russh 在验证初次密钥交换签名后调用此处，密码认证尚未开始。
+        tokio::task::spawn_blocking(move || manager.verify_or_record_host_key(identity, fingerprint))
             .await
-            .is_ok())
+            .map_err(|_| SshHandshakeError::HostTrust("无法校验 SSH 主机信任记录"))??;
+        Ok(true)
     }
 }
 
@@ -337,13 +320,9 @@ pub async fn remote_ssh_open(
         (address.clone(), direct_host_identity(&address), address)
     };
     let manager = state.remote_ssh.clone();
-    let confirmation = Arc::new(Mutex::new(None));
     let handler = HostVerifier {
         manager: manager.clone(),
         identity,
-        device_id: device_id.clone(),
-        confirmation: confirmation.clone(),
-        events: events.clone(),
     };
     let (input, receiver) = mpsc::channel(8);
     let (files, file_requests) = mpsc::channel(4);
@@ -388,16 +367,13 @@ pub async fn remote_ssh_open(
         let _ = events.send(SshEvent::Closed {
             message: result.err().unwrap_or_else(|| "SSH 会话已结束".into()),
         });
-        if let Some(session) = worker_manager.sessions.lock().remove(&worker_id) {
-            session.confirmation.lock().take();
-        }
+        worker_manager.sessions.lock().remove(&worker_id);
     });
     sessions.insert(
         id.clone(),
         SshSession {
             input,
             files,
-            confirmation,
             task,
             output_budget,
         },
@@ -431,7 +407,10 @@ async fn ssh_session(
     )
     .await
     .map_err(|_| "SSH 握手超时")?
-    .map_err(|_| "SSH 握手失败或主机身份未确认")?;
+    .map_err(|error| match error {
+        SshHandshakeError::Transport => "SSH 握手失败",
+        SshHandshakeError::HostTrust(message) => message,
+    })?;
     let authenticated = timeout(
         Duration::from_secs(15),
         session.authenticate_password(username, password),
@@ -506,21 +485,6 @@ async fn serve_terminal(
     Ok(())
 }
 
-#[tauri::command]
-pub fn remote_ssh_trust(
-    state: State<'_, AppState>,
-    session_id: String,
-    accept: bool,
-) -> Result<(), String> {
-    let sessions = state.remote_ssh.sessions.lock();
-    let session = sessions.get(&session_id).ok_or("SSH 会话不存在")?;
-    let reply = session
-        .confirmation
-        .lock()
-        .take()
-        .ok_or("没有待确认的 SSH 主机")?;
-    reply.send(accept).map_err(|_| "SSH 身份确认已超时".into())
-}
 #[tauri::command]
 pub async fn remote_ssh_input(
     state: State<'_, AppState>,

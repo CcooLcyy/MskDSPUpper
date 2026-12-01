@@ -418,7 +418,7 @@ fn validate_remote_path(device_id: &str, auth: &LowerUpdateSshAuthDto) -> Result
     }
     if !matches!(auth, LowerUpdateSshAuthDto::Password { .. }) {
         return Err(
-            "平台远程配置通路仅支持SSH密码认证；首次访问请先在「模块运维」连接该平台设备，再到「远程运维」确认设备主机指纹".into(),
+            "平台远程配置通路仅支持 SSH 密码认证。首次访问请先在「模块运维」选择该平台设备，再打开「远程运维」连接 SSH 并记录设备指纹".into(),
         );
     }
     Ok(())

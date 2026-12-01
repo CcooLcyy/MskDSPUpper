@@ -112,7 +112,6 @@ pub fn run() {
                 commands::remote::remote_select_device,
                 commands::remote::remote_use_direct,
                 commands::remote::remote_ssh_open,
-                commands::remote::remote_ssh_trust,
                 commands::remote::remote_ssh_input,
                 commands::remote::remote_ssh_resize,
                 commands::remote::remote_ssh_close,
