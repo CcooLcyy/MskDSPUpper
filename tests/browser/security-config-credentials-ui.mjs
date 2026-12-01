@@ -44,12 +44,13 @@ const results = [];
 const direct = { mode: 'direct', manager_addr: '192.0.2.1:17000' };
 const remote = { mode: 'remote', endpoint: 'https://platform.fixture.example', device_id: 'fixture-dsp' };
 const account = 'fixture@192.0.2.1:10022';
+const directDefaultAccount = 'megsky@192.0.2.1:10022';
 try {
   browser = await chromium.launch({ headless: true, args: ['--no-proxy-server'], ...(process.env.MSKDSP_BROWSER_EXECUTABLE ? { executablePath: process.env.MSKDSP_BROWSER_EXECUTABLE } : {}) });
   page = await browser.newPage({ viewport: { width: 1300, height: 1000 } });
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => failures.push(error.message));
-  await page.addInitScript(({ direct, account }) => {
+  await page.addInitScript(({ direct, account, directDefaultAccount }) => {
     const targetKey = target => JSON.stringify(target);
     const mock = window.__credentialMock = {
       target: direct,
@@ -64,6 +65,7 @@ try {
       calls: [],
       pending: [],
       deferReads: false,
+      directDefaultStored: false,
     };
     let callback = 0;
     window.__TAURI_INTERNALS__ = {
@@ -81,6 +83,10 @@ try {
               reuse_ssh_password_for_sudo: saved.reuseSshPasswordForSudo,
             } : null,
           };
+          if (!saved && target.mode === 'direct') {
+            summary.suggested_ssh_account = directDefaultAccount;
+            if (mock.directDefaultStored) summary.platform_default_ssh_account = directDefaultAccount;
+          }
           if (mock.deferReads) return new Promise(resolve => mock.pending.push(() => resolve(summary)));
           return summary;
         }
@@ -96,7 +102,7 @@ try {
         throw new Error('Unexpected maintenance command ' + command);
       },
     };
-  }, { direct, account });
+  }, { direct, account, directDefaultAccount });
   await page.goto('http://127.0.0.1:' + server.httpServer.address().port + '/__security-credentials', { waitUntil: 'commit', timeout: 15000 });
 
   const dialog = page.getByRole('dialog', { name: '设备维护凭据' });
@@ -105,13 +111,20 @@ try {
   const ssh = dialog.getByLabel('SSH 密码', { exact: true });
   const sudo = dialog.getByLabel('独立 sudo 密码', { exact: true });
   const reuse = dialog.getByRole('switch', { name: 'sudo 使用 SSH 密码' });
+  const saveButton = dialog.getByRole('button', { name: '保存凭据', exact: true });
+  const defaultPasswordHint = '使用系统默认 SSH 密码';
+  const defaultPasswordInput = dialog.getByPlaceholder(defaultPasswordHint, { exact: true });
   const closed = () => dialog.waitFor({ state: 'hidden' });
   const open = async () => {
     await page.getByRole('button', { name: '设备维护凭据', exact: true }).click({ timeout: 45000 });
     await dialog.waitFor();
   };
   const save = async () => {
-    await dialog.getByRole('button', { name: '保存凭据', exact: true }).click();
+    await saveButton.click();
+    await closed();
+  };
+  const clear = async () => {
+    await dialog.getByRole('button', { name: '清除已保存凭据', exact: true }).click();
     await closed();
   };
   const mutations = () => page.evaluate(() => window.__credentialMock.calls
@@ -140,15 +153,58 @@ try {
   await open();
   assert.equal(await directAccount.inputValue(), account);
   assert.equal(await ssh.inputValue(), '');
-  await dialog.getByRole('button', { name: '清除已保存凭据', exact: true }).click();
-  await closed();
+  await clear();
   assert.deepEqual((await mutations()).at(-1), {
     command: 'clear_module_ops_maintenance', args: { target: direct },
   });
 
+  await page.evaluate(() => { window.__credentialMock.directDefaultStored = true; });
+  await open();
+  await defaultPasswordInput.waitFor();
+  assert.equal(await directAccount.inputValue(), directDefaultAccount);
+  assert.equal(await ssh.inputValue(), '');
+  assert.equal(await dialog.getByRole('radio', { name: '密码', exact: true }).isChecked(), true);
+  assert.equal(await reuse.getAttribute('aria-checked'), 'true');
+  assert.equal(await sudo.count(), 0);
+  await save();
+  assert.deepEqual((await mutations()).at(-1), {
+    command: 'save_module_ops_maintenance',
+    args: {
+      target: direct, sshAccount: directDefaultAccount, auth: { method: 'password', password: '' },
+      sudoPassword: '', reuseSshPasswordForSudo: true, useDefaultSshPassword: true,
+    },
+  });
+  results.push('直连默认凭据在可编辑表单中显示，直接保存时提交系统密码使用标记和空密码字段');
+
+  await open();
+  await clear();
+  await open();
+  await defaultPasswordInput.waitFor();
+  await directAccount.fill(account);
+  await defaultPasswordInput.waitFor({ state: 'hidden' });
+  const beforeInvalidSave = (await mutations()).length;
+  await saveButton.click();
+  await dialog.getByText('请输入 SSH 密码', { exact: true }).waitFor();
+  assert.equal((await mutations()).length, beforeInvalidSave);
+  await directAccount.fill(directDefaultAccount);
+  await ssh.fill('fixture-manual-ssh');
+  await save();
+  assert.deepEqual((await mutations()).at(-1), {
+    command: 'save_module_ops_maintenance',
+    args: {
+      target: direct, sshAccount: directDefaultAccount, auth: { method: 'password', password: 'fixture-manual-ssh' },
+      sudoPassword: '', reuseSshPasswordForSudo: true,
+    },
+  });
+  results.push('直连账号改动后必须填写密码，手动输入的密码优先于系统默认密码');
+
+  await open();
+  await clear();
+  await page.evaluate(() => { window.__credentialMock.directDefaultStored = false; });
   await open();
   await dialog.getByText('未配置凭据', { exact: true }).waitFor();
-  assert.equal(await directAccount.inputValue(), '');
+  assert.equal(await directAccount.inputValue(), directDefaultAccount);
+  assert.notEqual(await ssh.getAttribute('placeholder'), defaultPasswordHint);
   await directAccount.fill(account);
   await ssh.fill('fixture-secret-before-certificate');
   await dialog.locator('.ant-segmented-item').filter({ hasText: '证书' }).click();

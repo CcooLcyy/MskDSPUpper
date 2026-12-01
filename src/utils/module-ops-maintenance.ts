@@ -12,6 +12,7 @@ export type ModuleOpsMaintenanceTarget =
 export type ModuleOpsMaintenanceState = {
   target: ModuleOpsMaintenanceTarget;
   platform_default_ssh_account?: string;
+  suggested_ssh_account?: string;
   profile: {
     ssh_account: string;
     auth_method: LowerUpdateSshAuth['method'];
@@ -35,6 +36,7 @@ export function saveModuleOpsMaintenance(request: {
   auth: LowerUpdateSshAuth;
   sudoPassword: string;
   reuseSshPasswordForSudo: boolean;
+  useDefaultSshPassword?: boolean;
 }): Promise<void> {
   return invoke('save_module_ops_maintenance', request);
 }

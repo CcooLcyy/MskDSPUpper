@@ -127,7 +127,7 @@ try {
             auth_method: state.credentialMethod,
             reuse_ssh_password_for_sudo: false,
           } : null;
-          return { target, profile, platform_default_ssh_account: state.platformDefaultSshAccount };
+          return { target, profile, platform_default_ssh_account: profile ? undefined : state.platformDefaultSshAccount };
         }
         if (command === 'remote_ssh_open') {
           state.events = args.events;
@@ -608,9 +608,13 @@ try {
     assert.equal(await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length), 6);
     results.push('未保存凭据或仅配置证书时提示在模块运维配置设备密码');
     await leaveWorkspace();
-    await page.evaluate(() => { window.__sshMock.credentialMethod = 'password'; });
+    await page.evaluate(() => {
+      window.__sshMock.credentialMethod = null;
+      window.__sshMock.platformDefaultSshAccount = 'megsky@192.0.2.10:10022';
+    });
     await openWorkspace();
-    await page.getByText('fixture-user@192.0.2.10:2222', { exact: true }).waitFor();
+    await page.getByText('megsky@192.0.2.10:10022', { exact: true }).waitFor();
+    await page.getByText('默认 SSH 凭据', { exact: true }).waitFor();
     assert.equal(await page.getByRole('spinbutton', { name: 'SSH 端口', exact: true }).count(), 0);
     assert.equal(await page.getByRole('radio', { name: '直连', exact: true }).count(), 0);
     const deviceAddress = page.getByRole('textbox', { name: '设备地址', exact: true });
@@ -640,7 +644,7 @@ try {
       await new Promise(requestAnimationFrame);
     });
     assert.equal(await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_upload').length), 2);
-    results.push('平台暂不可用时直连浏览，登录失效关闭会话并忽略迟到的本地选择');
+    results.push('平台暂不可用时使用本机默认 SSH 凭据直连浏览，登录失效关闭会话并忽略迟到的本地选择');
   }
   assert.deepEqual(failures, [], '页面不应存在未捕获异常');
   const report = { results, pageErrors: failures, output };

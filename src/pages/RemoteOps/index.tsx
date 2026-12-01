@@ -47,7 +47,7 @@ function RemoteOpsView({ platformAvailable, visible }: { platformAvailable: bool
   const selected = !pending && maintenance?.revision === revision ? maintenance : null;
   const target = selected?.settings?.target ?? null;
   const profile = selected?.settings?.profile ?? null;
-  const defaultAccount = target?.mode === 'remote' ? selected?.settings?.platform_default_ssh_account : undefined;
+  const defaultAccount = selected?.settings?.platform_default_ssh_account;
   const sshAccount = profile?.ssh_account ?? defaultAccount;
   const targetKey = JSON.stringify([revision, target, sshAccount, profile?.auth_method]);
   const hasPassword = profile ? profile.auth_method === 'password' : Boolean(defaultAccount);
@@ -64,7 +64,7 @@ function RemoteOpsView({ platformAvailable, visible }: { platformAvailable: bool
         {sshAccount && <>
           <Typography.Text type="secondary">SSH 账号</Typography.Text>
           <Typography.Text className="remote-ops-identity">{sshAccount}</Typography.Text>
-          {defaultAccount && !profile && <Tag>平台默认凭据</Tag>}
+          {defaultAccount && !profile && <Tag>{target.mode === 'remote' ? '平台默认凭据' : '默认 SSH 凭据'}</Tag>}
         </>}
       </div>}
       {target?.mode === 'remote' && !platformAvailable && <Alert className="remote-ops-alert" type="warning" showIcon

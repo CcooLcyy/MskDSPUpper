@@ -3,6 +3,7 @@ use super::{
     validate_sudo_password, LowerUpdateRemoteTargetDto, LowerUpdateSshAuthDto,
 };
 use crate::{
+    commands::module_ops::validate_manager_addr,
     grpc::connection::{ConnectionManager, ConnectionTarget},
     platform_software::validate_endpoint,
     remote_access,
@@ -16,9 +17,12 @@ use zeroize::Zeroizing;
 const KEYRING_SERVICE: &str = "mskdsp-module-ops:maintenance";
 const PLATFORM_SSH_DEFAULT_USER: &str = "megsky";
 const PLATFORM_SSH_DEFAULT_SERVICE: &str = "mskdsp-platform-ssh-default";
+const DIRECT_SSH_DEFAULT_PORT: u16 = 10022;
 const PROFILE_MISSING: &str = "请先在模块运维保存当前 DSP 的维护凭据";
 const PROFILE_INVALID: &str = "已保存的维护凭据格式不合法，请清除后重新保存";
 const TARGET_CHANGED: &str = "模块运维的 DSP 连接已切换或失效，请刷新后重试";
+const DEFAULT_PASSWORD_MISSING: &str = "系统未配置默认 SSH 密码";
+const DEFAULT_PASSWORD_INVALID_REQUEST: &str = "仅可为直连默认 SSH 账号使用系统默认密码，密码输入必须为空";
 static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -40,7 +44,9 @@ pub struct ModuleOpsMaintenanceSummary {
     target: ModuleOpsMaintenanceTarget,
     profile: Option<ProfileSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    platform_default_ssh_account: Option<&'static str>,
+    platform_default_ssh_account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_ssh_account: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,7 +139,56 @@ fn load_platform_ssh_default(endpoint: &str) -> Result<Option<Zeroizing<String>>
     Ok(read_password(&entry)?.filter(|password| !password.is_empty()))
 }
 
+fn direct_default_ssh_host(manager_addr: &str) -> Result<String, String> {
+    let addr = validate_manager_addr(manager_addr)?;
+    let (host, _) = addr.rsplit_once(':').expect("已校验 ModuleManager 主机和端口");
+    Ok(host.to_owned())
+}
+
+fn suggested_direct_ssh_account(
+    target: &ModuleOpsMaintenanceTarget,
+) -> Result<Option<String>, String> {
+    let ModuleOpsMaintenanceTarget::Direct { manager_addr } = target else {
+        return Ok(None);
+    };
+    let host = direct_default_ssh_host(manager_addr)?;
+    Ok(Some(format!("{PLATFORM_SSH_DEFAULT_USER}@{host}:{DIRECT_SSH_DEFAULT_PORT}")))
+}
+
+fn load_default_password_for_target(
+    target: &ModuleOpsMaintenanceTarget,
+    configured_endpoint: impl FnOnce() -> Result<String, String>,
+    load_default_password: impl FnOnce(&str) -> Result<Option<Zeroizing<String>>, String>,
+) -> Result<Option<Zeroizing<String>>, String> {
+    match target {
+        ModuleOpsMaintenanceTarget::Direct { .. } => {
+            let Ok(endpoint) = configured_endpoint().and_then(|endpoint| validate_endpoint(&endpoint)) else {
+                return Ok(None);
+            };
+            load_default_password(&endpoint)
+        }
+        ModuleOpsMaintenanceTarget::Remote { endpoint, .. } => load_default_password(endpoint),
+    }
+}
+
 impl StoredProfile {
+    fn apply_default_ssh_password(
+        &mut self,
+        target: &ModuleOpsMaintenanceTarget,
+        load_password: impl FnOnce() -> Result<Option<Zeroizing<String>>, String>,
+    ) -> Result<(), String> {
+        let LowerUpdateSshAuthDto::Password { password } = &mut self.auth else {
+            return Err(DEFAULT_PASSWORD_INVALID_REQUEST.into());
+        };
+        if !password.is_empty()
+            || suggested_direct_ssh_account(target)?.as_deref() != Some(self.ssh_account.as_str())
+        {
+            return Err(DEFAULT_PASSWORD_INVALID_REQUEST.into());
+        }
+        *password = load_password()?.ok_or(DEFAULT_PASSWORD_MISSING)?.to_string();
+        Ok(())
+    }
+
     fn validate(&mut self, target: &ModuleOpsMaintenanceTarget) -> Result<(), String> {
         self.ssh_account = match target {
             ModuleOpsMaintenanceTarget::Direct { .. } => {
@@ -201,25 +256,33 @@ pub fn get_module_ops_maintenance(
 ) -> Result<ModuleOpsMaintenanceSummary, String> {
     let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
     let (selection, target) = selected_target(&state.conn_manager, None)?;
-    let (profile, platform_default_ssh_account) = match load_profile(&target) {
-        Ok(Some(profile)) => (Some(profile.summary()), None),
+    let (profile, platform_default_ssh_account, suggested_ssh_account) = match load_profile(&target) {
+        Ok(Some(profile)) => (Some(profile.summary()), None, None),
         Ok(None) => {
-            let default_account = match &target {
-                ModuleOpsMaintenanceTarget::Remote { endpoint, .. } => {
-                    load_platform_ssh_default(endpoint)?.map(|_| PLATFORM_SSH_DEFAULT_USER)
-                }
-                ModuleOpsMaintenanceTarget::Direct { .. } => None,
-            };
-            (None, default_account)
+            let suggested_account = suggested_direct_ssh_account(&target)?;
+            let default_account = load_default_password_for_target(
+                &target,
+                || Ok(state.platform_auth.settings()?.grpc_endpoint),
+                load_platform_ssh_default,
+            )?
+            .map(|_| {
+                suggested_account.clone().unwrap_or_else(|| PLATFORM_SSH_DEFAULT_USER.to_owned())
+            });
+            (None, default_account, suggested_account)
         }
         Err(error) if error == PROFILE_INVALID => {
             tracing::warn!("已保存的维护凭据格式不合法，可在模块运维重新保存");
-            (None, None)
+            (None, None, suggested_direct_ssh_account(&target)?)
         }
         Err(error) => return Err(error),
     };
     require_current(&selection)?;
-    Ok(ModuleOpsMaintenanceSummary { target, profile, platform_default_ssh_account })
+    Ok(ModuleOpsMaintenanceSummary {
+        target,
+        profile,
+        platform_default_ssh_account,
+        suggested_ssh_account,
+    })
 }
 
 #[tauri::command]
@@ -230,6 +293,7 @@ pub fn save_module_ops_maintenance(
     auth: LowerUpdateSshAuthDto,
     sudo_password: String,
     reuse_ssh_password_for_sudo: bool,
+    use_default_ssh_password: Option<bool>,
 ) -> Result<(), String> {
     let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
     let (selection, target) = selected_target(&state.conn_manager, Some(&target))?;
@@ -239,6 +303,16 @@ pub fn save_module_ops_maintenance(
         sudo_password,
         reuse_ssh_password_for_sudo,
     };
+    if use_default_ssh_password == Some(true) {
+        state.platform_auth.require_authenticated()?;
+        profile.apply_default_ssh_password(&target, || {
+            load_default_password_for_target(
+                &target,
+                || Ok(state.platform_auth.settings()?.grpc_endpoint),
+                load_platform_ssh_default,
+            )
+        })?;
+    }
     profile.validate(&target)?;
     let value = Zeroizing::new(serde_json::to_string(&profile).map_err(|_| "构造维护凭据失败")?);
     let entry = entry(&target)?;
@@ -296,7 +370,12 @@ pub(crate) async fn resolve_ssh_login(
     let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
     require_current(&selection)?;
     let profile = load_profile(&target)?;
-    let login = ssh_login(target, profile, load_platform_ssh_default)?;
+    let login = ssh_login(
+        target,
+        profile,
+        || Ok(state.platform_auth.settings()?.grpc_endpoint),
+        load_platform_ssh_default,
+    )?;
     require_current(&selection)?;
     Ok(login)
 }
@@ -304,17 +383,22 @@ pub(crate) async fn resolve_ssh_login(
 fn ssh_login(
     target: ModuleOpsMaintenanceTarget,
     profile: Option<StoredProfile>,
+    configured_endpoint: impl FnOnce() -> Result<String, String>,
     load_default_password: impl FnOnce(&str) -> Result<Option<Zeroizing<String>>, String>,
 ) -> Result<(String, String, u16, String), String> {
     if let Some(mut profile) = profile {
         profile.validate(&target)?;
         return profile.into_connection(target).into_password_login();
     }
-    let ModuleOpsMaintenanceTarget::Remote { endpoint, .. } = target else {
-        return Err(PROFILE_MISSING.into());
+    let (host, port) = match &target {
+        ModuleOpsMaintenanceTarget::Direct { manager_addr } => {
+            (direct_default_ssh_host(manager_addr)?, DIRECT_SSH_DEFAULT_PORT)
+        }
+        ModuleOpsMaintenanceTarget::Remote { .. } => ("remote".into(), 22),
     };
-    let password = load_default_password(&endpoint)?.ok_or(PROFILE_MISSING)?;
-    Ok((PLATFORM_SSH_DEFAULT_USER.into(), "remote".into(), 22, password.to_string()))
+    let password = load_default_password_for_target(&target, configured_endpoint, load_default_password)?
+        .ok_or(PROFILE_MISSING)?;
+    Ok((PLATFORM_SSH_DEFAULT_USER.into(), host, port, password.to_string()))
 }
 
 pub(super) fn load_resolved_profile(
@@ -357,20 +441,28 @@ mod tests {
             sudo_password: "fixture-sudo".into(),
             reuse_ssh_password_for_sudo: false,
         };
-        let (user, host, port, password) =
-            ssh_login(target, Some(profile), |_| panic!("已有专用凭据，无需读取默认密码")).unwrap();
+        let (user, host, port, password) = ssh_login(
+            target,
+            Some(profile),
+            || panic!("已有专用凭据，无需读取平台地址"),
+            |_| panic!("已有专用凭据，无需读取默认密码"),
+        )
+        .unwrap();
         assert_eq!((user.as_str(), host.as_str(), port), ("operator", "dsp", 2222));
         assert_eq!(password, "fixture-ssh");
     }
 
-    // 新平台设备使用对应平台密码，专用凭据优先，直连设备缺少凭据时拒绝登录。
+    // 平台远程使用所选设备的平台密码，专用凭据优先。
     #[test]
     fn platform_default_ssh_is_used_only_without_a_device_profile() {
         let remote = || ModuleOpsMaintenanceTarget::Remote {
             endpoint: "http://platform-a:50000".into(),
             device_id: "new-dsp".into(),
         };
-        let login = ssh_login(remote(), None, |endpoint| {
+        let unused_direct_endpoint = || -> Result<String, String> {
+            panic!("平台远程应使用目标的平台地址");
+        };
+        let login = ssh_login(remote(), None, unused_direct_endpoint, |endpoint| {
             assert_eq!(endpoint, "http://platform-a:50000");
             Ok(Some(Zeroizing::new("fixture-default".into())))
         })
@@ -379,7 +471,10 @@ mod tests {
             (login.0.as_str(), login.1.as_str(), login.2, login.3.as_str()),
             ("megsky", "remote", 22, "fixture-default")
         );
-        assert_eq!(ssh_login(remote(), None, |_| Ok(None)).unwrap_err(), PROFILE_MISSING);
+        assert_eq!(
+            ssh_login(remote(), None, unused_direct_endpoint, |_| Ok(None)).unwrap_err(),
+            PROFILE_MISSING
+        );
 
         let profile = StoredProfile {
             ssh_account: "operator".into(),
@@ -387,15 +482,102 @@ mod tests {
             sudo_password: String::new(),
             reuse_ssh_password_for_sudo: true,
         };
-        let login =
-            ssh_login(remote(), Some(profile), |_| panic!("已有专用凭据，无需读取默认密码"))
-                .unwrap();
+        let login = ssh_login(remote(), Some(profile), unused_direct_endpoint, |_| {
+            panic!("已有专用凭据，无需读取默认密码")
+        })
+        .unwrap();
         assert_eq!(login.0, "operator");
         assert_eq!(login.3, "fixture-device");
+    }
 
-        let direct = ModuleOpsMaintenanceTarget::Direct { manager_addr: "dsp:17000".into() };
-        let error = ssh_login(direct, None, |_| panic!("直连不应读取平台默认密码")).unwrap_err();
-        assert_eq!(error, PROFILE_MISSING);
+    // 直连使用本地配置的平台地址读取默认密码，并连接所选设备的默认 SSH 端口。
+    #[test]
+    fn direct_ssh_uses_configured_platform_default_for_selected_host() {
+        let direct = || ModuleOpsMaintenanceTarget::Direct { manager_addr: "dsp-a:17000".into() };
+        let configured_endpoint = || Ok("http://platform-b:80/".into());
+        assert_eq!(
+            suggested_direct_ssh_account(&direct()).unwrap().as_deref(),
+            Some("megsky@dsp-a:10022")
+        );
+        let login = ssh_login(direct(), None, configured_endpoint, |endpoint| {
+            assert_eq!(endpoint, "http://platform-b");
+            Ok(Some(Zeroizing::new("fixture-default".into())))
+        })
+        .unwrap();
+        assert_eq!(
+            (login.0.as_str(), login.1.as_str(), login.2, login.3.as_str()),
+            ("megsky", "dsp-a", 10022, "fixture-default")
+        );
+        assert_eq!(
+            ssh_login(direct(), None, configured_endpoint, |_| Ok(None)).unwrap_err(),
+            PROFILE_MISSING
+        );
+        assert_eq!(
+            ssh_login(direct(), None, || Err("平台地址未配置".into()), |_| {
+                panic!("缺少平台地址时无需读取默认密码")
+            })
+            .unwrap_err(),
+            PROFILE_MISSING
+        );
+        assert_eq!(
+            ssh_login(direct(), None, configured_endpoint, |_| Err("凭据库不可用".into()))
+                .unwrap_err(),
+            "凭据库不可用"
+        );
+        let invalid = ModuleOpsMaintenanceTarget::Direct { manager_addr: "dsp-a:0".into() };
+        assert!(
+            ssh_login(invalid, None, configured_endpoint, |_| panic!("无效直连地址不应读取密码"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn storing_default_password_requires_the_selected_direct_default_account() {
+        let direct = ModuleOpsMaintenanceTarget::Direct { manager_addr: "dsp-a:17000".into() };
+        let remote = ModuleOpsMaintenanceTarget::Remote {
+            endpoint: "http://platform-b".into(),
+            device_id: "dsp-a".into(),
+        };
+        let mut profile = StoredProfile {
+            ssh_account: "megsky@dsp-b:10022".into(),
+            auth: LowerUpdateSshAuthDto::Password { password: String::new() },
+            sudo_password: String::new(),
+            reuse_ssh_password_for_sudo: true,
+        };
+        let unused_password = || -> Result<Option<Zeroizing<String>>, String> {
+            panic!("不符合默认密码使用条件，无需读取凭据库");
+        };
+        assert_eq!(
+            profile.apply_default_ssh_password(&direct, unused_password).unwrap_err(),
+            DEFAULT_PASSWORD_INVALID_REQUEST
+        );
+        profile.ssh_account = suggested_direct_ssh_account(&direct).unwrap().unwrap();
+        assert_eq!(
+            profile.apply_default_ssh_password(&remote, unused_password).unwrap_err(),
+            DEFAULT_PASSWORD_INVALID_REQUEST
+        );
+        assert_eq!(
+            profile.apply_default_ssh_password(&direct, || Ok(None)).unwrap_err(),
+            DEFAULT_PASSWORD_MISSING
+        );
+        profile.auth = LowerUpdateSshAuthDto::Certificate;
+        assert_eq!(
+            profile.apply_default_ssh_password(&direct, unused_password).unwrap_err(),
+            DEFAULT_PASSWORD_INVALID_REQUEST
+        );
+        profile.auth = LowerUpdateSshAuthDto::Password { password: String::new() };
+        profile
+            .apply_default_ssh_password(&direct, || Ok(Some(Zeroizing::new("fixture-default".into()))))
+            .unwrap();
+        assert_eq!(
+            profile.apply_default_ssh_password(&direct, unused_password).unwrap_err(),
+            DEFAULT_PASSWORD_INVALID_REQUEST
+        );
+
+        profile.validate(&direct).unwrap();
+        let connection = profile.into_connection(direct);
+        assert_eq!(connection.sudo_password, "fixture-default");
+        assert_eq!(connection.into_password_login().unwrap().3, "fixture-default");
     }
 
     // 凭据索引隔离直连地址和平台设备，摘要只返回账号及认证选项。

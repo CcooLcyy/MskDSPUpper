@@ -42,6 +42,7 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
   const writing = useRef(false);
   const profile = settings?.profile;
   const remote = settings?.target.mode === 'remote';
+  const selectedAccount = Form.useWatch('sshAccount', form);
   const chosenAuthMethod = Form.useWatch('authMethod', form);
   const passwordAuth = remote || (chosenAuthMethod ?? profile?.auth_method) !== 'certificate';
   const reusePassword = Form.useWatch('reuseSshPasswordForSudo', form)
@@ -85,17 +86,24 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
 
   const { target } = settings;
   const defaultAccount = settings.platform_default_ssh_account;
+  const initialSshAccount = profile?.ssh_account ?? defaultAccount ?? settings.suggested_ssh_account ?? (remote ? 'megsky' : '');
+  const canUseDefaultPassword = !remote && !profile && passwordAuth
+    && (selectedAccount ?? initialSshAccount).trim() === defaultAccount;
   const save = (values: MaintenanceFields) => {
+    const sshAccount = values.sshAccount.trim();
     const auth: LowerUpdateSshAuth = target.mode === 'remote' || values.authMethod !== 'certificate'
       ? { method: 'password', password: values.sshPassword ?? '' }
       : { method: 'certificate' };
+    const useDefaultSshPassword = target.mode === 'direct' && !profile && sshAccount === defaultAccount
+      && auth.method === 'password' && !auth.password;
     const reuseSshPasswordForSudo = auth.method === 'password' && values.reuseSshPasswordForSudo;
     return run(() => saveModuleOpsMaintenance({
       target,
-      sshAccount: values.sshAccount.trim(),
+      sshAccount,
       auth,
       sudoPassword: reuseSshPasswordForSudo ? '' : values.sudoPassword ?? '',
       reuseSshPasswordForSudo,
+      ...(useDefaultSshPassword ? { useDefaultSshPassword } : {}),
     }), '已保存设备维护凭据', '保存凭据失败，请确认模块运维仍连接该设备并重新输入密码。');
   };
 
@@ -106,15 +114,15 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
           {target.mode === 'remote' ? `平台设备 ${target.device_id}` : `直连设备 ${target.manager_addr}`}
         </Typography.Text>
         <Tag color={profile || defaultAccount ? 'success' : 'default'}>
-          {profile ? '已保存凭据' : defaultAccount ? '平台默认凭据' : '未配置凭据'}
+          {profile ? '已保存凭据' : defaultAccount ? (remote ? '平台默认凭据' : '默认 SSH 凭据') : '未配置凭据'}
         </Tag>
       </Space>
     </Typography.Paragraph>
-    {defaultAccount && !editing ? <Space wrap>
+    {remote && defaultAccount && !editing ? <Space wrap>
       <Typography.Text>SSH 用户名 {defaultAccount}</Typography.Text>
       <Button onClick={() => setEditing(true)}>设置专用凭据</Button>
     </Space> : <Form form={form} layout="vertical" disabled={busy} autoComplete="off" initialValues={{
-      sshAccount: profile?.ssh_account ?? defaultAccount ?? (remote ? 'megsky' : ''),
+      sshAccount: initialSshAccount,
       authMethod: profile?.auth_method ?? 'password',
       reuseSshPasswordForSudo: profile?.reuse_ssh_password_for_sudo ?? true,
     }} onFinish={save} onValuesChange={changed => {
@@ -141,8 +149,9 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
       </Form.Item>
       {!remote && <Form.Item name="authMethod" label="SSH 认证方式"><Segmented options={AUTH_METHODS} /></Form.Item>}
       {passwordAuth && <Form.Item name="sshPassword" label="SSH 密码" preserve={false}
-        rules={[{ required: true, message: '请输入 SSH 密码' }]}>
-        <Input.Password autoComplete="new-password" placeholder={profile ? '修改凭据时请重新输入密码' : undefined} />
+        rules={[{ required: !canUseDefaultPassword, message: '请输入 SSH 密码' }]}>
+        <Input.Password autoComplete="new-password"
+          placeholder={canUseDefaultPassword ? '使用系统默认 SSH 密码' : profile ? '修改凭据时请重新输入密码' : undefined} />
       </Form.Item>}
       {passwordAuth && <Form.Item name="reuseSshPasswordForSudo" label="sudo 使用 SSH 密码" valuePropName="checked">
         <Switch aria-label="sudo 使用 SSH 密码" />
