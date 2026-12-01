@@ -337,7 +337,7 @@ impl russh_sftp::server::Handler for TestDirectory {
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         assert_eq!(path, "/fixture.bin");
-        assert_eq!(flags, OpenFlags::READ);
+        assert_eq!(flags.bits(), OpenFlags::READ.bits());
         Ok(Handle { id, handle: "fixture-file".into() })
     }
 
