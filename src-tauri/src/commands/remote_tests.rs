@@ -266,10 +266,16 @@ impl russh::server::Handler for Echo {
 }
 
 const DOWNLOAD_BYTES: &[u8] = &[0, 1, 127, 128, 255];
+const DELETE_DIR: &str = "/delete tree;*";
+const DELETE_FILE: &str = "/delete tree;*/日志 ;*.bin";
+const DELETE_LINK: &str = "/delete tree;*/外部链接";
 
 #[derive(Default)]
 struct TestDirectory {
     read: bool,
+    delete_read: bool,
+    delete_read_finished: bool,
+    deleted: Vec<String>,
 }
 
 impl russh_sftp::server::Handler for TestDirectory {
@@ -285,11 +291,29 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-        assert_eq!(path, "/home/test");
-        Ok(Handle { id, handle: "dir".into() })
+        let handle = match path.as_str() {
+            "/home/test" => "dir",
+            DELETE_DIR => "delete-dir",
+            _ => panic!("unexpected directory: {path}"),
+        };
+        Ok(Handle { id, handle: handle.into() })
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        if handle == "delete-dir" {
+            if std::mem::replace(&mut self.delete_read, true) {
+                self.delete_read_finished = true;
+                return Err(StatusCode::Eof);
+            }
+            let files = [(DELETE_FILE, 0o100644), (DELETE_LINK, 0o120777)]
+                .into_iter()
+                .map(|(path, permissions)| File {
+                    attrs: FileAttributes { permissions: Some(permissions), ..FileAttributes::empty() },
+                    ..File::dummy(path.rsplit('/').next().unwrap())
+                })
+                .collect();
+            return Ok(Name { id, files });
+        }
         assert_eq!(handle, "dir");
         if std::mem::replace(&mut self.read, true) {
             return Err(StatusCode::Eof);
@@ -306,10 +330,39 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        if path != "/fixture.bin" {
+        if self.deleted.contains(&path) {
             return Err(StatusCode::NoSuchFile);
         }
-        self.fstat(id, "fixture-file".into()).await
+        let permissions = match path.as_str() {
+            "/fixture.bin" => return self.fstat(id, "fixture-file".into()).await,
+            DELETE_DIR => 0o40755,
+            DELETE_FILE | "/linked-parent/fixture.bin" => 0o100644,
+            DELETE_LINK | "/linked-parent" => 0o120777,
+            _ => return Err(StatusCode::NoSuchFile),
+        };
+        Ok(Attrs {
+            id,
+            attrs: FileAttributes { permissions: Some(permissions), ..FileAttributes::empty() },
+        })
+    }
+
+    async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        match path.as_str() {
+            DELETE_FILE | DELETE_LINK => assert!(self.delete_read_finished),
+            "/fixture.bin" => {}
+            _ => panic!("unexpected deletion: {path}"),
+        }
+        self.deleted.push(path);
+        Ok(ok_sftp(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        assert_eq!(path, DELETE_DIR);
+        assert_eq!(self.deleted.len(), 2);
+        assert!(self.deleted.iter().any(|path| path == DELETE_FILE));
+        assert!(self.deleted.iter().any(|path| path == DELETE_LINK));
+        self.deleted.push(path);
+        Ok(ok_sftp(id))
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
@@ -359,13 +412,17 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        assert!(matches!(handle.as_str(), "dir" | "fixture-file"));
-        Ok(Status {
-            id,
-            status_code: StatusCode::Ok,
-            error_message: String::new(),
-            language_tag: String::new(),
-        })
+        assert!(matches!(handle.as_str(), "dir" | "fixture-file" | "delete-dir"));
+        Ok(ok_sftp(id))
+    }
+}
+
+fn ok_sftp(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: String::new(),
+        language_tag: String::new(),
     }
 }
 
@@ -511,6 +568,26 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     tokio::fs::remove_file(&downloaded).await.unwrap();
     tokio::fs::remove_file(&existing).await.unwrap();
     tokio::fs::remove_dir(&downloads).await.unwrap();
+
+    // Reject root, traversal, stale entry types and linked ancestors before removing anything.
+    for (path, kind, message) in [
+        ("/", DeleteKind::Directory, "根目录"),
+        ("/other/../fixture.bin", DeleteKind::File, "绝对路径"),
+        ("/fixture.bin", DeleteKind::Directory, "类型已变化"),
+        ("/linked-parent/fixture.bin", DeleteKind::File, "包含链接"),
+    ] {
+        let (reply, response) = oneshot::channel();
+        files.send(FileRequest::Delete { path: path.into(), kind, reply }).await.unwrap();
+        let result = timeout(Duration::from_secs(3), response).await.unwrap().unwrap();
+        assert!(matches!(result, Err(error) if error.contains(message)));
+    }
+    // Preserve literal paths and remove nested links as entries before removing the directory.
+    for (path, kind) in [(DELETE_DIR, DeleteKind::Directory), ("/fixture.bin", DeleteKind::File)] {
+        let (reply, response) = oneshot::channel();
+        files.send(FileRequest::Delete { path: path.into(), kind, reply }).await.unwrap();
+        timeout(Duration::from_secs(3), response).await.unwrap().unwrap().unwrap();
+    }
+
     assert_eq!(width.load(Ordering::SeqCst), 132);
     output_budget.add_permits(1);
     for byte in b'a'..=b'j' {

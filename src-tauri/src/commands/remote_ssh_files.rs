@@ -15,6 +15,9 @@ use tokio::{
 #[path = "remote_ssh_transfers.rs"]
 mod transfers;
 pub use transfers::DownloadProgress;
+#[path = "remote_ssh_delete.rs"]
+mod deletion;
+pub use deletion::DeleteKind;
 
 const PREVIEW_LIMIT: usize = 128 * 1024;
 const READ_BLOCK: usize = 32 * 1024;
@@ -73,6 +76,11 @@ pub(super) enum FileRequest {
         paths: Vec<PathBuf>,
         reply: oneshot::Sender<Result<usize, String>>,
     },
+    Delete {
+        path: String,
+        kind: DeleteKind,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 impl FileRequest {
@@ -82,6 +90,7 @@ impl FileRequest {
             Self::ReadText { reply, .. } => reply.is_closed(),
             Self::Download { reply, .. } => reply.is_closed(),
             Self::Upload { reply, .. } => reply.is_closed(),
+            Self::Delete { reply, .. } => reply.is_closed(),
         }
     }
 
@@ -99,6 +108,9 @@ impl FileRequest {
             Self::Upload { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
+            Self::Delete { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
         }
     }
 }
@@ -106,6 +118,47 @@ impl FileRequest {
 pub(super) fn validate_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.len() > PATH_LIMIT || path.contains('\0') {
         return Err("文件路径无效".into());
+    }
+    Ok(())
+}
+
+fn validate_remote_path(path: &str) -> Result<(), FileError> {
+    validate_path(path).map_err(|_| "远程路径无效")?;
+    if !path.starts_with('/')
+        || (path != "/"
+            && path[1..]
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".."))
+    {
+        return Err("需要已解析的远程绝对路径".into());
+    }
+    Ok(())
+}
+
+fn remote_child(directory: &str, name: &str) -> Result<String, FileError> {
+    let child = format!("{}/{name}", directory.trim_end_matches('/'));
+    validate_remote_path(&child)?;
+    Ok(child)
+}
+
+async fn require_remote_directory(sftp: &RawSftpSession, directory: &str) -> Result<(), FileError> {
+    validate_remote_path(directory)?;
+    if directory == "/" {
+        return Ok(());
+    }
+    for (end, _) in directory
+        .match_indices('/')
+        .skip(1)
+        .chain(Some((directory.len(), "")))
+    {
+        let attrs = sftp
+            .lstat(&directory[..end])
+            .await
+            .map_err(|error| sftp_error("读取远程目录属性失败", error))?
+            .attrs;
+        if attrs.file_type() != FileType::Dir {
+            return Err("远程路径包含链接或非目录条目".into());
+        }
     }
     Ok(())
 }
@@ -151,6 +204,9 @@ pub(super) async fn serve(ssh: &Handle<HostVerifier>, mut requests: mpsc::Receiv
             }
             FileRequest::Upload { directory, paths, reply } => {
                 send_result(reply, transfers::upload(sftp, &directory, &paths), None).await
+            }
+            FileRequest::Delete { path, kind, reply } => {
+                send_result(reply, deletion::delete(sftp, &path, kind), None).await
             }
         };
         if reset {
@@ -230,7 +286,7 @@ async fn send_result<T>(
                 Err(FileError { message: "SFTP 操作超时".into(), reset: true })
             }),
         },
-        // 传输逐次等待 SFTP 请求，不以整项耗时截断大文件或目录。
+        // 逐次等待 SFTP 请求，避免按整项耗时截断传输或删除。
         None => operation.await,
     };
     let reset = result.as_ref().is_err_and(|error| error.reset);
@@ -244,15 +300,39 @@ async fn read_dir(sftp: &RawSftpSession, requested: &str) -> Result<DirectoryLis
     if validate_path(&path).is_err() {
         return Err("设备返回了无效的目录路径".into());
     }
-    let handle = sftp.opendir(path.as_str()).await.map_err(|error| sftp_error("打开目录失败", error))?.handle;
+    let entries = list_entries(sftp, &path, "目录过大，请直接输入要浏览的子目录路径")
+        .await?
+        .into_iter()
+        .map(|(name, attrs)| {
+            let kind = match attrs.file_type() {
+                FileType::Dir => EntryKind::Directory,
+                FileType::File => EntryKind::File,
+                FileType::Symlink => EntryKind::Symlink,
+                FileType::Other => EntryKind::Other,
+            };
+            DirectoryEntry { name, kind, size: attrs.size, modified_at: attrs.mtime }
+        })
+        .collect();
+    Ok(DirectoryListing { path, entries })
+}
+
+async fn list_entries(
+    sftp: &RawSftpSession,
+    path: &str,
+    limit_error: &str,
+) -> Result<Vec<(String, FileAttributes)>, FileError> {
+    let handle = sftp.opendir(path).await.map_err(|error| sftp_error("打开目录失败", error))?.handle;
     let entries = async {
         let mut entries = Vec::new();
         let mut name_bytes = 0;
-        loop {
+        // Allow single-entry replies, including "." and "..", but bound repeated dot-only replies.
+        for _ in 0..=ENTRY_LIMIT + 2 {
             let response = match sftp.readdir(handle.as_str()).await {
                 Ok(response) if !response.files.is_empty() => response,
-                Ok(_) => break,
-                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
+                Ok(_) => return Ok(entries),
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    return Ok(entries);
+                }
                 Err(error) => return Err(sftp_error("读取目录失败", error)),
             };
             for entry in response.files {
@@ -265,23 +345,16 @@ async fn read_dir(sftp: &RawSftpSession, requested: &str) -> Result<DirectoryLis
                 }
                 name_bytes += name.len();
                 if entries.len() >= ENTRY_LIMIT || name_bytes > ENTRY_NAMES_LIMIT {
-                    return Err("目录过大，请直接输入要浏览的子目录路径".into());
+                    return Err(limit_error.into());
                 }
-                let attrs = entry.attrs;
-                let kind = match attrs.file_type() {
-                    FileType::Dir => EntryKind::Directory,
-                    FileType::File => EntryKind::File,
-                    FileType::Symlink => EntryKind::Symlink,
-                    FileType::Other => EntryKind::Other,
-                };
-                entries.push(DirectoryEntry { name, kind, size: attrs.size, modified_at: attrs.mtime });
+                entries.push((name, entry.attrs));
             }
         }
-        Ok(entries)
+        Err(limit_error.into())
     }
     .await;
     close_handle(sftp, handle).await?;
-    Ok(DirectoryListing { path, entries: entries? })
+    entries
 }
 
 async fn read_text(sftp: &RawSftpSession, path: &str) -> Result<TextPreview, FileError> {

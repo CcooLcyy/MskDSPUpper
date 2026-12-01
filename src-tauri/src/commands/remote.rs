@@ -29,7 +29,7 @@ use tokio::{
 
 #[path = "remote_ssh_files.rs"]
 mod ssh_files;
-pub use ssh_files::{DirectoryListing, DownloadProgress, TextPreview};
+pub use ssh_files::{DeleteKind, DirectoryListing, DownloadProgress, TextPreview};
 use ssh_files::FileRequest;
 
 pub(super) const REMOTE_HOST_UNTRUSTED: &str =
@@ -654,6 +654,25 @@ pub async fn remote_ssh_upload(
         &state,
         &session_id,
         FileRequest::Upload { directory, paths, reply },
+        response,
+        None,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn remote_ssh_delete(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    kind: DeleteKind,
+) -> Result<(), String> {
+    ssh_files::validate_path(&path)?;
+    let (reply, response) = oneshot::channel();
+    request_file(
+        &state,
+        &session_id,
+        FileRequest::Delete { path, kind, reply },
         response,
         None,
     )

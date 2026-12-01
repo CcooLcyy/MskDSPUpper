@@ -100,7 +100,7 @@ try {
     const state = window.__sshMock = {
       calls: [], events: null, resolveOpen: null, rejectOpen: null, resolveTrust: null, deferTrust: false,
       moduleOpsDirect: false, credentialMethod: 'password', platformDefaultSshAccount: undefined,
-      downloads: new Map(),
+      downloads: new Map(), deletedPaths: new Set(),
     };
     let next = 0;
     window.__TAURI_INTERNALS__ = {
@@ -108,7 +108,7 @@ try {
       invoke: async (command, args) => {
         state.calls.push({
           command, sessionId: args?.sessionId, target: args?.target, path: args?.path, argKeys: Object.keys(args ?? {}),
-          directory: args?.directory, paths: args?.paths, options: args?.options, cols: args?.cols,
+          directory: args?.directory, paths: args?.paths, options: args?.options, cols: args?.cols, kind: args?.kind,
         });
         if (command === 'remote_list_devices') {
           return [{ device_id: 'fixture-device', display_name: '测试设备', online: true, allow_grpc: true, allow_ssh: true, services: ['ModuleManager', 'ssh'] }];
@@ -137,7 +137,8 @@ try {
         if (command === 'remote_ssh_read_dir') {
           if (args.path === '/unavailable') throw new Error('fixture-directory-error');
           if (args.path === '/slow') return new Promise(resolve => { state.resolveDirectory = resolve; });
-          return { path: args.path ?? '/home/fixture', entries: args.path === '/home/fixture/logs'
+          const directory = args.path ?? '/home/fixture';
+          const entries = directory === '/home/fixture/logs'
             ? [
               { name: 'archive', kind: 'directory', size: null, modified_at: null },
               { name: 'boot.log', kind: 'file', size: 384, modified_at: 1 },
@@ -147,7 +148,8 @@ try {
             : [
               { name: 'logs', kind: 'directory', size: null, modified_at: null },
               { name: 'linked.log', kind: 'symlink', size: null, modified_at: null },
-            ] };
+            ];
+          return { path: directory, entries: entries.filter(entry => !state.deletedPaths.has(`${directory}/${entry.name}`)) };
         }
         if (command === 'remote_ssh_read_text') return { text: 'fixture log contents', truncated: true };
         if (command === 'remote_ssh_download') {
@@ -160,6 +162,11 @@ try {
         if (command === 'remote_ssh_upload') {
           if (state.failUpload) throw new Error('fixture-partial-upload');
           return args.paths.length;
+        }
+        if (command === 'remote_ssh_delete') {
+          if (state.failDelete) throw new Error('fixture-delete-failed');
+          state.deletedPaths.add(args.path);
+          return null;
         }
         return null;
       },
@@ -491,6 +498,63 @@ try {
     results.push('单击名称打开目录或预览文件，右键下载展示文件与目录进度并保存到系统下载目录，上传及刷新通过');
     await page.getByText('fixture log contents', { exact: true }).waitFor();
     await page.getByText('仅显示文件开头', { exact: true }).waitFor();
+
+    const openArchive = page.getByRole('button', { name: '打开 archive', exact: true });
+    const archiveRow = page.getByRole('row').filter({ has: openArchive });
+    const deleteItem = page.getByRole('menuitem', { name: '删除', exact: true });
+    const deleteStart = await page.evaluate(() => window.__sshMock.calls.length);
+    const deleteOperations = () => page.evaluate(start => window.__sshMock.calls.slice(start)
+      .filter(call => ['remote_ssh_delete', 'remote_ssh_read_dir'].includes(call.command))
+      .map(({ command, sessionId, path, kind }) => ({ command, sessionId, path, kind: kind ?? null })), deleteStart);
+    const fileDelete = { command: 'remote_ssh_delete', ...fileDownload, kind: 'file' };
+    const folderDelete = {
+      command: 'remote_ssh_delete', sessionId: fileDownload.sessionId, path: `${folderDownload.path}/archive`, kind: 'directory',
+    };
+    const directoryRefresh = {
+      command: 'remote_ssh_read_dir', sessionId: fileDownload.sessionId, path: folderDownload.path, kind: null,
+    };
+    const requestDelete = async (target, title, remotePath) => {
+      await target.click({ button: 'right' });
+      await deleteItem.click();
+      const dialog = page.getByRole('dialog', { name: title, exact: true });
+      await dialog.getByText(remotePath, { exact: true }).waitFor();
+      return dialog;
+    };
+    const confirmDelete = dialog => dialog.getByRole('button', { name: '确认删除', exact: true }).click();
+
+    let deleteDialog = await requestDelete(previewStatus, '确认删除远程文件', fileDelete.path);
+    assert.deepEqual(await deleteOperations(), []);
+    await deleteDialog.getByRole('button', { name: /^取\s*消$/ }).click();
+    await deleteDialog.waitFor({ state: 'hidden' });
+    assert.deepEqual(await deleteOperations(), []);
+    assert.equal(await previewStatus.isVisible(), true);
+
+    deleteDialog = await requestDelete(previewStatus, '确认删除远程文件', fileDelete.path);
+    assert.deepEqual(await deleteOperations(), []);
+    await confirmDelete(deleteDialog);
+    await previewStatus.waitFor({ state: 'detached' });
+    await page.getByText(/^已删除/).waitFor();
+    assert.deepEqual(await deleteOperations(), [fileDelete, directoryRefresh]);
+
+    const archiveKind = archiveRow.getByRole('cell', { name: '目录', exact: true });
+    await page.evaluate(() => { window.__sshMock.failDelete = true; });
+    deleteDialog = await requestDelete(archiveKind, '确认删除远程文件夹', folderDelete.path);
+    await deleteDialog.getByText(/该文件夹及其全部内容/).waitFor();
+    assert.deepEqual(await deleteOperations(), [fileDelete, directoryRefresh]);
+    await confirmDelete(deleteDialog);
+    await page.getByText(/fixture-delete-failed/).waitFor();
+    await deleteDialog.waitFor({ state: 'hidden' });
+    assert.equal(await openArchive.isVisible(), true);
+    assert.deepEqual(await deleteOperations(), [fileDelete, directoryRefresh, folderDelete, directoryRefresh]);
+
+    await page.evaluate(() => { window.__sshMock.failDelete = false; });
+    deleteDialog = await requestDelete(archiveKind, '确认删除远程文件夹', folderDelete.path);
+    await confirmDelete(deleteDialog);
+    await openArchive.waitFor({ state: 'detached' });
+    await page.getByText(/^已删除/).waitFor();
+    assert.deepEqual(await deleteOperations(), [fileDelete, directoryRefresh, folderDelete, directoryRefresh, folderDelete, directoryRefresh]);
+    results.push('右键删除文件和文件夹须确认，取消保留文件，删除成功和失败后均刷新当前目录');
+
     await page.getByLabel('远程目录路径', { exact: true }).fill('/unavailable');
     await page.getByRole('button', { name: '打开目录' }).click();
     await page.getByText(/fixture-directory-error/).waitFor();

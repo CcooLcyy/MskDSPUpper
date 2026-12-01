@@ -1,4 +1,6 @@
-use super::{close_handle, sftp_error, validate_path, FileError};
+use super::{
+    close_handle, remote_child, require_remote_directory, sftp_error, validate_remote_path, FileError,
+};
 use russh_sftp::{
     client::{error::Error as SftpError, RawSftpSession},
     protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
@@ -183,47 +185,6 @@ fn remote_name(path: &str) -> Result<&str, FileError> {
         .filter(|name| !name.is_empty())
         .ok_or("请选择要传输的文件或目录")?;
     Ok(name)
-}
-
-fn validate_remote_path(path: &str) -> Result<(), FileError> {
-    validate_path(path).map_err(|_| "远程路径无效")?;
-    if !path.starts_with('/')
-        || (path != "/"
-            && path[1..]
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == ".."))
-    {
-        return Err("需要已解析的远程绝对路径".into());
-    }
-    Ok(())
-}
-
-fn remote_child(directory: &str, name: &str) -> Result<String, FileError> {
-    let child = format!("{}/{name}", directory.trim_end_matches('/'));
-    validate_remote_path(&child)?;
-    Ok(child)
-}
-
-async fn require_remote_directory(sftp: &RawSftpSession, directory: &str) -> Result<(), FileError> {
-    validate_remote_path(directory)?;
-    if directory == "/" {
-        return Ok(());
-    }
-    for (end, _) in directory
-        .match_indices('/')
-        .skip(1)
-        .chain(Some((directory.len(), "")))
-    {
-        let attrs = sftp
-            .lstat(&directory[..end])
-            .await
-            .map_err(|error| sftp_error("读取远程目录属性失败", error))?
-            .attrs;
-        if attrs.file_type() != FileType::Dir {
-            return Err("远程路径包含链接或非目录条目".into());
-        }
-    }
-    Ok(())
 }
 
 fn validate_windows_component(name: &str) -> Result<(), FileError> {

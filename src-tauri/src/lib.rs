@@ -120,6 +120,7 @@ pub fn run() {
                 commands::remote::remote_ssh_read_text,
                 commands::remote::remote_ssh_download,
                 commands::remote::remote_ssh_upload,
+                commands::remote::remote_ssh_delete,
                 commands::module_ops::get_module_info,
                 commands::module_ops::get_running_module_info,
                 commands::module_ops::start_module,
