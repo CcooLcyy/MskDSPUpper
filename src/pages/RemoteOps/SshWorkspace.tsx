@@ -78,48 +78,54 @@ export default function SshWorkspace({ target, canOpen, visible }: {
       term?.dispose();
     };
 
-    try {
-      const currentTerm = new Terminal({ cursorBlink: true, convertEol: false, scrollback: 2000, fontSize: 14 });
-      term = currentTerm;
-      const fit = new FitAddon();
-      currentTerm.loadAddon(fit);
-      currentTerm.open(terminalElement);
-      if (terminalElement.clientWidth && terminalElement.clientHeight) fit.fit();
+    // 等本次挂载稳定后再初始化，已清理的挂载不创建终端。
+    queueMicrotask(() => {
+      if (disposed) return;
 
-      observer = new ResizeObserver(() => {
-        if (disposed || !terminalElement.clientWidth || !terminalElement.clientHeight) return;
-        const previousCols = currentTerm.cols;
-        const previousRows = currentTerm.rows;
-        fit.fit();
-        if (currentTerm.cols !== previousCols || currentTerm.rows !== previousRows) {
-          resizeSsh(currentTerm);
-        }
-      });
-      observer.observe(terminalElement);
+      try {
+        const currentTerm = new Terminal({ cursorBlink: true, convertEol: false, scrollback: 2000, fontSize: 14 });
+        term = currentTerm;
+        const fit = new FitAddon();
+        currentTerm.loadAddon(fit);
+        currentTerm.open(terminalElement);
+        if (terminalElement.clientWidth && terminalElement.clientHeight) fit.fit();
 
-      listener = currentTerm.onData(data => {
-        const current = session.current;
-        const epoch = sessionEpoch.current;
-        if (!current || !connected.current) return;
-        const chunks = data.match(/[\s\S]{1,8000}/gu) ?? [];
-        inputChain.current = inputChain.current.then(async () => {
-          for (const chunk of chunks) {
-            if (session.current !== current || epoch !== sessionEpoch.current) return;
-            await invoke('remote_ssh_input', { sessionId: current, data: chunk });
+        observer = new ResizeObserver(() => {
+          if (disposed || !terminalElement.clientWidth || !terminalElement.clientHeight) return;
+          const previousCols = currentTerm.cols;
+          const previousRows = currentTerm.rows;
+          fit.fit();
+          if (currentTerm.cols !== previousCols || currentTerm.rows !== previousRows) {
+            resizeSsh(currentTerm);
           }
-        }).catch(() => {
-          if (epoch !== sessionEpoch.current || session.current !== current) return;
-          resetSsh();
-          setSshError('SSH 输入失败，连接已关闭');
         });
-      });
-      setTerminalError(null);
-      setTerminal(currentTerm);
-    } catch {
-      dispose();
-      setTerminal(null);
-      setTerminalError('终端初始化失败，请重试');
-    }
+        observer.observe(terminalElement);
+
+        listener = currentTerm.onData(data => {
+          const current = session.current;
+          const epoch = sessionEpoch.current;
+          if (!current || !connected.current) return;
+          const chunks = data.match(/[\s\S]{1,8000}/gu) ?? [];
+          inputChain.current = inputChain.current.then(async () => {
+            for (const chunk of chunks) {
+              if (session.current !== current || epoch !== sessionEpoch.current) return;
+              await invoke('remote_ssh_input', { sessionId: current, data: chunk });
+            }
+          }).catch(() => {
+            if (epoch !== sessionEpoch.current || session.current !== current) return;
+            resetSsh();
+            setSshError('SSH 输入失败，连接已关闭');
+          });
+        });
+        setTerminalError(null);
+        setTerminal(currentTerm);
+      } catch {
+        dispose();
+        setTerminal(null);
+        setTerminalError('终端初始化失败，请重试');
+      }
+    });
+
     return dispose;
   }, [resetSsh, resizeSsh, terminalElement, terminalRevision]);
 
