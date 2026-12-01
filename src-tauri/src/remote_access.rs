@@ -24,6 +24,23 @@ use protocol::{remote_access_service_client::RemoteAccessServiceClient, tunnel_f
 pub const FRAME_LIMIT: usize = 65536;
 pub(crate) const UPDATE_TUNNEL_INTERRUPTED: &str = "LOWER_UPDATE_TUNNEL_INTERRUPTED:";
 
+pub(crate) struct VerticalSecurityTunnel(tokio::task::JoinHandle<Result<bool>>);
+
+impl VerticalSecurityTunnel {
+    pub(crate) async fn drain(mut self) -> bool {
+        matches!(
+            timeout(Duration::from_secs(3), &mut self.0).await,
+            Ok(Ok(Ok(true)))
+        )
+    }
+}
+
+impl Drop for VerticalSecurityTunnel {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// 每条更新 SSH 会话独有的终止信号；释放时只取消这条隧道。
 pub(crate) struct UpdateTunnelGuard {
     closed: watch::Receiver<Option<String>>,
@@ -322,8 +339,10 @@ impl RemoteConnection {
             .await?)
     }
 
-    /// 仅供纵密探测：等待下位机固定目标TCP真正就绪后才返回内部流。
-    pub(crate) async fn vertical_security_socket(&self) -> Result<TcpStream> {
+    /// 等待固定目标 TCP 就绪后交付内部流，调用方持有隧道直到探测或管理会话结束。
+    pub(crate) async fn vertical_security_socket(
+        &self,
+    ) -> Result<(TcpStream, VerticalSecurityTunnel)> {
         if !self.active() {
             bail!("平台远程连接已失效");
         }
@@ -339,28 +358,19 @@ impl RemoteConnection {
         let device_id = self.device.device_id.clone();
         let canceled = self.subscribe();
         let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = wait_canceled(canceled) => {},
-                result = tunnel_with_ready(peer, &endpoint, &token, &device_id, "vertical-security", Some(ready_tx)) => {
-                    if let Err(error) = result { tracing::warn!(device_id, %error, "纵密远程探测通道关闭"); }
-                }
+            let outcome = tokio::select! { biased;
+                _ = wait_canceled(canceled) => Ok(false),
+                result = tunnel_with_ready(peer, &endpoint, &token, &device_id, "vertical-security", Some(ready_tx)) => result,
+            };
+            if let Err(error) = &outcome {
+                tracing::warn!(device_id, %error, "纵密远程管理通道关闭");
             }
+            outcome
         });
-        struct PendingProbe(Option<tokio::task::JoinHandle<()>>);
-        impl Drop for PendingProbe {
-            fn drop(&mut self) {
-                if let Some(task) = self.0.take() {
-                    task.abort();
-                }
-            }
-        }
-        let mut pending = PendingProbe(Some(task));
-        // 未取得就绪确认时释放任务；调用方连接守卫负责探测结束和取消时清理。
+        let tunnel = VerticalSecurityTunnel(task);
+        // 等待就绪期间被取消时，同样关闭桥接任务。
         match timeout(OPEN_TIMEOUT, ready_rx).await {
-            Ok(Ok(())) if self.active() => {
-                pending.0.take();
-                Ok(socket)
-            }
+            Ok(Ok(())) if self.active() => Ok((socket, tunnel)),
             _ => {
                 bail!("远程通道未就绪；请检查平台授权、DSP在线状态及DSP到纵密管理端口的连接");
             }
@@ -387,7 +397,9 @@ pub(crate) async fn tunnel(
     device_id: &str,
     service: &str,
 ) -> Result<()> {
-    tunnel_with_ready(socket, endpoint, token, device_id, service, None).await
+    tunnel_with_ready(socket, endpoint, token, device_id, service, None)
+        .await
+        .map(|_| ())
 }
 
 async fn tunnel_with_ready(
@@ -397,7 +409,7 @@ async fn tunnel_with_ready(
     device_id: &str,
     service: &str,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
-) -> Result<()> {
+) -> Result<bool> {
     let (tx, rx) = mpsc::channel(8);
     send(
         &tx,
@@ -468,7 +480,7 @@ async fn tunnel_with_ready(
                 }
                 Some(Payload::Close(_)) | None => {
                     write.shutdown().await?;
-                    return Ok::<_, anyhow::Error>(());
+                    return Ok::<_, anyhow::Error>(half_closed);
                 }
                 _ => bail!("隧道帧顺序或大小无效"),
             }
@@ -480,12 +492,12 @@ async fn tunnel_with_ready(
     loop {
         tokio::select! {
             result = &mut sender, if !sent_half => { result?; sent_half = true; }
-            result = &mut receiver => { result?; break; }
+            result = &mut receiver => { received_half |= result?; break; }
             result = &mut half_rx, if !received_half => { result?; received_half = true; }
         }
         if sent_half && received_half {
             break;
         }
     }
-    Ok(())
+    Ok(sent_half && received_half)
 }

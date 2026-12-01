@@ -21,22 +21,26 @@ import { useAppUpdate } from '../components/app-update/app-update-context';
 import SoftwareUpdateHeaderViewSwitcher from '../components/app-update/SoftwareUpdateHeaderViewSwitcher';
 import { LowerUpdateDeploymentHeader } from '../components/lower-update/LowerUpdateDeploymentUi';
 import ProtocolHeaderViewSwitcher from '../components/protocol/ProtocolHeaderViewSwitcher';
+import RemoteOpsHost from '../components/remote/RemoteOpsHost';
 import { useAppMode } from '../offline/app-mode-context.ts';
 import type { Capability } from '../offline/capabilities.ts';
 import OfflineModeControls from '../offline/ui/OfflineModeControls.tsx';
 import { PlatformAccountControl } from '../auth/PlatformAccountControl';
+import { isPlatformDesktop } from '../auth/platform-auth-api';
 import { ConfigDraftContext, createConfigDraftStore, useHasConfigDraft } from '../drafts/config-drafts';
-import { getConfigDraftTarget, subscribeConfigDraftTarget } from '../drafts/config-draft-target';
 import { getWorkspaceDraftIdentity, subscribeWorkspace } from '../offline/workspace/store';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../utils/module-ops-connection';
 import './MainLayout.css';
 import '../components/protocol/protocol-page.css';
 
 const { Sider, Header, Content } = Layout;
 const { Text } = Typography;
+const IEC104_PATH = '/protocol/iec104';
+const REMOTE_OPS_PATH = '/remote-ops';
 
 const configDraftPages = new Set([
   '/calc', '/data-bus', '/control', '/control-orchestrator',
-  '/protocol/iec104', '/protocol/iec61850', '/protocol/modbus-rtu', '/protocol/modbus-tcp', '/protocol/dlt645',
+  IEC104_PATH, '/protocol/iec61850', '/protocol/modbus-rtu', '/protocol/modbus-tcp', '/protocol/dlt645',
 ]);
 
 function DraftMenuLabel({ page, label }: { page: string; label: string }) {
@@ -50,7 +54,7 @@ interface MenuItemConfig {
   label: string;
   /** 该菜单项需要的运行能力；离线工作区缺少能力时会被隐藏。 */
   requires?: Capability;
-  children?: Array<{ key: string; label: string; requires?: Capability }>;
+  children?: Array<{ key: string; label: string; requires?: Capability; desktopOnly?: boolean }>;
 }
 
 const menuItems: MenuItemConfig[] = [
@@ -61,17 +65,21 @@ const menuItems: MenuItemConfig[] = [
     requires: 'runtime.read',
   },
   {
-    key: '/module-ops',
+    key: '/ops',
     icon: <AppstoreOutlined />,
-    label: '模块运维',
+    label: '运维',
     requires: 'module.ops',
+    children: [
+      { key: '/module-ops', label: '模块运维' },
+      { key: REMOTE_OPS_PATH, label: '远程运维', desktopOnly: true },
+    ],
   },
   {
     key: '/protocol',
     icon: <ApiOutlined />,
     label: '协议接入',
     children: [
-      { key: '/protocol/iec104', label: 'IEC104' },
+      { key: IEC104_PATH, label: 'IEC104' },
       { key: '/protocol/iec61850', label: 'IEC61850', requires: 'iec61850' },
       { key: '/protocol/modbus-rtu', label: 'Modbus RTU' },
       { key: '/protocol/modbus-tcp', label: 'Modbus TCP' },
@@ -131,9 +139,10 @@ const MainLayout: React.FC = () => {
   const location = useLocation();
   const { hasAvailableUpdate } = useAppUpdate();
   const { can, mode, desktopRuntime } = useAppMode();
+  const desktop = isPlatformDesktop();
   const [draftStore] = useState(createConfigDraftStore);
   const workspaceDraftIdentity = useSyncExternalStore(subscribeWorkspace, getWorkspaceDraftIdentity);
-  const targetChange = useSyncExternalStore(subscribeConfigDraftTarget, getConfigDraftTarget);
+  const connectionChange = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
   const path = location.pathname;
   const [visit, setVisit] = useState({ path, mode, id: 0 });
   if (visit.path !== path || visit.mode !== mode) setVisit({ path, mode, id: visit.id + 1 });
@@ -142,24 +151,24 @@ const MainLayout: React.FC = () => {
   const needsOnlineTarget = mode === 'online' && desktopRuntime;
   const visitId = visit.id;
   useEffect(() => {
-    if (!needsOnlineTarget || targetChange.pending) return;
+    if (!needsOnlineTarget || connectionChange.pending) return;
     let current = true;
-    void invoke<{ remote: boolean; device_id: string | null; manager_addr: string }>('remote_connection_status')
+    void invoke<{ remote: boolean; device_id: string | null; endpoint: string | null; manager_addr: string }>('remote_connection_status')
       .then((status) => {
         if (!current) return;
         const scope = status.remote
-          ? status.device_id && JSON.stringify(['remote', status.device_id])
+          ? status.endpoint && status.device_id && JSON.stringify(['remote', status.endpoint, status.device_id])
           : status.manager_addr && JSON.stringify(['direct', status.manager_addr]);
-        setTarget({ visitId, revision: targetChange.revision, scope: scope || null });
+        setTarget({ visitId, revision: connectionChange.revision, scope: scope || null });
       })
       .catch((error: unknown) => {
         if (!current) return;
         console.warn('无法确认配置草稿所属设备', error);
-        setTarget({ visitId, revision: targetChange.revision, scope: null });
+        setTarget({ visitId, revision: connectionChange.revision, scope: null });
       });
     return () => { current = false; };
-  }, [needsOnlineTarget, targetChange, targetRetry, visitId]);
-  const targetVerified = !targetChange.pending && target?.visitId === visitId && target.revision === targetChange.revision;
+  }, [needsOnlineTarget, connectionChange, targetRetry, visitId]);
+  const targetVerified = !connectionChange.pending && target?.visitId === visitId && target.revision === connectionChange.revision;
   const draftScope = mode === 'offline'
     ? workspaceDraftIdentity ? `offline:${workspaceDraftIdentity}` : null
     : needsOnlineTarget ? targetVerified ? target?.scope ?? null : null : 'browser';
@@ -167,7 +176,7 @@ const MainLayout: React.FC = () => {
   const targetPending = draftPage && needsOnlineTarget && !targetVerified;
   const [collapsed, setCollapsed] = useState(false);
   // 分组只负责展开，页面级视图切换继续放在顶部。
-  const parentMenuKeys = new Set(['/protocol', '/alerts-logs', '/security']);
+  const parentMenuKeys = new Set(['/ops', '/protocol', '/alerts-logs', '/security']);
   const renderedMenuItems = useMemo(
     () =>
       menuItems
@@ -175,7 +184,11 @@ const MainLayout: React.FC = () => {
         .map((item) => ({
           ...item,
           ...(item.children
-            ? { children: item.children.filter((child) => !child.requires || can(child.requires)) }
+            ? {
+                children: item.children
+                  .filter((child) => (!child.requires || can(child.requires)) && (!child.desktopOnly || desktop))
+                  .map(({ key, label }) => ({ key, label })),
+              }
             : {}),
           ...(item.key === '/software-update'
             ? {
@@ -187,7 +200,7 @@ const MainLayout: React.FC = () => {
               }
             : {}),
         })),
-    [can, hasAvailableUpdate],
+    [can, desktop, hasAvailableUpdate],
   );
 
   const selectedKey = location.pathname;
@@ -238,10 +251,11 @@ const MainLayout: React.FC = () => {
   const isSecurityPage = renderedMenuItems.some(item => item.key === '/security' && item.children?.some(child => child.key === selectedKey));
   const isProtocolPage = location.pathname.startsWith('/protocol/');
   const isIec61850Page = location.pathname === '/protocol/iec61850';
-  const isIec104Page = location.pathname === '/protocol/iec104';
+  const isIec104Page = path === IEC104_PATH;
   const isControlPage = location.pathname === '/control' || location.pathname.startsWith('/control/');
   const isDataBusPage = location.pathname.startsWith('/data-bus');
   const isSoftwareUpdatePage = location.pathname.startsWith('/software-update');
+  const isRemoteOpsPage = selectedKey === REMOTE_OPS_PATH;
   const suppressHeaderTitle = isProtocolPage || isControlPage;
   const contentOverflow = location.pathname.startsWith('/module-ops') || isProtocolPage || isControlPage || location.pathname.startsWith('/calc') || location.pathname.startsWith('/control-orchestrator') ? 'hidden' : 'auto';
 
@@ -332,6 +346,7 @@ const MainLayout: React.FC = () => {
             minHeight: 0,
           }}
         >
+          {navigableKeys.includes(REMOTE_OPS_PATH) && <RemoteOpsHost visible={isRemoteOpsPage} />}
           {targetPending ? <Spin style={{ marginTop: 24 }} /> : draftPage && !draftScope
             ? <Alert type="error" showIcon title="无法确认当前配置目标" action={needsOnlineTarget
               ? <Button size="small" onClick={() => { setTarget(undefined); retryTarget((value) => value + 1); }}>重试</Button>

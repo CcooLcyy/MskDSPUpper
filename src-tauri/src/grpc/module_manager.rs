@@ -10,7 +10,7 @@ use crate::proto::module_manager_proto::{
 #[path = "module_manager_tests.rs"]
 mod tests;
 
-/// 现场直连读取的建连和 RPC 共用同一个五秒预算。
+/// 直连读取的建连和 RPC 共用同一个五秒预算。
 const DIRECT_MODULE_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 封装 ModuleManager gRPC 调用
@@ -28,16 +28,16 @@ impl<'a> ModuleManagerClient<'a> {
         operation: &'static str,
         request: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        // 平台远程沿用通道自身的超时策略；仅限制现场直连的列表读取。
+        // 平台远程沿用通道自身的超时策略；仅限制直连的列表读取。
         if self.conn.is_remote() {
             return request.await;
         }
         tokio::time::timeout(DIRECT_MODULE_LIST_TIMEOUT, request)
             .await
             .map_err(|_| {
-                tracing::warn!(operation, timeout_seconds = 5, "现场直连读取模块列表超时");
+                tracing::warn!(operation, timeout_seconds = 5, "直连读取模块列表超时");
                 anyhow!(
-                    "现场直连{}超时（5 秒），请检查网络或切换平台远程",
+                    "直连{}超时（5 秒），请检查网络或切换平台远程",
                     operation
                 )
             })?

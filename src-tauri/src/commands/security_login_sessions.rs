@@ -1,6 +1,8 @@
 use super::{
-    admin, protocol, AdminRequest, AdminResult, PasswordChangeResult, SecurityLoginManager,
+    admin, protocol, target_changed, wait_target_change, AdminRequest, AdminResult,
+    PasswordChangeResult, SecurityLoginManager,
 };
+use crate::remote_access::{wait_canceled, RemoteConnection, VerticalSecurityTunnel};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -26,6 +28,15 @@ pub(super) struct ConnectionContext {
     pub generation: u64,
     pub kind: ConnectionKind,
     pub expires_at: Instant,
+    pub remote: Option<Arc<RemoteConnection>>,
+    pub target_changes: Option<watch::Receiver<u64>>,
+}
+
+async fn wait_session_cancel(cancelled: &watch::Receiver<bool>, changes: Option<&watch::Receiver<u64>>) {
+    tokio::select! {
+        _ = wait_canceled(cancelled.clone()) => {},
+        _ = wait_target_change(changes) => {},
+    }
 }
 
 pub(super) struct StoredConnection {
@@ -76,6 +87,7 @@ impl SecurityLoginManager {
         context: ConnectionContext,
         stream: S,
         old_digest: Option<Zeroizing<String>>,
+        tunnel: Option<VerticalSecurityTunnel>,
     ) -> Result<String, &'static str>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -86,13 +98,18 @@ impl SecurityLoginManager {
         {
             return Err("纵密连接身份或临时改密资料无效");
         }
+        if target_changed(context.target_changes.as_ref()) || context.remote.as_ref().is_some_and(|remote| !remote.active()) {
+            return Err("模块运维的连接已变化或失效，请重新登录");
+        }
         let id = connection_id()?;
-        let (cancel, mut cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(false);
         let (commands, mut receiver) = mpsc::channel::<ConnectionCommand>(1);
         let username = context.username.clone();
         let kind = context.kind;
         let device_version = context.device_version.clone();
         let deadline = context.expires_at;
+        let remote = context.remote.clone();
+        let target_changes = context.target_changes.clone();
         {
             let mut inner = self.inner.lock();
             Self::prune(&mut inner);
@@ -120,13 +137,16 @@ impl SecurityLoginManager {
         let weak = Arc::downgrade(self);
         let actor_id = id.clone();
         tokio::spawn(async move {
+            // 桥接任务随认证会话释放，平台会话切换也会终止桥接与管理流。
+            let _remote = remote;
+            let mut tunnel = tunnel;
             let mut stream = stream;
             let mut unexpected = [0_u8; 1];
             let mut catalog = Vec::new();
             let mut operator_state = super::operator::OperatorState::default();
             loop {
                 let command = tokio::select! { biased;
-                  _ = async { if !*cancelled.borrow() { let _ = cancelled.changed().await; } } => break,
+                  _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => break,
                   _ = tokio::time::sleep_until(deadline.into()) => { tracing::info!("纵密连接已到期，清除身份"); break; }
                   _ = stream.read(&mut unexpected) => { tracing::info!("纵密连接断开或收到未预期数据，清除身份"); break; }
                   command = receiver.recv() => match command {Some(command)=>command,None=>break},
@@ -147,7 +167,7 @@ impl SecurityLoginManager {
                                 .await
                             };
                             tokio::select! { biased;
-                              _ = async {if !*cancelled.borrow(){let _=cancelled.changed().await;}} => Err("改密连接已取消；若请求已发出，请先核实装置密码状态"),
+                              _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err("改密连接已取消；若请求已发出，请先核实装置密码状态"),
                               _ = tokio::time::sleep_until(deadline.into()) => Err("改密连接已到期；请先核实装置密码状态"),
                               outcome=tokio::time::timeout(Duration::from_secs(8),operation)=>outcome.unwrap_or(Err("改密应答超时，结果尚未确认，请先核实装置密码状态")),
                             }
@@ -171,7 +191,7 @@ impl SecurityLoginManager {
                             break;
                         }
                         let outcome = tokio::select! { biased;
-                          _ = async {if !*cancelled.borrow(){let _=cancelled.changed().await;}} => Err(admin::AdminError{message:"配置操作已取消；若上传已发送，请重新读取装置核对".into(),fatal:true}),
+                          _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err(admin::AdminError{message:"配置操作已取消；若上传已发送，请重新读取装置核对".into(),fatal:true}),
                           _ = tokio::time::sleep_until(deadline.into()) => Err(admin::AdminError{message:"配置会话已到期，结果未确认，请重新登录后读取核对".into(),fatal:true}),
                           _ = result.closed() => Err(admin::AdminError{message:"配置调用方已取消，关闭会话".into(),fatal:true}),
                           outcome=tokio::time::timeout(Duration::from_secs(60),super::operator::execute(&mut stream,&request,&mut operator_state,device_version.as_deref()))=>outcome.unwrap_or(Err(admin::AdminError{message:"配置操作超时，结果未确认；请重新登录读取核对，不自动重试上传".into(),fatal:true})),
@@ -207,7 +227,7 @@ impl SecurityLoginManager {
                             break;
                         }
                         let outcome = tokio::select! { biased;
-                          _ = async {if !*cancelled.borrow(){let _=cancelled.changed().await;}} => Err(admin::AdminError{message:"管理员操作已取消；若请求已发送，请核对装置状态".into(),fatal:true}),
+                          _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err(admin::AdminError{message:"管理员操作已取消；若请求已发送，请核对装置状态".into(),fatal:true}),
                           _ = tokio::time::sleep_until(deadline.into()) => Err(admin::AdminError{message:"管理员会话已到期；请核对装置状态".into(),fatal:true}),
                           _ = result.closed() => Err(admin::AdminError{message:"管理员调用方已取消，关闭会话".into(),fatal:true}),
                           outcome=tokio::time::timeout(Duration::from_secs(20),admin::execute(&mut stream,&request,&mut catalog))=>outcome.unwrap_or(Err(admin::AdminError{message:"管理员应答超时，结果未确认，请重新登录后核实".into(),fatal:true})),
@@ -226,6 +246,21 @@ impl SecurityLoginManager {
                                 if let Some(entry) = m.inner.lock().connections.remove(&actor_id) {
                                     entry.close();
                                 }
+                            }
+                        }
+                        if outcome.is_ok() && request.action == "reboot_device" {
+                            if let Some(tunnel) = tunnel.take() {
+                                // 先撤销身份，再让环回桥接排空已提交的重启报文。
+                                // 纵密重启没有装置应答，桥接排空不能用作装置重启确认。
+                                drop(stream);
+                                let response = if tunnel.drain().await {
+                                    outcome.map_err(|e| e.message)
+                                } else {
+                                    tracing::warn!("纵密重启时远程通道未完成排空，装置状态未确认");
+                                    Err("纵密重启命令转发结果未确认，请核实装置状态后重新登录；不会自动重试。".into())
+                                };
+                                let _ = result.send(response);
+                                return;
                             }
                         }
                         let delivered = result.send(outcome.map_err(|e| e.message)).is_ok();
@@ -426,6 +461,8 @@ mod tests {
             generation: 0,
             kind,
             expires_at: Instant::now() + Duration::from_secs(60),
+            remote: None,
+            target_changes: None,
         }
     }
 
@@ -433,6 +470,41 @@ mod tests {
         super::super::operator::OperatorRequest {
             session_id: id.into(), action: "read".into(), kind: "network".into(), revision: None, rows: None,
         }
+    }
+
+    // 远程认证连接必须保有原 DSP 绑定；平台连接取消后，配置不能再写入管理流。
+    #[tokio::test]
+    async fn security_operator_remote_revocation_invalidates_the_bound_session() {
+        use crate::{platform_auth::PlatformAuthManager, remote_access::RemoteDevice};
+
+        let manager = Arc::new(SecurityLoginManager::default());
+        let (_cancel, _guard) = manager.begin("fixture-owner").unwrap();
+        let auth = Arc::new(PlatformAuthManager::test_session("http://127.0.0.1:1".into()));
+        let remote = RemoteConnection::new(RemoteDevice {
+            device_id: "fixture-dsp".into(),
+            display_name: "测试 DSP".into(),
+            online: true,
+            allow_grpc: false,
+            allow_ssh: true,
+            services: vec!["vertical-security".into()],
+            agent_version: "fixture".into(),
+        }, auth).unwrap();
+        let bound_device = Arc::downgrade(&remote);
+        let mut ctx = context(ConnectionKind::Authenticated);
+        ctx.role = 2;
+        ctx.remote = Some(remote);
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let id = manager.retain_connection(ctx, client, None, None).unwrap();
+        assert!(manager.connection_active(&id));
+        bound_device.upgrade().unwrap().cancel();
+        assert!(manager.run_operator(operator_request(&id)).await.is_err());
+        assert!(!manager.connection_active(&id));
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received.is_empty());
     }
 
     #[tokio::test]
@@ -443,7 +515,7 @@ mod tests {
             let (client, mut peer) = tokio::io::duplex(1024);
             let mut ctx = context(kind); ctx.role = role;
             let old = (kind == ConnectionKind::Challenge).then(|| Zeroizing::new("fixture".into()));
-            let id = manager.retain_connection(ctx, client, old).unwrap();
+            let id = manager.retain_connection(ctx, client, old, None).unwrap();
             assert!(manager.run_operator(operator_request(&id)).await.is_err());
             manager.cancel("fixture-owner").unwrap();
             let mut bytes = Vec::new(); peer.read_to_end(&mut bytes).await.unwrap(); assert!(bytes.is_empty());
@@ -456,7 +528,7 @@ mod tests {
         let (_cancellation, _guard) = manager.begin("fixture-owner").unwrap();
         let (client, mut peer) = tokio::io::duplex(1024);
         let mut ctx = context(ConnectionKind::Authenticated); ctx.role = 2;
-        let id = manager.retain_connection(ctx, client, None).unwrap();
+        let id = manager.retain_connection(ctx, client, None, None).unwrap();
         let owner = manager.clone(); let req = operator_request(&id);
         let task = tokio::spawn(async move { owner.run_operator(req).await });
         assert_eq!(peer.read_i32().await.unwrap(), 4);
@@ -474,7 +546,7 @@ mod tests {
         let (_cancellation, _guard) = manager.begin("fixture-owner").unwrap();
         let (client, mut peer) = tokio::io::duplex(1024);
         let id = manager
-            .retain_connection(context(ConnectionKind::Authenticated), client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), client, None, None)
             .unwrap();
         assert!(manager.connection_active(&id));
         manager.cancel("fixture-owner").unwrap();
@@ -500,6 +572,7 @@ mod tests {
                 ctx,
                 client,
                 Some(zeroize::Zeroizing::new("fixture-old-digest".into())),
+                None,
             )
             .unwrap();
         let mut buf = [0];
@@ -520,7 +593,7 @@ mod tests {
         let (_cancellation, _guard) = manager.begin("fixture-owner").unwrap();
         let (client, peer) = tokio::io::duplex(1024);
         let id = manager
-            .retain_connection(context(ConnectionKind::Authenticated), client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), client, None, None)
             .unwrap();
         drop(peer);
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -533,7 +606,7 @@ mod tests {
         let (client, _peer) = tokio::io::duplex(1024);
         manager.inner.lock().config_generation += 1;
         assert!(manager
-            .retain_connection(context(ConnectionKind::Authenticated), client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), client, None, None)
             .is_err());
     }
 
@@ -544,7 +617,7 @@ mod tests {
         let (_cancellation, _guard) = manager.begin("fixture-owner").unwrap();
         let (client, mut peer) = tokio::io::duplex(1024);
         let id = manager
-            .retain_connection(context(ConnectionKind::Authenticated), client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), client, None, None)
             .unwrap();
         manager.cancel_all();
         assert!(!manager.connection_active(&id));
@@ -568,6 +641,7 @@ mod tests {
                 context(ConnectionKind::Challenge),
                 client,
                 Some(Zeroizing::new("fixture-old-digest".into())),
+                None,
             )
             .unwrap();
         SecurityLoginManager::advance_configuration(&mut manager.inner.lock());
@@ -609,7 +683,7 @@ mod tests {
             } else {
                 None
             };
-            let id = manager.retain_connection(ctx, client, old).unwrap();
+            let id = manager.retain_connection(ctx, client, old, None).unwrap();
             for action in ["status", "reboot_device"] {
                 let mut request = admin_request(&id);
                 request.action = action.into();
@@ -629,11 +703,11 @@ mod tests {
         let (_cancel, _guard) = manager.begin("fixture-owner").unwrap();
         let (client, mut peer) = tokio::io::duplex(1024);
         let id = manager
-            .retain_connection(context(ConnectionKind::Authenticated), client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), client, None, None)
             .unwrap();
         let (other_client, _other_peer) = tokio::io::duplex(1024);
         let other = manager
-            .retain_connection(context(ConnectionKind::Authenticated), other_client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), other_client, None, None)
             .unwrap();
         let mut request = admin_request(&id);
         request.action = "reboot_device".into();
@@ -661,7 +735,7 @@ mod tests {
         let (_cancel, _guard) = manager.begin("fixture-owner").unwrap();
         let (client, mut peer) = tokio::io::duplex(1024);
         let id = manager
-            .retain_connection(context(ConnectionKind::Authenticated), client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), client, None, None)
             .unwrap();
         for _ in 0..2 {
             let m = manager.clone();
@@ -707,7 +781,7 @@ mod tests {
         let (_cancel, _guard) = manager.begin("fixture-owner").unwrap();
         let (client, mut peer) = tokio::io::duplex(1024);
         let id = manager
-            .retain_connection(context(ConnectionKind::Authenticated), client, None)
+            .retain_connection(context(ConnectionKind::Authenticated), client, None, None)
             .unwrap();
         let m = manager.clone();
         let req = admin_request(&id);
@@ -720,25 +794,33 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         assert!(!manager.connection_active(&id));
     }
-    // 已发出的管理员请求在用户取消或会话到期时不得续用，也不等待装置迟到应答。
+    // 已发出的请求在取消、到期或切换目标时停止等待，刷新同目标缓存不会撤销会话。
     #[tokio::test]
-    async fn security_admin_inflight_cancel_and_expiration_close_connection() {
-        for expire in [false, true] {
+    async fn security_admin_inflight_cancel_expiration_or_target_change_closes_connection() {
+        for reason in ["cancel", "expire", "switch"] {
             let manager = Arc::new(SecurityLoginManager::default());
+            let connection = crate::grpc::connection::ConnectionManager::new("fixture-a:17000".into());
             let (_cancel, _guard) = manager.begin("fixture-owner").unwrap();
             let (client, mut peer) = tokio::io::duplex(1024);
             let mut ctx = context(ConnectionKind::Authenticated);
-            if expire {
+            ctx.target_changes = Some(connection.connection_target().changes);
+            if reason == "expire" {
                 ctx.expires_at = Instant::now() + Duration::from_millis(80);
             }
-            let id = manager.retain_connection(ctx, client, None).unwrap();
+            let id = manager.retain_connection(ctx, client, None, None).unwrap();
             let m = manager.clone();
             let req = admin_request(&id);
             let task = tokio::spawn(async move { m.run_admin(req).await });
             assert_eq!(peer.read_i32().await.unwrap(), 25);
             assert_eq!(peer.read_i32().await.unwrap(), 0);
-            if !expire {
-                manager.cancel("fixture-owner").unwrap();
+            match reason {
+                "cancel" => manager.cancel("fixture-owner").unwrap(),
+                "switch" => {
+                    connection.clear_runtime_cache();
+                    assert!(manager.connection_active(&id));
+                    assert!(connection.set_manager_addr("fixture-b:17000".into()));
+                }
+                _ => {}
             }
             assert!(tokio::time::timeout(Duration::from_secs(1), task)
                 .await

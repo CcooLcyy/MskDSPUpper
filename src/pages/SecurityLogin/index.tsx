@@ -1,59 +1,98 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Segmented, Select, Space } from 'antd';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { Alert, Button, Tag } from 'antd';
 import { CloudOutlined, ReloadOutlined, UsbOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
 import type { VerticalSecurityAccessMode } from '../../adapters';
+import { isPlatformDesktop } from '../../auth/platform-auth-api';
+import { getAppMode, subscribeAppMode } from '../../offline/mode';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import SecurityLogin from '../SecurityAccess/SecurityLogin';
-import { getRetainedLogin } from '../SecurityAccess/login-session';
 import '../SecurityAccess/index.css';
 import './index.css';
 
-interface PlatformDevice { device_id: string; display_name: string; online: boolean }
+interface LoginTarget {
+  mode: VerticalSecurityAccessMode;
+  device_id: string | null;
+  device_label: string | null;
+  manager_addr: string;
+  connection_revision: number;
+  unavailable_reason: string | null;
+}
+
+const PREVIEW_TARGET: LoginTarget = {
+  mode: 'direct', device_id: null, device_label: null, manager_addr: '',
+  connection_revision: 0, unavailable_reason: null,
+};
 
 export default function SecurityLoginPage() {
-  const [mode, setMode] = useState<VerticalSecurityAccessMode>(() => getRetainedLogin()?.mode ?? 'direct');
-  const [devices, setDevices] = useState<PlatformDevice[]>([]);
-  const [deviceId, setDeviceId] = useState<string | undefined>(() => getRetainedLogin()?.device_id ?? undefined);
-  const [deviceError, setDeviceError] = useState<string | null>(null);
-  const [loadingDevices, setLoadingDevices] = useState(false);
-  const [locked, setLocked] = useState(() => Boolean(getRetainedLogin()));
+  const desktop = isPlatformDesktop();
+  const appMode = useSyncExternalStore(subscribeAppMode, getAppMode);
+  const change = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
+  const [onlineView, setOnlineView] = useState<{ target?: LoginTarget; error?: string; revision: number; refresh: number }>();
+  const [refresh, setRefresh] = useState(0);
   const [authenticated, setAuthenticated] = useState(false);
-  const mountedRef = useRef(false);
-  const deviceGenerationRef = useRef(0);
-  const desktop = '__TAURI_INTERNALS__' in window;
-  const selectedDevice = devices.find(device => device.device_id === deviceId);
-
-  const loadDevices = useCallback(async () => {
-    if (!desktop) return;
-    const generation = ++deviceGenerationRef.current;
-    setLoadingDevices(true);
-    try {
-      const list = await invoke<PlatformDevice[]>('remote_list_devices');
-      if (!mountedRef.current || generation !== deviceGenerationRef.current) return;
-      setDevices(list); setDeviceError(null);
-    } catch {
-      if (mountedRef.current && generation === deviceGenerationRef.current) setDeviceError('读取平台设备失败，请稍后刷新。');
-    } finally {
-      if (mountedRef.current && generation === deviceGenerationRef.current) setLoadingDevices(false);
-    }
-  }, [desktop]);
+  const online = appMode === 'online';
+  const latestView = online && !change.pending && onlineView?.revision === change.revision ? onlineView : undefined;
+  const currentView = latestView?.refresh === refresh ? latestView : undefined;
+  const refreshing = Boolean(latestView?.target && !currentView);
+  const target = !desktop ? PREVIEW_TARGET : currentView?.target ?? (refreshing ? latestView?.target : undefined);
+  const currentTarget = desktop && !online ? '离线工作区无法登录纵密'
+    : currentView?.error ?? '正在确认模块运维连接';
 
   useEffect(() => {
-    mountedRef.current = true;
-    void loadDevices();
-    return () => { mountedRef.current = false; deviceGenerationRef.current += 1; };
-  }, [loadDevices]);
+    if (!desktop || !online || change.pending) return;
+    let mounted = true;
+    let reading = false;
+    const readTarget = async () => {
+      if (reading) return;
+      reading = true;
+      try {
+        const target = await invoke<LoginTarget>('get_vertical_security_login_target');
+        if (mounted && getModuleOpsConnectionChange().revision === change.revision) {
+          setOnlineView({ target, revision: change.revision, refresh });
+        }
+      } catch {
+        if (mounted && getModuleOpsConnectionChange().revision === change.revision) {
+          setOnlineView({ error: '读取模块运维连接状态失败，请刷新后重试', revision: change.revision, refresh });
+        }
+      } finally {
+        reading = false;
+      }
+    };
+    void readTarget();
+    const timer = window.setInterval(() => { void readTarget(); }, 10000);
+    return () => { mounted = false; window.clearInterval(timer); };
+  }, [change.pending, change.revision, desktop, online, refresh]);
 
-  return <div className={`security-access-page security-login-page${authenticated ? ' is-authenticated' : ''}`}>
+  const connectedRemotely = target?.mode === 'remote';
+  const deviceLabel = target?.device_label || target?.device_id || (connectedRemotely ? undefined : target?.manager_addr);
+  return <div className={`security-access-page security-login-page${authenticated && target ? ' is-authenticated' : ''}`}>
     <div className="security-login-frame">
-    <header className="security-workbench-heading"><h1>{authenticated ? '纵密工作台' : '纵密登录'}</h1>{!authenticated && <p>纵密账号和会话独立管理，不复用平台、上位机或 SSH 身份。</p>}</header>
-    <SecurityLogin key={`${mode}:${deviceId ?? ''}`} mode={mode} deviceId={deviceId} deviceLabel={selectedDevice?.display_name} accessBusy={false} onLockChange={setLocked} onAuthenticatedChange={setAuthenticated} modeControls={!authenticated && <>
-      <Segmented aria-label="纵密登录连接方式" value={mode} disabled={locked} onChange={value => setMode(value as VerticalSecurityAccessMode)} options={[{ value: 'direct', label: '101 口直连', icon: <UsbOutlined /> }, { value: 'remote', label: '平台远程', icon: <CloudOutlined /> }]} />
-      {mode === 'remote' && <Space.Compact className="security-access-device-picker"><Select id="security-login-device" aria-label="目标 DSP" value={deviceId} disabled={locked || !desktop} loading={loadingDevices} placeholder="选择平台设备" onChange={setDeviceId} options={devices.map(device => ({ value: device.device_id, label: `${device.display_name || device.device_id} · ${device.online ? '在线' : '离线'}` }))} /><Button aria-label="刷新平台设备" icon={<ReloadOutlined />} disabled={locked || !desktop} loading={loadingDevices} onClick={() => void loadDevices()} /></Space.Compact>}
-      {mode === 'remote' && !desktop && <Alert type="info" title="平台设备列表需要桌面版上位机" />}
-      {mode === 'remote' && deviceError && <Alert type="warning" showIcon title={deviceError} />}
-    </>} />
-    {!authenticated && mode === 'direct' && <p className="security-login-hint">首次使用可在访问通路页配置维护通路，随后一键登录纵密装置。</p>}
+      <header className="security-workbench-heading">
+        <h1>{authenticated && target ? '纵密工作台' : '纵密登录'}</h1>
+        {(!authenticated || !target) && <p>纵密账号和会话独立管理，不复用平台、上位机或 SSH 身份。</p>}
+      </header>
+      {target
+        ? <SecurityLogin key={target.connection_revision} mode={target.mode}
+            deviceId={target.device_id ?? undefined} deviceLabel={deviceLabel}
+            connectionRevision={target.connection_revision} accessBusy={refreshing || Boolean(target.unavailable_reason)}
+            onAuthenticatedChange={setAuthenticated} connectionSummary={<>
+              <span>模块运维连接</span>
+              <Tag icon={connectedRemotely ? <CloudOutlined /> : <UsbOutlined />}>
+                {connectedRemotely ? '平台远程' : '直连'}
+              </Tag>
+              {connectedRemotely
+                ? <span>{deviceLabel || '模块运维尚未连接 DSP'}</span>
+                : target.manager_addr && <span>DSP {target.manager_addr}</span>}
+              {desktop && <Button aria-label="刷新连接状态" type="text" icon={<ReloadOutlined />} loading={refreshing}
+                onClick={() => setRefresh(value => value + 1)} />}
+            </>} />
+        : <div className="security-access-connection-bar">
+            <Alert type={currentView?.error ? 'warning' : 'info'} showIcon title={currentTarget} />
+            {currentView?.error && <Button icon={<ReloadOutlined />} onClick={() => setRefresh(value => value + 1)}>刷新连接状态</Button>}
+          </div>}
+      {target?.unavailable_reason && <Alert className="security-access-notice" type="warning" showIcon title={target.unavailable_reason} />}
+      {!authenticated && target?.mode === 'direct' && <p className="security-login-hint">首次使用可在访问通路页配置维护通路，随后一键登录纵密装置。</p>}
     </div>
   </div>;
 }

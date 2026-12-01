@@ -17,6 +17,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { api } from '../../adapters';
 import type { ModuleInfo, ModuleRunningInfo } from '../../adapters';
 import { invoke } from '@tauri-apps/api/core';
+import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { createModuleOpsRequestScope } from '../../utils/module-ops-request';
 import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-events';
 import { validateManagerAddress } from '../../utils/network';
@@ -24,6 +25,7 @@ import { getStoredManagerAddress, saveManagerAddress } from '../../utils/app-set
 import './index.css';
 import RemoteAccessPanel from '../../components/remote/RemoteAccessPanel';
 import DevicePlatformAccessCard from '../../components/remote/DevicePlatformAccessCard';
+import ModuleOpsMaintenance from '../../components/remote/ModuleOpsMaintenance';
 
 const { Text } = Typography;
 
@@ -37,6 +39,7 @@ type RefreshOptions = {
 };
 
 const ModuleOps: React.FC = () => {
+  const desktop = isPlatformDesktop();
   const [managerAddr, setManagerAddr] = useState(
     () => getStoredManagerAddress(DEFAULT_MANAGER_ADDR),
   );
@@ -107,7 +110,7 @@ const ModuleOps: React.FC = () => {
           const address = normalizeManagerAddr(options.address);
           await saveManagerAddress(address);
           signal.throwIfAborted();
-          await api.setManagerAddr(address, options.forceReconnect ?? false);
+          await api.setManagerAddr(address, options.forceReconnect ?? false, signal);
           signal.throwIfAborted();
         }
         const runningInfo = await api.getRunningModuleInfo();
@@ -145,7 +148,7 @@ const ModuleOps: React.FC = () => {
     const enter = async () => {
       try {
         // 先识别已存在的平台通道，避免把现场短超时应用到远程连接。
-        const remote = '__TAURI_INTERNALS__' in window
+        const remote = desktop
           ? (await invoke<{ remote: boolean }>('remote_connection_status')).remote : false;
         if (disposed || epoch !== requestEpoch.current) return;
         connectionInitialized.current = true;
@@ -163,7 +166,7 @@ const ModuleOps: React.FC = () => {
       requestEpoch.current += 1;
       requests.cancel();
     };
-  }, [refresh, requests]);
+  }, [desktop, refresh, requests]);
 
   useEffect(() => subscribeManagerRuntimeRefreshed(() => {
     void refresh();
@@ -336,10 +339,11 @@ const ModuleOps: React.FC = () => {
     <div className="module-ops-page">
       {contextHolder}
       <RemoteAccessPanel directAddress={managerAddr} onModeChange={handleModeChange}
-        onConnectionIntent={abandonRequest} onConnected={async () => { await refresh(); }} actions={
+        onConnectionIntent={abandonRequest} onConnected={async () => { await refresh(); }} actions={<>
+        {desktop && <ModuleOpsMaintenance />}
         <Button icon={<ReloadOutlined />} disabled={!remoteMode && Boolean(managerAddrError)}
           onClick={() => void refresh({ address: remoteMode ? undefined : managerAddr })} loading={loading}>刷新模块</Button>
-      } directControls={<>
+      </>} directControls={<>
           <Text className="module-ops-address-label">ModuleManager</Text>
           <div className="module-ops-address-input">
             <Input

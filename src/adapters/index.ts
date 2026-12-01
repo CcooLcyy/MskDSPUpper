@@ -25,6 +25,7 @@ export type {
   LowerUpdateArchitecture,
   LowerUpdateRuntimeInfoRequest,
   LowerUpdateRecoveryOptions,
+  LowerUpdateRemoteTarget,
   LowerUpdateReconnectRequest,
   LowerUpdateSshAuth,
   LowerUpdateUploadProgress,

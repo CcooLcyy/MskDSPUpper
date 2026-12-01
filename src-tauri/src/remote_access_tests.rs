@@ -168,6 +168,31 @@ async fn vertical_probe_rejects_canceled_connection() {
     assert!(remote.vertical_security_socket().await.is_err());
 }
 
+// 远程重启的排空条件要求正常双向半关闭；平台撤权提前关闭不能报已转发。
+#[tokio::test]
+async fn vertical_management_drain_distinguishes_orderly_close_and_revocation() {
+    let (endpoint, _, _server) = platform(0).await;
+    let auth = Arc::new(PlatformAuthManager::test_session(endpoint));
+    let remote = RemoteConnection::new(device(), auth).unwrap();
+    let (mut socket, tunnel) = remote.vertical_security_socket().await.unwrap();
+    socket.write_all(b"fixture-management").await.unwrap();
+    socket.shutdown().await.unwrap();
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(3), socket.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.as_slice(), b"fixture-managementtail");
+    assert!(tunnel.drain().await);
+
+    let (endpoint, platform, _server) = platform(8).await;
+    let auth = Arc::new(PlatformAuthManager::test_session(endpoint));
+    let remote = RemoteConnection::new(device(), auth).unwrap();
+    let (_socket, tunnel) = remote.vertical_security_socket().await.unwrap();
+    platform.revoke.notify_one();
+    assert!(!tunnel.drain().await);
+}
+
 #[test]
 fn remote_control_uses_existing_http_endpoint_and_rejects_other_schemes_or_invalid_urls() {
     for endpoint in [

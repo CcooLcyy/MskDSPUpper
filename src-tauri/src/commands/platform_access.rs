@@ -159,7 +159,7 @@ impl DirectContext {
         if conn.is_remote() {
             return Err(PlatformAccessError::new(
                 "direct_only",
-                "请返回现场直连后配置设备平台接入",
+                "请返回直连后配置设备平台接入",
             ));
         }
         Ok(Self {

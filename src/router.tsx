@@ -53,6 +53,11 @@ export const router = createBrowserRouter([
         ),
       },
       {
+        path: 'remote-ops',
+        // 由主布局持续挂载，保留跨页面的 SSH 会话。
+        element: null,
+      },
+      {
         path: 'protocol/iec104',
         element: (
           <RouteSuspense>

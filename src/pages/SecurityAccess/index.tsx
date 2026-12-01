@@ -1,75 +1,127 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Badge, Button, Card, Segmented, Select, Space, Tag, Typography, message } from 'antd';
+import { Alert, Badge, Button, Card, Space, Tag, Typography, message } from 'antd';
 import { CloudOutlined, CopyOutlined, DisconnectOutlined, ReloadOutlined, ScanOutlined, UsbOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
 import { api } from '../../adapters';
 import type { VerticalSecurityAccessCapabilities, VerticalSecurityAccessMode, VerticalSecurityAccessResult } from '../../adapters';
+import { isPlatformDesktop } from '../../auth/platform-auth-api';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import './index.css';
 import AccessPathConfig from './AccessPathConfig';
 import { getAccessCheckRevision, subscribeAccessCheckInvalidation } from './access-state';
 
 interface PlatformDevice { device_id: string; display_name: string; online: boolean; allow_ssh: boolean; services: string[] }
+interface ConnectionStatus {
+  remote: boolean;
+  device_id: string | null;
+  active: boolean;
+  manager_addr?: string;
+  endpoint?: string | null;
+}
+interface AccessConnection extends ConnectionStatus { device?: PlatformDevice }
+
 const TARGET_IP = '11.22.33.44';
 const DIRECT_STEPS = ['电脑网络', '纵密访问路径', 'ICMP 往返响应', 'TCP 管理端口', 'TLS 安全连接'];
+const DIRECT_CONNECTION: AccessConnection = { remote: false, device_id: null, active: false };
+
+function sameConnection(previous: ConnectionStatus | null, next: ConnectionStatus): boolean {
+  if (!previous || previous.remote !== next.remote) return false;
+  return next.remote
+    ? previous.device_id === next.device_id && previous.active === next.active && previous.endpoint === next.endpoint
+    : previous.manager_addr === next.manager_addr;
+}
+
+function hasService(device: PlatformDevice | undefined, service: string): boolean {
+  return Boolean(device?.online && device.allow_ssh && device.services.includes(service));
+}
 
 export default function SecurityAccess() {
   const [messages, contextHolder] = message.useMessage();
-  const [mode, setMode] = useState<VerticalSecurityAccessMode>('direct');
-  const [devices, setDevices] = useState<PlatformDevice[]>([]);
-  const [deviceId, setDeviceId] = useState<string>();
-  const [deviceError, setDeviceError] = useState<string | null>(null);
+  const desktop = isPlatformDesktop();
+  const [connection, setConnection] = useState<AccessConnection | null>(() => desktop ? null : DIRECT_CONNECTION);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<VerticalSecurityAccessCapabilities | null>(null);
   const [capabilityError, setCapabilityError] = useState<string | null>(null);
   const [result, setResult] = useState<VerticalSecurityAccessResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [loadingConnection, setLoadingConnection] = useState(desktop);
   const [pathBusy, setPathBusy] = useState(false);
   const generationRef = useRef(0);
-  const deviceGenerationRef = useRef(0);
-  const deviceIdRef = useRef<string | undefined>(undefined);
+  const connectionGenerationRef = useRef(0);
+  const connectionPendingRef = useRef(false);
+  const connectionRef = useRef(connection);
   const sessionRef = useRef<string | null>(null);
   const mountedRef = useRef(false);
-  const desktop = '__TAURI_INTERNALS__' in window;
-  const selectedDevice = devices.find(device => device.device_id === deviceId);
-  const remoteConfigAvailable = Boolean(!loadingDevices && selectedDevice?.online && selectedDevice.allow_ssh && selectedDevice.services?.includes('ssh'));
-  const remoteCheckAvailable = Boolean(!loadingDevices && capabilities?.remote_ip_available && selectedDevice?.online && selectedDevice.allow_ssh && selectedDevice.services?.includes('vertical-security'));
+  const mode: VerticalSecurityAccessMode = connection?.remote ? 'remote' : 'direct';
+  const deviceId = connection?.device_id ?? undefined;
+  const selectedDevice = connection?.device;
+  const configTarget = connection?.remote
+    ? JSON.stringify(['remote', connection.endpoint, deviceId, connection.active])
+    : JSON.stringify(['direct', connection?.manager_addr]);
+  const connectionReady = Boolean(connection && !loadingConnection && !connectionError);
+  const remoteConfigAvailable = Boolean(connection?.active && hasService(selectedDevice, 'ssh'));
+  const remoteCheckAvailable = Boolean(connection?.active && capabilities?.remote_ip_available && hasService(selectedDevice, 'vertical-security'));
   const connected = result?.state === 'ready' && Boolean(result.session_id);
-  const locked = busy || connected || pathBusy;
+  const locked = !connectionReady || busy || connected || pathBusy;
 
-  const loadDevices = useCallback(async () => {
-    if (!desktop) return;
-    const generation = ++deviceGenerationRef.current;
-    setLoadingDevices(true);
-    const updateDevices = (list: PlatformDevice[]) => {
-      const available = list.filter(device => device.online && device.allow_ssh);
-      setDevices(available);
-      console.info('[纵密访问通路] 已刷新在线且具备维护权限的设备列表', { count: available.length });
-      if (deviceIdRef.current && !available.some(device => device.device_id === deviceIdRef.current)) {
-        deviceIdRef.current = undefined;
-        setDeviceId(undefined);
-        generationRef.current += 1;
-        setResult(null); setError(null); setBusy(false);
-        const session = sessionRef.current;
-        sessionRef.current = null;
-        if (session) void api.closeVerticalSecurityAccess(session).catch(() => {});
-        console.info('[纵密访问通路] 原设备已不可选，清除选择及旧检查结果');
-      }
-    };
-    try {
-      const list = await invoke<PlatformDevice[]>('remote_list_devices');
-      if (!mountedRef.current || generation !== deviceGenerationRef.current) return;
-      updateDevices(list);
-      setDeviceError(null);
-    } catch (cause) {
-      if (mountedRef.current && generation === deviceGenerationRef.current) {
-        updateDevices([]);
-        setDeviceError(`读取平台设备失败：${cause}`);
-      }
-    } finally {
-      if (mountedRef.current && generation === deviceGenerationRef.current) setLoadingDevices(false);
+  const clearResult = useCallback(() => {
+    generationRef.current += 1;
+    setResult(null);
+    setError(null);
+    setBusy(false);
+    const session = sessionRef.current;
+    sessionRef.current = null;
+    if (session) void api.closeVerticalSecurityAccess(session).catch(() => {});
+  }, []);
+
+  const updateConnection = useCallback((next: AccessConnection) => {
+    const previous = connectionRef.current;
+    if (previous && (!sameConnection(previous, next)
+      || (hasService(previous.device, 'vertical-security') && !hasService(next.device, 'vertical-security')))) {
+      clearResult();
+      console.info('[纵密访问通路] 模块运维连接或纵密服务状态已变化，已清除旧检查结果');
     }
-  }, [desktop]);
+    connectionRef.current = next;
+    setConnection(next);
+  }, [clearResult]);
+
+  const loadConnection = useCallback(async (showLoading = false) => {
+    if (!desktop || getModuleOpsConnectionChange().pending) return;
+    if (showLoading) setLoadingConnection(true);
+    if (connectionPendingRef.current) return;
+    connectionPendingRef.current = true;
+    const generation = ++connectionGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === connectionGenerationRef.current;
+    let current: ConnectionStatus | undefined;
+    try {
+      current = await invoke<ConnectionStatus>('remote_connection_status');
+      if (!isCurrent()) return;
+      const targetId = current.device_id;
+      if (current.remote && targetId && current.active) {
+        if (!sameConnection(connectionRef.current, current)) {
+          setLoadingConnection(true);
+          updateConnection(current);
+        }
+        const devices = await invoke<PlatformDevice[]>('remote_list_devices');
+        if (!isCurrent()) return;
+        updateConnection({ ...current, device: devices.find(device => device.device_id === targetId) });
+      } else {
+        updateConnection(current);
+      }
+      setConnectionError(null);
+    } catch (cause) {
+      if (!isCurrent()) return;
+      if (current) updateConnection(current);
+      else clearResult();
+      setConnectionError(`读取${current ? '平台设备' : '模块运维连接状态'}失败：${cause}`);
+    } finally {
+      if (isCurrent()) {
+        connectionPendingRef.current = false;
+        setLoadingConnection(false);
+      }
+    }
+  }, [desktop, clearResult, updateConnection]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -77,26 +129,34 @@ export default function SecurityAccess() {
     void api.getVerticalSecurityAccessCapabilities().then(value => {
       if (current) setCapabilities(value);
     }).catch(cause => { if (current) setCapabilityError(`读取访问能力失败：${cause}`); });
-    void loadDevices();
+    void loadConnection();
+    const timer = desktop ? window.setInterval(() => { void loadConnection(); }, 10000) : undefined;
+    const unsubscribe = desktop ? subscribeModuleOpsConnectionChange(() => {
+      connectionGenerationRef.current += 1;
+      connectionPendingRef.current = false;
+      clearResult();
+      setLoadingConnection(true);
+      void loadConnection();
+    }) : undefined;
     return () => {
       current = false;
       mountedRef.current = false;
       generationRef.current += 1;
-      deviceGenerationRef.current += 1;
+      connectionGenerationRef.current += 1;
+      connectionPendingRef.current = false;
+      if (timer !== undefined) window.clearInterval(timer);
+      unsubscribe?.();
       const session = sessionRef.current;
       sessionRef.current = null;
       if (session) void api.closeVerticalSecurityAccess(session).catch(() => {});
     };
-  }, [loadDevices]);
+  }, [desktop, clearResult, loadConnection]);
 
   useEffect(() => subscribeAccessCheckInvalidation(() => {
-    generationRef.current += 1;
-    setResult(null);
-    setBusy(false);
+    clearResult();
     setError('纵密登录连接未通过，之前的检查结果已失效，请重新检查。');
-  }), []);
+  }), [clearResult]);
 
-  const clearResult = () => { generationRef.current += 1; setResult(null); setError(null); };
   const check = async () => {
     if (locked || (mode === 'remote' && !remoteCheckAvailable)) return;
     const generation = ++generationRef.current;
@@ -123,10 +183,19 @@ export default function SecurityAccess() {
   const disconnect = async () => {
     const session = sessionRef.current;
     if (!session) { clearResult(); return; }
+    const generation = generationRef.current;
     setBusy(true);
-    try { await api.closeVerticalSecurityAccess(session); sessionRef.current = null; clearResult(); }
-    catch (cause) { setError(`断开访问失败：${cause}`); }
-    finally { if (mountedRef.current) setBusy(false); }
+    try {
+      await api.closeVerticalSecurityAccess(session);
+      if (mountedRef.current && generation === generationRef.current) {
+        sessionRef.current = null;
+        clearResult();
+      }
+    } catch (cause) {
+      if (mountedRef.current && generation === generationRef.current) setError(`断开访问失败：${cause}`);
+    } finally {
+      if (mountedRef.current && generation === generationRef.current) setBusy(false);
+    }
   };
   const status = busy ? '检查中' : connected ? '已连接' : result?.state === 'ready' ? '检查通过' : result?.state === 'failed' ? '检查未通过' : result?.state === 'unsupported' ? '暂不支持' : '未检查';
   const path = mode === 'direct'
@@ -138,22 +207,28 @@ export default function SecurityAccess() {
     <div className="security-access-frame">
     <header className="security-workbench-heading"><h1>纵密访问通路</h1><p>配置纵密访问通路，检查电脑、DSP 与纵密装置之间的网络连接。</p></header>
     <div className="security-access-connection-bar">
-      <Segmented value={mode} disabled={locked} onChange={value => { clearResult(); setMode(value as VerticalSecurityAccessMode); }} options={[{ value: 'direct', label: '101 口直连', icon: <UsbOutlined /> }, { value: 'remote', label: '平台远程', icon: <CloudOutlined /> }]} />
-      {mode === 'remote' && <Space.Compact className="security-access-device-picker"><Select id="security-access-device" aria-label="目标 DSP" value={deviceId} disabled={locked || !desktop || loadingDevices} loading={loadingDevices} placeholder="选择平台设备" notFoundContent="暂无有权限且在线的设备" onChange={value => { clearResult(); deviceIdRef.current = value; setDeviceId(value); }} options={devices.map(device => ({ value: device.device_id, label: `${device.display_name || device.device_id} · 在线` }))} /><Button aria-label="刷新平台设备" icon={<ReloadOutlined />} disabled={locked || !desktop} loading={loadingDevices} onClick={() => void loadDevices()} /></Space.Compact>}
+      <Typography.Text strong>模块运维连接</Typography.Text>
+      {connection
+        ? <Tag icon={mode === 'remote' ? <CloudOutlined /> : <UsbOutlined />}>{mode === 'remote' ? '平台远程' : '直连'}</Tag>
+        : <Tag>{loadingConnection ? '读取中' : '状态未知'}</Tag>}
+      {desktop && <Button type="text" aria-label="刷新连接状态" icon={<ReloadOutlined />} loading={loadingConnection} onClick={() => void loadConnection(true)} />}
     </div>
     <div className="security-access-columns">
-      <Card title="访问路径" className="security-access-path"><ol>{path.map(([name, detail]) => <li key={name}><strong>{name}</strong><span>{detail}</span></li>)}</ol><dl><div><dt>访问范围</dt><dd>{mode === 'direct' ? '仅目标 IP，端口不限' : '上位机内部管理通路 · TCP 8888'}</dd></div><div><dt>回程</dt><dd>{mode === 'direct' ? '经 DSP 返回 101 口电脑' : '沿本次平台远程通道返回'}</dd></div><div><dt>接入网络</dt><dd>{mode === 'direct' ? '101 口网线直连' : '由 DSP 当前网络路由决定'}</dd></div></dl></Card>
+      <Card title="访问路径" className="security-access-path"><ol>{path.map(([name, detail]) => <li key={name}><strong>{name}</strong><span>{detail}</span></li>)}</ol><dl><div><dt>访问范围</dt><dd>{mode === 'direct' ? '仅目标 IP，端口不限' : '上位机内部管理通路 · TCP 8888'}</dd></div><div><dt>回程</dt><dd>{mode === 'direct' ? '经 DSP 返回 101 口电脑' : '沿本次平台远程通道返回'}</dd></div><div><dt>接入网络</dt><dd>{mode === 'direct' ? '电脑网线接入 DSP 101 口' : '由 DSP 当前网络路由决定'}</dd></div></dl></Card>
       <Card className="security-access-connect" title={<h2 className="security-workbench-card-title">管理连接检查</h2>} extra={<Badge status={busy ? 'processing' : result?.state === 'ready' ? 'success' : result?.state === 'failed' ? 'error' : 'default'} text={status} />}>
         <div className="security-access-check-layout">
         <div className="security-access-check-controls">
         <div className="security-access-target"><div><span>纵密目标 IP</span><strong>{TARGET_IP}</strong></div><Tag>DSP · 108 口</Tag></div>
+        {connectionError && <Alert className="security-access-notice" type="warning" showIcon title={connectionError} />}
         {mode === 'direct' ? <>
           <p className="security-access-instruction">电脑接入 DSP 的 101 口，使用 11.22.33.0/24 网段内未占用的地址。</p>
         </> : <div className="security-access-remote">
-          <strong>目标 DSP：{selectedDevice?.display_name || '尚未选择'}</strong>
+          <strong>目标 DSP：{selectedDevice?.display_name || deviceId || '尚未选择'}</strong>
           <Typography.Text type="secondary">设备标识：{deviceId ?? '尚未选择'}</Typography.Text>
-          {deviceError && <Alert type="warning" showIcon title={deviceError} />}
-          {!desktop && <Alert type="info" title="平台设备列表需要桌面版上位机" />}
+          {!deviceId && <Alert type="warning" showIcon title="请在模块运维连接目标 DSP" />}
+          {deviceId && !connection?.active && <Alert type="warning" showIcon title="模块运维的远程连接已失效，请重新连接 DSP" />}
+          {deviceId && connection?.active && !selectedDevice && !loadingConnection && !connectionError
+            && <Alert type="warning" showIcon title="所选 DSP 不在当前平台设备列表中，请检查设备和账号授权" />}
           <Alert type="info" showIcon title="设备通过可用网络连接平台，无需选择 PPP 或外置 4G。" />
           {!capabilities?.remote_ip_available && <Alert type="warning" showIcon title="远程网络通道待接入" description={capabilityError || capabilities?.remote_ip_reason || '正在读取访问能力；当前不建立远程 IP 通道。'} />}
           {selectedDevice && !selectedDevice.online && <Alert type="warning" showIcon title="所选 DSP 当前离线" />}
@@ -162,7 +237,14 @@ export default function SecurityAccess() {
           {selectedDevice?.online && selectedDevice.allow_ssh && !selectedDevice.services?.includes('vertical-security') && <Alert type="warning" showIcon title="所选 DSP 尚未开放纵密管理通路，请更新下位机后检测" />}
         </div>}
         <div className="security-access-actions">
-          <Space wrap><Button type="primary" icon={<ScanOutlined />} loading={busy} disabled={connected || pathBusy || (mode === 'remote' && !remoteCheckAvailable)} onClick={() => void check()}>{mode === 'direct' ? '检查直连' : '检查远程通路'}</Button><AccessPathConfig key={`${mode}:${deviceId ?? ''}`} mode={mode} deviceId={deviceId} deviceName={selectedDevice?.display_name} disabled={busy || connected || (mode === 'remote' && !remoteConfigAvailable)} onBusyChange={setPathBusy} onApplied={clearResult} />{busy && !connected && <Button onClick={() => { clearResult(); setBusy(false); }}>取消检查</Button>}</Space>
+          <Space wrap>
+            <Button type="primary" icon={<ScanOutlined />} loading={busy} disabled={!connectionReady || connected || pathBusy || (mode === 'remote' && !remoteCheckAvailable)} onClick={() => void check()}>
+              {mode === 'direct' ? '检查直连' : '检查远程通路'}
+            </Button>
+            <AccessPathConfig key={configTarget} mode={mode} deviceId={deviceId} deviceName={selectedDevice?.display_name}
+              disabled={locked || (mode === 'remote' && !remoteConfigAvailable)} onBusyChange={setPathBusy} onApplied={clearResult} />
+            {busy && !connected && <Button onClick={clearResult}>取消检查</Button>}
+          </Space>
           <p className="security-access-action-hint">{mode === 'direct' ? '首次使用先配置访问通路，再手动检查直连。' : '通过所选 DSP 的远程 SSH 配置维护通路，再手动检测纵密管理连接。'}</p>
         </div>
         </div>
