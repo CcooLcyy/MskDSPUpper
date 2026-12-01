@@ -179,7 +179,7 @@ try {
   });
   assert.equal(await directAccount.count(), 0);
   assert.equal(await dialog.getByText('证书', { exact: true }).count(), 0);
-  assert.equal(await remoteUser.inputValue(), '');
+  assert.equal(await remoteUser.inputValue(), 'megsky');
   assert.equal(await ssh.inputValue(), '');
   await remoteUser.fill('fixture_remote');
   await ssh.fill('fixture-remote-ssh');

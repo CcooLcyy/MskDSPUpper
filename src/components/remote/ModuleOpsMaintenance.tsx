@@ -107,7 +107,7 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
       </Space>
     </Typography.Paragraph>
     <Form form={form} layout="vertical" disabled={busy} autoComplete="off" initialValues={{
-      sshAccount: profile?.ssh_account ?? '',
+      sshAccount: profile?.ssh_account ?? (remote ? 'megsky' : ''),
       authMethod: profile?.auth_method ?? 'password',
       reuseSshPasswordForSudo: profile?.reuse_ssh_password_for_sudo ?? true,
     }} onFinish={save} onValuesChange={changed => {
