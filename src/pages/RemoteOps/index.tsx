@@ -47,8 +47,11 @@ function RemoteOpsView({ platformAvailable }: { platformAvailable: boolean }) {
   const selected = !pending && maintenance?.revision === revision ? maintenance : null;
   const target = selected?.settings?.target ?? null;
   const profile = selected?.settings?.profile ?? null;
-  const targetKey = JSON.stringify([revision, target, profile?.ssh_account, profile?.auth_method]);
-  const canOpen = profile?.auth_method === 'password' && (target?.mode === 'direct' || platformAvailable);
+  const defaultAccount = target?.mode === 'remote' ? selected?.settings?.platform_default_ssh_account : undefined;
+  const sshAccount = profile?.ssh_account ?? defaultAccount;
+  const targetKey = JSON.stringify([revision, target, sshAccount, profile?.auth_method]);
+  const hasPassword = profile ? profile.auth_method === 'password' : Boolean(defaultAccount);
+  const canOpen = hasPassword && (target?.mode === 'direct' || platformAvailable);
 
   return <div className="remote-ops-page">
     <Card size="small">
@@ -58,14 +61,15 @@ function RemoteOpsView({ platformAvailable }: { platformAvailable: boolean }) {
         <Typography.Text type="secondary">模块运维当前连接</Typography.Text>
         <Tag>{target.mode === 'remote' ? '平台远程' : '直连'}</Tag>
         <Typography.Text className="remote-ops-identity">{target.mode === 'remote' ? target.device_id : target.manager_addr}</Typography.Text>
-        {profile && <>
+        {sshAccount && <>
           <Typography.Text type="secondary">SSH 账号</Typography.Text>
-          <Typography.Text className="remote-ops-identity">{profile.ssh_account}</Typography.Text>
+          <Typography.Text className="remote-ops-identity">{sshAccount}</Typography.Text>
+          {defaultAccount && !profile && <Tag>平台默认凭据</Tag>}
         </>}
       </div>}
       {target?.mode === 'remote' && !platformAvailable && <Alert className="remote-ops-alert" type="warning" showIcon
         title="平台暂不可用，可在模块运维切换为直连" />}
-      {target && !profile && <Alert className="remote-ops-alert" type="info" showIcon
+      {target && !sshAccount && <Alert className="remote-ops-alert" type="info" showIcon
         title="请在模块运维的「设备维护凭据」配置 SSH 账号和密码" />}
       {profile?.auth_method === 'certificate' && <Alert className="remote-ops-alert" type="warning" showIcon
         title="远程运维需要使用设备密码登录，请在模块运维的「设备维护凭据」中配置" />}

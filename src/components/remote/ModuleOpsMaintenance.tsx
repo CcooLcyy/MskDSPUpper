@@ -34,6 +34,7 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
 }) {
   const [form] = Form.useForm<MaintenanceFields>();
   const [settings, setSettings] = useState<ModuleOpsMaintenanceState>();
+  const [editing, setEditing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [error, setError] = useState('');
@@ -83,6 +84,7 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
   if (!settings) return <Space><Spin size="small" />正在读取当前设备凭据</Space>;
 
   const { target } = settings;
+  const defaultAccount = settings.platform_default_ssh_account;
   const save = (values: MaintenanceFields) => {
     const auth: LowerUpdateSshAuth = target.mode === 'remote' || values.authMethod !== 'certificate'
       ? { method: 'password', password: values.sshPassword ?? '' }
@@ -103,11 +105,16 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
         <Typography.Text strong>
           {target.mode === 'remote' ? `平台设备 ${target.device_id}` : `直连设备 ${target.manager_addr}`}
         </Typography.Text>
-        <Tag color={profile ? 'success' : 'default'}>{profile ? '已保存凭据' : '未配置凭据'}</Tag>
+        <Tag color={profile || defaultAccount ? 'success' : 'default'}>
+          {profile ? '已保存凭据' : defaultAccount ? '平台默认凭据' : '未配置凭据'}
+        </Tag>
       </Space>
     </Typography.Paragraph>
-    <Form form={form} layout="vertical" disabled={busy} autoComplete="off" initialValues={{
-      sshAccount: profile?.ssh_account ?? (remote ? 'megsky' : ''),
+    {defaultAccount && !editing ? <Space wrap>
+      <Typography.Text>SSH 用户名 {defaultAccount}</Typography.Text>
+      <Button onClick={() => setEditing(true)}>设置专用凭据</Button>
+    </Space> : <Form form={form} layout="vertical" disabled={busy} autoComplete="off" initialValues={{
+      sshAccount: profile?.ssh_account ?? defaultAccount ?? (remote ? 'megsky' : ''),
       authMethod: profile?.auth_method ?? 'password',
       reuseSshPasswordForSudo: profile?.reuse_ssh_password_for_sudo ?? true,
     }} onFinish={save} onValuesChange={changed => {
@@ -150,7 +157,7 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
         {profile && <Button danger onClick={() => void run(() => clearModuleOpsMaintenance(target),
           '已清除设备维护凭据', '清除凭据失败，请确认模块运维仍连接该设备。')}>清除已保存凭据</Button>}
       </Space>
-    </Form>
+    </Form>}
   </>;
 }
 

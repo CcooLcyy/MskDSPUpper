@@ -14,6 +14,10 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 const KEYRING_SERVICE: &str = "mskdsp-module-ops:maintenance";
+const PLATFORM_SSH_DEFAULT_USER: &str = "megsky";
+const PLATFORM_SSH_DEFAULT_SERVICE: &str = "mskdsp-platform-ssh-default";
+const PROFILE_MISSING: &str = "请先在模块运维保存当前 DSP 的维护凭据";
+const PROFILE_INVALID: &str = "已保存的维护凭据格式不合法，请清除后重新保存";
 const TARGET_CHANGED: &str = "模块运维的 DSP 连接已切换或失效，请刷新后重试";
 static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -35,6 +39,8 @@ struct ProfileSummary {
 pub struct ModuleOpsMaintenanceSummary {
     target: ModuleOpsMaintenanceTarget,
     profile: Option<ProfileSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform_default_ssh_account: Option<&'static str>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,25 +109,28 @@ fn entry(target: &ModuleOpsMaintenanceTarget) -> Result<keyring::Entry, String> 
         .map_err(|_| "无法打开系统维护凭据库".into())
 }
 
-fn load_profile(
-    entry: &keyring::Entry,
-    allow_replacement: bool,
-) -> Result<Option<StoredProfile>, String> {
+fn read_password(entry: &keyring::Entry) -> Result<Option<Zeroizing<String>>, String> {
     match entry.get_password() {
-        Ok(value) => {
-            let value = Zeroizing::new(value);
-            match serde_json::from_str(&value) {
-                Ok(profile) => Ok(Some(profile)),
-                Err(_) if allow_replacement => {
-                    tracing::warn!("已保存的维护凭据格式不合法，可在模块运维重新保存");
-                    Ok(None)
-                }
-                Err(_) => Err("已保存的维护凭据格式不合法，请清除后重新保存".into()),
-            }
-        }
+        Ok(value) => Ok(Some(Zeroizing::new(value))),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => Err("读取系统维护凭据失败".into()),
     }
+}
+
+fn load_profile(target: &ModuleOpsMaintenanceTarget) -> Result<Option<StoredProfile>, String> {
+    read_password(&entry(target)?)?
+        .map(|value| serde_json::from_str(&value).map_err(|_| PROFILE_INVALID.into()))
+        .transpose()
+}
+
+fn load_platform_ssh_default(endpoint: &str) -> Result<Option<Zeroizing<String>>, String> {
+    let entry = keyring::Entry::new_with_target(
+        &format!("{PLATFORM_SSH_DEFAULT_SERVICE}:{endpoint}"),
+        PLATFORM_SSH_DEFAULT_SERVICE,
+        PLATFORM_SSH_DEFAULT_USER,
+    )
+    .map_err(|_| "无法打开系统默认 SSH 凭据".to_string())?;
+    Ok(read_password(&entry)?.filter(|password| !password.is_empty()))
 }
 
 impl StoredProfile {
@@ -192,9 +201,25 @@ pub fn get_module_ops_maintenance(
 ) -> Result<ModuleOpsMaintenanceSummary, String> {
     let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
     let (selection, target) = selected_target(&state.conn_manager, None)?;
-    let profile = load_profile(&entry(&target)?, true)?.map(|profile| profile.summary());
+    let (profile, platform_default_ssh_account) = match load_profile(&target) {
+        Ok(Some(profile)) => (Some(profile.summary()), None),
+        Ok(None) => {
+            let default_account = match &target {
+                ModuleOpsMaintenanceTarget::Remote { endpoint, .. } => {
+                    load_platform_ssh_default(endpoint)?.map(|_| PLATFORM_SSH_DEFAULT_USER)
+                }
+                ModuleOpsMaintenanceTarget::Direct { .. } => None,
+            };
+            (None, default_account)
+        }
+        Err(error) if error == PROFILE_INVALID => {
+            tracing::warn!("已保存的维护凭据格式不合法，可在模块运维重新保存");
+            (None, None)
+        }
+        Err(error) => return Err(error),
+    };
     require_current(&selection)?;
-    Ok(ModuleOpsMaintenanceSummary { target, profile })
+    Ok(ModuleOpsMaintenanceSummary { target, profile, platform_default_ssh_account })
 }
 
 #[tauri::command]
@@ -241,6 +266,14 @@ pub async fn resolve_module_ops_maintenance(
     state: State<'_, AppState>,
     target: ModuleOpsMaintenanceTarget,
 ) -> Result<ModuleOpsMaintenanceConnection, String> {
+    let (selection, target) = authorize_maintenance_target(&state, target).await?;
+    load_resolved_profile(&selection, target)
+}
+
+async fn authorize_maintenance_target(
+    state: &AppState,
+    target: ModuleOpsMaintenanceTarget,
+) -> Result<(ConnectionTarget, ModuleOpsMaintenanceTarget), String> {
     let (selection, target) = selected_target(&state.conn_manager, Some(&target))?;
     if let ModuleOpsMaintenanceTarget::Remote { device_id, .. } = &target {
         let devices = remote_access::list_devices(&state.platform_auth)
@@ -252,7 +285,36 @@ pub async fn resolve_module_ops_maintenance(
         }
     }
 
-    load_resolved_profile(&selection, target)
+    Ok((selection, target))
+}
+
+pub(crate) async fn resolve_ssh_login(
+    state: &AppState,
+    target: ModuleOpsMaintenanceTarget,
+) -> Result<(String, String, u16, String), String> {
+    let (selection, target) = authorize_maintenance_target(state, target).await?;
+    let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
+    require_current(&selection)?;
+    let profile = load_profile(&target)?;
+    let login = ssh_login(target, profile, load_platform_ssh_default)?;
+    require_current(&selection)?;
+    Ok(login)
+}
+
+fn ssh_login(
+    target: ModuleOpsMaintenanceTarget,
+    profile: Option<StoredProfile>,
+    load_default_password: impl FnOnce(&str) -> Result<Option<Zeroizing<String>>, String>,
+) -> Result<(String, String, u16, String), String> {
+    if let Some(mut profile) = profile {
+        profile.validate(&target)?;
+        return profile.into_connection(target).into_password_login();
+    }
+    let ModuleOpsMaintenanceTarget::Remote { endpoint, .. } = target else {
+        return Err(PROFILE_MISSING.into());
+    };
+    let password = load_default_password(&endpoint)?.ok_or(PROFILE_MISSING)?;
+    Ok((PLATFORM_SSH_DEFAULT_USER.into(), "remote".into(), 22, password.to_string()))
 }
 
 pub(super) fn load_resolved_profile(
@@ -261,8 +323,7 @@ pub(super) fn load_resolved_profile(
 ) -> Result<ModuleOpsMaintenanceConnection, String> {
     let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
     require_current(selection)?;
-    let mut profile = load_profile(&entry(&target)?, false)?
-        .ok_or("请先在模块运维保存当前 DSP 的维护凭据")?;
+    let mut profile = load_profile(&target)?.ok_or(PROFILE_MISSING)?;
     profile.validate(&target)?;
     require_current(selection)?;
     Ok(profile.into_connection(target))
@@ -289,15 +350,52 @@ mod tests {
     // 远程运维使用已保存的 SSH 地址、端口和设备密码。
     #[test]
     fn password_login_uses_saved_ssh_credentials() {
-        let connection = ModuleOpsMaintenanceConnection {
-            upload_account: "operator@dsp:2222".into(),
+        let target = ModuleOpsMaintenanceTarget::Direct { manager_addr: "dsp:17000".into() };
+        let profile = StoredProfile {
+            ssh_account: "operator@dsp:2222".into(),
             auth: LowerUpdateSshAuthDto::Password { password: "fixture-ssh".into() },
             sudo_password: "fixture-sudo".into(),
-            remote_target: None,
+            reuse_ssh_password_for_sudo: false,
         };
-        let (user, host, port, password) = connection.into_password_login().unwrap();
+        let (user, host, port, password) =
+            ssh_login(target, Some(profile), |_| panic!("已有专用凭据，无需读取默认密码")).unwrap();
         assert_eq!((user.as_str(), host.as_str(), port), ("operator", "dsp", 2222));
         assert_eq!(password, "fixture-ssh");
+    }
+
+    // 新平台设备使用对应平台密码，专用凭据优先，直连设备缺少凭据时拒绝登录。
+    #[test]
+    fn platform_default_ssh_is_used_only_without_a_device_profile() {
+        let remote = || ModuleOpsMaintenanceTarget::Remote {
+            endpoint: "http://platform-a:50000".into(),
+            device_id: "new-dsp".into(),
+        };
+        let login = ssh_login(remote(), None, |endpoint| {
+            assert_eq!(endpoint, "http://platform-a:50000");
+            Ok(Some(Zeroizing::new("fixture-default".into())))
+        })
+        .unwrap();
+        assert_eq!(
+            (login.0.as_str(), login.1.as_str(), login.2, login.3.as_str()),
+            ("megsky", "remote", 22, "fixture-default")
+        );
+        assert_eq!(ssh_login(remote(), None, |_| Ok(None)).unwrap_err(), PROFILE_MISSING);
+
+        let profile = StoredProfile {
+            ssh_account: "operator".into(),
+            auth: LowerUpdateSshAuthDto::Password { password: "fixture-device".into() },
+            sudo_password: String::new(),
+            reuse_ssh_password_for_sudo: true,
+        };
+        let login =
+            ssh_login(remote(), Some(profile), |_| panic!("已有专用凭据，无需读取默认密码"))
+                .unwrap();
+        assert_eq!(login.0, "operator");
+        assert_eq!(login.3, "fixture-device");
+
+        let direct = ModuleOpsMaintenanceTarget::Direct { manager_addr: "dsp:17000".into() };
+        let error = ssh_login(direct, None, |_| panic!("直连不应读取平台默认密码")).unwrap_err();
+        assert_eq!(error, PROFILE_MISSING);
     }
 
     // 凭据索引隔离直连地址和平台设备，摘要只返回账号及认证选项。

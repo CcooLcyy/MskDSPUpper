@@ -82,7 +82,7 @@ try {
   await page.addInitScript(() => {
     const state = window.__sshMock = {
       calls: [], events: null, resolveOpen: null, rejectOpen: null, resolveTrust: null, deferTrust: false,
-      moduleOpsDirect: false, credentialMethod: 'password',
+      moduleOpsDirect: false, credentialMethod: 'password', platformDefaultSshAccount: undefined,
     };
     let next = 0;
     window.__TAURI_INTERNALS__ = {
@@ -109,7 +109,7 @@ try {
             auth_method: state.credentialMethod,
             reuse_ssh_password_for_sudo: false,
           } : null;
-          return { target, profile };
+          return { target, profile, platform_default_ssh_account: state.platformDefaultSshAccount };
         }
         if (command === 'remote_ssh_open') {
           state.events = args.events;
@@ -163,6 +163,31 @@ try {
       await sshPasswordInput.fill('fixture-password');
     }
     await loginButton.click();
+  }
+  if (!baseline) {
+    await page.evaluate(() => {
+      window.__sshMock.credentialMethod = null;
+      window.__sshMock.platformDefaultSshAccount = 'megsky';
+    });
+    await openWorkspace();
+    await page.getByText('平台默认凭据', { exact: true }).waitFor();
+    await page.getByText('megsky', { exact: true }).waitFor();
+    assert.equal(await sshPasswordInput.count(), 0);
+    await page.getByText('终端已就绪，请登录', { exact: true }).waitFor();
+    await loginToDevice();
+    await page.waitForFunction(() => window.__sshMock.calls.some(call => call.command === 'remote_ssh_open'));
+    const calls = await page.evaluate(() => window.__sshMock.calls);
+    assert.equal(calls.some(call => call.command === 'save_module_ops_maintenance'), false);
+    assert.equal(calls.some(call => call.command === 'resolve_module_ops_maintenance'), false);
+    assert.deepEqual(calls.find(call => call.command === 'remote_ssh_open').argKeys.sort(), ['cols', 'events', 'rows', 'target']);
+    await page.evaluate(() => {
+      window.__sshMock.resolveOpen('fixture-default-session');
+      window.__sshMock.events.onmessage({ type: 'connected' });
+    });
+    await page.getByText('SSH 已连接', { exact: true }).waitFor();
+    await leaveWorkspace();
+    results.push('未保存设备凭据时直接使用平台默认账号登录，界面无需输入或保存密码');
+    await page.reload();
   }
   // 真实 React、AntD 与 xterm，IPC 使用虚构设备和凭据。
   await openWorkspace();

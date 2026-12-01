@@ -1,5 +1,5 @@
 use super::lower_update::module_ops_maintenance::{
-    resolve_module_ops_maintenance, ModuleOpsMaintenanceTarget,
+    resolve_ssh_login, ModuleOpsMaintenanceTarget,
 };
 use crate::{
     platform_auth::PlatformAuthManager,
@@ -321,9 +321,7 @@ pub async fn remote_ssh_open(
     let auth = state.platform_auth.clone();
     let (_, _, generation) = auth.remote_credentials()?;
     let selection = state.conn_manager.connection_target();
-    let (username, host, port, password) = resolve_module_ops_maintenance(state.clone(), target)
-        .await?
-        .into_password_login()?;
+    let (username, host, port, password) = resolve_ssh_login(&state, target).await?;
     if username.len() > 128 {
         return Err("设备维护凭据中的 SSH 用户名过长".into());
     }
