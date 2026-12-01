@@ -5,11 +5,14 @@ use russh_sftp::{
     protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
 };
 use serde::Serialize;
-use std::{future::Future, time::Duration};
+use std::{future::Future, path::PathBuf, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
+
+#[path = "remote_ssh_transfers.rs"]
+mod transfers;
 
 const PREVIEW_LIMIT: usize = 128 * 1024;
 const READ_BLOCK: usize = 32 * 1024;
@@ -57,6 +60,16 @@ pub(super) enum FileRequest {
         path: String,
         reply: oneshot::Sender<Result<TextPreview, String>>,
     },
+    Download {
+        path: String,
+        downloads: PathBuf,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    Upload {
+        directory: String,
+        paths: Vec<PathBuf>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
 }
 
 impl FileRequest {
@@ -64,6 +77,8 @@ impl FileRequest {
         match self {
             Self::ReadDir { reply, .. } => reply.is_closed(),
             Self::ReadText { reply, .. } => reply.is_closed(),
+            Self::Download { reply, .. } => reply.is_closed(),
+            Self::Upload { reply, .. } => reply.is_closed(),
         }
     }
 
@@ -73,6 +88,12 @@ impl FileRequest {
                 let _ = reply.send(Err(error));
             }
             Self::ReadText { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Download { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Upload { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
         }
@@ -106,10 +127,26 @@ pub(super) async fn serve(ssh: &Handle<HostVerifier>, mut requests: mpsc::Receiv
         };
         let reset = match request {
             FileRequest::ReadDir { path, reply } => {
-                send_result(reply, read_dir(sftp, path.as_deref().unwrap_or("."))).await
+                send_result(
+                    reply,
+                    read_dir(sftp, path.as_deref().unwrap_or(".")),
+                    Some(OPERATION_TIMEOUT),
+                )
+                .await
             }
             FileRequest::ReadText { path, reply } => {
-                send_result(reply, read_text(sftp, &path)).await
+                send_result(reply, read_text(sftp, &path), Some(OPERATION_TIMEOUT)).await
+            }
+            FileRequest::Download { path, downloads, reply } => {
+                let download = async {
+                    transfers::download(sftp, &path, &downloads)
+                        .await
+                        .map(|path| path.to_string_lossy().into_owned())
+                };
+                send_result(reply, download, None).await
+            }
+            FileRequest::Upload { directory, paths, reply } => {
+                send_result(reply, transfers::upload(sftp, &directory, &paths), None).await
             }
         };
         if reset {
@@ -180,17 +217,20 @@ fn sftp_error(action: &str, error: SftpError) -> FileError {
 async fn send_result<T>(
     mut reply: oneshot::Sender<Result<T, String>>,
     operation: impl Future<Output = Result<T, FileError>>,
+    limit: Option<Duration>,
 ) -> bool {
-    let result = tokio::select! {
-        _ = reply.closed() => return true,
-        result = timeout(OPERATION_TIMEOUT, operation) => result,
+    let result = match limit {
+        Some(limit) => tokio::select! {
+            _ = reply.closed() => return true,
+            result = timeout(limit, operation) => result.unwrap_or_else(|_| {
+                Err(FileError { message: "SFTP 操作超时".into(), reset: true })
+            }),
+        },
+        // 传输逐次等待 SFTP 请求，不以整项耗时截断大文件或目录。
+        None => operation.await,
     };
-    let (result, reset) = match result {
-        Ok(Ok(value)) => (Ok(value), false),
-        Ok(Err(error)) => (Err(error.message), error.reset),
-        Err(_) => (Err("SFTP 操作超时".into()), true),
-    };
-    let _ = reply.send(result);
+    let reset = result.as_ref().is_err_and(|error| error.reset);
+    let _ = reply.send(result.map_err(|error| error.message));
     reset
 }
 

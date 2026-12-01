@@ -1,7 +1,9 @@
 use super::*;
 use russh::client::Handler as _;
 use russh::keys::ssh_key::{private::Ed25519Keypair, PrivateKey};
-use russh_sftp::protocol::{File, FileAttributes, Handle, Name, Status, StatusCode};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+};
 use std::sync::atomic::AtomicU32;
 use tokio::net::TcpListener;
 
@@ -266,6 +268,8 @@ impl russh::server::Handler for Echo {
     }
 }
 
+const DOWNLOAD_BYTES: &[u8] = &[0, 1, 127, 128, 255];
+
 #[derive(Default)]
 struct TestDirectory {
     read: bool,
@@ -304,8 +308,57 @@ impl russh_sftp::server::Handler for TestDirectory {
         Ok(Name { id, files: vec![File::dummy("."), file] })
     }
 
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if path != "/fixture.bin" {
+            return Err(StatusCode::NoSuchFile);
+        }
+        self.fstat(id, "fixture-file".into()).await
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        assert_eq!(handle, "fixture-file");
+        Ok(Attrs {
+            id,
+            attrs: FileAttributes {
+                permissions: Some(0o100644),
+                size: Some(DOWNLOAD_BYTES.len() as u64),
+                atime: Some(1),
+                mtime: Some(2),
+                ..FileAttributes::empty()
+            },
+        })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        flags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        assert_eq!(path, "/fixture.bin");
+        assert_eq!(flags, OpenFlags::READ);
+        Ok(Handle { id, handle: "fixture-file".into() })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        assert_eq!(handle, "fixture-file");
+        let start = usize::try_from(offset).map_err(|_| StatusCode::Eof)?;
+        if start >= DOWNLOAD_BYTES.len() {
+            return Err(StatusCode::Eof);
+        }
+        let end = start.saturating_add(len as usize).min(DOWNLOAD_BYTES.len());
+        Ok(Data { id, data: DOWNLOAD_BYTES[start..end].to_vec() })
+    }
+
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        assert_eq!(handle, "dir");
+        assert!(matches!(handle.as_str(), "dir" | "fixture-file"));
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -391,6 +444,35 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
         "path": "/home/test",
         "entries": [{"name": "日志.log", "kind": "file", "size": 123, "modified_at": 2}]
     }));
+    // 下载沿用认证后的 SFTP 通道，原样写入二进制并保留已有同名文件。
+    let downloads = manager.pins_path.with_extension("downloads");
+    tokio::fs::create_dir(&downloads).await.unwrap();
+    let existing = downloads.join("fixture.bin");
+    tokio::fs::write(&existing, b"keep existing").await.unwrap();
+    let (reply, response) = oneshot::channel();
+    files
+        .send(FileRequest::Download {
+            path: "/fixture.bin".into(),
+            downloads: downloads.clone(),
+            reply,
+        })
+        .await
+        .unwrap();
+    let downloaded = timeout(Duration::from_secs(10), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let downloaded = PathBuf::from(downloaded);
+    assert_eq!(tokio::fs::read(&existing).await.unwrap().as_slice(), b"keep existing");
+    assert_eq!(tokio::fs::read(&downloaded).await.unwrap(), DOWNLOAD_BYTES);
+    assert_eq!(
+        tokio::fs::canonicalize(downloaded.parent().unwrap()).await.unwrap(),
+        tokio::fs::canonicalize(&downloads).await.unwrap()
+    );
+    tokio::fs::remove_file(&downloaded).await.unwrap();
+    tokio::fs::remove_file(&existing).await.unwrap();
+    tokio::fs::remove_dir(&downloads).await.unwrap();
     assert_eq!(width.load(Ordering::SeqCst), 132);
     output_budget.add_permits(1);
     for byte in b'a'..=b'j' {

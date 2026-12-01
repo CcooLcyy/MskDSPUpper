@@ -586,6 +586,7 @@ async fn request_file<T>(
     session_id: &str,
     request: FileRequest,
     response: oneshot::Receiver<Result<T, String>>,
+    limit: Option<Duration>,
 ) -> Result<T, String> {
     state.platform_auth.require_authenticated()?;
     let files = state
@@ -599,10 +600,11 @@ async fn request_file<T>(
         mpsc::error::TrySendError::Full(_) => "SFTP 请求队列已满，请稍后重试",
         mpsc::error::TrySendError::Closed(_) => "SSH 会话已关闭",
     })?;
-    timeout(Duration::from_secs(50), response)
-        .await
-        .map_err(|_| "SFTP 请求超时")?
-        .map_err(|_| "SSH 会话已关闭")?
+    let result = match limit {
+        Some(limit) => timeout(limit, response).await.map_err(|_| "SFTP 请求超时")?,
+        None => response.await,
+    };
+    result.map_err(|_| "SSH 会话已关闭")?
 }
 
 #[tauri::command]
@@ -615,7 +617,14 @@ pub async fn remote_ssh_read_dir(
         ssh_files::validate_path(path)?;
     }
     let (reply, response) = oneshot::channel();
-    request_file(&state, &session_id, FileRequest::ReadDir { path, reply }, response).await
+    request_file(
+        &state,
+        &session_id,
+        FileRequest::ReadDir { path, reply },
+        response,
+        Some(Duration::from_secs(50)),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -626,7 +635,55 @@ pub async fn remote_ssh_read_text(
 ) -> Result<TextPreview, String> {
     ssh_files::validate_path(&path)?;
     let (reply, response) = oneshot::channel();
-    request_file(&state, &session_id, FileRequest::ReadText { path, reply }, response).await
+    request_file(
+        &state,
+        &session_id,
+        FileRequest::ReadText { path, reply },
+        response,
+        Some(Duration::from_secs(50)),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn remote_ssh_download(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<String, String> {
+    ssh_files::validate_path(&path)?;
+    let downloads = dirs::download_dir().ok_or("无法找到系统下载目录")?;
+    let (reply, response) = oneshot::channel();
+    request_file(
+        &state,
+        &session_id,
+        FileRequest::Download { path, downloads, reply },
+        response,
+        None,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn remote_ssh_upload(
+    state: State<'_, AppState>,
+    session_id: String,
+    directory: String,
+    paths: Vec<PathBuf>,
+) -> Result<usize, String> {
+    ssh_files::validate_path(&directory)?;
+    if paths.is_empty() || paths.len() > 256 || paths.iter().any(|path| !path.is_absolute()) {
+        return Err("请选择一至 256 个本地文件或文件夹".into());
+    }
+    let (reply, response) = oneshot::channel();
+    request_file(
+        &state,
+        &session_id,
+        FileRequest::Upload { directory, paths, reply },
+        response,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]

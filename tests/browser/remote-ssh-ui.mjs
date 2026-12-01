@@ -60,7 +60,7 @@ createRoot(document.getElementById('root')!).render(
 );
 `);
 const aliases = {};
-for (const name of ['react-dom', 'react', 'react-router-dom', 'antd', '@ant-design/icons', '@tauri-apps/api', '@xterm/xterm', '@xterm/addon-fit']) aliases[name] = root + '/node_modules/' + name;
+for (const name of ['react-dom', 'react', 'react-router-dom', 'antd', '@ant-design/icons', '@tauri-apps/api', '@tauri-apps/plugin-dialog', '@xterm/xterm', '@xterm/addon-fit']) aliases[name] = root + '/node_modules/' + name;
 const workspaceStyle = baseline ? '' : '<style>html, body, #root { height: 100%; margin: 0; } #root { display: flex; flex-direction: column; }</style>';
 const serveEntry = { name: 'ssh-regression-entry', configureServer(server) { server.middlewares.use('/__ssh-regression', (_req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -88,7 +88,10 @@ try {
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => ++next, unregisterCallback: () => {},
       invoke: async (command, args) => {
-        state.calls.push({ command, sessionId: args?.sessionId, target: args?.target, path: args?.path, argKeys: Object.keys(args ?? {}) });
+        state.calls.push({
+          command, sessionId: args?.sessionId, target: args?.target, path: args?.path, argKeys: Object.keys(args ?? {}),
+          directory: args?.directory, paths: args?.paths, options: args?.options,
+        });
         if (command === 'remote_list_devices') {
           return [{ device_id: 'fixture-device', display_name: '测试设备', online: true, allow_grpc: true, allow_ssh: true, services: ['ModuleManager', 'ssh'] }];
         }
@@ -117,10 +120,25 @@ try {
           if (args.path === '/unavailable') throw new Error('fixture-directory-error');
           if (args.path === '/slow') return new Promise(resolve => { state.resolveDirectory = resolve; });
           return { path: args.path ?? '/home/fixture', entries: args.path === '/home/fixture/logs'
-            ? [{ name: 'status.log', kind: 'file', size: 17, modified_at: 1 }]
-            : [{ name: 'logs', kind: 'directory', size: null, modified_at: null }] };
+            ? [{ name: 'status.log', kind: 'file', size: 1536, modified_at: 1 }]
+            : [
+              { name: 'logs', kind: 'directory', size: null, modified_at: null },
+              { name: 'linked.log', kind: 'symlink', size: null, modified_at: null },
+            ] };
         }
         if (command === 'remote_ssh_read_text') return { text: 'fixture log contents', truncated: true };
+        if (command === 'remote_ssh_download') {
+          if (args.path === '/home/fixture/logs') return new Promise(resolve => { state.resolveDownload = resolve; });
+          return 'C:/fixture/Downloads/status.log';
+        }
+        if (command === 'plugin:dialog|open') {
+          if (state.deferDialog) return new Promise(resolve => { state.resolveDialog = resolve; });
+          return args.options.directory ? 'C:/fixture/local-folder' : ['C:/fixture/a.txt', 'C:/fixture/b.txt'];
+        }
+        if (command === 'remote_ssh_upload') {
+          if (state.failUpload) throw new Error('fixture-partial-upload');
+          return args.paths.length;
+        }
         return null;
       },
     };
@@ -199,8 +217,55 @@ try {
     assert.equal(invoked.includes('remote_list_devices'), false);
     assert.equal(invoked.includes('remote_select_device'), false);
     await page.getByRole('tab', { name: '远程文件' }).click();
-    await page.getByRole('button', { name: 'logs' }).click();
-    await page.getByRole('button', { name: 'status.log' }).click();
+    const fileUpload = page.getByRole('button', { name: '上传文件', exact: true });
+    const folderUpload = page.getByRole('button', { name: '上传文件夹', exact: true });
+    const openLogs = page.getByRole('button', { name: '打开 logs', exact: true });
+    await page.getByRole('button', { name: '下载 logs', exact: true }).click();
+    await page.waitForFunction(() => window.__sshMock.resolveDownload);
+    await page.getByText('正在下载，请稍候', { exact: true }).waitFor();
+    assert.equal(await fileUpload.isDisabled(), true);
+    assert.equal(await openLogs.isDisabled(), true);
+    await page.getByRole('tab', { name: 'SSH 终端' }).click();
+    await page.locator('.xterm').waitFor();
+    await page.getByRole('tab', { name: '远程文件' }).click();
+    await page.evaluate(() => window.__sshMock.resolveDownload('C:/fixture/Downloads/logs'));
+    await page.getByText('C:/fixture/Downloads/logs', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: '下载 linked.log', exact: true }).count(), 0);
+    await openLogs.click();
+    await page.getByText('1.5 KiB', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '下载 status.log', exact: true }).click();
+    await page.getByText('C:/fixture/Downloads/status.log', { exact: true }).waitFor();
+    const downloads = await page.evaluate(() => window.__sshMock.calls
+      .filter(call => call.command === 'remote_ssh_download')
+      .map(({ sessionId, path }) => ({ sessionId, path })));
+    assert.deepEqual(downloads, [
+      { sessionId: 'fixture-session-1', path: '/home/fixture/logs' },
+      { sessionId: 'fixture-session-1', path: '/home/fixture/logs/status.log' },
+    ]);
+    await fileUpload.click();
+    await page.getByText('已上传 2 项', { exact: true }).waitFor();
+    await page.evaluate(() => { window.__sshMock.failUpload = true; });
+    await folderUpload.click();
+    await page.getByText(/fixture-partial-upload/).waitFor();
+    await page.getByRole('button', { name: '预览 status.log', exact: true }).click();
+    const transfers = await page.evaluate(() => window.__sshMock.calls.filter(call =>
+      call.command === 'plugin:dialog|open' || call.command === 'remote_ssh_upload' || call.command === 'remote_ssh_read_dir'));
+    assert.deepEqual(transfers.slice(-6).map(call => call.command), [
+      'plugin:dialog|open', 'remote_ssh_upload', 'remote_ssh_read_dir',
+      'plugin:dialog|open', 'remote_ssh_upload', 'remote_ssh_read_dir',
+    ]);
+    const [filesPick, filesRequest, filesRefresh, folderPick, folderRequest, folderRefresh] = transfers.slice(-6);
+    assert.deepEqual([filesPick.options.directory, filesPick.options.multiple], [false, true]);
+    assert.deepEqual([folderPick.options.directory, folderPick.options.multiple], [true, false]);
+    assert.deepEqual(filesRequest.paths, ['C:/fixture/a.txt', 'C:/fixture/b.txt']);
+    assert.deepEqual(folderRequest.paths, ['C:/fixture/local-folder']);
+    assert.equal(filesRequest.directory, '/home/fixture/logs');
+    assert.equal(folderRequest.directory, filesRequest.directory);
+    assert.equal(filesRequest.sessionId, 'fixture-session-1');
+    assert.equal(folderRequest.sessionId, filesRequest.sessionId);
+    assert.equal(filesRefresh.path, filesRequest.directory);
+    assert.equal(folderRefresh.path, filesRequest.directory);
+    results.push('文件和目录默认下载，显示易读大小，上传文件及目录采用对应选择模式并刷新当前目录');
     await page.getByText('fixture log contents', { exact: true }).waitFor();
     await page.getByText('仅显示文件开头', { exact: true }).waitFor();
     await page.getByLabel('远程目录路径', { exact: true }).fill('/unavailable');
@@ -338,10 +403,18 @@ try {
     });
     await page.getByRole('tab', { name: '远程文件' }).click();
     await page.getByText('当前目录 /home/fixture', { exact: true }).waitFor();
+    await page.evaluate(() => { window.__sshMock.deferDialog = true; });
+    await page.getByRole('button', { name: '上传文件', exact: true }).click();
+    await page.waitForFunction(() => window.__sshMock.resolveDialog);
     await page.getByRole('button', { name: '模拟平台登录失效' }).click();
     await page.locator('.xterm').waitFor({ state: 'detached' });
     await page.waitForFunction(() => window.__sshMock.calls.some(call => call.command === 'remote_ssh_close' && call.sessionId === 'fixture-direct-session'));
-    results.push('展示保存的直连 SSH 账号与地址，平台暂不可用时可读目录，登录失效时关闭会话通过');
+    await page.evaluate(async () => {
+      window.__sshMock.resolveDialog(['C:/fixture/late-upload.txt']);
+      await new Promise(requestAnimationFrame);
+    });
+    assert.equal(await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_upload').length), 2);
+    results.push('平台暂不可用时直连浏览，登录失效关闭会话并忽略迟到的本地选择');
   }
   assert.deepEqual(failures, [], '页面不应存在未捕获异常');
   const report = { results, pageErrors: failures, output };
