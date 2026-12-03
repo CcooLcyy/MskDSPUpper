@@ -6,8 +6,9 @@ use tonic::{Code, Status};
 
 use crate::grpc::avc::AvcClient;
 use crate::proto::avc_proto::{
-    group_config, strategy_config, DefaultPointInfo, GroupConfig, GroupInfo, MemberConfig,
-    SignalSpec, StrategyConfig, ValueSpec, VoltageControlConfig, WeightedStrategyConfig,
+    group_config, strategy_config, DefaultPointInfo, GroupConfig, GroupInfo, LocalVoltageBand,
+    LocalVoltagePolicy, LocalVoltagePolicyInfo, MemberConfig, SignalSpec, StrategyConfig, ValueSpec,
+    VoltageControlConfig, WeightedStrategyConfig,
 };
 use crate::state::AppState;
 
@@ -100,6 +101,99 @@ pub struct GroupInfoDto {
     pub default_points: Vec<DefaultPointInfoDto>,
     pub function_enabled: bool,
     pub remote_enabled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LocalVoltageBandDto {
+    pub start_minute: u32,
+    pub end_minute: u32,
+    pub lower_voltage: String,
+    pub upper_voltage: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LocalVoltagePolicyDto {
+    pub bands: Vec<LocalVoltageBandDto>,
+    pub kp: String,
+    #[serde(default)]
+    pub measurement_resolution: String,
+    #[serde(default)]
+    pub manual_margin: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalVoltagePolicyInfoDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<LocalVoltagePolicyDto>,
+    pub state: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_band_index: Option<u32>,
+    pub margin: String,
+    pub low_stop_voltage: String,
+    pub high_stop_voltage: String,
+    pub measured_voltage: String,
+    pub target_q_kvar: String,
+    pub detail: String,
+}
+
+impl From<LocalVoltageBand> for LocalVoltageBandDto {
+    fn from(band: LocalVoltageBand) -> Self {
+        Self {
+            start_minute: band.start_minute,
+            end_minute: band.end_minute,
+            lower_voltage: band.lower_voltage,
+            upper_voltage: band.upper_voltage,
+        }
+    }
+}
+
+impl From<LocalVoltageBandDto> for LocalVoltageBand {
+    fn from(band: LocalVoltageBandDto) -> Self {
+        Self {
+            start_minute: band.start_minute,
+            end_minute: band.end_minute,
+            lower_voltage: band.lower_voltage,
+            upper_voltage: band.upper_voltage,
+        }
+    }
+}
+
+impl From<LocalVoltagePolicy> for LocalVoltagePolicyDto {
+    fn from(policy: LocalVoltagePolicy) -> Self {
+        Self {
+            bands: policy.bands.into_iter().map(Into::into).collect(),
+            kp: policy.kp,
+            measurement_resolution: policy.measurement_resolution,
+            manual_margin: policy.manual_margin,
+        }
+    }
+}
+
+impl From<LocalVoltagePolicyDto> for LocalVoltagePolicy {
+    fn from(policy: LocalVoltagePolicyDto) -> Self {
+        Self {
+            bands: policy.bands.into_iter().map(Into::into).collect(),
+            kp: policy.kp,
+            measurement_resolution: policy.measurement_resolution,
+            manual_margin: policy.manual_margin,
+        }
+    }
+}
+
+impl From<LocalVoltagePolicyInfo> for LocalVoltagePolicyInfoDto {
+    fn from(info: LocalVoltagePolicyInfo) -> Self {
+        Self {
+            policy: info.policy.map(Into::into),
+            state: info.state,
+            active_band_index: info.active_band_index,
+            margin: info.margin,
+            low_stop_voltage: info.low_stop_voltage,
+            high_stop_voltage: info.high_stop_voltage,
+            measured_voltage: info.measured_voltage,
+            target_q_kvar: info.target_q_kvar,
+            detail: info.detail,
+        }
+    }
 }
 
 impl From<SignalSpec> for SignalSpecDto {
@@ -299,6 +393,7 @@ impl GroupConfigDto {
                 .map(VoltageControlConfigDto::to_proto),
             strategy: self.strategy.as_ref().map(StrategyConfigDto::to_proto),
             members: self.members.iter().map(MemberConfigDto::to_proto).collect(),
+            local_voltage_policy: None,
         }
     }
 }
@@ -552,6 +647,16 @@ fn format_avc_error(error: anyhow::Error) -> String {
     }
 }
 
+fn format_local_voltage_policy_error(error: anyhow::Error) -> String {
+    if error
+        .downcast_ref::<Status>()
+        .is_some_and(|status| status.code() == Code::Unimplemented)
+    {
+        return "当前下位机不支持 AVC 就地分时电压策略，请升级下位机。".into();
+    }
+    format_avc_error(error)
+}
+
 fn format_avc_status(status: &Status) -> String {
     let prefix = match status.code() {
         Code::InvalidArgument => "AVC 参数不合法",
@@ -644,6 +749,33 @@ pub async fn avc_get_group(
 }
 
 #[tauri::command]
+pub async fn avc_get_local_voltage_policy(
+    state: State<'_, AppState>,
+    group_name: String,
+) -> Result<LocalVoltagePolicyInfoDto, String> {
+    validate_group_name_argument(&group_name)?;
+    AvcClient::new(&state.conn_manager)
+        .get_local_voltage_policy(group_name.trim().to_string())
+        .await
+        .map(Into::into)
+        .map_err(format_local_voltage_policy_error)
+}
+
+#[tauri::command]
+pub async fn avc_apply_local_voltage_policy(
+    state: State<'_, AppState>,
+    group_name: String,
+    policy: LocalVoltagePolicyDto,
+) -> Result<LocalVoltagePolicyInfoDto, String> {
+    validate_group_name_argument(&group_name)?;
+    AvcClient::new(&state.conn_manager)
+        .apply_local_voltage_policy(group_name.trim().to_string(), policy.into())
+        .await
+        .map(Into::into)
+        .map_err(format_local_voltage_policy_error)
+}
+
+#[tauri::command]
 pub async fn avc_list_groups(state: State<'_, AppState>) -> Result<Vec<GroupInfoDto>, String> {
     let client = AvcClient::new(&state.conn_manager);
     let groups = client.list_groups().await.map_err(|status| {
@@ -715,7 +847,55 @@ pub async fn avc_stop_group(state: State<'_, AppState>, group_name: String) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_group_config, GroupConfigDto};
+    use super::{
+        format_local_voltage_policy_error, validate_group_config, GroupConfigDto, LocalVoltagePolicy,
+        LocalVoltagePolicyDto, LocalVoltagePolicyInfo, LocalVoltagePolicyInfoDto,
+    };
+    use tonic::Status;
+
+    #[test]
+    fn local_voltage_policy_transport_preserves_decimal_text_and_band_zero() {
+        let policy = serde_json::json!({
+            "bands": [{
+                "start_minute": 0,
+                "end_minute": 1440,
+                "lower_voltage": "228.00000000000000000001",
+                "upper_voltage": "235"
+            }],
+            "kp": "2.00",
+            "measurement_resolution": "0.1",
+            "manual_margin": ""
+        });
+        let request: LocalVoltagePolicyDto = serde_json::from_value(policy.clone()).unwrap();
+        let response = LocalVoltagePolicyInfoDto::from(LocalVoltagePolicyInfo {
+            policy: Some(LocalVoltagePolicy::from(request)),
+            state: 4,
+            active_band_index: Some(0),
+            ..Default::default()
+        });
+        let json = serde_json::to_value(response).unwrap();
+
+        assert_eq!(json["policy"], policy);
+        assert_eq!(json["state"], 4);
+        assert_eq!(json["active_band_index"], 0);
+    }
+
+    #[test]
+    fn local_voltage_policy_transport_omits_absent_fields() {
+        let response = LocalVoltagePolicyInfoDto::from(LocalVoltagePolicyInfo::default());
+        let json = serde_json::to_value(response).unwrap();
+
+        assert!(json.get("policy").is_none());
+        assert!(json.get("active_band_index").is_none());
+    }
+
+    #[test]
+    fn local_voltage_policy_unimplemented_suggests_upgrade() {
+        assert!(format_local_voltage_policy_error(Status::unimplemented("").into())
+            .contains("请升级下位机"));
+        assert!(format_local_voltage_policy_error(Status::not_found("").into())
+            .contains("控制组不存在"));
+    }
 
     #[test]
     fn voltage_command_supports_cyclic_control() {

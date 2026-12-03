@@ -9,14 +9,15 @@ import type {
   AgcValueSpec,
 } from '../adapters/types';
 import {
-  getDecimalTextError,
+  formatDecimal20Units,
+  parseDecimal20Units,
+  roundDecimalUnitsHalfAway,
   toDecimalInputText,
   toLegacyDecimalNumber,
 } from './decimal-input.ts';
 import type { ControlAllocationMode } from './control-allocation';
 
 const AGC_DECIMAL_SCALE = 10n ** 20n;
-const AGC_DECIMAL_PATTERN = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?)(\d+))?$/;
 
 type NumericRecord = Record<string, unknown>;
 
@@ -42,53 +43,8 @@ export const createAgcDecimalFields = <LegacyField extends string, DecimalField 
   [decimalField]: value,
 } as Record<LegacyField, number> & Record<DecimalField, string>);
 
-const pow10 = (exponent: bigint): bigint => 10n ** exponent;
-
-const roundHalfAwayFromZero = (coefficient: bigint, divisor: bigint): bigint => {
-  const quotient = coefficient / divisor;
-  const remainder = coefficient % divisor;
-  return remainder * 2n >= divisor ? quotient + 1n : quotient;
-};
-
-const parseAgcDecimalUnits = (value: string): bigint => {
-  const error = getDecimalTextError(value, 'AGC 工程量');
-  if (error) throw new Error(error);
-
-  const match = AGC_DECIMAL_PATTERN.exec(value);
-  if (!match) throw new Error('AGC 工程量必须是完整十进制数');
-  const integerPart = match[2] ?? '';
-  const fractionalPart = match[3] ?? match[4] ?? '';
-  const digits = `${integerPart}${fractionalPart}`.replace(/^0+/, '') || '0';
-  let coefficient = BigInt(digits);
-  if (coefficient === 0n) return 0n;
-
-  const exponentMagnitude = BigInt(match[6] ?? '0');
-  const exponent = match[5] === '-' ? -exponentMagnitude : exponentMagnitude;
-  const shift = exponent - BigInt(fractionalPart.length) + 20n;
-  if (shift >= 0n) {
-    coefficient *= pow10(shift);
-  } else {
-    const divisorExponent = -shift;
-    if (divisorExponent > BigInt(digits.length)) {
-      coefficient = 0n;
-    } else {
-      coefficient = roundHalfAwayFromZero(coefficient, pow10(divisorExponent));
-    }
-  }
-  return match[1] === '-' ? -coefficient : coefficient;
-};
-
-const formatAgcDecimalUnits = (units: bigint): string => {
-  if (units === 0n) return '0';
-  const negative = units < 0n;
-  const digits = (negative ? -units : units).toString().padStart(21, '0');
-  const integerPart = digits.slice(0, -20);
-  if (integerPart.length > 100) {
-    throw new Error('AGC 工程量的整数部分最多 100 位');
-  }
-  const fractionalPart = digits.slice(-20).replace(/0+$/, '');
-  return `${negative ? '-' : ''}${integerPart}${fractionalPart ? `.${fractionalPart}` : ''}`;
-};
+const parseAgcDecimalUnits = (value: string): bigint => parseDecimal20Units(value, 'AGC 工程量');
+const formatAgcDecimalUnits = (units: bigint): string => formatDecimal20Units(units, 'AGC 工程量');
 
 export const compareAgcDecimalTexts = (left: string, right: string): -1 | 0 | 1 => {
   const leftUnits = parseAgcDecimalUnits(left);
@@ -108,7 +64,7 @@ export const multiplyAgcDecimalTexts = (left: string, right: string): string => 
   const product = parseAgcDecimalUnits(left) * parseAgcDecimalUnits(right);
   const negative = product < 0n;
   const magnitude = negative ? -product : product;
-  const result = roundHalfAwayFromZero(magnitude, AGC_DECIMAL_SCALE);
+  const result = roundDecimalUnitsHalfAway(magnitude, AGC_DECIMAL_SCALE);
   return formatAgcDecimalUnits(negative ? -result : result);
 };
 

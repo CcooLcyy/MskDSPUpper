@@ -188,6 +188,8 @@ export const WORKSPACE_OVERRIDE_METHODS = [
   'avcUpsertGroup',
   'avcRenameGroup',
   'avcGetGroup',
+  'avcGetLocalVoltagePolicy',
+  'avcApplyLocalVoltagePolicy',
   'avcListGroups',
   'avcDeleteGroup',
   'avcStartGroup',
@@ -785,6 +787,8 @@ function workspaceOverrides(): OverriddenApi {
       return requireAvcGroupInfo(newGroupName);
     },
     avcGetGroup: async (groupName: string): Promise<AvcGroupInfo> => requireAvcGroupInfo(groupName),
+    avcGetLocalVoltagePolicy: async () => unsupported('avcGetLocalVoltagePolicy')(),
+    avcApplyLocalVoltagePolicy: async () => unsupported('avcApplyLocalVoltagePolicy')(),
     avcListGroups: async (): Promise<AvcGroupInfo[]> =>
       workspaceAvcGroups().map((group) => avcGroupInfo(group)),
     avcDeleteGroup: async (groupName: string): Promise<void> => {

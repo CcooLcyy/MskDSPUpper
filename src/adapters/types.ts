@@ -1369,6 +1369,34 @@ export interface AvcVoltageControlConfig {
   deadband: number;
 }
 
+export interface AvcLocalVoltageBand {
+  start_minute: number;
+  end_minute: number;
+  lower_voltage: string;
+  upper_voltage: string;
+}
+
+export interface AvcLocalVoltagePolicy {
+  bands: AvcLocalVoltageBand[];
+  kp: string;
+  measurement_resolution: string;
+  /** 空字符串表示自动裕量。 */
+  manual_margin: string;
+}
+
+export interface AvcLocalVoltagePolicyInfo {
+  policy?: AvcLocalVoltagePolicy;
+  /** 0 未指定，1 未启用，2 区间内，3 纠偏中，4 等待反馈，5 受限，6 暂停。 */
+  state: number;
+  active_band_index?: number;
+  margin: string;
+  low_stop_voltage: string;
+  high_stop_voltage: string;
+  measured_voltage: string;
+  target_q_kvar: string;
+  detail: string;
+}
+
 export interface AvcStrategyConfig {
   strategy_type: string;
 }

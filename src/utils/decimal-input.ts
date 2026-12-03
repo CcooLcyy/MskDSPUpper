@@ -41,3 +41,37 @@ export const isDecimalTextZero = (value: string): boolean => {
 };
 
 export const toLegacyDecimalNumber = (value: string): number => Number(value);
+
+export const roundDecimalUnitsHalfAway = (magnitude: bigint, divisor: bigint): bigint => {
+  const quotient = magnitude / divisor;
+  return (magnitude % divisor) * 2n >= divisor ? quotient + 1n : quotient;
+};
+
+export const parseDecimal20Units = (value: string, label: string): bigint => {
+  const error = getDecimalTextError(value, label);
+  if (error) throw new Error(error);
+
+  const match = DECIMAL_TEXT_PATTERN.exec(value);
+  if (!match) throw new Error(`${label}必须是完整十进制数`);
+  const fractionalPart = match[3] ?? match[4] ?? '';
+  const digits = `${match[2] ?? ''}${fractionalPart}`.replace(/^0+/, '') || '0';
+  const magnitude = BigInt(digits);
+  if (magnitude === 0n) return 0n;
+
+  const exponentMagnitude = BigInt(match[6] ?? '0');
+  const exponent = match[5] === '-' ? -exponentMagnitude : exponentMagnitude;
+  const shift = exponent - BigInt(fractionalPart.length) + 20n;
+  const units = shift >= 0n
+    ? magnitude * 10n ** shift
+    : -shift > BigInt(digits.length) ? 0n : roundDecimalUnitsHalfAway(magnitude, 10n ** -shift);
+  return match[1] === '-' ? -units : units;
+};
+
+export const formatDecimal20Units = (units: bigint, label: string): string => {
+  const negative = units < 0n;
+  const digits = (negative ? -units : units).toString().padStart(21, '0');
+  const integerPart = digits.slice(0, -20);
+  if (integerPart.length > 100) throw new Error(`${label}的整数部分最多 100 位`);
+  const fractionalPart = digits.slice(-20).replace(/0+$/, '');
+  return `${negative ? '-' : ''}${integerPart}${fractionalPart ? `.${fractionalPart}` : ''}`;
+};

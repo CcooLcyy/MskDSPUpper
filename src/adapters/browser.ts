@@ -1,4 +1,5 @@
 import type { ModbusPointTableSaveOptions } from './types';
+import { validateAvcLocalVoltagePolicy } from '../utils/avc-local-voltage-policy.ts';
 import { calcUsesOperandList } from '../utils/calc-operands.ts';
 import type { api as tauriApi } from './tauri';
 import { buildManualSimulationSnapshot } from '../pages/IEC104/manual-simulation.ts';
@@ -23,6 +24,8 @@ import type {
   AvcDefaultPointInfo,
   AvcGroupConfig,
   AvcGroupInfo,
+  AvcLocalVoltagePolicy,
+  AvcLocalVoltagePolicyInfo,
   DcConnTags,
   DcConnectionInfo,
   DcPointUpdate,
@@ -292,6 +295,7 @@ const iec61850Mappings = new Map<string, Iec61850PointMappings>();
 const agcGroups = new Map<string, AgcGroupInfo>();
 const agcTuningStatuses = new Map<string, AgcTuningStatus>();
 const avcGroups = new Map<string, AvcGroupInfo>();
+const avcLocalVoltagePolicies = new Map<number, AvcLocalVoltagePolicy>();
 const calcGroups = new Map<string, CalcGroupInfo>();
 const controlOrchestratorSequences = new Map<string, ControlOrchestratorWorkflowConfig>();
 const dataCenterExtraConnections = new Map<string, DcConnectionInfo>();
@@ -671,6 +675,26 @@ function makeDefaultAvcPoints(): AvcDefaultPointInfo[] {
     { kind: 13, tag: 'AVC增闭锁', name: 'AVC增闭锁', description: '浏览器开发模式 mock 点' },
     { kind: 14, tag: 'AVC减闭锁', name: 'AVC减闭锁', description: '浏览器开发模式 mock 点' },
   ];
+}
+
+function requireAvcGroup(groupName: string): AvcGroupInfo {
+  const group = avcGroups.get(groupName);
+  if (!group) throw new Error(`浏览器开发模式 mock 未找到: ${groupName}`);
+  return group;
+}
+
+function avcLocalVoltagePolicyInfo(group: AvcGroupInfo): AvcLocalVoltagePolicyInfo {
+  const policy = avcLocalVoltagePolicies.get(group.conn_id);
+  return {
+    ...(policy ? { policy: clone(policy) } : {}),
+    state: policy && group.state === 2 && !group.remote_enabled ? 6 : 1,
+    margin: '',
+    low_stop_voltage: '',
+    high_stop_voltage: '',
+    measured_voltage: '',
+    target_q_kvar: '',
+    detail: '浏览器开发模式仅模拟策略保存，不执行 AVC 调节。',
+  };
 }
 
 function makeCalcItems(config: CalcGroupConfig): CalcItemInfo[] {
@@ -2062,13 +2086,25 @@ export const browserApi: typeof tauriApi = {
     avcGroups.set(newGroupName, renamed);
     return clone(renamed);
   },
-  avcGetGroup: async (groupName: string) => {
-    const value = avcGroups.get(groupName);
-    if (!value) throw new Error(`浏览器开发模式 mock 未找到: ${groupName}`);
-    return clone(value);
+  avcGetGroup: async (groupName: string) => clone(requireAvcGroup(groupName)),
+  avcGetLocalVoltagePolicy: async (groupName: string) =>
+    avcLocalVoltagePolicyInfo(requireAvcGroup(groupName.trim())),
+  avcApplyLocalVoltagePolicy: async (groupName: string, policy: AvcLocalVoltagePolicy) => {
+    const group = requireAvcGroup(groupName.trim());
+    if (group.state !== 2 || group.remote_enabled) {
+      throw new Error('AVC 控制组必须运行且处于就地模式才能应用策略。');
+    }
+    const { error } = validateAvcLocalVoltagePolicy(policy);
+    if (error) throw new Error(error);
+    avcLocalVoltagePolicies.set(group.conn_id, clone(policy));
+    return avcLocalVoltagePolicyInfo(group);
   },
   avcListGroups: async () => clone([...avcGroups.values()]),
-  avcDeleteGroup: async (groupName: string) => deleteByName(avcGroups, groupName),
+  avcDeleteGroup: async (groupName: string) => {
+    const group = avcGroups.get(groupName);
+    if (group) avcLocalVoltagePolicies.delete(group.conn_id);
+    deleteByName(avcGroups, groupName);
+  },
   avcStartGroup: async (groupName: string) => setLinkState(avcGroups, groupName, 2),
   avcStopGroup: async (groupName: string) => setLinkState(avcGroups, groupName, 1),
 

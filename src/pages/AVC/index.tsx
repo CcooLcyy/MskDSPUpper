@@ -54,6 +54,7 @@ import ControlMappingsEditor from '../../components/control/ControlMappingsEdito
 import ControlRouteRetry from '../../components/control/ControlRouteRetry';
 import usePendingControlRoutes from '../../components/control/usePendingControlRoutes';
 import ControlRuntimeStatus from '../../components/control/ControlRuntimeStatus';
+import AvcLocalVoltagePolicyPanel from '../../components/control/AvcLocalVoltagePolicyPanel';
 import type { ControlMappingField } from '../../utils/control-mapping-editor';
 import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import {
@@ -1774,6 +1775,13 @@ const AVC: React.FC = () => {
                         {remoteEnabled ? '远方' : '就地'}
                       </Tag>
                     </div>
+                    {selectedGroup && <CapabilityGate need="runtime.read">
+                      <AvcLocalVoltagePolicyPanel
+                        groupName={selectedConfig.group_name}
+                        connId={selectedGroup.conn_id}
+                        groupBusy={groupOperation !== null}
+                      />
+                    </CapabilityGate>}
                     <div>
                       <ControlRuntimeStatus
                         updates={runtimeUpdates}

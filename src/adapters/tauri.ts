@@ -17,6 +17,8 @@ import type {
   AppSettingsMap,
   AvcGroupConfig,
   AvcGroupInfo,
+  AvcLocalVoltagePolicy,
+  AvcLocalVoltagePolicyInfo,
   DcConnTags,
   DcConnectionInfo,
   DcPointUpdate,
@@ -568,6 +570,10 @@ export const api = {
     invoke<AvcGroupInfo>('avc_rename_group', { oldGroupName, newGroupName }),
   avcGetGroup: (groupName: string) =>
     invoke<AvcGroupInfo>('avc_get_group', { groupName }),
+  avcGetLocalVoltagePolicy: (groupName: string) =>
+    invoke<AvcLocalVoltagePolicyInfo>('avc_get_local_voltage_policy', { groupName }),
+  avcApplyLocalVoltagePolicy: (groupName: string, policy: AvcLocalVoltagePolicy) =>
+    invoke<AvcLocalVoltagePolicyInfo>('avc_apply_local_voltage_policy', { groupName, policy }),
   avcListGroups: () => invoke<AvcGroupInfo[]>('avc_list_groups'),
   avcDeleteGroup: (groupName: string) =>
     invoke<void>('avc_delete_group', { groupName }),

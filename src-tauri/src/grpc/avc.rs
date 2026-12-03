@@ -2,8 +2,9 @@ use anyhow::Result;
 
 use crate::grpc::connection::ConnectionManager;
 use crate::proto::avc_proto::{
-    avc_service_client::AvcServiceClient, DeleteGroupRequest, Empty, GetGroupRequest, GroupConfig,
-    GroupInfo, ListGroupsResponse, RenameGroupRequest, StartGroupRequest, StopGroupRequest,
+    avc_service_client::AvcServiceClient, ApplyLocalVoltagePolicyRequest, DeleteGroupRequest, Empty,
+    GetGroupRequest, GroupConfig, GroupInfo, ListGroupsResponse, LocalVoltagePolicy,
+    LocalVoltagePolicyInfo, RenameGroupRequest, StartGroupRequest, StopGroupRequest,
     UpsertGroupRequest,
 };
 
@@ -55,6 +56,34 @@ impl<'a> AvcClient<'a> {
         let channel = self.conn.module_channel("AVC").await?;
         let mut client = AvcServiceClient::new(channel);
         let resp = client.list_groups(Empty {}).await?;
+        Ok(resp.into_inner())
+    }
+
+    pub async fn get_local_voltage_policy(
+        &self,
+        group_name: String,
+    ) -> Result<LocalVoltagePolicyInfo> {
+        let channel = self.conn.module_channel("AVC").await?;
+        let mut client = AvcServiceClient::new(channel);
+        let resp = client
+            .get_local_voltage_policy(GetGroupRequest { group_name })
+            .await?;
+        Ok(resp.into_inner())
+    }
+
+    pub async fn apply_local_voltage_policy(
+        &self,
+        group_name: String,
+        policy: LocalVoltagePolicy,
+    ) -> Result<LocalVoltagePolicyInfo> {
+        let channel = self.conn.module_channel("AVC").await?;
+        let mut client = AvcServiceClient::new(channel);
+        let resp = client
+            .apply_local_voltage_policy(ApplyLocalVoltagePolicyRequest {
+                group_name,
+                policy: Some(policy),
+            })
+            .await?;
         Ok(resp.into_inner())
     }
 

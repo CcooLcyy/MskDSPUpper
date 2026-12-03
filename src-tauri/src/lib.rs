@@ -212,6 +212,8 @@ pub fn run() {
                 commands::avc::avc_upsert_group,
                 commands::avc::avc_rename_group,
                 commands::avc::avc_get_group,
+                commands::avc::avc_get_local_voltage_policy,
+                commands::avc::avc_apply_local_voltage_policy,
                 commands::avc::avc_list_groups,
                 commands::avc::avc_delete_group,
                 commands::avc::avc_start_group,
