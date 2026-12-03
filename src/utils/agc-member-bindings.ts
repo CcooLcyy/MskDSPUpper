@@ -1,51 +1,22 @@
 import type { AgcMemberConfig, AgcSignalSpec, AgcValueSpec, DcEndpoint } from '../adapters';
-import { controlEndpointKey, controlMappingFieldKey } from './control-mapping-editor.ts';
+import { controlMappingFieldKey } from './control-mapping-editor.ts';
 import type { ControlMappingField } from './control-mapping-editor.ts';
 import { pointConnectionKey } from './connection-point-options.ts';
 import type { ConnectionPointOption } from './connection-point-options.ts';
 
 export const AGC_COMMUNICATION_STATE_TAG = '__communication_state';
 
-type AgcCommunicationSourceOption = {
-  value: string;
-  label: string;
-  endpoint?: DcEndpoint;
-  disabled?: boolean;
-};
-
-/** 通信来源只选连接，保留单一下拉框无法直接表达的历史绑定。 */
-export function buildAgcCommunicationSources(
+/** 只有量测来自同一个连接且该连接发布通信状态时，才能自动绑定。 */
+export function findAgcMeasurementCommunicationSource(
   points: ConnectionPointOption[],
   measurements: DcEndpoint[],
-  selected: DcEndpoint[],
-  configured: boolean,
-) {
-  const measurementConnections = new Set(measurements.map(pointConnectionKey));
-  const preferred: AgcCommunicationSourceOption[] = [];
-  const other: AgcCommunicationSourceOption[] = [];
-  for (const { value, endpoint } of points) {
-    if (endpoint.tag !== AGC_COMMUNICATION_STATE_TAG) continue;
-    const matchesMeasurement = measurementConnections.has(pointConnectionKey(endpoint));
-    const connectionLabel = `${endpoint.module_name} / ${endpoint.conn_name}`;
-    const label = matchesMeasurement ? `${connectionLabel}（有功测量点所属连接）` : connectionLabel;
-    (matchesMeasurement ? preferred : other).push({ value, label, endpoint });
-  }
-
-  const sources = [...preferred, ...other];
-  const choices: AgcCommunicationSourceOption[] = [{ value: 'none', label: '不关联' }];
-  const [source] = selected;
-  const current = selected.length === 1
-    ? sources.find(({ value }) => value === controlEndpointKey(source))
-    : undefined;
-  if (current || (!configured && !source)) {
-    return { choices: [...choices, ...sources], value: current?.value ?? 'none' };
-  }
-
-  let label = '已配置（未绑定来源）';
-  if (selected.length > 1) label = `保留已有来源（${selected.length} 个）`;
-  else if (source) label = `${source.module_name} / ${source.conn_name}（已有绑定）`;
-  choices.push({ value: 'existing', label, disabled: true });
-  return { choices: [...choices, ...sources], value: 'existing' };
+): DcEndpoint | undefined {
+  const [measurement] = measurements;
+  if (!measurement) return undefined;
+  const connection = pointConnectionKey(measurement);
+  if (measurements.some((endpoint) => pointConnectionKey(endpoint) !== connection)) return undefined;
+  return points.find(({ endpoint }) => endpoint.tag === AGC_COMMUNICATION_STATE_TAG
+    && pointConnectionKey(endpoint) === connection)?.endpoint;
 }
 
 export const AGC_MEMBER_DIRECTION_BLOCKS = [

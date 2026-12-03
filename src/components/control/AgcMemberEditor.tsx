@@ -1,10 +1,10 @@
-import { Alert, Button, Form, Input, InputNumber, Select, Typography } from 'antd';
+import { Alert, Button, Form, Input, InputNumber, Select, Switch, Typography } from 'antd';
 import type { FormInstance } from 'antd';
 import type { AgcMemberConfig, DcEndpoint } from '../../adapters';
 import { PARAMETER_HELP } from '../help/parameter-help';
 import { controlEndpointKey } from '../../utils/control-mapping-editor';
 import type { AgcMemberEndpoints, AgcMemberPointKind } from '../../utils/agc-member-bindings';
-import { AGC_COMMUNICATION_STATE_TAG, AGC_MEMBER_BOOLEAN_INPUTS, buildAgcCommunicationSources } from '../../utils/agc-member-bindings';
+import { AGC_COMMUNICATION_STATE_TAG, AGC_MEMBER_BOOLEAN_INPUTS, findAgcMeasurementCommunicationSource } from '../../utils/agc-member-bindings';
 import type { ControlAllocationMode } from '../../utils/control-allocation';
 import { compareAgcDecimalTexts } from '../../utils/agc-decimal';
 import { getDecimalTextError, toDecimalInputText } from '../../utils/decimal-input';
@@ -39,10 +39,9 @@ export default function AgcMemberEditor({
   const decreaseBlockTag = Form.useWatch(['decrease_block_input', 'tag'], { form, preserve: true });
   const maintenanceTag = Form.useWatch(['maintenance_status', 'tag'], { form, preserve: true });
   const configuredBooleanTags = { increase_block_input: increaseBlockTag, decrease_block_input: decreaseBlockTag, maintenance_status: maintenanceTag };
-  const communicationBound = Boolean(endpoints.communication_state?.length) || Boolean(communicationTag);
-  const communicationSources = buildAgcCommunicationSources(
-    options, endpoints.p_meas ?? [], endpoints.communication_state ?? [], Boolean(communicationTag),
-  );
+  const communicationEndpoints = endpoints.communication_state ?? [];
+  const communicationBound = communicationEndpoints.length > 0 || Boolean(communicationTag);
+  const measurementCommunicationSource = findAgcMeasurementCommunicationSource(options, endpoints.p_meas ?? []);
   const capacity = Form.useWatch('capacity_kw_decimal', form);
   const handleValuesChange = (changed: Partial<AgcMemberConfig>) => {
     if ('capacity_kw_decimal' in changed) {
@@ -99,14 +98,15 @@ export default function AgcMemberEditor({
       <Typography.Text strong className="agc-member-editor__section-title">绑定已有点位</Typography.Text>
       {pointPicker('p_meas', '有功测量点')}
       {controllable && pointPicker('p_set', '有功设定点')}
-      <Form.Item label="通信状态来源（可选）">
-        <Select<string> aria-label="通信状态来源" showSearch optionFilterProp="label"
-          value={communicationSources.value} options={communicationSources.choices}
-          loading={loading} disabled={loading || Boolean(error) || submitting}
-          onChange={(value) => {
-            const source = communicationSources.choices.find((choice) => choice.value === value);
-            if (!source || source.disabled) return;
-            onSelect('communication_state', source.endpoint ? [source.endpoint] : []);
+      <Form.Item label="监测通信状态" tooltip="开启时自动绑定有功测量点所属连接。关联后，仅通信正常的可控成员参与调节。"
+        extra={!communicationBound && !measurementCommunicationSource
+          ? '有功测量点须来自同一个已提供通信状态的连接。'
+          : communicationBound && !communicationEndpoints.length ? '已配置通信监测，当前没有来源路由。' : undefined}>
+        <Switch aria-label="监测通信状态" checked={communicationBound} loading={loading}
+          disabled={Boolean(error) || submitting || (!communicationBound && !measurementCommunicationSource)}
+          onChange={(enabled) => {
+            if (!enabled) onSelect('communication_state', []);
+            else if (measurementCommunicationSource) onSelect('communication_state', [measurementCommunicationSource]);
           }} />
       </Form.Item>
       {communicationBound && <Form.Item name="communication_timeout_ms" label="通信心跳超时（毫秒）"
@@ -116,7 +116,6 @@ export default function AgcMemberEditor({
         } }]}>
         <InputNumber min={1000} max={3600000} step={1000} precision={0} style={{ width: '100%' }} />
       </Form.Item>}
-      {communicationBound && <Typography.Text type="secondary" className="agc-member-editor__note">关联后仅通信正常的可控成员参与调节，默认超时 30000 毫秒。</Typography.Text>}
       <Typography.Text type="secondary" className="agc-member-editor__note">工程量换算与点位读写在协议点表中配置，AGC 使用 kW 工程量。</Typography.Text>
       <Typography.Text strong className="agc-member-editor__section-title">控制参数</Typography.Text>
       <div className="agc-member-editor__limits">
