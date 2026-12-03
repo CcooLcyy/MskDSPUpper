@@ -2061,6 +2061,7 @@ const AVC: React.FC = () => {
           <Card className="control-config-section control-config-section--command" title="总控指令" size="small" bordered>
             <ControlMappingsEditor mapping={mappings} fields={mappingFields} groupName={currentGroupName}
               title="指令与量测来源" embedded showLocalTags={false}
+              naturalSortInputTag={groupValues?.voltage_meas?.tag?.trim()}
               description="选择电压量测和当前命令模式的外部来源。修改在保存控制组时生效。" />
             {commandMode === 'q_total' && (
               <div style={{ display: 'flex', gap: 16 }}>

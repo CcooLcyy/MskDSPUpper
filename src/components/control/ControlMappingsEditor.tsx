@@ -4,8 +4,10 @@ import type { ControlMappingsDraft } from './useControlMappings';
 import { controlEndpointKey, controlMappingFieldKey } from '../../utils/control-mapping-editor';
 import type { ControlMappingField } from '../../utils/control-mapping-editor';
 
+const pointTagOrder = new Intl.Collator('zh-CN', { numeric: true });
+
 /** 外部映射单独编辑，保留本地 tag 和已有的一对多路由。 */
-export default function ControlMappingsEditor({ mapping, fields, groupName = mapping.groupName, title = '外部点位映射', description, embedded = false, showLocalTags = true }: {
+export default function ControlMappingsEditor({ mapping, fields, groupName = mapping.groupName, title = '外部点位映射', description, embedded = false, showLocalTags = true, naturalSortInputTag }: {
   mapping: ControlMappingsDraft;
   fields: ControlMappingField[];
   groupName?: string;
@@ -13,6 +15,7 @@ export default function ControlMappingsEditor({ mapping, fields, groupName = map
   description?: string;
   embedded?: boolean;
   showLocalTags?: boolean;
+  naturalSortInputTag?: string;
 }) {
   const uniqueFields = [...new Map(fields.filter((field) => field.tag?.trim()).map((field) => [controlMappingFieldKey(field), field])).values()];
   const refresh = <Button size="small" icon={<ReloadOutlined />} loading={mapping.loading} onClick={() => void mapping.refresh()}>刷新点位与映射</Button>;
@@ -36,6 +39,12 @@ export default function ControlMappingsEditor({ mapping, fields, groupName = map
           });
         });
         const externalOptions = [...options.values()].filter((option) => option.endpoint.module_name !== mapping.moduleName || option.endpoint.conn_name !== groupName.trim());
+        if (field.direction === 'input' && field.tag === naturalSortInputTag) {
+          externalOptions.sort((left, right) =>
+            left.endpoint.module_name.localeCompare(right.endpoint.module_name, 'zh-CN')
+            || left.endpoint.conn_name.localeCompare(right.endpoint.conn_name, 'zh-CN')
+            || pointTagOrder.compare(left.endpoint.tag, right.endpoint.tag));
+        }
         return <div key={controlMappingFieldKey(field)} style={{ marginBottom: 16 }}>
           <Space wrap style={{ marginBottom: 6 }}>
             <Typography.Text strong>{field.label}</Typography.Text>
