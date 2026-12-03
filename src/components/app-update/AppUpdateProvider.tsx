@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../../adapters';
-import type { AppUpdateDownloadEvent, AppUpdateInfo, AppUpdateStatus } from '../../adapters';
+import type {
+  AppChannelSwitchInfo, AppUpdateChannelState, AppUpdateDownloadEvent, AppUpdateInfo, AppUpdateStatus,
+} from '../../adapters';
 import { AppUpdateContext } from './app-update-context';
 import { registerPlatformLogoutGuard } from '../../auth/platform-workspace-lifecycle';
 import type {
@@ -22,6 +24,7 @@ const UPDATE_CHECK_INTERVAL_MS = 30_000;
 const APP_UPDATE_METADATA_KEY = 'mskdsp.app-update.pending.v1';
 
 const initialUpdateStatus: AppUpdateStatus = { kind: 'idle', message: '尚未检查客户端更新' };
+const busyUpdateMessage = '当前有上位机更新任务，请等待完成';
 
 function formatError(error: unknown): string {
   return String(error);
@@ -63,6 +66,7 @@ const persistedUpdate = loadPersistedUpdate();
 
 export function AppUpdateProvider({ children }: { children: ReactNode }) {
   const [appVersion, setAppVersion] = useState('-');
+  const [channelState, setChannelState] = useState<AppUpdateChannelState | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(persistedUpdate);
   const [downloadedUpdate, setDownloadedUpdate] = useState<AppUpdateInfo | null>(null);
   const [supersededUpdate, setSupersededUpdate] = useState<AppUpdateInfo | null>(null);
@@ -72,6 +76,7 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
       : initialUpdateStatus,
   );
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [isCheckingChannelSwitch, setIsCheckingChannelSwitch] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [downloadedBytes, setDownloadedBytes] = useState(0);
@@ -85,8 +90,25 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
   const supersededUpdateRef = useRef<AppUpdateInfo | null>(null);
   const isDownloadingUpdateRef = useRef(false);
   const isInstallingUpdateRef = useRef(false);
+  const channelSwitchPhaseRef = useRef<'checking' | 'installing' | 'launched' | null>(null);
   useEffect(() => registerPlatformLogoutGuard(() => isInstallingUpdateRef.current
     ? '客户端更新正在安装，请等待完成后再退出。' : null), []);
+
+  const handleDownloadProgress = useCallback((event: AppUpdateDownloadEvent, finished: AppUpdateStatus) => {
+    switch (event.event) {
+      case 'Started':
+        setTotalBytes(event.data.contentLength ?? null);
+        setDownloadedBytes(0);
+        setUpdateStatus({ kind: 'downloading', message: '已开始下载客户端更新包' });
+        break;
+      case 'Progress':
+        setDownloadedBytes((previous) => previous + event.data.chunkLength);
+        break;
+      case 'Finished':
+        setUpdateStatus(finished);
+        break;
+    }
+  }, []);
 
   const downloadUpdate = useCallback(async (
     update?: AppUpdateInfo,
@@ -107,21 +129,9 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
           : `正在下载客户端 ${target.version}...`,
       });
       try {
-        const downloaded = await api.downloadAppUpdate((event: AppUpdateDownloadEvent) => {
-          switch (event.event) {
-            case 'Started':
-              setTotalBytes(event.data.contentLength ?? null);
-              setDownloadedBytes(0);
-              setUpdateStatus({ kind: 'downloading', message: '已开始下载客户端更新包' });
-              break;
-            case 'Progress':
-              setDownloadedBytes((previous) => previous + event.data.chunkLength);
-              break;
-            case 'Finished':
-              setUpdateStatus({ kind: 'downloading', message: '客户端更新包下载完成，等待安装' });
-              break;
-          }
-        });
+        const downloaded = await api.downloadAppUpdate((event) => handleDownloadProgress(
+          event, { kind: 'downloading', message: '客户端更新包下载完成，等待安装' },
+        ));
         setDownloadedUpdate(downloaded);
         downloadedUpdateRef.current = downloaded;
         setAvailableUpdate(downloaded);
@@ -149,11 +159,15 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
     })();
     downloadingPromiseRef.current = promise;
     return promise;
-  }, []);
+  }, [handleDownloadProgress]);
 
   const checkForUpdate = useCallback(async (options: AppUpdateCheckOptions = {}) => {
     if (checkingPromiseRef.current) return checkingPromiseRef.current;
     const silent = options.silent === true;
+    if (channelSwitchPhaseRef.current || isInstallingUpdateRef.current) {
+      if (silent) return null;
+      throw new Error(busyUpdateMessage);
+    }
     const promise = (async () => {
       let checkedUpdate: AppUpdateInfo | null = null;
       if (!silent) {
@@ -219,6 +233,20 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
     return promise;
   }, [downloadUpdate]);
 
+  const checkForChannelSwitch = useCallback(async () => {
+    if (!channelState?.switchTarget) return null;
+    if (channelSwitchPhaseRef.current || isInstallingUpdateRef.current) throw new Error(busyUpdateMessage);
+    channelSwitchPhaseRef.current = 'checking';
+    setIsCheckingChannelSwitch(true);
+    try {
+      await checkingPromiseRef.current?.catch(() => undefined);
+      return await api.checkAppChannelSwitch();
+    } finally {
+      channelSwitchPhaseRef.current = null;
+      setIsCheckingChannelSwitch(false);
+    }
+  }, [channelState]);
+
   useEffect(() => { availableUpdateRef.current = availableUpdate; }, [availableUpdate]);
   useEffect(() => { downloadedUpdateRef.current = downloadedUpdate; }, [downloadedUpdate]);
   useEffect(() => { supersededUpdateRef.current = supersededUpdate; }, [supersededUpdate]);
@@ -236,23 +264,30 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const runInstallFlow = useCallback(
-    (flow: () => Promise<AppUpdateInstallResult>): Promise<AppUpdateInstallResult> => {
-      if (installingPromiseRef.current) return installingPromiseRef.current;
+    (flow: () => Promise<AppUpdateInstallResult>, switchChannel = false): Promise<AppUpdateInstallResult> => {
+      if (channelSwitchPhaseRef.current) return Promise.reject(new Error(busyUpdateMessage));
+      if (installingPromiseRef.current) {
+        return switchChannel ? Promise.reject(new Error(busyUpdateMessage)) : installingPromiseRef.current;
+      }
+      if (switchChannel) channelSwitchPhaseRef.current = 'installing';
       const promise = (async () => {
         isInstallingUpdateRef.current = true;
         setIsInstallingUpdate(true);
         try {
+          // 等待已有的普通更新检查（含自动下载），再访问安装资源。
+          if (checkingPromiseRef.current) await checkingPromiseRef.current.catch(() => undefined);
           return await flow();
         } catch (error) {
           // 下载流程已写入更具体的失败原因时保留它，避免被这里的通用文案覆盖。
           setUpdateStatus((previous) => previous.kind === 'error'
             ? previous
-            : { kind: 'error', message: `安装客户端更新失败: ${formatError(error)}` });
+            : { kind: 'error', message: `${switchChannel ? '切换上位机更新通道' : '安装客户端更新'}失败: ${formatError(error)}` });
           throw error;
         } finally {
           isInstallingUpdateRef.current = false;
           setIsInstallingUpdate(false);
           installingPromiseRef.current = null;
+          if (channelSwitchPhaseRef.current === 'installing') channelSwitchPhaseRef.current = null;
         }
       })();
       installingPromiseRef.current = promise;
@@ -263,11 +298,6 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
 
   const installUpdate = useCallback(
     () => runInstallFlow(async () => {
-      // 后台检查可能正在进行，先等它结束，避免两处并发访问同一份 updater 资源。
-      if (checkingPromiseRef.current) {
-        await checkingPromiseRef.current.catch(() => undefined);
-      }
-
       const downloaded = downloadedUpdateRef.current;
       if (!downloaded) throw new Error('客户端更新包尚未下载完成，请等待自动下载');
 
@@ -312,6 +342,34 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
     [downloadUpdate, performInstall, runInstallFlow],
   );
 
+  const installChannelSwitch = useCallback(async (target: AppChannelSwitchInfo) => {
+    if (target.targetChannel !== channelState?.switchTarget) throw new Error('当前无法切换到该通道');
+    return runInstallFlow(async () => {
+      setIsDownloadingUpdate(true);
+      setDownloadedBytes(0);
+      setTotalBytes(null);
+      setUpdateStatus({ kind: 'downloading', message: `正在下载上位机 ${target.version}...` });
+      try {
+        const update = await api.installAppChannelSwitch(target.packageId, (event) => {
+          handleDownloadProgress(event, { kind: 'installing', message: `正在安装上位机 ${target.version}...` });
+          if (event.event === 'Finished') setIsDownloadingUpdate(false);
+        });
+        channelSwitchPhaseRef.current = 'launched';
+        setAvailableUpdate(null);
+        availableUpdateRef.current = null;
+        setDownloadedUpdate(null);
+        downloadedUpdateRef.current = null;
+        setSupersededUpdate(null);
+        supersededUpdateRef.current = null;
+        clearPersistedUpdate();
+        setUpdateStatus({ kind: 'installer-launched', message: `已启动上位机 ${update.version} 的安装程序，安装完成后将重新启动上位机` });
+        return { kind: 'installed', update };
+      } finally {
+        setIsDownloadingUpdate(false);
+      }
+    }, true);
+  }, [channelState, handleDownloadProgress, runInstallFlow]);
+
   const relaunchAfterUpdate = useCallback(async () => {
     try { await api.relaunchApp(); } catch (error) {
       setUpdateStatus({ kind: 'error', message: `重启客户端失败: ${formatError(error)}` });
@@ -326,10 +384,18 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
   }, [checkForUpdate]);
 
   useEffect(() => {
+    let active = true;
+    void api.getAppUpdateChannelState().then((state) => {
+      if (active) setChannelState(state);
+    }).catch((error) => { console.warn('读取上位机更新通道失败:', error); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
     const timer = window.setInterval(() => {
       // 已下载的待安装包不再冻结后台检查：仍要发现通道后续发布的版本；
-      // 只有正在下载或安装时才跳过本轮，避免并发任务。
-      if (isDownloadingUpdateRef.current || isInstallingUpdateRef.current) return;
+      // 下载、安装和主动切换期间跳过本轮，切换启动安装程序后等待重启。
+      if (isDownloadingUpdateRef.current || isInstallingUpdateRef.current || channelSwitchPhaseRef.current) return;
       void checkForUpdate({ silent: true }).catch((error) => { console.warn('客户端后台更新检查失败:', error); });
     }, UPDATE_CHECK_INTERVAL_MS);
     return () => window.clearInterval(timer);
@@ -339,12 +405,14 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<AppUpdateContextValue>(() => ({
     appVersion,
+    channelState,
     availableUpdate,
     downloadedUpdate,
     downloadedVersion: downloadedUpdate?.version ?? null,
     supersededUpdate,
     updateStatus,
     isCheckingUpdate,
+    isCheckingChannelSwitch,
     isDownloadingUpdate,
     isInstallingUpdate,
     isUpdateDownloaded: downloadedUpdate !== null,
@@ -352,12 +420,15 @@ export function AppUpdateProvider({ children }: { children: ReactNode }) {
     totalBytes,
     hasAvailableUpdate: Boolean(availableUpdate) || downloadedUpdate !== null,
     checkForUpdate,
+    checkForChannelSwitch,
+    installChannelSwitch,
     installUpdate,
     installDownloadedUpdate,
     acceptLatestUpdate,
     relaunchAfterUpdate,
-  }), [acceptLatestUpdate, appVersion, availableUpdate, checkForUpdate, downloadedBytes, downloadedUpdate,
-    installDownloadedUpdate, installUpdate, isCheckingUpdate, isDownloadingUpdate, isInstallingUpdate,
+  }), [acceptLatestUpdate, appVersion, availableUpdate, channelState, checkForChannelSwitch, checkForUpdate,
+    downloadedBytes, downloadedUpdate, installChannelSwitch, installDownloadedUpdate, installUpdate,
+    isCheckingChannelSwitch, isCheckingUpdate, isDownloadingUpdate, isInstallingUpdate,
     relaunchAfterUpdate, supersededUpdate, totalBytes, updateStatus]);
 
   return <AppUpdateContext.Provider value={value}>{children}</AppUpdateContext.Provider>;

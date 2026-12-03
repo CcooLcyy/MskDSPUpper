@@ -7,7 +7,7 @@ use crate::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -18,6 +18,8 @@ use tokio::sync::Mutex;
 const PRODUCT: &str = "mskdsp-upper";
 const PLATFORM: &str = "windows-x86_64-nsis";
 const EVENT: &str = "app-update-download-progress";
+const INSTALL_SOURCE_FILE: &str = "mskdsp-upper-install-source";
+const CHANNEL_SWITCH_CAPABILITY: &str = "[mskdsp-upper-channel-switch-v1]";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +29,23 @@ pub struct AppUpdateInfo {
     pub date: Option<String>,
     pub body: Option<String>,
     pub raw_json: serde_json::Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateChannelState {
+    current_channel: &'static str,
+    switch_target: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppChannelSwitchInfo {
+    #[serde(flatten)]
+    update: AppUpdateInfo,
+    package_id: String,
+    target_channel: &'static str,
+    is_downgrade: bool,
 }
 
 #[derive(Clone)]
@@ -45,6 +64,7 @@ struct Ready {
 struct UpdateState {
     pending: Option<Candidate>,
     ready: Option<Ready>,
+    switch_pending: Option<Candidate>,
 }
 
 impl UpdateState {
@@ -55,6 +75,7 @@ impl UpdateState {
     fn release(&mut self) {
         self.pending = None;
         self.ready = None;
+        self.switch_pending = None;
     }
 }
 
@@ -137,14 +158,65 @@ fn channel(version: &str) -> &'static str {
     }
 }
 
+fn installed_from_ci(install_dir: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(install_dir.join(INSTALL_SOURCE_FILE)) else {
+        return false;
+    };
+    let mut origin = String::new();
+    file.take(8).read_to_string(&mut origin).is_ok()
+        && matches!(origin.as_str(), "ci" | "ci\n" | "ci\r\n")
+}
+
+fn channel_state(version: &str, install_dir: &Path) -> AppUpdateChannelState {
+    let current_channel = channel(version);
+    let switch_target = installed_from_ci(install_dir).then_some(match current_channel {
+        "ci" => "stable",
+        _ => "ci",
+    });
+    AppUpdateChannelState {
+        current_channel,
+        switch_target,
+    }
+}
+
+fn switch_release_notes(notes: &str) -> Option<&str> {
+    let (notes, capability) = notes.trim_end().rsplit_once('\n')?;
+    (capability.trim_end_matches('\r') == CHANNEL_SWITCH_CAPABILITY).then_some(notes.trim_end())
+}
+
+fn supports_switch(package: &Package, selected_channel: &str) -> bool {
+    platform_software::metadata(package).is_ok_and(|metadata| {
+        channel(&metadata.version) == selected_channel
+            && switch_release_notes(&metadata.notes).is_some()
+    })
+}
+
+fn accepts_regular_package(package: &Package, current_channel: &str, ci_origin: bool) -> bool {
+    platform_software::metadata(package).is_ok_and(|metadata| {
+        match switch_release_notes(&metadata.notes) {
+            Some(_) => channel(&metadata.version) == current_channel,
+            None => !ci_origin,
+        }
+    })
+}
+
 fn candidate(
     package: Package,
     endpoint: String,
     current_version: &str,
 ) -> Result<Option<Candidate>, String> {
-    let channel = channel(current_version).to_string();
-    validate_update_channel(current_version, &channel)?;
-    platform_software::matches_selection(&package, PRODUCT, PLATFORM, &channel)?;
+    let channel = channel(current_version);
+    validate_update_channel(current_version, channel)?;
+    candidate_for_channel(package, endpoint, current_version, channel)
+}
+
+fn candidate_for_channel(
+    package: Package,
+    endpoint: String,
+    current_version: &str,
+    channel: &str,
+) -> Result<Option<Candidate>, String> {
+    platform_software::matches_selection(&package, PRODUCT, PLATFORM, channel)?;
     let metadata = platform_software::metadata(&package)?;
     if metadata.version == current_version {
         return Ok(None);
@@ -156,20 +228,51 @@ fn candidate(
         current_version: current_version.into(),
         version: metadata.version.clone(),
         date: Some(package.published_at.clone()),
-        body: Some(metadata.notes.clone()),
+        body: Some(switch_release_notes(&metadata.notes).unwrap_or(&metadata.notes).into()),
         raw_json: serde_json::json!({"packageId":package.id,"sha256":metadata.sha256,"channel":channel,"platform":metadata.platform,"sourceSha":metadata.source_sha}),
     };
     Ok(Some(Candidate {
         package,
         endpoint,
-        channel,
+        channel: channel.into(),
         info,
     }))
 }
 
 fn validate_candidate(current_version: &str, candidate: &Candidate) -> Result<(), String> {
     validate_update_channel(current_version, &candidate.channel)?;
+    if candidate.channel != channel(current_version) {
+        return Err("普通更新包与当前上位机更新通道不一致".into());
+    }
     platform_software::matches_selection(&candidate.package, PRODUCT, PLATFORM, &candidate.channel)
+}
+
+fn validate_regular_candidate(
+    current_version: &str,
+    ci_origin: bool,
+    candidate: &Candidate,
+) -> Result<(), String> {
+    validate_candidate(current_version, candidate)?;
+    if !accepts_regular_package(&candidate.package, &candidate.channel, ci_origin) {
+        return Err("待安装包与当前安装的更新通道或切换能力不兼容，请重新检查更新".into());
+    }
+    Ok(())
+}
+
+fn validate_switch_candidate(
+    target: Option<&str>,
+    package_id: &str,
+    candidate: &Candidate,
+) -> Result<(), String> {
+    let target = target.ok_or("只有通过 CI 安装的上位机支持切换通道")?;
+    if candidate.package.id != package_id || candidate.channel != target {
+        return Err("待切换的上位机安装包已变化，请重新确认目标版本".into());
+    }
+    platform_software::matches_selection(&candidate.package, PRODUCT, PLATFORM, target)?;
+    if !supports_switch(&candidate.package, target) {
+        return Err("目标上位机安装包不支持通道切换".into());
+    }
+    Ok(())
 }
 
 fn local_update<R: tauri::Runtime>(
@@ -197,7 +300,7 @@ fn local_update<R: tauri::Runtime>(
             target: PLATFORM.into(),
             signature: metadata.signature.clone(),
             source: source.parse().map_err(|_| "平台软件来源标识不合法")?,
-            body: Some(metadata.notes.clone()),
+            body: candidate.info.body.clone(),
             raw_json: candidate.info.raw_json.clone(),
         })
         .map_err(|_| "构造本地签名安装对象失败".into())
@@ -217,10 +320,13 @@ pub async fn check_app_update(
 ) -> Result<Option<AppUpdateInfo>, String> {
     let current = app.package_info().version.to_string();
     validate_update_channel(&current, channel(&current))?;
+    let ci_origin = installed_from_ci(state.runtime_paths.executable_dir());
     let endpoint = platform_software::configured_endpoint(&state)?;
     tracing::info!(channel = channel(&current), "开始查询平台上位机更新目录");
     let package = PlatformCatalog::new(&endpoint)?
-        .latest(PRODUCT, PLATFORM, channel(&current))
+        .latest_matching(PRODUCT, PLATFORM, channel(&current), |package| {
+            accepts_regular_package(package, channel(&current), ci_origin)
+        })
         .await?;
     let pending = package
         .map(|package| candidate(package, endpoint, &current))
@@ -233,14 +339,71 @@ pub async fn check_app_update(
 }
 
 #[tauri::command]
+pub fn get_app_update_channel_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppUpdateChannelState {
+    channel_state(
+        &app.package_info().version.to_string(),
+        state.runtime_paths.executable_dir(),
+    )
+}
+
+#[tauri::command]
+pub async fn check_app_channel_switch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AppChannelSwitchInfo>, String> {
+    let current = app.package_info().version.to_string();
+    let target_channel = channel_state(&current, state.runtime_paths.executable_dir())
+        .switch_target
+        .ok_or("只有通过 CI 安装的上位机支持切换通道")?;
+    let store = &state.app_updates;
+    let _operation = store.operation.lock().await;
+    store.inner.lock().await.switch_pending = None;
+    let endpoint = platform_software::configured_endpoint(&state)?;
+    tracing::info!(target_channel, "开始查询可切换的上位机安装包");
+    let Some(package) = PlatformCatalog::new(&endpoint)?
+        .latest_matching(PRODUCT, PLATFORM, target_channel, |package| {
+            supports_switch(package, target_channel)
+        })
+        .await?
+    else {
+        tracing::info!(target_channel, "目标通道没有支持切换的上位机安装包");
+        return Ok(None);
+    };
+    let Some(candidate) = candidate_for_channel(package, endpoint, &current, target_channel)? else {
+        return Ok(None);
+    };
+    let target_version = candidate
+        .info
+        .version
+        .parse()
+        .map_err(|_| "目标上位机版本格式不合法")?;
+    let info = AppChannelSwitchInfo {
+        update: candidate.info.clone(),
+        package_id: candidate.package.id.clone(),
+        target_channel,
+        is_downgrade: app.package_info().version > target_version,
+    };
+    store.inner.lock().await.switch_pending = Some(candidate);
+    Ok(Some(info))
+}
+
+fn validate_task_id(task_id: &str) -> Result<(), String> {
+    if task_id.is_empty() || task_id.len() > 128 {
+        return Err("上位机下载任务标识不合法".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn download_app_update(
     app: AppHandle,
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<AppUpdateInfo, String> {
-    if task_id.is_empty() || task_id.len() > 128 {
-        return Err("上位机下载任务标识不合法".into());
-    }
+    validate_task_id(&task_id)?;
     let store = Arc::clone(&state.app_updates);
     let _operation = store.operation.lock().await;
     let candidate = store
@@ -250,8 +413,26 @@ pub async fn download_app_update(
         .pending
         .clone()
         .ok_or("没有可下载的上位机更新")?;
-    validate_candidate(&app.package_info().version.to_string(), &candidate)?;
-    if platform_software::configured_endpoint(&state)? != candidate.endpoint {
+    validate_regular_candidate(
+        &app.package_info().version.to_string(),
+        installed_from_ci(state.runtime_paths.executable_dir()),
+        &candidate,
+    )?;
+    let directory = state.runtime_paths.cache_dir().join("upper-update");
+    let ready = download_candidate(&app, &state, candidate, &directory, &task_id).await?;
+    let info = ready.candidate.info.clone();
+    store.inner.lock().await.ready = Some(ready);
+    Ok(info)
+}
+
+async fn download_candidate(
+    app: &AppHandle,
+    state: &AppState,
+    candidate: Candidate,
+    directory: &Path,
+    task_id: &str,
+) -> Result<Ready, String> {
+    if platform_software::configured_endpoint(state)? != candidate.endpoint {
         return Err("平台地址已变化，请重新检查更新".into());
     }
     let catalog = PlatformCatalog::new(&candidate.endpoint)?;
@@ -262,12 +443,11 @@ pub async fn download_app_update(
         return Err("平台包身份已变化，请重新检查更新".into());
     }
     let metadata = platform_software::metadata(&package)?;
-    let directory = state.runtime_paths.cache_dir().join("upper-update");
     let path = directory.join(format!("{}.exe", metadata.sha256));
     let partial = directory.join(format!("{}.part", metadata.sha256));
     emit(
-        &app,
-        &task_id,
+        app,
+        task_id,
         "Started",
         Some(serde_json::json!({"contentLength":metadata.size})),
     );
@@ -279,8 +459,8 @@ pub async fn download_app_update(
                 .download(&package, &partial, |offset, _| {
                     if offset >= last {
                         emit(
-                            &app,
-                            &task_id,
+                            app,
+                            task_id,
                             "Progress",
                             Some(serde_json::json!({"chunkLength":offset-last})),
                         );
@@ -293,7 +473,7 @@ pub async fn download_app_update(
         let bytes = tokio::fs::read(source)
             .await
             .map_err(|e| format!("读取上位机签名安装包失败：{e}"))?;
-        local_update(&app, &candidate)?
+        local_update(app, &candidate)?
             .verify(&bytes)
             .map_err(|_| "上位机更新包的 Tauri 签名校验失败")?;
         if source == &partial {
@@ -306,16 +486,12 @@ pub async fn download_app_update(
                 .await
                 .map_err(|e| format!("保存上位机更新包失败：{e}"))?;
         }
-        store.inner.lock().await.ready = Some(Ready {
-            candidate: candidate.clone(),
-            path: path.clone(),
-        });
-        if let Err(error) = cleanup_download_cache(&directory, &path).await {
+        if let Err(error) = cleanup_download_cache(directory, &path).await {
             tracing::warn!(%error, "扫描上位机历史更新缓存失败，当前已验签安装包仍可安装");
         }
-        emit(&app, &task_id, "Finished", None);
-        tracing::info!(package_id = %package.id, "上位机更新包完整性与签名校验完成，等待手动安装");
-        Ok(candidate.info.clone())
+        emit(app, task_id, "Finished", None);
+        tracing::info!(package_id = %package.id, "上位机安装包通过完整性与签名校验");
+        Ok(Ready { candidate, path })
     }
     .await;
     if let Err(error) = &result {
@@ -338,7 +514,58 @@ pub async fn install_app_update(
         .ready
         .clone()
         .ok_or("没有已下载且验签的上位机更新包")?;
-    validate_candidate(&app.package_info().version.to_string(), &ready.candidate)?;
+    validate_regular_candidate(
+        &app.package_info().version.to_string(),
+        installed_from_ci(state.runtime_paths.executable_dir()),
+        &ready.candidate,
+    )?;
+    let info = install_ready(&app, ready).await?;
+    store.inner.lock().await.ready = None;
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn install_app_channel_switch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_id: String,
+    task_id: String,
+) -> Result<AppUpdateInfo, String> {
+    validate_task_id(&task_id)?;
+    let store = &state.app_updates;
+    let _operation = store.operation.lock().await;
+    let current = app.package_info().version.to_string();
+    let install_dir = state.runtime_paths.executable_dir();
+    let candidate = store
+        .inner
+        .lock()
+        .await
+        .switch_pending
+        .clone()
+        .ok_or("请先检查并确认上位机切换目标")?;
+    validate_switch_candidate(
+        channel_state(&current, install_dir).switch_target,
+        &package_id,
+        &candidate,
+    )?;
+    let directory = state
+        .runtime_paths
+        .cache_dir()
+        .join("upper-update")
+        .join("switch");
+    let ready = download_candidate(&app, &state, candidate, &directory, &task_id).await?;
+    validate_switch_candidate(
+        channel_state(&current, install_dir).switch_target,
+        &package_id,
+        &ready.candidate,
+    )?;
+    tracing::info!(target_channel = %ready.candidate.channel, %package_id, "已确认从应用内切换上位机通道");
+    let info = install_ready(&app, ready).await?;
+    store.inner.lock().await.switch_pending = None;
+    Ok(info)
+}
+
+async fn install_ready(app: &AppHandle, ready: Ready) -> Result<AppUpdateInfo, String> {
     let metadata = platform_software::metadata(&ready.candidate.package)?;
     let bytes = tokio::fs::read(&ready.path)
         .await
@@ -348,13 +575,12 @@ pub async fn install_app_update(
     {
         return Err("待安装上位机包已损坏，拒绝进入安装器".into());
     }
-    let update = local_update(&app, &ready.candidate)?;
+    let update = local_update(app, &ready.candidate)?;
     tracing::info!(package_id = %ready.candidate.package.id, "开始对上位机更新包再次验签并交由原 NSIS 安装流程处理");
     tokio::task::spawn_blocking(move || update.install_verified(&bytes))
         .await
         .map_err(|_| "上位机安装任务异常退出")?
         .map_err(|_| "上位机更新签名校验或安装器执行失败")?;
-    store.inner.lock().await.ready = None;
     Ok(ready.candidate.info)
 }
 
@@ -497,6 +723,7 @@ mod tests {
             .unwrap();
         let mut state = UpdateState {
             pending: Some(candidate.clone()),
+            switch_pending: Some(candidate.clone()),
             ready: Some(Ready {
                 candidate,
                 path: path.clone(),
@@ -505,6 +732,7 @@ mod tests {
         state.release();
         assert!(state.pending.is_none());
         assert!(state.ready.is_none());
+        assert!(state.switch_pending.is_none());
         assert!(path.is_file());
     }
 
@@ -557,6 +785,7 @@ mod tests {
             .unwrap();
         let mut state = UpdateState {
             pending: Some(candidate.clone()),
+            switch_pending: Some(candidate.clone()),
             ready: Some(Ready {
                 candidate,
                 path: "old.exe".into(),
@@ -564,7 +793,58 @@ mod tests {
         };
         state.checked(None);
         assert!(state.pending.is_none());
+        assert!(state.switch_pending.is_some());
         assert_eq!(state.ready.unwrap().path, PathBuf::from("old.exe"));
+    }
+
+    #[test]
+    fn channel_switch_follows_installation_origin() {
+        let root = CacheTestDir::new();
+        assert_eq!(channel_state("0.9.0", &root.0).switch_target, None);
+        assert_eq!(channel_state("0.9.0-ci.123", &root.0).switch_target, None);
+        let marker = root.0.join(INSTALL_SOURCE_FILE);
+        std::fs::write(&marker, "ci\r\n").unwrap();
+        assert_eq!(channel_state("0.9.0-ci.123", &root.0).switch_target, Some("stable"));
+        assert_eq!(channel_state("0.9.0", &root.0).switch_target, Some("ci"));
+        std::fs::write(&marker, "ci\0stale").unwrap();
+        assert_eq!(channel_state("0.9.0", &root.0).switch_target, None);
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(channel_state("0.9.0", &root.0).switch_target, None);
+    }
+
+    #[test]
+    fn switch_requires_a_confirmed_compatible_package_in_the_target_channel() {
+        let mut package = package();
+        let mut preview = candidate_for_channel(
+            package.clone(),
+            "http://127.0.0.1:50000".into(),
+            "0.7.2",
+            "ci",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(validate_switch_candidate(Some("ci"), "test-package", &preview).is_err());
+
+        package.metadata.as_mut().unwrap().notes =
+            format!("CI 构建说明\n{CHANNEL_SWITCH_CAPABILITY}");
+        package.channels.push("stable".into());
+        preview = candidate_for_channel(package, "http://127.0.0.1:50000".into(), "0.7.2", "ci")
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.info.body.as_deref(), Some("CI 构建说明"));
+        assert!(validate_switch_candidate(Some("ci"), "test-package", &preview).is_ok());
+        assert!(validate_switch_candidate(None, "test-package", &preview).is_err());
+        assert!(validate_switch_candidate(Some("ci"), "other-package", &preview).is_err());
+        assert!(!supports_switch(&preview.package, "stable"));
+        assert!(!accepts_regular_package(&preview.package, "stable", false));
+
+        let mut stable = preview.package;
+        stable.metadata.as_mut().unwrap().version = "0.7.2".into();
+        assert!(supports_switch(&stable, "stable"));
+        stable.metadata.as_mut().unwrap().notes = "历史 Stable 正式构建".into();
+        assert!(!supports_switch(&stable, "stable"));
+        assert!(accepts_regular_package(&stable, "stable", false));
+        assert!(!accepts_regular_package(&stable, "stable", true));
     }
 
     #[test]

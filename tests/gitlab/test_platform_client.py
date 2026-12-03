@@ -169,11 +169,25 @@ class GitHubIdentityTests(UpperIdentityTests):
         source.write_text(json.dumps(dict(channel="ci", channelLabel="ci", platform="windows-x64",
                                          shortSha="aaaaaaa", effectiveVersion=self.data["version"], baseVersion="0.7.1",
                                          releaseTitle="CI", repository="other/upper")), encoding="utf-8")
+        destination = self.root / "frozen"
+        config_path = self.root / "tauri.ci.conf.json"
+        hook = self.root / "install-source.ci.nsh"
+        (self.root / "src-tauri").mkdir()
+        config = dict(version=self.data["version"], bundle=dict(targets="nsis", windows=dict(nsis=dict(
+            installerHooks="../install-source.ci.nsh"))))
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        template = (ROOT / "scripts/workflow/install-source.nsh").read_text(encoding="utf-8")
         with patch.dict(os.environ, self.environment, clear=True), patch.object(freeze_metadata.subprocess, "run",
                 return_value=CompletedProcess([], 0, "a" * 40 + "\n")), redirect_stdout(io.StringIO()):
-            freeze_metadata.freeze(source, self.root / "frozen")
-        frozen = json.loads((self.root / "frozen/upload-metadata.json").read_text(encoding="utf-8"))
-        self.assertEqual(frozen, self.data)
+            freeze_metadata.freeze(source, destination)
+            frozen_metadata = destination / "upload-metadata.json"
+            self.assertEqual(json.loads(frozen_metadata.read_text(encoding="utf-8")), self.data)
+            with self.assertRaisesRegex(self.client.ClientError, "安装来源 Hook"):
+                freeze_metadata.freeze(source, destination, config_path)
+            hook.write_text("!define MSKDSP_UPPER_CI_INSTALLER\n" + template, encoding="utf-8")
+            freeze_metadata.freeze(source, destination, config_path)
+            frozen = json.loads(frozen_metadata.read_text(encoding="utf-8"))
+            self.assertEqual(frozen, {**self.data, "notes": "CI\n[mskdsp-upper-channel-switch-v1]"})
 
 
 class ProtocolSnapshotTests(unittest.TestCase):

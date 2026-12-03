@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { AppUpdateInfo, AppUpdateStatus } from '../../adapters';
+import type { AppChannelSwitchInfo, AppUpdateChannelState, AppUpdateInfo, AppUpdateStatus } from '../../adapters';
 
 export interface AppUpdateCheckOptions {
   silent?: boolean;
@@ -17,6 +17,7 @@ export type AppUpdateInstallResult =
 
 export interface AppUpdateContextValue {
   appVersion: string;
+  channelState: AppUpdateChannelState | null;
   /** 通道最近一次检查给出的可用版本。 */
   availableUpdate: AppUpdateInfo | null;
   /** 当前进程中已下载、等待安装的那一份包（同一时刻最多一份）。 */
@@ -27,6 +28,7 @@ export interface AppUpdateContextValue {
   supersededUpdate: AppUpdateInfo | null;
   updateStatus: AppUpdateStatus;
   isCheckingUpdate: boolean;
+  isCheckingChannelSwitch: boolean;
   isDownloadingUpdate: boolean;
   isInstallingUpdate: boolean;
   isUpdateDownloaded: boolean;
@@ -34,6 +36,8 @@ export interface AppUpdateContextValue {
   totalBytes: number | null;
   hasAvailableUpdate: boolean;
   checkForUpdate: (options?: AppUpdateCheckOptions) => Promise<AppUpdateInfo | null>;
+  checkForChannelSwitch: () => Promise<AppChannelSwitchInfo | null>;
+  installChannelSwitch: (target: AppChannelSwitchInfo) => Promise<AppUpdateInstallResult>;
   /** 安装前先做一次最终检查；发现不同版本时返回 `needs-choice`，不自动安装。 */
   installUpdate: () => Promise<AppUpdateInstallResult>;
   /** 跳过最终检查，直接安装已下载的那一份包。 */
