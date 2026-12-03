@@ -1,6 +1,8 @@
 use super::{
     close_handle, remote_child, require_remote_directory, sftp_error, validate_remote_path, FileError,
+    HostVerifier,
 };
+use russh::client::Handle;
 use russh_sftp::{
     client::{error::Error as SftpError, RawSftpSession},
     protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
@@ -19,6 +21,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::spawn_blocking,
 };
+
+#[path = "remote_ssh_log_snapshot.rs"]
+mod log_snapshot;
+use log_snapshot::{is_active_module_log, LogSnapshot};
 
 const BLOCK: usize = 32 * 1024;
 const DOWNLOAD_PREFIX: &str = ".mskdsp-download-";
@@ -101,6 +107,7 @@ impl DownloadReporter {
 }
 
 pub(super) async fn download(
+    ssh: &Handle<HostVerifier>,
     sftp: &RawSftpSession,
     remote: &str,
     downloads: &Path,
@@ -117,7 +124,7 @@ pub(super) async fn download(
         .await
         .map_err(|_| "创建本地下载暂存目录失败")??;
     let source = stage.path.join("payload");
-    let copied = download_tree(sftp, remote, &source, &stage.path, &mut reporter).await;
+    let copied = download_tree(ssh, sftp, remote, &source, &stage.path, &mut reporter).await;
     if copied.is_ok() {
         reporter.start_saving();
     }
@@ -221,6 +228,7 @@ fn validate_windows_component(name: &str) -> Result<(), FileError> {
 }
 
 async fn download_tree(
+    ssh: &Handle<HostVerifier>,
     sftp: &RawSftpSession,
     remote: &str,
     local: &Path,
@@ -241,7 +249,12 @@ async fn download_tree(
         return Err("本地暂存路径超出下载目录或经过了链接".into());
     }
     match kind {
-        Kind::File => download_file(sftp, remote, local, reporter).await?,
+        Kind::File if is_active_module_log(remote) => {
+            let snapshot = LogSnapshot::open(ssh, remote).await?;
+            let downloaded = download_file(sftp, snapshot.path(), remote, local, reporter).await;
+            snapshot.finish(downloaded).await?;
+        }
+        Kind::File => download_file(sftp, remote, remote, local, reporter).await?,
         Kind::Directory => {
             fs::create_dir(local)
                 .await
@@ -267,7 +280,8 @@ async fn download_tree(
                         validate_windows_component(&name)?;
                         let child = remote_child(remote, &name)?;
                         let destination = local.join(name);
-                        Box::pin(download_tree(sftp, &child, &destination, stage, reporter)).await?;
+                        Box::pin(download_tree(ssh, sftp, &child, &destination, stage, reporter))
+                            .await?;
                     }
                 }
                 Ok(())
@@ -281,7 +295,8 @@ async fn download_tree(
 
 async fn download_file(
     sftp: &RawSftpSession,
-    remote: &str,
+    source: &str,
+    original: &str,
     local: &Path,
     reporter: &mut DownloadReporter,
 ) -> Result<(), FileError> {
@@ -292,7 +307,7 @@ async fn download_file(
         .await
         .map_err(|error| local_error("创建本地文件失败", error))?;
     let handle = sftp
-        .open(remote, OpenFlags::READ, FileAttributes::empty())
+        .open(source, OpenFlags::READ, FileAttributes::empty())
         .await
         .map_err(|error| sftp_error("打开远程文件失败", error))?
         .handle;
@@ -305,7 +320,7 @@ async fn download_file(
         if before.file_type() != FileType::File {
             return Err("只能下载普通文件".into());
         }
-        reporter.start_file(remote, before.size);
+        reporter.start_file(original, before.size);
         let mut offset = 0_u64;
         loop {
             match sftp.read(handle.as_str(), offset, BLOCK as u32).await {

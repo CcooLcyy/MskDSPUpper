@@ -165,6 +165,8 @@ struct Echo {
     pending: HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
     shell: Option<russh::ChannelId>,
     sftp_rejected: bool,
+    snapshot: Arc<Mutex<SnapshotFixture>>,
+    snapshot_channel: Option<russh::ChannelId>,
 }
 impl russh::server::Handler for Echo {
     type Error = russh::Error;
@@ -228,7 +230,55 @@ impl russh::server::Handler for Echo {
             session.channel_failure(id)?;
         } else {
             session.channel_success(id)?;
-            russh_sftp::server::run(channel.into_stream(), TestDirectory::default()).await;
+            let directory = TestDirectory { snapshot: self.snapshot.clone(), ..Default::default() };
+            tokio::spawn(russh_sftp::server::run(channel.into_stream(), directory));
+        }
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: russh::ChannelId,
+        command: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let command = std::str::from_utf8(command).unwrap();
+        let arguments = format!(" mskdsp-log-snapshot '{ACTIVE_LOG}' '");
+        let (_, directory) = command
+            .rsplit_once(arguments.as_str())
+            .expect("expected log snapshot command");
+        let directory = directory.strip_suffix('\'').unwrap();
+        let suffix = directory.strip_prefix("/tmp/.mskdsp-log-snapshot-").unwrap();
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        {
+            let mut snapshot = self.snapshot.lock();
+            assert!(snapshot.path.replace(format!("{directory}/snapshot")).is_none());
+            snapshot.handle_closed = false;
+        }
+        assert!(self.snapshot_channel.replace(channel).is_none());
+        self.pending.remove(&channel);
+        session.channel_success(channel)?;
+        session.data(channel, b"ready\n".to_vec())?;
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: russh::ChannelId,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        if self.snapshot_channel == Some(channel) {
+            self.snapshot_channel = None;
+            {
+                let mut snapshot = self.snapshot.lock();
+                assert!(snapshot.handle_closed, "snapshot cleanup must follow SFTP close");
+                assert!(snapshot.path.take().is_some());
+                snapshot.cleaned += 1;
+            }
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
         }
         Ok(())
     }
@@ -269,6 +319,16 @@ const DOWNLOAD_BYTES: &[u8] = &[0, 1, 127, 128, 255];
 const DELETE_DIR: &str = "/delete tree;*";
 const DELETE_FILE: &str = "/delete tree;*/日志 ;*.bin";
 const DELETE_LINK: &str = "/delete tree;*/外部链接";
+const ACTIVE_LOG: &str = "/data/mskdsp/log/ModbusRTU/ModbusRTU.log";
+const SNAPSHOT_HANDLE: &str = "log-snapshot";
+
+#[derive(Default)]
+struct SnapshotFixture {
+    path: Option<String>,
+    handle_closed: bool,
+    cleaned: usize,
+    fail_read: bool,
+}
 
 #[derive(Default)]
 struct TestDirectory {
@@ -276,6 +336,7 @@ struct TestDirectory {
     delete_read: bool,
     delete_read_finished: bool,
     deleted: Vec<String>,
+    snapshot: Arc<Mutex<SnapshotFixture>>,
 }
 
 impl russh_sftp::server::Handler for TestDirectory {
@@ -335,6 +396,8 @@ impl russh_sftp::server::Handler for TestDirectory {
         }
         let permissions = match path.as_str() {
             "/fixture.bin" => return self.fstat(id, "fixture-file".into()).await,
+            "/data" | "/data/mskdsp" | "/data/mskdsp/log" | "/data/mskdsp/log/ModbusRTU" => 0o40755,
+            ACTIVE_LOG => 0o100644,
             DELETE_DIR => 0o40755,
             DELETE_FILE | "/linked-parent/fixture.bin" => 0o100644,
             DELETE_LINK | "/linked-parent" => 0o120777,
@@ -366,7 +429,7 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-        assert_eq!(handle, "fixture-file");
+        assert!(matches!(handle.as_str(), "fixture-file" | SNAPSHOT_HANDLE));
         Ok(Attrs {
             id,
             attrs: FileAttributes {
@@ -386,9 +449,14 @@ impl russh_sftp::server::Handler for TestDirectory {
         flags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
-        assert_eq!(path, "/fixture.bin");
         assert_eq!(flags.bits(), OpenFlags::READ.bits());
-        Ok(Handle { id, handle: "fixture-file".into() })
+        let handle = if path == "/fixture.bin" {
+            "fixture-file"
+        } else {
+            assert_eq!(Some(path.as_str()), self.snapshot.lock().path.as_deref());
+            SNAPSHOT_HANDLE
+        };
+        Ok(Handle { id, handle: handle.into() })
     }
 
     async fn read(
@@ -398,7 +466,10 @@ impl russh_sftp::server::Handler for TestDirectory {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        assert_eq!(handle, "fixture-file");
+        assert!(matches!(handle.as_str(), "fixture-file" | SNAPSHOT_HANDLE));
+        if handle == SNAPSHOT_HANDLE && self.snapshot.lock().fail_read {
+            return Err(StatusCode::PermissionDenied);
+        }
         let start = usize::try_from(offset).map_err(|_| StatusCode::Eof)?;
         if start >= DOWNLOAD_BYTES.len() {
             return Err(StatusCode::Eof);
@@ -412,7 +483,13 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        assert!(matches!(handle.as_str(), "dir" | "fixture-file" | "delete-dir"));
+        if handle == SNAPSHOT_HANDLE {
+            let mut snapshot = self.snapshot.lock();
+            assert!(snapshot.path.is_some());
+            snapshot.handle_closed = true;
+        } else {
+            assert!(matches!(handle.as_str(), "dir" | "fixture-file" | "delete-dir"));
+        }
         Ok(ok_sftp(id))
     }
 }
@@ -435,6 +512,8 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     let address = listener.local_addr().unwrap().to_string();
     let width = Arc::new(AtomicU32::new(0));
     let server_width = width.clone();
+    let snapshot = Arc::new(Mutex::new(SnapshotFixture::default()));
+    let server_snapshot = snapshot.clone();
     let config = Arc::new(russh::server::Config {
         keys: vec![private_key],
         auth_rejection_time: Duration::ZERO,
@@ -451,6 +530,8 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
                 pending: HashMap::new(),
                 shell: None,
                 sftp_rejected: false,
+                snapshot: server_snapshot,
+                snapshot_channel: None,
             },
         )
         .await
@@ -567,6 +648,34 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     );
     tokio::fs::remove_file(&downloaded).await.unwrap();
     tokio::fs::remove_file(&existing).await.unwrap();
+
+    for (index, fail_read) in [false, true].into_iter().enumerate() {
+        snapshot.lock().fail_read = fail_read;
+        let (reply, response) = oneshot::channel();
+        files
+            .send(FileRequest::Download {
+                path: ACTIVE_LOG.into(),
+                downloads: downloads.clone(),
+                progress: Channel::new(|_| Ok(())),
+                reply,
+            })
+            .await
+            .unwrap();
+        let result = timeout(Duration::from_secs(10), response).await.unwrap().unwrap();
+        let expected = downloads.join("ModbusRTU.log");
+        if fail_read {
+            assert!(matches!(result, Err(error) if error.contains("读取远程文件失败")));
+            let mut entries = tokio::fs::read_dir(&downloads).await.unwrap();
+            assert!(entries.next_entry().await.unwrap().is_none());
+        } else {
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(tokio::fs::read(&expected).await.unwrap(), DOWNLOAD_BYTES);
+            tokio::fs::remove_file(&expected).await.unwrap();
+        }
+        let state = snapshot.lock();
+        assert_eq!(state.cleaned, index + 1);
+        assert!(state.path.is_none());
+    }
     tokio::fs::remove_dir(&downloads).await.unwrap();
 
     // Reject root, traversal, stale entry types and linked ancestors before removing anything.

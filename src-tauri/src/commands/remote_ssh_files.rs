@@ -199,7 +199,7 @@ pub(super) async fn serve(ssh: &Handle<HostVerifier>, mut requests: mpsc::Receiv
                 progress,
                 reply,
             } => {
-                let download = transfers::download(sftp, &path, &downloads, progress);
+                let download = transfers::download(ssh, sftp, &path, &downloads, progress);
                 send_result(reply, download, None).await
             }
             FileRequest::Upload { directory, paths, reply } => {
