@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import {
   createRouteDirectionDraft, hasDraftSelection, changeDraftConnection,
   getDraftPairs, removeDraftPair, buildDirectionRoutes, classifyDraftRoutes,
-  filterTags, selectFilteredTags, matchSameNameTags,
+  filterTags, sortRouteTags, selectFilteredTags, matchSameNameTags,
   findInvalidConnectionGroups,
 } from '../../src/pages/DataBus/route-draft.ts';
 import { planIec104BatchRoutes } from '../../src/pages/DataBus/iec104-batch-routes.ts';
@@ -128,6 +128,15 @@ test('搜索筛选批量选择保留已有选择顺序并去重', () => {
   assert.deepEqual(filtered, ['Power_A', 'power_B']);
   assert.deepEqual(selectFilteredTags(['电压', 'power_B'], filtered), ['电压', 'power_B', 'Power_A']);
   assert.deepEqual(filterTags(['A', 'B'], ''), ['A', 'B']);
+});
+
+// 候选列表按数字排序，全选保留已选点位的位置。
+test('全选按标签数字顺序追加筛选结果', () => {
+  const tags = ['1 功率', '10 功率', '11 电压', '2 功率'];
+  const filtered = filterTags(sortRouteTags(tags), '功率');
+  assert.deepEqual(filtered, ['1 功率', '2 功率', '10 功率']);
+  assert.deepEqual(selectFilteredTags(['10 功率'], filtered), ['10 功率', '1 功率', '2 功率']);
+  assert.deepEqual(tags, ['1 功率', '10 功率', '11 电压', '2 功率']);
 });
 
 // 同名匹配必须精确比较标签并按源目录顺序输出，不能依赖目标目录排序。

@@ -1,5 +1,7 @@
 import type { DcConnectionInfo, DcRoute } from '../../adapters';
 
+const routeTagOrder = new Intl.Collator('zh-CN', { numeric: true });
+
 export type RouteBatchMode = 'ordered' | 'custom';
 export type CustomMapping = { id: number; sourceTag?: string; destinationTag?: string };
 export type RouteDirectionDraft = {
@@ -119,6 +121,10 @@ export function classifyDraftRoutes(
     seen.add(key);
     return { ...entry, status };
   });
+}
+
+export function sortRouteTags(tags: readonly string[]): string[] {
+  return [...tags].sort(routeTagOrder.compare);
 }
 
 export function filterTags(tags: string[], search: string): string[] {

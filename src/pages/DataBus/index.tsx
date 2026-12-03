@@ -43,7 +43,7 @@ import ResizableSplit from '../../components/layout/ResizableSplit';
 import { usePointerReorder } from '../../components/interaction/use-pointer-reorder';
 import { useAppMode } from '../../offline/app-mode-context';
 import { useConfigDraft, useHasConfigDraft } from '../../drafts/config-drafts';
-import { createRouteDirectionDraft, hasDraftSelection, changeDraftConnection, getDraftPairs, removeDraftPair, classifyDraftRoutes, filterTags, selectFilteredTags, matchSameNameTags, findInvalidConnectionGroups } from './route-draft';
+import { createRouteDirectionDraft, hasDraftSelection, changeDraftConnection, getDraftPairs, removeDraftPair, classifyDraftRoutes, filterTags, sortRouteTags, selectFilteredTags, matchSameNameTags, findInvalidConnectionGroups } from './route-draft';
 import type { RouteBatchMode, RouteDirectionDraft } from './route-draft';
 import { Iec104BatchRouteModal } from './Iec104BatchRouteModal';
 import type { Iec104BatchCreateRequest } from './Iec104BatchRouteModal';
@@ -51,6 +51,7 @@ import { planIec104BatchRoutes } from './iec104-batch-routes';
 import './index.css';
 
 const { Text } = Typography;
+const EMPTY_TAGS: string[] = [];
 
 const QUALITY_MAP: Record<number, { label: string; color: string }> = {
   0: { label: '未指定', color: 'default' },
@@ -287,9 +288,9 @@ const DataBus: React.FC = () => {
   const routeSourceConn = connections.find((conn) => conn.conn_id === routeSourceConnId) ?? null;
   const routeDestinationConn = connections.find((conn) => conn.conn_id === routeDestinationConnId) ?? null;
   const routeSourceTags = routeSourceConnId === null || isControlOrchestratorConnection(routeSourceConn)
-    ? [] : (allConnTags.get(routeSourceConnId) ?? []);
+    ? EMPTY_TAGS : (allConnTags.get(routeSourceConnId) ?? EMPTY_TAGS);
   const routeDestinationTags = routeDestinationConnId === null || isControlOrchestratorConnection(routeDestinationConn)
-    ? [] : (allConnTags.get(routeDestinationConnId) ?? []);
+    ? EMPTY_TAGS : (allConnTags.get(routeDestinationConnId) ?? EMPTY_TAGS);
   const routeConnectionOptions = connections
     .filter((connection) => !isControlOrchestratorConnection(connection))
     .map((connection) => ({ value: connection.conn_id, label: `${connection.module_name}/${connection.conn_name}` }));
@@ -704,8 +705,10 @@ const DataBus: React.FC = () => {
     updateActiveDirection({ customMappings: customMappings.filter((mapping) => mapping.id !== id) });
   }, [customMappings, updateActiveDirection]);
 
-  const filteredSourceTags = filterTags(routeSourceTags, sourceTagSearch);
-  const filteredDestinationTags = filterTags(routeDestinationTags, destinationTagSearch);
+  const sortedSourceTags = useMemo(() => sortRouteTags(routeSourceTags), [routeSourceTags]);
+  const sortedDestinationTags = useMemo(() => sortRouteTags(routeDestinationTags), [routeDestinationTags]);
+  const filteredSourceTags = filterTags(sortedSourceTags, sourceTagSearch);
+  const filteredDestinationTags = filterTags(sortedDestinationTags, destinationTagSearch);
   const groupLabel = (draft: RouteDirectionDraft) => {
     const source = connections.find((conn) => conn.conn_id === draft.sourceConnId);
     const destination = connections.find((conn) => conn.conn_id === draft.destinationConnId);
@@ -1176,9 +1179,9 @@ const DataBus: React.FC = () => {
             <div className="route-custom-header"><Text strong>源点位</Text><span className="route-pair-arrow">→</span><Text strong>目标点位</Text><span /></div>
             {customMappings.map((mapping) => {
               return <div className="route-custom-row" key={mapping.id}>
-              <Select showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.sourceTag} placeholder="选择源标签" options={routeSourceTags.map((tag) => ({ value: tag, label: tag }))} onChange={(value) => updateCustomMapping(mapping.id, 'sourceTag', value)} disabled={routeSubmitting || !routeSourceConnId} optionFilterProp="label" />
+              <Select showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.sourceTag} placeholder="选择源标签" options={sortedSourceTags.map((tag) => ({ value: tag, label: tag }))} onChange={(value) => updateCustomMapping(mapping.id, 'sourceTag', value)} disabled={routeSubmitting || !routeSourceConnId} optionFilterProp="label" />
               <span className="route-pair-arrow">→</span>
-              <Select showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.destinationTag} placeholder="选择目标标签" options={routeDestinationTags.map((tag) => ({ value: tag, label: tag }))} onChange={(value) => updateCustomMapping(mapping.id, 'destinationTag', value)} disabled={routeSubmitting || !routeDestinationConnId} optionFilterProp="label" />
+              <Select showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.destinationTag} placeholder="选择目标标签" options={sortedDestinationTags.map((tag) => ({ value: tag, label: tag }))} onChange={(value) => updateCustomMapping(mapping.id, 'destinationTag', value)} disabled={routeSubmitting || !routeDestinationConnId} optionFilterProp="label" />
               <Button type="text" danger title="删除映射行" aria-label="删除映射行" icon={<DeleteOutlined aria-hidden />} onClick={() => removeCustomMapping(mapping.id)} />
             </div>;
             })}
