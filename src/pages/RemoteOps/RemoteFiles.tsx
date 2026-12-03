@@ -17,7 +17,7 @@ interface DownloadProgress {
 }
 type ActiveDownload = { kind: 'download'; path: string; name: string; directory: boolean; progress: DownloadProgress | null };
 type ActiveOperation = ActiveDownload | { kind: 'upload' | 'delete' };
-type OperationFeedback = { type: 'success' | 'error'; title: string; path?: string };
+type OperationFeedback = { type: 'success' | 'error'; title: string };
 type DeleteTarget = { path: string; kind: 'file' | 'directory' };
 type RemoteFileRowProps = ComponentPropsWithRef<'tr'> & {
   fileActions?: { disabled: boolean; download: () => void; requestDelete: () => void };
@@ -183,8 +183,7 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
       const progress = new Channel<DownloadProgress>(value => {
         if (operationToken.current === token) setActiveOperation({ ...transfer, progress: value });
       });
-      const localPath = await invoke<string>('remote_ssh_download', { sessionId, path, progress });
-      if (operationToken.current === token) setOperationFeedback({ type: 'success', title: '已保存到系统下载目录', path: localPath });
+      await invoke('remote_ssh_download', { sessionId, path, progress });
     } catch (error) {
       if (operationToken.current === token) setOperationFeedback({ type: 'error', title: `下载失败：${sshUiError(error)}` });
     } finally {
@@ -260,8 +259,7 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
     {activeOperation?.kind === 'upload' && <Typography.Text className="remote-ops-current-path" type="secondary" role="status">
       正在处理上传，请稍候
     </Typography.Text>}
-    {operationFeedback && <Alert className="remote-ops-alert" type={operationFeedback.type} showIcon title={operationFeedback.title}
-      description={operationFeedback.path && <Typography.Text className="remote-ops-identity" copyable>{operationFeedback.path}</Typography.Text>} />}
+    {operationFeedback && <Alert className="remote-ops-alert" type={operationFeedback.type} showIcon title={operationFeedback.title} />}
     {directoryError && <Alert className="remote-ops-alert" type="error" showIcon title={directoryError} />}
     <Table<DirectoryEntry> key={listing?.path ?? ''} className="remote-ops-list" size="small" rowKey="name" loading={directoryBusy}
       dataSource={listing?.entries ?? []} pagination={{ defaultPageSize: 50, showSizeChanger: false, hideOnSinglePage: true }}
