@@ -5,7 +5,6 @@ import { api } from '../../adapters';
 import type { LowerUpdateSshAuth, VerticalSecurityAccessMode, VerticalSecurityAccessPathResult } from '../../adapters';
 
 const DEFAULT_UPLOAD_ACCOUNT = 'megsky@192.168.1.219:10022';
-const DEFAULT_SSH_PASSWORD = 'Meg@admin123';
 const REQUIRED_PHASES = ['preflight', 'addresses', 'routes', 'forwarding', 'verification', 'persistence'] as const;
 const STEP_PRESENTATION: Record<VerticalSecurityAccessPathResult['steps'][number]['state'], {
   label: string;
@@ -37,7 +36,7 @@ export default function AccessPathConfig({ disabled, mode = 'direct', deviceId, 
   const [authMethod, setAuthMethod] = useState<LowerUpdateSshAuth['method']>('password');
   const remote = mode === 'remote';
   const [sshUser, setSshUser] = useState('megsky');
-  const [sshPassword, setSshPassword] = useState(remote ? '' : DEFAULT_SSH_PASSWORD);
+  const [sshPassword, setSshPassword] = useState('');
   const [reuseSshPasswordForSudo, setReuseSshPasswordForSudo] = useState(true);
   const [sudoPassword, setSudoPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -100,7 +99,7 @@ export default function AccessPathConfig({ disabled, mode = 'direct', deviceId, 
   };
 
   return <>
-    <Button icon={<NodeIndexOutlined />} disabled={disabled || busy} onClick={() => { clearSecrets(); if (!remote && uploadAccount.trim() === DEFAULT_UPLOAD_ACCOUNT && authMethod === 'password') setSshPassword(DEFAULT_SSH_PASSWORD); setResult(null); setError(null); setOpen(true); }}>配置纵密访问通路</Button>
+    <Button icon={<NodeIndexOutlined />} disabled={disabled || busy} onClick={() => { clearSecrets(); setResult(null); setError(null); setOpen(true); }}>配置纵密访问通路</Button>
     <Modal title="配置纵密访问通路" open={open} width={680} centered onCancel={close} closable={!busy} mask={{ closable: !busy }} keyboard={!busy} destroyOnHidden styles={{ body: { maxHeight: 'calc(100vh - 180px)', overflowY: 'auto', paddingRight: 4 } }}
       footer={<Space>{!busy && <Button onClick={close}>关闭</Button>}<Button type="primary" loading={busy} disabled={busy || disabled} onClick={() => void apply()}>应用访问通路</Button></Space>}
     >
