@@ -27,6 +27,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
+import { getAppMode } from '../../offline/mode';
 import { AgcUpperLimitPolicy } from '../../adapters/types';
 import type {
   AgcDefaultPointInfo,
@@ -69,7 +70,10 @@ import { formatAutoRealtimeNumber, formatDecimalDisplay } from '../../utils/real
 import {
   mergeControlRuntimeUpdates,
   readControlRuntimeBool,
+  readRemoteOperation,
 } from '../../utils/control-runtime-values';
+import type { RemoteOperationReadback } from '../../utils/control-runtime-values';
+import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import {
   calculateControlAllocationShares,
 } from '../../utils/control-allocation';
@@ -457,6 +461,7 @@ const collectMappingFields = (config: Partial<AgcGroupConfig>): ControlMappingFi
 };
 
 type GroupDraft = ControlGroupDraft<AgcGroupConfig, AgcGroupConfig, AgcMemberConfig, AgcMemberEndpoints> & { editorTab: string; advancedCommandKeys: string[]; groupDirty: boolean };
+type RuntimeAction = 'start' | 'stop' | 'delete' | 'remote-operation';
 
 const AGC: React.FC = () => {
   const { read: readGroupDraft, write: writeGroupDraft, clear: clearGroupDraft } = useConfigDraft<GroupDraft>('/control');
@@ -466,8 +471,9 @@ const AGC: React.FC = () => {
   const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
-  const [runtimeAction, setRuntimeAction] = useState<'start' | 'stop' | 'delete' | null>(null);
-  const runtimeActionRef = useRef<'start' | 'stop' | 'delete' | null>(null);
+  const [runtimeAction, setRuntimeAction] = useState<RuntimeAction | null>(null);
+  const runtimeActionRef = useRef<RuntimeAction | null>(null);
+  const [remoteOperationReadback, setRemoteOperationReadback] = useState<RemoteOperationReadback | null>(null);
   const [runtimeUpdates, setRuntimeUpdates] = useState<Record<string, DcPointUpdate>>({});
   const [runtimePublishedUpdates, setRuntimePublishedUpdates] = useState<Record<string, DcPointUpdate>>({});
   const [runtimeOffline, setRuntimeOffline] = useState(false);
@@ -1529,11 +1535,38 @@ const AGC: React.FC = () => {
     selectedGroup?.default_points.find((point) => point.kind === 7)?.tag,
     selectedGroup?.function_enabled ?? false,
   );
-  const remoteEnabled = readControlRuntimeBool(
-    runtimeUpdates,
-    selectedGroup?.default_points.find((point) => point.kind === 8)?.tag,
-    selectedGroup?.remote_enabled ?? false,
-  );
+  const remoteTag = selectedGroup?.default_points.find((point) => point.kind === 8)?.tag;
+  const remotePoint = remoteTag ? runtimeUpdates[remoteTag] : undefined;
+  const remoteEnabled = selectedGroup && remoteTag
+    ? readRemoteOperation(selectedGroup, remotePoint, remoteOperationReadback)
+    : null;
+  const connectionTarget = getModuleOpsConnectionChange();
+  const remoteOperationDisabled = loading || runtimeAction !== null || !!connectionTarget.pending || selectedGroup?.state === 3;
+  const handleRemoteOperation = async (nextRemoteEnabled: boolean) => {
+    const groupName = selectedConfig?.group_name;
+    const isCurrent = () => connectionTarget === getModuleOpsConnectionChange() && getAppMode() === 'online';
+    if (!groupName || !selectedGroup || remoteEnabled === null || remoteOperationDisabled || runtimeActionRef.current || !isCurrent()) return;
+
+    runtimeActionRef.current = 'remote-operation';
+    setRuntimeAction('remote-operation');
+    try {
+      const group = await api.agcSetRemoteOperation(groupName, nextRemoteEnabled);
+      if (!isCurrent()) return;
+      if (group.conn_id !== selectedGroup.conn_id) throw new Error('控制组已变更，请刷新后核对当前模式。');
+      setRemoteOperationReadback({ connId: group.conn_id, previousPointTimestamp: remotePoint?.ts_ms ?? 0 });
+      setGroups((previous) => previous.map((item) => item.conn_id === group.conn_id ? group : item));
+      console.info('AGC 远方／就地状态已确认', { 控制组: groupName, 远方: group.remote_enabled });
+      messageApi.success(`「${groupName}」已切换至${group.remote_enabled ? '远方' : '就地'}`);
+    } catch (error) {
+      if (!isCurrent()) return;
+      console.error('AGC 远方／就地切换失败', { 控制组: groupName, 错误: formatErrorText(error) });
+      messageApi.error(formatErrorText(error));
+      await refreshGroups();
+    } finally {
+      runtimeActionRef.current = null;
+      setRuntimeAction(null);
+    }
+  };
 
   const startDisabled = !selectedGroup || selectedGroup.state !== 1 || runtimeAction !== null;
   const stopDisabled = !selectedGroup || selectedGroup.state !== 2 || runtimeAction !== null;
@@ -1602,11 +1635,13 @@ const AGC: React.FC = () => {
             tuningDisabled={selectedGroup.state === 3 || (selectedGroup.state === 2 && tuningStatus?.state !== 2)}
             functionEnabled={functionEnabled}
             remoteEnabled={remoteEnabled}
+            remoteOperationDisabled={remoteOperationDisabled}
             pendingRouteError={!!pendingRouteError}
             onEdit={openEditGroup}
             onDelete={() => void handleDeleteGroup(selectedGroup.config!.group_name)}
             onStart={() => void handleStartGroup()}
             onStop={() => void handleStopGroup()}
+            onRemoteOperation={(enabled) => void handleRemoteOperation(enabled)}
             onTuning={openTuning}
             onRefresh={() => void refreshRuntime()}
           />}

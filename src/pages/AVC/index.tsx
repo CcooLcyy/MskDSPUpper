@@ -30,6 +30,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
+import { getAppMode } from '../../offline/mode';
 import CapabilityGate from '../../offline/ui/CapabilityGate.tsx';
 import type {
   AvcDefaultPointInfo,
@@ -52,6 +53,7 @@ import type { ControlGroupDraft } from '../../components/control/control-group-d
 import { useConfigDraft } from '../../drafts/config-drafts';
 import ControlMappingsEditor from '../../components/control/ControlMappingsEditor';
 import ControlRouteRetry from '../../components/control/ControlRouteRetry';
+import ControlRemoteOperationButton from '../../components/control/ControlRemoteOperationButton';
 import usePendingControlRoutes from '../../components/control/usePendingControlRoutes';
 import ControlRuntimeStatus from '../../components/control/ControlRuntimeStatus';
 import AvcLocalVoltagePolicyPanel from '../../components/control/AvcLocalVoltagePolicyPanel';
@@ -71,7 +73,10 @@ import { RuntimeRestartError, formatErrorText, runWithRuntimeRestart } from '../
 import {
   mergeControlRuntimeUpdates,
   readControlRuntimeBool,
+  readRemoteOperation,
 } from '../../utils/control-runtime-values';
+import type { RemoteOperationReadback } from '../../utils/control-runtime-values';
+import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import {
   calculateControlAllocationShares,
   inferControlAllocationMode,
@@ -114,7 +119,7 @@ type AvcGroupFormValues = {
   members: AvcMemberConfig[];
 };
 
-type GroupOperation = 'start' | 'stop' | 'delete';
+type GroupOperation = 'start' | 'stop' | 'delete' | 'remote-operation';
 
 type RuntimeMonitorStatus = {
   error: string | null;
@@ -656,6 +661,7 @@ const AVC: React.FC = () => {
   const [runtimeLoading, setRuntimeLoading] = useState(false);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeMonitorStatus>(EMPTY_RUNTIME_STATUS);
   const [groupOperation, setGroupOperation] = useState<GroupOperation | null>(null);
+  const [remoteOperationReadback, setRemoteOperationReadback] = useState<RemoteOperationReadback | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [groupEditorTab, setGroupEditorTab] = useState('basic');
   const [advancedSignalKeys, setAdvancedSignalKeys] = useState<string[]>([]);
@@ -747,11 +753,13 @@ const AVC: React.FC = () => {
     selectedGroup?.default_points.find((point) => point.kind === 11)?.tag,
     selectedGroup?.function_enabled ?? false,
   );
-  const remoteEnabled = readControlRuntimeBool(
-    runtimeUpdates,
-    selectedGroup?.default_points.find((point) => point.kind === 12)?.tag,
-    selectedGroup?.remote_enabled ?? false,
-  );
+  const remoteTag = selectedGroup?.default_points.find((point) => point.kind === 12)?.tag;
+  const remotePoint = remoteTag ? runtimeUpdates[remoteTag] : undefined;
+  const remoteEnabled = selectedGroup && remoteTag
+    ? readRemoteOperation(selectedGroup, remotePoint, remoteOperationReadback)
+    : null;
+  const connectionTarget = getModuleOpsConnectionChange();
+  const remoteOperationDisabled = loading || groupOperation !== null || !!connectionTarget.pending || selectedGroup?.state === 3;
 
   const beginGroupOperation = useCallback((operation: GroupOperation) => {
     if (groupOperationRef.current) {
@@ -1045,6 +1053,29 @@ const AVC: React.FC = () => {
       endGroupOperation();
     }
   }, [beginGroupOperation, endGroupOperation, messageApi, refreshGroups, selectedGroup, selectedGroupName]);
+
+  const handleRemoteOperation = async (nextRemoteEnabled: boolean) => {
+    const groupName = selectedConfig?.group_name;
+    const isCurrent = () => connectionTarget === getModuleOpsConnectionChange() && getAppMode() === 'online';
+    if (!groupName || !selectedGroup || remoteEnabled === null || remoteOperationDisabled || !isCurrent() || !beginGroupOperation('remote-operation')) return;
+
+    try {
+      const group = await api.avcSetRemoteOperation(groupName, nextRemoteEnabled);
+      if (!isCurrent()) return;
+      if (group.conn_id !== selectedGroup.conn_id) throw new Error('控制组已变更，请刷新后核对当前模式。');
+      setRemoteOperationReadback({ connId: group.conn_id, previousPointTimestamp: remotePoint?.ts_ms ?? 0 });
+      setGroups((previous) => previous.map((item) => item.conn_id === group.conn_id ? group : item));
+      console.info('AVC 远方／就地状态已确认', { 控制组: groupName, 远方: group.remote_enabled });
+      messageApi.success(`「${groupName}」已切换至${group.remote_enabled ? '远方' : '就地'}`);
+    } catch (error) {
+      if (!isCurrent()) return;
+      console.error('AVC 远方／就地切换失败', { 控制组: groupName, 错误: formatErrorText(error) });
+      messageApi.error(formatErrorText(error));
+      await refreshGroups();
+    } finally {
+      endGroupOperation();
+    }
+  };
 
   const handleStopGroup = useCallback(async () => {
     if (!selectedGroupName || selectedGroup?.state !== 2 || !beginGroupOperation('stop')) {
@@ -1693,9 +1724,18 @@ const AVC: React.FC = () => {
                         </Tag>
                       </Descriptions.Item>
                       <Descriptions.Item label="AVC远方操作">
-                        <Tag color={remoteEnabled ? 'green' : 'default'}>
-                          {remoteEnabled ? '远方' : '就地'}
-                        </Tag>
+                        <Space wrap>
+                          <Tag color={remoteEnabled ? 'green' : 'default'}>
+                            {remoteEnabled === null ? '未知' : remoteEnabled ? '远方' : '就地'}
+                          </Tag>
+                          <ControlRemoteOperationButton
+                            groupName={selectedConfig.group_name}
+                            remoteEnabled={remoteEnabled}
+                            loading={groupOperation === 'remote-operation'}
+                            disabled={remoteOperationDisabled}
+                            onChange={(enabled) => void handleRemoteOperation(enabled)}
+                          />
+                        </Space>
                       </Descriptions.Item>
                       <Descriptions.Item label="分配方式">
                         {allocationModeLabel(selectedConfig.members)}
@@ -1772,7 +1812,7 @@ const AVC: React.FC = () => {
                       </Tag>
                       <Text type="secondary" style={{ margin: '0 12px 0 20px' }}>远方操作</Text>
                       <Tag color={remoteEnabled ? 'green' : 'default'}>
-                        {remoteEnabled ? '远方' : '就地'}
+                        {remoteEnabled === null ? '未知' : remoteEnabled ? '远方' : '就地'}
                       </Tag>
                     </div>
                     {selectedGroup && <CapabilityGate need="runtime.read">

@@ -553,6 +553,8 @@ export const api = {
     invoke<void>('agc_start_group', { groupName }),
   agcStopGroup: (groupName: string) =>
     invoke<void>('agc_stop_group', { groupName }),
+  agcSetRemoteOperation: (groupName: string, remoteEnabled: boolean) =>
+    invoke<AgcGroupInfo>('agc_set_remote_operation', { groupName, remoteEnabled }),
   agcStartTuning: (groupName: string, config: AgcTuningConfig) =>
     invoke<AgcTuningStatus>('agc_start_tuning', { groupName, config }),
   agcStopTuning: (groupName: string) =>
@@ -581,6 +583,8 @@ export const api = {
     invoke<void>('avc_start_group', { groupName }),
   avcStopGroup: (groupName: string) =>
     invoke<void>('avc_stop_group', { groupName }),
+  avcSetRemoteOperation: (groupName: string, remoteEnabled: boolean) =>
+    invoke<AvcGroupInfo>('avc_set_remote_operation', { groupName, remoteEnabled }),
 
   saveFullConfigExport: (filePath: string, snapshot: FullConfigExportSnapshot) =>
     invoke<string>('save_full_config_export', { filePath, snapshot }),

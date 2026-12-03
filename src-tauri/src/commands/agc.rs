@@ -809,6 +809,23 @@ pub async fn agc_get_group(
 }
 
 #[tauri::command]
+pub async fn agc_set_remote_operation(
+    state: State<'_, AppState>,
+    group_name: String,
+    remote_enabled: bool,
+) -> Result<GroupInfoDto, String> {
+    let group = AgcClient::new(&state.conn_manager)
+        .set_remote_operation(group_name.clone(), remote_enabled)
+        .await
+        .map_err(|error| {
+            tracing::warn!(control = "AGC", %group_name, remote_enabled, %error, "切换远方／就地失败");
+            error
+        })?;
+    tracing::info!(control = "AGC", %group_name, remote_enabled, "已确认控制组远方／就地状态");
+    Ok(group.into())
+}
+
+#[tauri::command]
 pub async fn agc_list_groups(state: State<'_, AppState>) -> Result<Vec<GroupInfoDto>, String> {
     let client = AgcClient::new(&state.conn_manager);
     let groups = client.list_groups().await.map_err(|error| {

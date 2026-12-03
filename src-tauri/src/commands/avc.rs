@@ -749,6 +749,24 @@ pub async fn avc_get_group(
 }
 
 #[tauri::command]
+pub async fn avc_set_remote_operation(
+    state: State<'_, AppState>,
+    group_name: String,
+    remote_enabled: bool,
+) -> Result<GroupInfoDto, String> {
+    validate_group_name_argument(&group_name)?;
+    let group = AvcClient::new(&state.conn_manager)
+        .set_remote_operation(group_name.trim().to_string(), remote_enabled)
+        .await
+        .map_err(|error| {
+            tracing::warn!(control = "AVC", %group_name, remote_enabled, %error, "切换远方／就地失败");
+            error
+        })?;
+    tracing::info!(control = "AVC", %group_name, remote_enabled, "已确认控制组远方／就地状态");
+    Ok(group.into())
+}
+
+#[tauri::command]
 pub async fn avc_get_local_voltage_policy(
     state: State<'_, AppState>,
     group_name: String,

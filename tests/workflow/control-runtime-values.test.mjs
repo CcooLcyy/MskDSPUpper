@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import {
   mergeControlRuntimeUpdates,
   readControlRuntimeBool,
+  readRemoteOperation,
   summarizeControlRuntime,
 } from '../../src/utils/control-runtime-values.ts';
 
@@ -65,6 +66,22 @@ test('control runtime bool states override group metadata when available', () =>
   assert.equal(readControlRuntimeBool(updates, 'AGC功能投入', true), false);
   assert.equal(readControlRuntimeBool(updates, 'AGC远方操作', true), true);
   assert.equal(readControlRuntimeBool(updates, undefined, false), false);
+});
+
+// 验证过期的模式点不会覆盖切换回读，新状态点仍能反映外部切换。
+test('远方就地优先使用切换回读，直到收到更新的本组状态点', () => {
+  const group = { conn_id: 7, remote_enabled: false };
+  const point = {
+    ...destinationUpdate('AGC远方操作', 0),
+    value: { type: 'Bool', value: true },
+  };
+  const readback = { connId: 7, previousPointTimestamp: point.ts_ms };
+  const newerPoint = { ...point, ts_ms: point.ts_ms + 1 };
+
+  assert.equal(readRemoteOperation(group, point, null), true);
+  assert.equal(readRemoteOperation(group, point, readback), false);
+  assert.equal(readRemoteOperation(group, newerPoint, readback), true);
+  assert.equal(readRemoteOperation(group, { ...newerPoint, dst_conn_id: 8 }, readback), false);
 });
 
 // 验证 AGC、AVC 页面都查询源端值并使用统一合并逻辑。

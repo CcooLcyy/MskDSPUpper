@@ -1,12 +1,16 @@
 use anyhow::Result;
 
 use crate::grpc::connection::ConnectionManager;
+use crate::grpc::remote_operation;
 use crate::proto::agc_proto::{
-    agc_service_client::AgcServiceClient, ConfirmControlProfileRequest, DeleteGroupRequest, Empty,
-    GetControlProfileRequest, GetGroupRequest, GetTuningStatusRequest, GroupConfig,
-    GroupControlProfile, GroupInfo, ListGroupsResponse, StartGroupRequest, StartTuningRequest,
-    StopGroupRequest, StopTuningRequest, TuningStatus, TuningConfig, UpsertGroupRequest,
+    agc_service_client::AgcServiceClient, ConfirmControlProfileRequest, DefaultPointKind,
+    DeleteGroupRequest, Empty, GetControlProfileRequest, GetGroupRequest, GetTuningStatusRequest,
+    GroupConfig, GroupControlProfile, GroupInfo, ListGroupsResponse, StartGroupRequest,
+    StartTuningRequest, StopGroupRequest, StopTuningRequest, TuningStatus, TuningConfig,
+    UpsertGroupRequest,
 };
+
+const REMOTE_OPERATION_TAG: &str = "AGC远方操作";
 
 pub struct AgcClient<'a> {
     conn: &'a ConnectionManager,
@@ -34,6 +38,35 @@ impl<'a> AgcClient<'a> {
         let mut client = AgcServiceClient::new(channel);
         let resp = client.get_group(GetGroupRequest { group_name }).await?;
         Ok(resp.into_inner())
+    }
+
+    pub async fn set_remote_operation(
+        &self,
+        group_name: String,
+        remote_enabled: bool,
+    ) -> Result<GroupInfo, String> {
+        remote_operation::set_remote_operation(
+            self.conn,
+            "AGC",
+            REMOTE_OPERATION_TAG,
+            group_name,
+            remote_enabled,
+            |channel, request| async move {
+                let mut client = AgcServiceClient::new(channel);
+                let request = request.map(|group_name| GetGroupRequest { group_name });
+                let group = client.get_group(request).await?.into_inner();
+                let mode = group
+                    .default_points
+                    .iter()
+                    .any(|point| {
+                        point.kind() == DefaultPointKind::RemoteOperation
+                            && point.tag == REMOTE_OPERATION_TAG
+                    })
+                    .then_some(group.remote_enabled);
+                Ok((group, mode))
+            },
+        )
+        .await
     }
 
     pub async fn list_groups(&self) -> Result<ListGroupsResponse> {

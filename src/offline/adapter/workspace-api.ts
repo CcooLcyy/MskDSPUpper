@@ -284,6 +284,8 @@ export const DELEGATED_API_METHODS = [
 
 /** 显式不支持的接口：离线没有下位机可执行，必须报错而不是静默成功。 */
 const UNSUPPORTED_METHODS = [
+  'agcSetRemoteOperation',
+  'avcSetRemoteOperation',
   'reconnectLowerUpdateRuntime',
   'iec61850ImportScl',
   'iec61850ListModels',

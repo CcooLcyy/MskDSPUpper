@@ -560,6 +560,13 @@ function isAvcDirectionBlock(connId: number, tag: string): boolean {
     && [...avcGroups.values()].some((group) => group.conn_id === connId);
 }
 
+function controlStatePointValue(connId: number, tag: string): DcPointValue | undefined {
+  if (isAvcDirectionBlock(connId, tag)) return { type: 'Bool', value: false };
+  const groups = tag === 'AGC远方操作' ? agcGroups : tag === 'AVC远方操作' ? avcGroups : undefined;
+  const group = groups && [...groups.values()].find((item) => item.conn_id === connId);
+  return group ? { type: 'Bool', value: group.remote_enabled } : undefined;
+}
+
 function getLatestUpdates(connId: number, tags: string[]): Promise<DcPointUpdate[]> {
   const activeTags = tags.length > 0 ? tags : tagsForConnection(connId);
   const ts = Date.now();
@@ -572,9 +579,7 @@ function getLatestUpdates(connId: number, tags: string[]): Promise<DcPointUpdate
       ? { type: 'Double', value: Number((45 + Math.sin(ts / 10000 + index) * 12).toFixed(2)) } satisfies DcPointValue
       : connId === boardDiConnId || connId === boardDoConnId
       ? { type: 'Bool', value: index % 2 === 0 } satisfies DcPointValue
-      : isAvcDirectionBlock(connId, tag)
-      ? { type: 'Bool', value: false } satisfies DcPointValue
-      : makePointValue(ts / 1000 + index),
+      : controlStatePointValue(connId, tag) ?? makePointValue(ts / 1000 + index),
     ts_ms: ts,
     quality: connId === deviceRuntimeConnId ? 1 : 0,
   })));
@@ -590,9 +595,7 @@ function getSourceLatestUpdates(connId: number, tags: string[]): Promise<DcSourc
       ? { type: 'Double', value: Number(((index === 0 ? 45 : 58) + Math.sin(ts / 10000 + index) * 12).toFixed(2)) } satisfies DcPointValue
       : connId === boardDiConnId || connId === boardDoConnId
       ? { type: 'Bool', value: index % 2 === 0 } satisfies DcPointValue
-      : isAvcDirectionBlock(connId, tag)
-      ? { type: 'Bool', value: false } satisfies DcPointValue
-      : makePointValue(ts / 1000 + index),
+      : controlStatePointValue(connId, tag) ?? makePointValue(ts / 1000 + index),
     ts_ms: ts,
     quality: connId === deviceRuntimeConnId ? 1 : 0,
     sequence: index + 1,
@@ -1987,6 +1990,12 @@ export const browserApi: typeof tauriApi = {
   agcDeleteGroup: async (groupName: string) => deleteByName(agcGroups, groupName),
   agcStartGroup: async (groupName: string) => setLinkState(agcGroups, groupName, 2),
   agcStopGroup: async (groupName: string) => setLinkState(agcGroups, groupName, 1),
+  agcSetRemoteOperation: async (groupName: string, remoteEnabled: boolean) => {
+    const group = agcGroups.get(groupName);
+    if (!group || group.state === 3) throw new Error('AGC 控制组不存在或处于待删除状态。');
+    group.remote_enabled = remoteEnabled;
+    return clone(group);
+  },
   agcStartTuning: async (groupName: string, config: AgcTuningConfig): Promise<AgcTuningStatus> => {
     const normalizedConfig = normalizeAgcTuningConfigDecimalFields(config);
     const target = resolveAgcDecimalText(
@@ -2107,6 +2116,12 @@ export const browserApi: typeof tauriApi = {
   },
   avcStartGroup: async (groupName: string) => setLinkState(avcGroups, groupName, 2),
   avcStopGroup: async (groupName: string) => setLinkState(avcGroups, groupName, 1),
+  avcSetRemoteOperation: async (groupName: string, remoteEnabled: boolean) => {
+    const group = requireAvcGroup(groupName);
+    if (group.state === 3) throw new Error('AVC 控制组处于待删除状态。');
+    group.remote_enabled = remoteEnabled;
+    return clone(group);
+  },
 
   saveFullConfigExport: async (filePath: string, snapshot: FullConfigExportSnapshot) => {
     const key = filePath || 'browser-dev-export.json';

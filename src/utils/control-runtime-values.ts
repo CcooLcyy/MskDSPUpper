@@ -97,6 +97,25 @@ export const readControlRuntimeBool = (
   return value?.type === 'Bool' ? value.value : fallback;
 };
 
+export interface RemoteOperationReadback {
+  connId: number;
+  previousPointTimestamp: number;
+}
+
+export function readRemoteOperation(
+  group: { conn_id: number; remote_enabled: boolean },
+  point: DcPointUpdate | undefined,
+  readback: RemoteOperationReadback | null,
+): boolean {
+  const confirmed = readback?.connId === group.conn_id ? readback : null;
+  // 切换后以控制组回读为准，直到收到更新的状态点。默认点表仍展示数据中心实际缓存。
+  if (point?.dst_conn_id === group.conn_id && point.value?.type === 'Bool'
+    && (!confirmed || point.ts_ms > confirmed.previousPointTimestamp)) {
+    return point.value.value;
+  }
+  return group.remote_enabled;
+}
+
 const toDestinationUpdate = (update: DcSourcePointUpdate): DcPointUpdate => ({
   src_conn_id: update.conn_id,
   src_tag: update.tag,

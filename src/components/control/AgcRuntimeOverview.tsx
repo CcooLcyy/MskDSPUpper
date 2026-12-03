@@ -4,6 +4,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { DeleteOutlined, EditOutlined, PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { AgcGroupInfo, AgcMemberConfig, AgcSignalSpec, DcPointUpdate } from '../../adapters';
 import CapabilityGate from '../../offline/ui/CapabilityGate';
+import ControlRemoteOperationButton from './ControlRemoteOperationButton';
 import ControlRuntimeStatus from './ControlRuntimeStatus';
 import { calculateControlAllocationShares } from '../../utils/control-allocation';
 import { inferAgcAllocationMode, resolveAgcDecimalText } from '../../utils/agc-decimal';
@@ -21,17 +22,19 @@ export interface AgcRuntimeOverviewProps {
   controlModeLabel: string;
   allocationLabel: string;
   commandModeLabel: string;
-  runtimeAction: 'start' | 'stop' | 'delete' | null;
+  runtimeAction: 'start' | 'stop' | 'delete' | 'remote-operation' | null;
   startDisabled: boolean;
   stopDisabled: boolean;
   tuningDisabled: boolean;
   functionEnabled: boolean;
-  remoteEnabled: boolean;
+  remoteEnabled: boolean | null;
+  remoteOperationDisabled: boolean;
   pendingRouteError: boolean;
   onEdit: () => void;
   onDelete: () => void;
   onStart: () => void;
   onStop: () => void;
+  onRemoteOperation: (remoteEnabled: boolean) => void;
   onTuning: () => void;
   onRefresh: () => void;
 }
@@ -106,7 +109,20 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
   ];
   return <section className="agc-runtime-overview" aria-label="AGC 功率总览">
     <div className="agc-runtime-heading">
-      <div><Space wrap><Typography.Title level={4}>{config.group_name}</Typography.Title><Tag color={group.state === 2 ? 'green' : 'default'}>{stateLabels[group.state] ?? '未知'}</Tag><Tag>{props.functionEnabled ? '功能投入' : '功能退出'}</Tag><Tag>{props.remoteEnabled ? '远方' : '就地'}</Tag></Space>
+      <div><Space wrap>
+        <Typography.Title level={4}>{config.group_name}</Typography.Title>
+        <Tag color={group.state === 2 ? 'green' : 'default'}>{stateLabels[group.state] ?? '未知'}</Tag>
+        <Tag>{props.functionEnabled ? '功能投入' : '功能退出'}</Tag>
+        <Tag>{props.remoteEnabled === null ? '远方／就地未知' : props.remoteEnabled ? '远方' : '就地'}</Tag>
+        <ControlRemoteOperationButton
+          groupName={config.group_name}
+          remoteEnabled={props.remoteEnabled}
+          loading={props.runtimeAction === 'remote-operation'}
+          disabled={props.remoteOperationDisabled}
+          localDescription="切到就地后，已接收的有功目标可能继续执行。"
+          onChange={props.onRemoteOperation}
+        />
+      </Space>
         <div className="agc-runtime-context"><Text type="secondary">{props.controlModeLabel} · {props.allocationLabel} · {props.commandModeLabel}</Text></div>
       </div>
       <Space wrap>
