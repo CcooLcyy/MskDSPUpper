@@ -20,6 +20,7 @@ export default function SshWorkspace({ target, canOpen, visible }: {
   visible: boolean;
 }) {
   const [connectionEnabled, setConnectionEnabled] = useState(false);
+  const [activeTab, setActiveTab] = useState('terminal');
   const shouldConnect = canOpen && (visible || connectionEnabled);
   // 隐藏页面时继续使用现有会话，新目标等到页面可见后再连接。
   if (shouldConnect !== connectionEnabled) setConnectionEnabled(shouldConnect);
@@ -206,10 +207,10 @@ export default function SshWorkspace({ target, canOpen, visible }: {
       title={terminalError || connectionError || statusText}
       action={terminalError ? <Button size="small" onClick={() => setTerminalRevision(value => value + 1)}>重试</Button>
         : retryConnection && <Button size="small" onClick={() => setConnectionRevision(value => value + 1)}>重试连接</Button>} />
-    <Tabs className="remote-ops-tabs" destroyOnHidden={false} items={[
+    <Tabs className="remote-ops-tabs" activeKey={activeTab} onChange={setActiveTab} destroyOnHidden={false} items={[
       { key: 'terminal', label: 'SSH 终端', children: <div ref={setTerminalElement} className="remote-ops-terminal" /> },
       { key: 'files', label: '远程文件', children: connectedToDevice && sshSessionId
-        ? <RemoteFiles key={sshSessionId} sessionId={sshSessionId} />
+        ? <RemoteFiles key={sshSessionId} sessionId={sshSessionId} visible={visible && activeTab === 'files'} />
         : <Typography.Text type="secondary">SSH 连接建立后可浏览远程文件</Typography.Text> },
     ]} />
   </Card>;

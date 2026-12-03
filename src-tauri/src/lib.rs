@@ -118,6 +118,8 @@ pub fn run() {
                 commands::remote::remote_ssh_ack,
                 commands::remote::remote_ssh_read_dir,
                 commands::remote::remote_ssh_read_text,
+                commands::remote::remote_ssh_follow_log,
+                commands::remote::remote_ssh_stop_follow_log,
                 commands::remote::remote_ssh_download,
                 commands::remote::remote_ssh_upload,
                 commands::remote::remote_ssh_delete,

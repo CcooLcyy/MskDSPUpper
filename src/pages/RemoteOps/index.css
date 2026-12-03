@@ -90,14 +90,44 @@
 }
 
 .remote-ops-preview {
-  margin-top: 16px;
-  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.remote-ops-preview-reader {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: min(70vh, 920px);
 }
 
 .remote-ops-preview pre {
-  max-height: 320px;
-  padding: 12px;
+  flex: 1 1 0;
+  min-height: 0;
+  margin: 0;
+  padding: 10px 12px;
   overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre;
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  border: 1px solid var(--ant-color-border-secondary);
+  border-radius: 6px;
+  background: var(--ant-color-fill-quaternary);
+}
+
+.remote-ops-preview pre.remote-ops-preview-wrap {
   white-space: pre-wrap;
-  background: var(--ant-color-bg-container);
+  overflow-wrap: anywhere;
+}
+
+.remote-ops-log-error,
+.remote-ops-log-fatal {
+  color: var(--ant-color-error-text, #ff4d4f);
+}
+
+.remote-ops-log-warning {
+  color: var(--ant-color-warning-text, #d89614);
 }

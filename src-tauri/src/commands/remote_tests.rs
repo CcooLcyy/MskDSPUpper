@@ -168,6 +168,8 @@ struct Echo {
     sftp_rejected: bool,
     log_replies: VecDeque<LogReply>,
     log_channels: HashMap<russh::ChannelId, LogReply>,
+    follow_channel: Option<russh::ChannelId>,
+    follow_stopped: Option<oneshot::Sender<()>>,
 }
 impl russh::server::Handler for Echo {
     type Error = russh::Error;
@@ -243,6 +245,28 @@ impl russh::server::Handler for Echo {
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         let command = std::str::from_utf8(command).unwrap();
+        if command.ends_with(r#" mskdsp-log-follow '/data/test ;'\''日志.LOG' 131072"#) {
+            assert!(self.pending.remove(&channel).is_some());
+            self.follow_channel = Some(channel);
+            session.channel_success(channel)?;
+            session.data(channel, b"mskdsp-log:trun".to_vec())?;
+            session.data(channel, b"cated\npartial".to_vec())?;
+            let mut data = b" line\n".to_vec();
+            data.push("初".as_bytes()[0]);
+            session.data(channel, data)?;
+            session.data(channel, "初始日志\n".as_bytes()[1..].to_vec())?;
+            return Ok(());
+        }
+        if command.ends_with(" mskdsp-log-follow '/data/tail-unsupported.log' 131072") {
+            assert!(self.pending.remove(&channel).is_some());
+            session.channel_success(channel)?;
+            session.data(channel, b"mskdsp-log:full\n".to_vec())?;
+            session.extended_data(channel, 1, b"tail: unrecognized option '-F'\n".to_vec())?;
+            session.eof(channel)?;
+            session.exit_status_request(channel, 1)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         let arguments = format!(" mskdsp-log-snapshot '{ACTIVE_LOG}'");
         assert!(command.ends_with(arguments.as_str()), "unexpected log download arguments");
         assert!(self.pending.remove(&channel).is_some());
@@ -257,6 +281,13 @@ impl russh::server::Handler for Echo {
         channel: russh::ChannelId,
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if self.follow_channel == Some(channel) {
+            self.follow_channel = None;
+            self.follow_stopped.take().unwrap().send(()).unwrap();
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        }
         if let Some(reply) = self.log_channels.remove(&channel) {
             // 客户端关闭命令的输入后，仍可从输出接收拆包的长度行和日志字节。
             let size = format!("{}\n", reply.size);
@@ -293,6 +324,12 @@ impl russh::server::Handler for Echo {
     ) -> Result<(), Self::Error> {
         if self.shell != Some(channel) {
             return Ok(());
+        }
+        if data == b"log-append" {
+            if let Some(follow_channel) = self.follow_channel {
+                session.extended_data(follow_channel, 1, b"log replaced\n".to_vec())?;
+                session.data(follow_channel, "新增日志\n".as_bytes().to_vec())?;
+            }
         }
         if data == b"exit" {
             session.exit_status_request(channel, 0)?;
@@ -498,6 +535,7 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
         ),
     ];
     let log_replies = log_cases.iter().map(|(reply, _)| *reply).collect();
+    let (follow_stopped, follow_eof) = oneshot::channel();
     let config = Arc::new(russh::server::Config {
         keys: vec![private_key],
         auth_rejection_time: Duration::ZERO,
@@ -516,6 +554,8 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
                 sftp_rejected: false,
                 log_replies,
                 log_channels: HashMap::new(),
+                follow_channel: None,
+                follow_stopped: Some(follow_stopped),
             },
         )
         .await
@@ -524,6 +564,7 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     });
     let (input, rx) = mpsc::channel(8);
     let (files, file_requests) = mpsc::channel(4);
+    let (mut log_follows, log_connection) = ssh_log_follow::Session::new();
     let handler = verifier(manager.clone());
     let output_budget = Arc::new(Semaphore::new(8));
     let client = tokio::spawn(ssh_session(
@@ -533,7 +574,13 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
         80,
         24,
         handler,
-        SshChannels { input: rx, files: file_requests, events, output_budget: output_budget.clone() },
+        SshChannels {
+            input: rx,
+            files: file_requests,
+            log_connection,
+            events,
+            output_budget: output_budget.clone(),
+        },
     ));
     assert!(matches!(
         timeout(Duration::from_secs(5), output.recv())
@@ -545,6 +592,32 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     files.send(FileRequest::ReadDir { path: None, reply }).await.unwrap();
     let rejected = timeout(Duration::from_secs(3), response).await.unwrap().unwrap();
     assert!(matches!(rejected, Err(error) if error.contains("拒绝了 SFTP 服务")));
+
+    let request = log_follows.start("first").unwrap().unwrap();
+    let (log_events, mut log_output) = mpsc::channel(8);
+    let events = Channel::new(move |body| {
+        if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+            log_events.try_send(serde_json::from_str::<serde_json::Value>(&json).unwrap()).unwrap();
+        }
+        Ok(())
+    });
+    let (mut reply, keep_open) = oneshot::channel();
+    let follow = tokio::spawn(async move {
+        request.run("/data/test ;'日志.LOG".into(), events, &mut reply).await
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(3), log_output.recv()).await.unwrap().unwrap(),
+        serde_json::json!({"type": "started"})
+    );
+    let mut initial = String::new();
+    timeout(Duration::from_secs(3), async {
+        while !initial.ends_with('\n') {
+            let event = log_output.recv().await.unwrap();
+            assert_eq!(event["type"], "data");
+            initial.push_str(event["text"].as_str().unwrap());
+        }
+    }).await.unwrap();
+    assert_eq!(initial, "初始日志\n");
 
     let (reply, response) = oneshot::channel();
     files.send(FileRequest::ReadDir { path: None, reply }).await.unwrap();
@@ -561,6 +634,44 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
         "path": "/home/test",
         "entries": [{"name": "日志.log", "kind": "file", "size": 123, "modified_at": 2}]
     }));
+
+    input.send(SshInput::Data(b"log-append".to_vec())).await.unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(3), output.recv()).await.unwrap(),
+        Some(SshEvent::Data { bytes }) if bytes == b"log-append"
+    ));
+    output_budget.add_permits(1);
+    let mut appended = String::new();
+    let mut status = None;
+    timeout(Duration::from_secs(3), async {
+        while !appended.ends_with('\n') || status.is_none() {
+            let event = log_output.recv().await.unwrap();
+            match event["type"].as_str().unwrap() {
+                "data" => appended.push_str(event["text"].as_str().unwrap()),
+                "status" => status = event["message"].as_str().map(str::to_owned),
+                other => panic!("unexpected follow event: {other}"),
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(appended, "新增日志\n");
+    assert_eq!(status.as_deref(), Some("log replaced"));
+    assert!(!follow.is_finished());
+    log_follows.stop("first".into());
+    timeout(Duration::from_secs(3), follow_eof).await.unwrap().unwrap();
+    timeout(Duration::from_secs(3), follow).await.unwrap().unwrap().unwrap();
+    drop(keep_open);
+
+    let request = log_follows.start("unsupported").unwrap().unwrap();
+    let (mut reply, _keep_open) = oneshot::channel();
+    let error = timeout(
+        Duration::from_secs(3),
+        request.run("/data/tail-unsupported.log".into(), Channel::new(|_| Ok(())), &mut reply),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.contains("tail: unrecognized option '-F'"));
+
     // 下载沿用认证后的 SFTP 通道，原样写入二进制并保留已有同名文件。
     let downloads = manager.pins_path.with_extension("downloads");
     tokio::fs::create_dir(&downloads).await.unwrap();
@@ -719,6 +830,7 @@ async fn explicit_close_aborts_pending_ssh_session() {
     let (manager, _, _) = fixture();
     let (tx, _) = mpsc::channel(8);
     let (files, _) = mpsc::channel(4);
+    let (log_follows, _) = ssh_log_follow::Session::new();
     let task = tokio::spawn(std::future::pending::<()>());
     let handle = task.abort_handle();
     manager.sessions.lock().insert(
@@ -726,6 +838,7 @@ async fn explicit_close_aborts_pending_ssh_session() {
         SshSession {
             input: tx,
             files,
+            log_follows,
             task,
             output_budget: Arc::new(Semaphore::new(8)),
         },

@@ -32,6 +32,10 @@ mod ssh_files;
 pub use ssh_files::{DeleteKind, DirectoryListing, DownloadProgress, TextPreview};
 use ssh_files::FileRequest;
 
+#[path = "remote_ssh_log_follow.rs"]
+mod ssh_log_follow;
+pub use ssh_log_follow::LogFollowEvent;
+
 pub(super) const REMOTE_HOST_UNTRUSTED: &str =
     "远程设备 SSH 主机身份尚未信任，请先在「模块运维」连接该平台设备，再到「远程运维」建立 SSH 连接";
 
@@ -113,6 +117,7 @@ enum SshInput {
 struct SshSession {
     input: mpsc::Sender<SshInput>,
     files: mpsc::Sender<FileRequest>,
+    log_follows: ssh_log_follow::Session,
     task: JoinHandle<()>,
     output_budget: Arc<Semaphore>,
 }
@@ -120,6 +125,7 @@ struct SshSession {
 struct SshChannels {
     input: mpsc::Receiver<SshInput>,
     files: mpsc::Receiver<FileRequest>,
+    log_connection: ssh_log_follow::ConnectionPublisher,
     events: Channel<SshEvent>,
     output_budget: Arc<Semaphore>,
 }
@@ -322,10 +328,12 @@ pub async fn remote_ssh_open(
     };
     let (input, receiver) = mpsc::channel(8);
     let (files, file_requests) = mpsc::channel(4);
+    let (log_follows, log_connection) = ssh_log_follow::Session::new();
     let output_budget = Arc::new(Semaphore::new(8));
     let channels = SshChannels {
         input: receiver,
         files: file_requests,
+        log_connection,
         events: events.clone(),
         output_budget: output_budget.clone(),
     };
@@ -370,6 +378,7 @@ pub async fn remote_ssh_open(
         SshSession {
             input,
             files,
+            log_follows,
             task,
             output_budget,
         },
@@ -437,7 +446,9 @@ async fn ssh_session(
         .request_shell(true)
         .await
         .map_err(|_| "无法启动 SSH Shell")?;
-    let SshChannels { input, files, events, output_budget } = channels;
+    let SshChannels { input, files, log_connection, events, output_budget } = channels;
+    let session = Arc::new(session);
+    log_connection.send_replace(Some(Arc::downgrade(&session)));
     events
         .send(SshEvent::Connected)
         .map_err(|_| "终端窗口已关闭")?;
@@ -445,6 +456,7 @@ async fn ssh_session(
         result = serve_terminal(channel, input, events, output_budget) => result,
         () = ssh_files::serve(&session, files) => Err("SSH 文件请求通道已关闭".into()),
     };
+    drop(log_connection);
     let _ = timeout(
         Duration::from_secs(3),
         session.disconnect(russh::Disconnect::ByApplication, "", "en"),
@@ -604,6 +616,54 @@ pub async fn remote_ssh_read_text(
         Some(Duration::from_secs(50)),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn remote_ssh_follow_log(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    follow_id: String,
+    events: Channel<LogFollowEvent>,
+) -> Result<(), String> {
+    state.platform_auth.require_authenticated()?;
+    ssh_log_follow::validate_path(&path)?;
+    ssh_log_follow::validate_id(&follow_id)?;
+    let manager = Arc::clone(&state.remote_ssh);
+    let request = manager
+        .sessions
+        .lock()
+        .get_mut(&session_id)
+        .ok_or("SSH 会话不存在")?
+        .log_follows
+        .start(&follow_id)?;
+    let Some(request) = request else {
+        return Ok(());
+    };
+
+    let (reply, response) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut reply = reply;
+        let result = request.run(path, events, &mut reply).await;
+        if let Some(session) = manager.sessions.lock().get_mut(&session_id) {
+            session.log_follows.finish(&follow_id);
+        }
+        let _ = reply.send(result);
+    });
+    response.await.map_err(|_| "日志跟随任务已结束")?
+}
+
+#[tauri::command]
+pub fn remote_ssh_stop_follow_log(
+    state: State<'_, AppState>,
+    session_id: String,
+    follow_id: String,
+) -> Result<(), String> {
+    ssh_log_follow::validate_id(&follow_id)?;
+    if let Some(session) = state.remote_ssh.sessions.lock().get_mut(&session_id) {
+        session.log_follows.stop(follow_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]

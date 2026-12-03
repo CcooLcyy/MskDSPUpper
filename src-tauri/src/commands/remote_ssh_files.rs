@@ -122,7 +122,7 @@ pub(super) fn validate_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_remote_path(path: &str) -> Result<(), FileError> {
+pub(super) fn validate_remote_path(path: &str) -> Result<(), FileError> {
     validate_path(path).map_err(|_| "远程路径无效")?;
     if !path.starts_with('/')
         || (path != "/"
@@ -249,8 +249,8 @@ async fn open_sftp(ssh: &Handle<HostVerifier>) -> Result<RawSftpSession, String>
     Ok(session)
 }
 
-struct FileError {
-    message: String,
+pub(super) struct FileError {
+    pub(super) message: String,
     reset: bool,
 }
 
@@ -410,10 +410,15 @@ fn decode_preview(mut bytes: Vec<u8>) -> Result<TextPreview, FileError> {
         }
         Err(_) => return Err("无法预览非 UTF-8 文本文件".into()),
     };
-    if text.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
-        return Err("无法预览二进制文件".into());
-    }
+    validate_preview_text(&text)?;
     Ok(TextPreview { text, truncated })
+}
+
+pub(super) fn validate_preview_text(text: &str) -> Result<(), &'static str> {
+    if text.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+        return Err("无法预览二进制文件");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -4,11 +4,11 @@ import { DeleteOutlined, DownloadOutlined, FileOutlined, FolderOutlined, ReloadO
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
+import RemoteFilePreview from './RemoteFilePreview';
 
 type EntryKind = 'directory' | 'file' | 'symlink' | 'other';
 interface DirectoryEntry { name: string; kind: EntryKind; size: number | null; modified_at: number | null }
 interface DirectoryListing { path: string; entries: DirectoryEntry[] }
-interface TextPreview { text: string; truncated: boolean }
 interface DownloadProgress {
   downloaded_bytes: number;
   completed_files: number;
@@ -17,8 +17,9 @@ interface DownloadProgress {
 }
 type ActiveDownload = { kind: 'download'; path: string; name: string; directory: boolean; progress: DownloadProgress | null };
 type ActiveOperation = ActiveDownload | { kind: 'upload' | 'delete' };
-type OperationFeedback = { type: 'success' | 'error'; title: string };
+type OperationFeedback = { type: 'success' | 'error'; title: string; downloadPath?: string };
 type DeleteTarget = { path: string; kind: 'file' | 'directory' };
+type PreviewSelection = { path: string; entry: DirectoryEntry };
 type RemoteFileRowProps = ComponentPropsWithRef<'tr'> & {
   fileActions?: { disabled: boolean; download: () => void; requestDelete: () => void };
 };
@@ -94,32 +95,32 @@ function RemoteFileRow({ fileActions, ...rowProps }: RemoteFileRowProps) {
 
 const fileTableComponents = { body: { row: RemoteFileRow } };
 
-export default function RemoteFiles({ sessionId }: { sessionId: string }) {
+export default function RemoteFiles({ sessionId, visible }: { sessionId: string; visible: boolean }) {
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [pathInput, setPathInput] = useState('');
   const [directoryError, setDirectoryError] = useState('');
   const [directoryBusy, setDirectoryBusy] = useState(false);
-  const [preview, setPreview] = useState<(TextPreview & { path: string }) | null>(null);
-  const [previewError, setPreviewError] = useState('');
-  const [previewBusy, setPreviewBusy] = useState(false);
+  const [preview, setPreview] = useState<PreviewSelection | null>(null);
   const [activeOperation, setActiveOperation] = useState<ActiveOperation | null>(null);
   const [operationFeedback, setOperationFeedback] = useState<OperationFeedback | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const directoryGeneration = useRef(0);
-  const previewGeneration = useRef(0);
   const operationToken = useRef<symbol | null>(null);
   const listBusy = directoryBusy || activeOperation !== null || deleteTarget !== null;
-  const operationBlocked = listBusy || previewBusy;
   const deleting = activeOperation?.kind === 'delete';
+  const download = activeOperation?.kind === 'download' ? activeOperation : null;
+  const downloadInPreview = download !== null && download.path === preview?.path;
+  const feedbackInPreview = preview !== null && operationFeedback?.downloadPath === preview.path;
+  const feedback = operationFeedback && <Alert className="remote-ops-alert" type={operationFeedback.type}
+    showIcon title={operationFeedback.title} />;
+
+  if (!visible && preview) setPreview(null);
 
   const readDirectory = useCallback(async (path: string | null) => {
     const generation = ++directoryGeneration.current;
-    previewGeneration.current += 1;
     setDirectoryBusy(true);
     setDirectoryError('');
     setPreview(null);
-    setPreviewError('');
-    setPreviewBusy(false);
     try {
       const result = await invoke<DirectoryListing>('remote_ssh_read_dir', { sessionId, path });
       if (generation !== directoryGeneration.current) return;
@@ -139,29 +140,12 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
     });
     return () => {
       directoryGeneration.current += 1;
-      previewGeneration.current += 1;
       operationToken.current = null;
     };
   }, [readDirectory]);
 
-  async function readPreview(path: string) {
-    if (operationToken.current) return;
-    const generation = ++previewGeneration.current;
-    setPreview(null);
-    setPreviewError('');
-    setPreviewBusy(true);
-    try {
-      const result = await invoke<TextPreview>('remote_ssh_read_text', { sessionId, path });
-      if (generation === previewGeneration.current) setPreview({ ...result, path });
-    } catch (error) {
-      if (generation === previewGeneration.current) setPreviewError(`预览文件失败：${sshUiError(error)}`);
-    } finally {
-      if (generation === previewGeneration.current) setPreviewBusy(false);
-    }
-  }
-
   function startOperation(operation: ActiveOperation) {
-    if (operationToken.current || directoryBusy || previewBusy) return null;
+    if (operationToken.current || directoryBusy) return null;
     const token = Symbol();
     operationToken.current = token;
     setActiveOperation(operation);
@@ -175,7 +159,7 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
     setActiveOperation(null);
   }
 
-  async function download(path: string, entry: DirectoryEntry) {
+  async function downloadEntry(path: string, entry: DirectoryEntry) {
     const transfer: ActiveDownload = { kind: 'download', path, name: entry.name, directory: entry.kind === 'directory', progress: null };
     const token = startOperation(transfer);
     if (!token) return;
@@ -185,7 +169,9 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
       });
       await invoke('remote_ssh_download', { sessionId, path, progress });
     } catch (error) {
-      if (operationToken.current === token) setOperationFeedback({ type: 'error', title: `下载失败：${sshUiError(error)}` });
+      if (operationToken.current === token) {
+        setOperationFeedback({ type: 'error', title: `下载失败：${sshUiError(error)}`, downloadPath: path });
+      }
     } finally {
       endOperation(token);
     }
@@ -249,17 +235,17 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
         disabled={listBusy} onChange={event => setPathInput(event.target.value)} />
       <Button htmlType="submit" disabled={!pathInput.trim() || listBusy} loading={directoryBusy}>打开目录</Button>
       <Button icon={<ReloadOutlined />} disabled={listBusy} onClick={() => openDirectory(listing?.path ?? null)}>刷新</Button>
-      <Button icon={<UploadOutlined />} disabled={!listing || operationBlocked}
+      <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
         onClick={() => { if (listing) void upload(listing.path, false); }}>上传文件</Button>
-      <Button icon={<UploadOutlined />} disabled={!listing || operationBlocked}
+      <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
         onClick={() => { if (listing) void upload(listing.path, true); }}>上传文件夹</Button>
     </form>
     {listing && <Typography.Text className="remote-ops-current-path" type="secondary">当前目录 {listing.path}</Typography.Text>}
-    {activeOperation?.kind === 'download' && <DownloadStatus transfer={activeOperation} />}
+    {download && !downloadInPreview && <DownloadStatus transfer={download} />}
     {activeOperation?.kind === 'upload' && <Typography.Text className="remote-ops-current-path" type="secondary" role="status">
       正在处理上传，请稍候
     </Typography.Text>}
-    {operationFeedback && <Alert className="remote-ops-alert" type={operationFeedback.type} showIcon title={operationFeedback.title} />}
+    {!feedbackInPreview && feedback}
     {directoryError && <Alert className="remote-ops-alert" type="error" showIcon title={directoryError} />}
     <Table<DirectoryEntry> key={listing?.path ?? ''} className="remote-ops-list" size="small" rowKey="name" loading={directoryBusy}
       dataSource={listing?.entries ?? []} pagination={{ defaultPageSize: 50, showSizeChanger: false, hideOnSinglePage: true }}
@@ -269,8 +255,8 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
         const path = joinPath(listing.path, entry.name);
         const target: DeleteTarget = { path, kind: entry.kind };
         return { fileActions: {
-          disabled: operationBlocked,
-          download: () => void download(path, entry),
+          disabled: listBusy,
+          download: () => void downloadEntry(path, entry),
           requestDelete: () => { if (!operationToken.current) setDeleteTarget(target); },
         } };
       }}
@@ -285,7 +271,10 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
             return <Button type="link" icon={isDirectory ? <FolderOutlined /> : <FileOutlined />}
               disabled={listBusy} aria-label={`${isDirectory ? '打开' : '预览'} ${name}`}
               title={isDirectory ? '打开文件夹，右键查看更多操作' : '预览文件，右键查看更多操作'}
-              onClick={() => { if (isDirectory) openDirectory(path); else void readPreview(path); }}>{name}</Button>;
+              onClick={() => {
+                if (isDirectory) openDirectory(path);
+                else if (!operationToken.current) setPreview({ path, entry });
+              }}>{name}</Button>;
           },
         },
         { title: '类型', dataIndex: 'kind', width: 100, render: (kind: EntryKind) => entryKinds[kind] },
@@ -293,13 +282,14 @@ export default function RemoteFiles({ sessionId }: { sessionId: string }) {
           size === null ? '—' : <span title={`${size.toLocaleString('zh-CN')} B`}>{formatSize(size)}</span> },
         { title: '修改时间', dataIndex: 'modified_at', width: 180, render: (mtime: number | null) => mtime === null ? '—' : dateFormat.format(mtime * 1000) },
       ]} />
-    {previewBusy && <Typography.Text type="secondary">正在读取文件预览</Typography.Text>}
-    {previewError && <Alert className="remote-ops-alert" type="error" showIcon title={previewError} />}
-    {preview && <section className="remote-ops-preview" aria-label="文件预览">
-      <Typography.Text strong>{preview.path}</Typography.Text>
-      {preview.truncated && <Alert className="remote-ops-alert" type="info" showIcon title="仅显示文件开头" />}
-      <pre>{preview.text || '文件为空'}</pre>
-    </section>}
+    {visible && <RemoteFilePreview sessionId={sessionId}
+      target={preview && { path: preview.path, name: preview.entry.name }}
+      onClose={() => setPreview(null)} downloadDisabled={listBusy}
+      onDownload={() => { if (preview) void downloadEntry(preview.path, preview.entry); }}
+      downloadActivity={<>
+        {downloadInPreview && <DownloadStatus transfer={download} />}
+        {feedbackInPreview && feedback}
+      </>} />}
     <Modal open={deleteTarget !== null}
       title={deleteTarget?.kind === 'directory' ? '确认删除远程文件夹' : '确认删除远程文件'}
       okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }}
