@@ -67,6 +67,8 @@ pub struct LinkConfigDto {
     pub time_sync_tag: String,
     pub station_role: i32,
     pub point_with_time: bool,
+    #[serde(default)]
+    pub require_peer_online: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -149,6 +151,7 @@ impl From<LinkConfig> for LinkConfigDto {
             time_sync_tag: config.time_sync_tag,
             station_role: config.station_role,
             point_with_time: config.point_with_time,
+            require_peer_online: config.require_peer_online,
         }
     }
 }
@@ -234,6 +237,7 @@ impl LinkConfigDto {
             time_sync_tag: self.time_sync_tag.clone(),
             station_role: self.station_role,
             point_with_time: self.point_with_time,
+            require_peer_online: self.require_peer_online,
         }
     }
 }
@@ -753,6 +757,26 @@ pub async fn iec104_query_soe(
         total_count: response.total_count,
         unacknowledged_count: response.unacknowledged_count,
     })
+}
+
+#[cfg(test)]
+mod link_config_tests {
+    use super::{LinkConfig, LinkConfigDto};
+
+    #[test]
+    fn peer_online_requirement_survives_round_trip_and_defaults_off_for_old_backups() {
+        let config = LinkConfig {
+            require_peer_online: true,
+            ..Default::default()
+        };
+        let dto = LinkConfigDto::from(config);
+        assert!(dto.to_proto().require_peer_online);
+
+        let mut old_backup = serde_json::to_value(dto).unwrap();
+        old_backup.as_object_mut().unwrap().remove("require_peer_online");
+        let restored: LinkConfigDto = serde_json::from_value(old_backup).unwrap();
+        assert!(!restored.to_proto().require_peer_online);
+    }
 }
 
 #[cfg(test)]

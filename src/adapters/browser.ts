@@ -1431,6 +1431,11 @@ export const browserApi: typeof tauriApi = {
     if (!value) throw new Error(`浏览器开发模式 mock 未找到: ${connName}`);
     return clone(value);
   },
+  listAlarms: async () => ({ alarms: [], next_before_id: null, target_revision: managerAddr, target_label: managerAddr }),
+  acknowledgeAlarm: async () => {
+    throw new Error('浏览器开发模式没有设备告警可确认');
+  },
+
   iec104ListLinks: async () => clone([...iec104Links.values()]),
   iec104DeleteLink: async (connName: string) => {
     deleteByName(iec104Links, connName);

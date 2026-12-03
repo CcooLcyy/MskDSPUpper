@@ -130,6 +130,8 @@ pub fn run() {
                 commands::module_ops::get_running_module_info,
                 commands::module_ops::start_module,
                 commands::module_ops::stop_module,
+                commands::alarms::list_alarms,
+                commands::alarms::acknowledge_alarm,
                 commands::iec104::iec104_upsert_link,
                 commands::iec104::iec104_rename_link,
                 commands::iec104::iec104_get_link,

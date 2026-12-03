@@ -2,6 +2,7 @@ import { Suspense, lazy, type ReactNode } from 'react';
 
 export const OverviewPage = lazy(() => import('./pages/Overview'));
 export const ModuleOpsPage = lazy(() => import('./pages/ModuleOps'));
+export const AlertsLogsPage = lazy(() => import('./pages/AlertsLogs'));
 export const RemoteOpsPage = lazy(() => import('./pages/RemoteOps'));
 export const IEC104Page = lazy(() => import('./pages/IEC104'));
 export const IEC61850Page = lazy(() => import('./pages/IEC61850'));

@@ -5,6 +5,10 @@ pub mod module_manager_proto {
     include!("proto_gen/module_manager_proto.rs");
 }
 
+pub mod alarm_proto {
+    include!("proto_gen/alarm_proto.rs");
+}
+
 pub mod data_center_proto {
     include!("proto_gen/data_center_proto.rs");
 }

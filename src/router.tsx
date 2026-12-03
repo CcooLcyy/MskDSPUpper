@@ -2,6 +2,7 @@ import { createBrowserRouter, redirect } from 'react-router-dom';
 import MainLayout from './layouts/MainLayout';
 import { ADVANCED_CONFIG_PATH } from './utils/advanced-config-auth';
 import {
+  AlertsLogsPage,
   ControlPage,
   CalcPage,
   ControlOrchestratorPage,
@@ -164,9 +165,9 @@ export const router = createBrowserRouter([
       {
         path: 'alerts-logs',
         element: (
-          <div style={{ color: '#aaa', fontSize: 16, padding: 0, textAlign: 'center' }}>
-            {'\u544a\u8b66\u4e0e\u65e5\u5fd7\u529f\u80fd\u5f00\u53d1\u4e2d'}
-          </div>
+          <RouteSuspense>
+            <AlertsLogsPage />
+          </RouteSuspense>
         ),
       },
       {

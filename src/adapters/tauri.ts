@@ -6,6 +6,7 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { changeModuleOpsConnection } from '../utils/module-ops-connection.ts';
+import type { DeviceAlarm, DeviceAlarmPage, DeviceAlarmQuery } from './alarms';
 import type {
   AgcControlProfile,
   AgcGroupConfig,
@@ -355,6 +356,11 @@ export const api = {
     invoke<VerticalSecurityStatusResult>('get_vertical_security_status', { request }),
   getVerticalSecurityNetwork: (request: VerticalSecurityNetworkRequest) =>
     invoke<VerticalSecurityNetworkSnapshot>('get_vertical_security_network', { request }),
+
+  listAlarms: (query: DeviceAlarmQuery, targetRevision: string | null) =>
+    invoke<DeviceAlarmPage>('list_alarms', { query, targetRevision }),
+  acknowledgeAlarm: (id: string, targetRevision: string) =>
+    invoke<DeviceAlarm>('acknowledge_alarm', { id, targetRevision }),
 
   iec104UpsertLink: (config: Iec104LinkConfig, createOnly: boolean) =>
     invoke<Iec104LinkInfo>('iec104_upsert_link', { config, createOnly }),

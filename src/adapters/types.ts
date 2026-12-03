@@ -574,6 +574,7 @@ export interface Iec104LinkConfig {
   time_sync_tag: string;
   station_role: number;
   point_with_time: boolean;
+  require_peer_online?: boolean;
 }
 
 export interface Iec104LinkInfo {

@@ -90,6 +90,7 @@ const menuItems: MenuItemConfig[] = [
     key: '/alerts-logs',
     icon: <AlertOutlined />,
     label: '告警日志',
+    requires: 'runtime.read',
   },
   {
     key: '/calc',
@@ -176,7 +177,7 @@ const MainLayout: React.FC = () => {
   const targetPending = draftPage && needsOnlineTarget && !targetVerified;
   const [collapsed, setCollapsed] = useState(false);
   // 分组只负责展开，页面级视图切换继续放在顶部。
-  const parentMenuKeys = new Set(['/ops', '/protocol', '/alerts-logs', '/security']);
+  const parentMenuKeys = new Set(['/ops', '/protocol', '/security']);
   const renderedMenuItems = useMemo(
     () =>
       menuItems

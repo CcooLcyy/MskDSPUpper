@@ -37,6 +37,7 @@ fn main() {
 
     let protos = [
         proto_dir.join("ModuleManager.proto"),
+        proto_dir.join("Alarm.proto"),
         proto_dir.join("DataCenter.proto"),
         proto_dir.join("IEC104.proto"),
         proto_dir.join("ModbusRTU.proto"),
