@@ -59,24 +59,32 @@ function extractStringArray(source, exportName) {
   return new Set([...body.matchAll(/'([^']+)'|"([^"]+)"/g)].map((item) => item[1] ?? item[2]));
 }
 
-// 离线适配器必须覆盖或显式转发每一个 tauri 接口，漏掉的接口在离线模式下会直接打到设备。
+// 离线实现和明确拒绝均由工作区适配器处理。
+function extractWorkspaceHandledMethods(source) {
+  return new Set([
+    ...extractStringArray(source, 'WORKSPACE_OVERRIDE_METHODS'),
+    ...extractStringArray(source, 'UNSUPPORTED_METHODS'),
+  ]);
+}
+
+// 每个 tauri 接口都需要离线处理或显式转发，漏掉的接口在离线模式下会直接打到设备。
 test('workspace adapter covers every tauri api method', () => {
   const methods = extractTauriApiMethods(tauriSource);
-  const overrides = extractStringArray(adapterSource, 'WORKSPACE_OVERRIDE_METHODS');
+  const handled = extractWorkspaceHandledMethods(adapterSource);
   const delegated = extractStringArray(adapterSource, 'DELEGATED_API_METHODS');
 
   assert.ok(methods.size > 100, `tauri 接口数量异常: ${methods.size}`);
 
-  const missing = [...methods].filter((method) => !overrides.has(method) && !delegated.has(method));
+  const missing = [...methods].filter((method) => !handled.has(method) && !delegated.has(method));
 
-  assert.deepEqual(missing, [], `以下接口既未覆盖也未转发：${missing.join('、')}`);
+  assert.deepEqual(missing, [], `以下接口未声明离线处理或转发：${missing.join('、')}`);
 });
 
-// 覆盖与转发必须互斥，避免同一接口同时存在两套语义。
-test('workspace adapter override and delegated lists are disjoint', () => {
-  const overrides = extractStringArray(adapterSource, 'WORKSPACE_OVERRIDE_METHODS');
+// 离线处理与转发必须互斥，避免同一接口同时存在两套语义。
+test('workspace adapter handled and delegated methods are disjoint', () => {
+  const handled = extractWorkspaceHandledMethods(adapterSource);
   const delegated = extractStringArray(adapterSource, 'DELEGATED_API_METHODS');
-  const both = [...overrides].filter((method) => delegated.has(method));
+  const both = [...handled].filter((method) => delegated.has(method));
 
   assert.deepEqual(both, [], `以下接口同时出现在两个清单里：${both.join('、')}`);
 });
@@ -84,9 +92,9 @@ test('workspace adapter override and delegated lists are disjoint', () => {
 // 清单里不得出现 tauri 不存在的接口名（拼错会静默失效）。
 test('workspace adapter lists only known tauri api methods', () => {
   const methods = extractTauriApiMethods(tauriSource);
-  const overrides = extractStringArray(adapterSource, 'WORKSPACE_OVERRIDE_METHODS');
+  const handled = extractWorkspaceHandledMethods(adapterSource);
   const delegated = extractStringArray(adapterSource, 'DELEGATED_API_METHODS');
-  const unknown = [...overrides, ...delegated].filter((method) => !methods.has(method));
+  const unknown = [...handled, ...delegated].filter((method) => !methods.has(method));
 
   assert.deepEqual(unknown, [], `以下接口在 tauri api 中不存在：${unknown.join('、')}`);
 });
@@ -96,6 +104,9 @@ test('runtime control and unsupported methods are overridden', () => {
   const overrides = extractStringArray(adapterSource, 'WORKSPACE_OVERRIDE_METHODS');
   const unsupported = extractStringArray(adapterSource, 'UNSUPPORTED_METHODS');
   assert.ok(unsupported.has('reconnectLowerUpdateRuntime'), '离线工作区必须明确拒绝业务连接恢复，避免连接真实下位机');
+  for (const method of ['agcSetRemoteOperation', 'avcSetRemoteOperation', 'listAlarms', 'acknowledgeAlarm']) {
+    assert.ok(unsupported.has(method), `离线工作区必须明确拒绝 ${method}`);
+  }
   const required = [
     'reconnectLowerUpdateRuntime',
     'startModule',
