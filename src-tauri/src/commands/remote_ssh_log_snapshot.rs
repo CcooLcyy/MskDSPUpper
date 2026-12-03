@@ -1,36 +1,27 @@
-use super::{temporary_name, FileError, HostVerifier};
+use super::{local_error, DownloadReporter, FileError, HostVerifier};
 use crate::commands::lower_update::shell_quote;
 use russh::{
     client::{Handle, Msg},
     Channel, ChannelMsg,
 };
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::{fs::File, io::AsyncWriteExt, time::timeout};
 
 const CHANNEL_TIMEOUT: Duration = Duration::from_secs(10);
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
-const READY: &[u8] = b"ready\n";
+const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const SIZE_HEADER_LIMIT: usize = 20;
 
-// 保持命令的标准输入打开，SFTP 读完后用 EOF 通知设备清理。SSH 断开时标准输入也会关闭。
-// 从同一个文件句柄取大小并读取，日志轮转不会把另一个文件的内容混进副本。
+// 从同一个文件句柄取大小并读取固定字节数，日志轮转时也只读取原句柄。
+// 首行是长度，随后原样发送日志内容，远端无需写入副本。
 const SNAPSHOT_SCRIPT: &str = r#"
 set -e
-umask 077
 source=$1
-dir=$2
-file=$dir/snapshot
 test ! -L "$source" && test -f "$source" || exit 1
 exec 3< "$source"
 test -f /proc/self/fd/3 || exit 1
 size=$(stat -Lc %s /proc/self/fd/3)
-mkdir -m 700 -- "$dir"
-trap 'status=$?; rm -f -- "$file" && rmdir -- "$dir" || exit 2; exit "$status"' EXIT
-trap 'exit 1' HUP INT TERM
-head -c "$size" <&3 > "$file"
-exec 3<&-
-test "$(stat -c %s -- "$file")" = "$size" || exit 1
-printf 'ready\n'
-IFS= read -r _ || :
+printf '%s\n' "$size"
+exec head -c "$size" <&3
 "#;
 
 pub(super) fn is_active_module_log(path: &str) -> bool {
@@ -42,95 +33,106 @@ pub(super) fn is_active_module_log(path: &str) -> bool {
     )
 }
 
-pub(super) struct LogSnapshot {
-    channel: Channel<Msg>,
-    path: String,
+pub(super) async fn download(
+    ssh: &Handle<HostVerifier>,
+    remote: &str,
+    file: &mut File,
+    reporter: &mut DownloadReporter,
+) -> Result<(), FileError> {
+    let command = format!(
+        "sh -c {} mskdsp-log-snapshot {}",
+        shell_quote(SNAPSHOT_SCRIPT),
+        shell_quote(remote),
+    );
+    let mut channel = timeout(CHANNEL_TIMEOUT, ssh.channel_open_session())
+        .await
+        .map_err(|_| "打开日志下载通道超时")?
+        .map_err(|_| "设备无法打开日志下载通道")?;
+    let result = async {
+        timeout(CHANNEL_TIMEOUT, async {
+            channel.exec(true, command).await?;
+            channel.eof().await
+        })
+        .await
+        .map_err(|_| "发送日志下载请求超时")?
+        .map_err(|_| "无法发送日志下载请求")?;
+        receive_log(&mut channel, remote, file, reporter).await
+    }
+    .await;
+    let _ = timeout(CHANNEL_TIMEOUT, channel.close()).await;
+    result
 }
 
-impl LogSnapshot {
-    pub(super) async fn open(ssh: &Handle<HostVerifier>, remote: &str) -> Result<Self, FileError> {
-        let directory = format!("/tmp/{}", temporary_name(".mskdsp-log-snapshot-")?);
-        let command = format!(
-            "sh -c {} mskdsp-log-snapshot {} {}",
-            shell_quote(SNAPSHOT_SCRIPT),
-            shell_quote(remote),
-            shell_quote(&directory),
-        );
-        let mut channel = timeout(CHANNEL_TIMEOUT, ssh.channel_open_session())
-            .await
-            .map_err(|_| "打开日志快照通道超时")?
-            .map_err(|_| "设备无法打开日志快照通道")?;
-        let ready = timeout(PREPARE_TIMEOUT, prepare(&mut channel, command))
-            .await
-            .unwrap_or(Err("创建远程日志快照超时"));
-        if let Err(error) = ready {
-            let _ = timeout(CHANNEL_TIMEOUT, channel.eof()).await;
-            let _ = timeout(CHANNEL_TIMEOUT, channel.close()).await;
-            return Err(error.into());
-        }
-        Ok(Self { channel, path: format!("{directory}/snapshot") })
-    }
-
-    pub(super) fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub(super) async fn finish(mut self, downloaded: Result<(), FileError>) -> Result<(), FileError> {
-        let cleaned = timeout(CHANNEL_TIMEOUT, wait_for_cleanup(&mut self.channel))
-            .await
-            .unwrap_or(Err("确认删除远程日志快照超时"));
-        let _ = timeout(CHANNEL_TIMEOUT, self.channel.close()).await;
-        match (downloaded, cleaned) {
-            (Err(mut error), Err(cleanup_error)) => {
-                error.message.push_str("。");
-                error.message.push_str(cleanup_error);
-                Err(error)
-            }
-            (result, Ok(())) => result,
-            (Ok(()), Err(error)) => Err(error.into()),
-        }
-    }
-}
-
-async fn prepare(channel: &mut Channel<Msg>, command: String) -> Result<(), &'static str> {
-    channel.exec(true, command).await.map_err(|_| "无法请求设备创建日志快照")?;
-    let mut remaining = READY;
-    while let Some(message) = channel.wait().await {
+async fn receive_log(
+    channel: &mut Channel<Msg>,
+    remote: &str,
+    file: &mut File,
+    reporter: &mut DownloadReporter,
+) -> Result<(), FileError> {
+    let mut size_header = Vec::with_capacity(SIZE_HEADER_LIMIT);
+    let mut total = None;
+    let mut downloaded = 0_u64;
+    let mut exited_successfully = false;
+    let mut output_ended = false;
+    while let Some(message) = timeout(STREAM_TIMEOUT, channel.wait())
+        .await
+        .map_err(|_| "等待设备返回日志数据超时")?
+    {
         match message {
             ChannelMsg::Data { data } => {
-                remaining = remaining
-                    .strip_prefix(&data[..])
-                    .ok_or("设备返回了无效的日志快照响应")?;
-                if remaining.is_empty() {
-                    return Ok(());
+                let mut bytes = &data[..];
+                let size = match total {
+                    Some(size) => size,
+                    None => {
+                        let newline = bytes.iter().position(|byte| *byte == b'\n');
+                        let header = &bytes[..newline.unwrap_or(bytes.len())];
+                        if size_header.len() + header.len() > SIZE_HEADER_LIMIT
+                            || !header.iter().all(u8::is_ascii_digit)
+                        {
+                            return Err("设备返回了无效的日志长度".into());
+                        }
+                        size_header.extend_from_slice(header);
+                        let Some(newline) = newline else { continue };
+                        let size = std::str::from_utf8(&size_header)
+                            .ok()
+                            .and_then(|header| header.parse::<u64>().ok())
+                            .ok_or("设备返回了无效的日志长度")?;
+                        total = Some(size);
+                        reporter.start_file(remote, total);
+                        bytes = &bytes[newline + 1..];
+                        size
+                    }
+                };
+                let len = bytes.len() as u64;
+                if len > size - downloaded {
+                    return Err("设备返回的日志超过初始长度".into());
                 }
+                file.write_all(bytes)
+                    .await
+                    .map_err(|error| local_error("写入本地日志失败", error))?;
+                downloaded += len;
+                reporter.record_write(len, downloaded);
             }
-            ChannelMsg::Failure => return Err("设备拒绝执行日志快照命令"),
-            ChannelMsg::ExitStatus { exit_status: 2 } => {
-                return Err("创建日志快照失败，设备未能删除临时副本");
+            ChannelMsg::Failure => return Err("设备拒绝执行日志下载命令".into()),
+            ChannelMsg::Eof => output_ended = true,
+            ChannelMsg::ExitStatus { exit_status: 0 } => exited_successfully = true,
+            ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => {
+                return Err("设备读取日志失败".into());
             }
-            ChannelMsg::Close | ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => {
-                break;
-            }
+            ChannelMsg::Close => break,
             _ => {}
         }
-    }
-    Err("创建远程日志快照失败")
-}
-
-async fn wait_for_cleanup(channel: &mut Channel<Msg>) -> Result<(), &'static str> {
-    channel.eof().await.map_err(|_| "无法通知设备删除远程日志快照")?;
-    while let Some(message) = channel.wait().await {
-        match message {
-            ChannelMsg::ExitStatus { exit_status: 0 } => return Ok(()),
-            ChannelMsg::ExitStatus { exit_status: 2 } => return Err("设备未能删除远程日志快照"),
-            ChannelMsg::Close | ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => {
-                break;
-            }
-            _ => {}
+        if exited_successfully && output_ended {
+            break;
         }
     }
-    Err("设备未确认删除远程日志快照")
+    if !exited_successfully {
+        return Err("SSH 日志下载通道提前关闭".into());
+    }
+    if total != Some(downloaded) {
+        return Err("设备返回的日志长度与初始长度不一致".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

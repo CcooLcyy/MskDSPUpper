@@ -24,7 +24,6 @@ use tokio::{
 
 #[path = "remote_ssh_log_snapshot.rs"]
 mod log_snapshot;
-use log_snapshot::{is_active_module_log, LogSnapshot};
 
 const BLOCK: usize = 32 * 1024;
 const DOWNLOAD_PREFIX: &str = ".mskdsp-download-";
@@ -249,12 +248,7 @@ async fn download_tree(
         return Err("本地暂存路径超出下载目录或经过了链接".into());
     }
     match kind {
-        Kind::File if is_active_module_log(remote) => {
-            let snapshot = LogSnapshot::open(ssh, remote).await?;
-            let downloaded = download_file(sftp, snapshot.path(), remote, local, reporter).await;
-            snapshot.finish(downloaded).await?;
-        }
-        Kind::File => download_file(sftp, remote, remote, local, reporter).await?,
+        Kind::File => download_file(ssh, sftp, remote, local, reporter).await?,
         Kind::Directory => {
             fs::create_dir(local)
                 .await
@@ -294,9 +288,9 @@ async fn download_tree(
 }
 
 async fn download_file(
+    ssh: &Handle<HostVerifier>,
     sftp: &RawSftpSession,
-    source: &str,
-    original: &str,
+    remote: &str,
     local: &Path,
     reporter: &mut DownloadReporter,
 ) -> Result<(), FileError> {
@@ -306,8 +300,26 @@ async fn download_file(
         .open(local)
         .await
         .map_err(|error| local_error("创建本地文件失败", error))?;
+    if log_snapshot::is_active_module_log(remote) {
+        log_snapshot::download(ssh, remote, &mut file, reporter).await?;
+    } else {
+        download_sftp_file(sftp, remote, &mut file, reporter).await?;
+    }
+    file.flush()
+        .await
+        .map_err(|error| local_error("完成本地文件写入失败", error))?;
+    reporter.finish_file();
+    Ok(())
+}
+
+async fn download_sftp_file(
+    sftp: &RawSftpSession,
+    remote: &str,
+    file: &mut fs::File,
+    reporter: &mut DownloadReporter,
+) -> Result<(), FileError> {
     let handle = sftp
-        .open(source, OpenFlags::READ, FileAttributes::empty())
+        .open(remote, OpenFlags::READ, FileAttributes::empty())
         .await
         .map_err(|error| sftp_error("打开远程文件失败", error))?
         .handle;
@@ -320,7 +332,7 @@ async fn download_file(
         if before.file_type() != FileType::File {
             return Err("只能下载普通文件".into());
         }
-        reporter.start_file(original, before.size);
+        reporter.start_file(remote, before.size);
         let mut offset = 0_u64;
         loop {
             match sftp.read(handle.as_str(), offset, BLOCK as u32).await {
@@ -354,15 +366,10 @@ async fn download_file(
         {
             return Err("远程文件在下载期间发生变化，请重试".into());
         }
-        file.flush()
-            .await
-            .map_err(|error| local_error("完成本地文件写入失败", error))?;
         Ok(())
     }
     .await;
-    finish_remote_handle(sftp, handle, result).await?;
-    reporter.finish_file();
-    Ok(())
+    finish_remote_handle(sftp, handle, result).await
 }
 
 async fn finish_remote_handle<T>(

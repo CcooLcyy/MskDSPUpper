@@ -4,6 +4,7 @@ use russh::keys::ssh_key::{private::Ed25519Keypair, PrivateKey};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
 };
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicU32;
 use tokio::net::TcpListener;
 
@@ -165,8 +166,8 @@ struct Echo {
     pending: HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
     shell: Option<russh::ChannelId>,
     sftp_rejected: bool,
-    snapshot: Arc<Mutex<SnapshotFixture>>,
-    snapshot_channel: Option<russh::ChannelId>,
+    log_replies: VecDeque<LogReply>,
+    log_channels: HashMap<russh::ChannelId, LogReply>,
 }
 impl russh::server::Handler for Echo {
     type Error = russh::Error;
@@ -230,8 +231,7 @@ impl russh::server::Handler for Echo {
             session.channel_failure(id)?;
         } else {
             session.channel_success(id)?;
-            let directory = TestDirectory { snapshot: self.snapshot.clone(), ..Default::default() };
-            tokio::spawn(russh_sftp::server::run(channel.into_stream(), directory));
+            tokio::spawn(russh_sftp::server::run(channel.into_stream(), TestDirectory::default()));
         }
         Ok(())
     }
@@ -243,23 +243,12 @@ impl russh::server::Handler for Echo {
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         let command = std::str::from_utf8(command).unwrap();
-        let arguments = format!(" mskdsp-log-snapshot '{ACTIVE_LOG}' '");
-        let (_, directory) = command
-            .rsplit_once(arguments.as_str())
-            .expect("expected log snapshot command");
-        let directory = directory.strip_suffix('\'').unwrap();
-        let suffix = directory.strip_prefix("/tmp/.mskdsp-log-snapshot-").unwrap();
-        assert_eq!(suffix.len(), 32);
-        assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        {
-            let mut snapshot = self.snapshot.lock();
-            assert!(snapshot.path.replace(format!("{directory}/snapshot")).is_none());
-            snapshot.handle_closed = false;
-        }
-        assert!(self.snapshot_channel.replace(channel).is_none());
-        self.pending.remove(&channel);
+        let arguments = format!(" mskdsp-log-snapshot '{ACTIVE_LOG}'");
+        assert!(command.ends_with(arguments.as_str()), "unexpected log download arguments");
+        assert!(self.pending.remove(&channel).is_some());
+        let reply = self.log_replies.pop_front().expect("unexpected log download request");
+        assert!(self.log_channels.insert(channel, reply).is_none());
         session.channel_success(channel)?;
-        session.data(channel, b"ready\n".to_vec())?;
         Ok(())
     }
 
@@ -268,15 +257,17 @@ impl russh::server::Handler for Echo {
         channel: russh::ChannelId,
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
-        if self.snapshot_channel == Some(channel) {
-            self.snapshot_channel = None;
-            {
-                let mut snapshot = self.snapshot.lock();
-                assert!(snapshot.handle_closed, "snapshot cleanup must follow SFTP close");
-                assert!(snapshot.path.take().is_some());
-                snapshot.cleaned += 1;
-            }
-            session.exit_status_request(channel, 0)?;
+        if let Some(reply) = self.log_channels.remove(&channel) {
+            // 客户端关闭命令的输入后，仍可从输出接收拆包的长度行和日志字节。
+            let size = format!("{}\n", reply.size);
+            let (header_start, header_end) = size.as_bytes().split_at(1);
+            let (payload_start, payload_end) = LOG_BYTES.split_at(2);
+            session.data(channel, header_start.to_vec())?;
+            let mut data = header_end.to_vec();
+            data.extend_from_slice(payload_start);
+            session.data(channel, data)?;
+            session.data(channel, payload_end.to_vec())?;
+            session.exit_status_request(channel, reply.exit_status)?;
             session.eof(channel)?;
             session.close(channel)?;
         }
@@ -320,14 +311,12 @@ const DELETE_DIR: &str = "/delete tree;*";
 const DELETE_FILE: &str = "/delete tree;*/日志 ;*.bin";
 const DELETE_LINK: &str = "/delete tree;*/外部链接";
 const ACTIVE_LOG: &str = "/data/mskdsp/log/ModbusRTU/ModbusRTU.log";
-const SNAPSHOT_HANDLE: &str = "log-snapshot";
+const LOG_BYTES: &[u8] = b"\x00\x01\x7f\x80\xff\nlog\r\n!";
 
-#[derive(Default)]
-struct SnapshotFixture {
-    path: Option<String>,
-    handle_closed: bool,
-    cleaned: usize,
-    fail_read: bool,
+#[derive(Clone, Copy)]
+struct LogReply {
+    size: usize,
+    exit_status: u32,
 }
 
 #[derive(Default)]
@@ -336,7 +325,6 @@ struct TestDirectory {
     delete_read: bool,
     delete_read_finished: bool,
     deleted: Vec<String>,
-    snapshot: Arc<Mutex<SnapshotFixture>>,
 }
 
 impl russh_sftp::server::Handler for TestDirectory {
@@ -429,7 +417,7 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-        assert!(matches!(handle.as_str(), "fixture-file" | SNAPSHOT_HANDLE));
+        assert_eq!(handle, "fixture-file");
         Ok(Attrs {
             id,
             attrs: FileAttributes {
@@ -450,13 +438,8 @@ impl russh_sftp::server::Handler for TestDirectory {
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         assert_eq!(flags.bits(), OpenFlags::READ.bits());
-        let handle = if path == "/fixture.bin" {
-            "fixture-file"
-        } else {
-            assert_eq!(Some(path.as_str()), self.snapshot.lock().path.as_deref());
-            SNAPSHOT_HANDLE
-        };
-        Ok(Handle { id, handle: handle.into() })
+        assert_eq!(path, "/fixture.bin");
+        Ok(Handle { id, handle: "fixture-file".into() })
     }
 
     async fn read(
@@ -466,10 +449,7 @@ impl russh_sftp::server::Handler for TestDirectory {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        assert!(matches!(handle.as_str(), "fixture-file" | SNAPSHOT_HANDLE));
-        if handle == SNAPSHOT_HANDLE && self.snapshot.lock().fail_read {
-            return Err(StatusCode::PermissionDenied);
-        }
+        assert_eq!(handle, "fixture-file");
         let start = usize::try_from(offset).map_err(|_| StatusCode::Eof)?;
         if start >= DOWNLOAD_BYTES.len() {
             return Err(StatusCode::Eof);
@@ -483,13 +463,7 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        if handle == SNAPSHOT_HANDLE {
-            let mut snapshot = self.snapshot.lock();
-            assert!(snapshot.path.is_some());
-            snapshot.handle_closed = true;
-        } else {
-            assert!(matches!(handle.as_str(), "dir" | "fixture-file" | "delete-dir"));
-        }
+        assert!(matches!(handle.as_str(), "dir" | "fixture-file" | "delete-dir"));
         Ok(ok_sftp(id))
     }
 }
@@ -512,8 +486,18 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     let address = listener.local_addr().unwrap().to_string();
     let width = Arc::new(AtomicU32::new(0));
     let server_width = width.clone();
-    let snapshot = Arc::new(Mutex::new(SnapshotFixture::default()));
-    let server_snapshot = snapshot.clone();
+    let log_cases = [
+        (LogReply { size: LOG_BYTES.len(), exit_status: 0 }, None),
+        (
+            LogReply { size: LOG_BYTES.len() + 1, exit_status: 0 },
+            Some("设备返回的日志长度与初始长度不一致"),
+        ),
+        (
+            LogReply { size: LOG_BYTES.len(), exit_status: 1 },
+            Some("设备读取日志失败"),
+        ),
+    ];
+    let log_replies = log_cases.iter().map(|(reply, _)| *reply).collect();
     let config = Arc::new(russh::server::Config {
         keys: vec![private_key],
         auth_rejection_time: Duration::ZERO,
@@ -530,8 +514,8 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
                 pending: HashMap::new(),
                 shell: None,
                 sftp_rejected: false,
-                snapshot: server_snapshot,
-                snapshot_channel: None,
+                log_replies,
+                log_channels: HashMap::new(),
             },
         )
         .await
@@ -649,8 +633,8 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     tokio::fs::remove_file(&downloaded).await.unwrap();
     tokio::fs::remove_file(&existing).await.unwrap();
 
-    for (index, fail_read) in [false, true].into_iter().enumerate() {
-        snapshot.lock().fail_read = fail_read;
+    // 活动日志使用同一登录下的命令通道，长度不符或退出失败时清理本地暂存。
+    for (_, expected_error) in log_cases {
         let (reply, response) = oneshot::channel();
         files
             .send(FileRequest::Download {
@@ -663,18 +647,15 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
             .unwrap();
         let result = timeout(Duration::from_secs(10), response).await.unwrap().unwrap();
         let expected = downloads.join("ModbusRTU.log");
-        if fail_read {
-            assert!(matches!(result, Err(error) if error.contains("读取远程文件失败")));
+        if let Some(expected_error) = expected_error {
+            assert!(matches!(result, Err(error) if error.contains(expected_error)));
             let mut entries = tokio::fs::read_dir(&downloads).await.unwrap();
             assert!(entries.next_entry().await.unwrap().is_none());
         } else {
             assert_eq!(result.unwrap(), expected);
-            assert_eq!(tokio::fs::read(&expected).await.unwrap(), DOWNLOAD_BYTES);
+            assert_eq!(tokio::fs::read(&expected).await.unwrap(), LOG_BYTES);
             tokio::fs::remove_file(&expected).await.unwrap();
         }
-        let state = snapshot.lock();
-        assert_eq!(state.cleaned, index + 1);
-        assert!(state.path.is_none());
     }
     tokio::fs::remove_dir(&downloads).await.unwrap();
 
