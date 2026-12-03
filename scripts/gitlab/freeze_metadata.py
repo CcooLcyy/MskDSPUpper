@@ -10,29 +10,7 @@ from platform_client import ClientError, repository_url, sha256_file
 from release_policy import release_identity, resolve_source, validate_version
 
 
-def release_notes(metadata, context, tauri_config_path):
-    notes = metadata["releaseTitle"]
-    if tauri_config_path is None or os.environ.get("GITHUB_ACTIONS") != "true":
-        return notes
-
-    channel = context["channel"]
-    config_path = Path(tauri_config_path)
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    bundle = config.get("bundle", {})
-    hook = bundle.get("windows", {}).get("nsis", {}).get("installerHooks")
-    expected_hook = config_path.with_name(f"install-source.{channel}.nsh")
-    template = Path(__file__).resolve().parents[1] / "workflow/install-source.nsh"
-    expected_content = f"!define MSKDSP_UPPER_{channel.upper()}_INSTALLER\n" + template.read_text(encoding="utf-8")
-    if (config.get("version") != metadata["effectiveVersion"] or bundle.get("targets") != "nsis"
-            or not isinstance(hook, str) or (Path("src-tauri") / hook).resolve() != expected_hook.resolve()
-            or not expected_hook.is_file() or expected_hook.read_text(encoding="utf-8") != expected_content):
-        raise ClientError("签名安装包配置缺少与当前通道匹配的安装来源 Hook")
-    if context["ref"] == "main" or channel == "stable":
-        return notes + "\n[mskdsp-upper-channel-switch-v1]"
-    return notes
-
-
-def freeze(metadata_path, target_dir, tauri_config_path=None):
+def freeze(metadata_path, target_dir):
     metadata = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
     context = release_identity(os.environ)
     sha = context["sha"]
@@ -58,12 +36,15 @@ def freeze(metadata_path, target_dir, tauri_config_path=None):
     signature = signature_file.read_text(encoding="utf-8").strip()
     if not signature:
         raise ClientError("Tauri 更新签名为空")
-    notes = release_notes(metadata, context, tauri_config_path)
     target = Path(target_dir)
     target.mkdir(parents=True, exist_ok=True)
     archive = target / source.name
     shutil.copyfile(source, archive)
     shutil.copyfile(signature_file, target / signature_file.name)
+    notes = metadata["releaseTitle"]
+    # 已安装的旧 CI 客户端要求普通 CI 更新包带有此尾行。正式包无需声明。
+    if os.environ.get("GITHUB_ACTIONS") == "true" and context["ref"] == "main":
+        notes += "\n[mskdsp-upper-channel-switch-v1]"
     identity = dict(product="mskdsp-upper", version=metadata["effectiveVersion"], platform="windows-x86_64-nsis",
                     file_name=archive.name, size=archive.stat().st_size, sha256=sha256_file(archive),
                     signature=signature, notes=notes, source_repository=context["repository"],
@@ -77,6 +58,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metadata", default="package/metadata/ci.json")
     parser.add_argument("--output", default="package/platform")
-    parser.add_argument("--tauri-config")
     args = parser.parse_args()
-    freeze(args.metadata, args.output, args.tauri_config)
+    freeze(args.metadata, args.output)

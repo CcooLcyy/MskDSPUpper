@@ -15,7 +15,7 @@ test('software auto update design fixes the 30 second no-side-effect policy', ()
   assert.match(design, /不自动上传、安装或连接目标设备/);
   assert.match(design, /清单版本与已下载包版本一致：复用已下载包/);
   assert.match(design, /先下载新包，下载成功后再释放旧包/);
-  assert.match(design, /“已下载待安装”状态时仍可检查当前通道/);
+  assert.match(design, /“已下载待安装”不跳过/);
 });
 // 验证上位机后台任务会自动下载，但安装动作仍由用户触发。
 test('upper updater separates download from install and keeps the 30 second timer', () => {

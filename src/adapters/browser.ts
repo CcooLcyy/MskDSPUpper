@@ -1255,11 +1255,6 @@ export const browserApi: typeof tauriApi = {
   },
 
   getAppVersion: async () => '0.6.0-browser-dev',
-  getAppUpdateChannelState: async () => null,
-  checkAppChannelSwitch: async () => null,
-  installAppChannelSwitch: async () => {
-    throw new Error('浏览器开发模式不支持切换上位机更新通道');
-  },
   checkAppUpdate: async () => null,
   downloadAppUpdate: async (onEvent?: (event: AppUpdateDownloadEvent) => void) => {
     onEvent?.({ event: 'Started', data: { contentLength: 0 } });

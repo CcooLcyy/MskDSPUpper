@@ -159,35 +159,32 @@ class GitHubIdentityTests(UpperIdentityTests):
         import freeze_metadata
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)
-        (self.root / "package.json").write_text(json.dumps(dict(version=self.data["version"])), encoding="utf-8")
-        stage = self.root / "package/staging/ci/windows-x64"
-        stage.mkdir(parents=True)
-        (stage / "upper.exe").write_bytes(b"installer")
-        (stage / "upper.exe.sig").write_text(self.data["signature"], encoding="utf-8")
-        (stage / "staging-manifest.json").write_text(json.dumps(dict(installers=["upper.exe"])), encoding="utf-8")
         source = self.root / "metadata.json"
-        source.write_text(json.dumps(dict(channel="ci", channelLabel="ci", platform="windows-x64",
-                                         shortSha="aaaaaaa", effectiveVersion=self.data["version"], baseVersion="0.7.1",
-                                         releaseTitle="CI", repository="other/upper")), encoding="utf-8")
-        destination = self.root / "frozen"
-        config_path = self.root / "tauri.ci.conf.json"
-        hook = self.root / "install-source.ci.nsh"
-        (self.root / "src-tauri").mkdir()
-        config = dict(version=self.data["version"], bundle=dict(targets="nsis", windows=dict(nsis=dict(
-            installerHooks="../install-source.ci.nsh"))))
-        config_path.write_text(json.dumps(config), encoding="utf-8")
-        template = (ROOT / "scripts/workflow/install-source.nsh").read_text(encoding="utf-8")
-        with patch.dict(os.environ, self.environment, clear=True), patch.object(freeze_metadata.subprocess, "run",
-                return_value=CompletedProcess([], 0, "a" * 40 + "\n")), redirect_stdout(io.StringIO()):
-            freeze_metadata.freeze(source, destination)
-            frozen_metadata = destination / "upload-metadata.json"
-            self.assertEqual(json.loads(frozen_metadata.read_text(encoding="utf-8")), self.data)
-            with self.assertRaisesRegex(self.client.ClientError, "安装来源 Hook"):
-                freeze_metadata.freeze(source, destination, config_path)
-            hook.write_text("!define MSKDSP_UPPER_CI_INSTALLER\n" + template, encoding="utf-8")
-            freeze_metadata.freeze(source, destination, config_path)
-            frozen = json.loads(frozen_metadata.read_text(encoding="utf-8"))
-            self.assertEqual(frozen, {**self.data, "notes": "CI\n[mskdsp-upper-channel-switch-v1]"})
+        cases = (
+            ("refs/heads/main", "branch", "main", "ci", self.data["version"], "CI\n[mskdsp-upper-channel-switch-v1]"),
+            ("refs/heads/release/0.7", "branch", "release/0.7", "ci", self.data["version"], "CI"),
+            ("refs/tags/v0.7.1", "tag", "v0.7.1", "stable", "0.7.1", "Stable"),
+        )
+        for github_ref, ref_type, source_ref, channel, version, expected_notes in cases:
+            with self.subTest(source_ref=source_ref):
+                environment = dict(self.environment, GITHUB_REF=github_ref, GITHUB_REF_TYPE=ref_type,
+                                   GITHUB_REF_PROTECTED="true")
+                (self.root / "package.json").write_text(json.dumps(dict(version=version)), encoding="utf-8")
+                stage = self.root / "package/staging" / channel / "windows-x64"
+                stage.mkdir(parents=True, exist_ok=True)
+                (stage / "upper.exe").write_bytes(b"installer")
+                (stage / "upper.exe.sig").write_text(self.data["signature"], encoding="utf-8")
+                (stage / "staging-manifest.json").write_text(json.dumps(dict(installers=["upper.exe"])), encoding="utf-8")
+                source.write_text(json.dumps(dict(channel=channel, channelLabel=channel, platform="windows-x64",
+                                                   shortSha="aaaaaaa", effectiveVersion=version, baseVersion="0.7.1",
+                                                   releaseTitle="Stable" if channel == "stable" else "CI",
+                                                   repository="other/upper")), encoding="utf-8")
+                with patch.dict(os.environ, environment, clear=True), patch.object(freeze_metadata.subprocess, "run",
+                        return_value=CompletedProcess([], 0, "a" * 40 + "\n")), redirect_stdout(io.StringIO()):
+                    freeze_metadata.freeze(source, self.root / "frozen")
+                frozen = json.loads((self.root / "frozen/upload-metadata.json").read_text(encoding="utf-8"))
+                self.assertEqual(frozen, dict(self.data, version=version, source_ref=source_ref,
+                                              channel=channel, notes=expected_notes))
 
 
 class ProtocolSnapshotTests(unittest.TestCase):

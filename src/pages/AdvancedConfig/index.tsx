@@ -29,8 +29,6 @@ import {
 } from '@ant-design/icons';
 import {
   api,
-  type AppChannelSwitchInfo,
-  type AppUpdateChannel,
   type AppUpdateStatusKind,
   type LowerUpdateActiveChannel,
   type LowerUpdateChannel,
@@ -340,8 +338,6 @@ function formatReleaseDate(value?: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-const APP_UPDATE_CHANNEL_LABELS: Record<AppUpdateChannel, string> = { ci: 'CI', stable: 'Stable' };
-
 function getAppUpdateTagColor(kind: AppUpdateStatusKind): string {
   switch (kind) {
     case 'checking':
@@ -355,7 +351,6 @@ function getAppUpdateTagColor(kind: AppUpdateStatusKind): string {
     case 'ready-to-install':
       return 'cyan';
     case 'installing':
-    case 'installer-launched':
       return 'blue';
     case 'ready-to-restart':
       return 'cyan';
@@ -380,8 +375,6 @@ function getAppUpdateTagLabel(kind: AppUpdateStatusKind): string {
       return '待安装';
     case 'installing':
       return '安装中';
-    case 'installer-launched':
-      return '已启动安装';
     case 'ready-to-restart':
       return '待重启';
     case 'error':
@@ -438,7 +431,6 @@ const AdvancedConfigPage: React.FC = () => {
   const [credentialReadRevision, setCredentialReadRevision] = useState(0);
   const [searchParams] = useSearchParams();
   const activeUpdateTab = normalizeSoftwareUpdateView(searchParams.get(SOFTWARE_UPDATE_VIEW_QUERY_KEY));
-  const [channelSwitchPreview, setChannelSwitchPreview] = useState<AppChannelSwitchInfo | null>(null);
   const [selectedChannel, setChannel] = useState<LowerUpdateActiveChannel>(DEFAULT_LOWER_UPDATE_CHANNEL);
   const [currentLowerImageId, setCurrentLowerImageId] = useState('-');
   const [latestLowerImageId, setLatestLowerImageId] = useState('-');
@@ -503,29 +495,22 @@ const AdvancedConfigPage: React.FC = () => {
   );
   const {
     appVersion,
-    channelState,
     availableUpdate,
     downloadedVersion,
     supersededUpdate,
     updateStatus,
     isCheckingUpdate,
-    isCheckingChannelSwitch,
     isDownloadingUpdate,
     isInstallingUpdate,
     isUpdateDownloaded,
     downloadedBytes: appDownloadedBytes,
     totalBytes: appTotalBytes,
     checkForUpdate,
-    checkForChannelSwitch,
-    installChannelSwitch,
     installUpdate,
     installDownloadedUpdate,
     acceptLatestUpdate,
     relaunchAfterUpdate,
   } = useAppUpdate();
-  const switchTarget = channelState?.switchTarget;
-  const updateActionsDisabled = isCheckingChannelSwitch || isDownloadingUpdate || isInstallingUpdate
-    || updateStatus.kind === 'installer-launched';
   const effectiveUploadAccount = remoteSelection ? `${remoteSshUser.trim()}@remote:22` : targetUploadAccount.trim();
   const remoteTarget = remoteSelection ? { endpoint: remoteSelection.endpoint, device_id: remoteSelection.device_id } : undefined;
   const targetUploadAccountValidation = validateUploadAccount(effectiveUploadAccount);
@@ -806,29 +791,6 @@ const AdvancedConfigPage: React.FC = () => {
       reportAppInstallResult(await installUpdate());
     } catch (error) {
       messageApi.error(`安装客户端更新失败: ${error}`);
-    }
-  };
-
-  const handleCheckChannelSwitch = async (): Promise<void> => {
-    if (!switchTarget) return;
-    try {
-      const target = await checkForChannelSwitch();
-      if (target) {
-        setChannelSwitchPreview(target);
-      } else {
-        messageApi.info(`${APP_UPDATE_CHANNEL_LABELS[switchTarget]} 暂未发布支持切换的版本`);
-      }
-    } catch (error) {
-      messageApi.error(`检查通道切换失败：${error}`);
-    }
-  };
-
-  const handleInstallChannelSwitch = async (target: AppChannelSwitchInfo): Promise<void> => {
-    setChannelSwitchPreview(null);
-    try {
-      await installChannelSwitch(target);
-    } catch (error) {
-      messageApi.error(`切换上位机更新通道失败：${error}`);
     }
   };
 
@@ -1220,9 +1182,6 @@ const AdvancedConfigPage: React.FC = () => {
     <Card title="上位机更新" size="small" bordered>
       <Descriptions size="small" column={2}>
         <Descriptions.Item label="客户端版本">{appVersion}</Descriptions.Item>
-        <Descriptions.Item label="当前通道">
-          {channelState ? APP_UPDATE_CHANNEL_LABELS[channelState.currentChannel] : '-'}
-        </Descriptions.Item>
         <Descriptions.Item label="更新状态">
           <Tag color={getAppUpdateTagColor(updateStatus.kind)}>{getAppUpdateTagLabel(updateStatus.kind)}</Tag>
         </Descriptions.Item>
@@ -1259,27 +1218,17 @@ const AdvancedConfigPage: React.FC = () => {
           icon={<ReloadOutlined />}
           onClick={() => void handleCheckAppUpdate()}
           loading={isCheckingUpdate}
-          disabled={updateActionsDisabled}
         >
           检查上位机更新
         </Button>
         <Button
           type="primary"
           onClick={() => void handleInstallAppUpdate()}
-          disabled={!isUpdateDownloaded || updateActionsDisabled}
+          disabled={!isUpdateDownloaded || isDownloadingUpdate}
           loading={isInstallingUpdate}
         >
           安装更新
         </Button>
-        {switchTarget ? (
-          <Button
-            onClick={() => void handleCheckChannelSwitch()}
-            disabled={isCheckingUpdate || updateActionsDisabled}
-            loading={isCheckingChannelSwitch}
-          >
-            {switchTarget === 'stable' ? '切换到 Stable' : '切回 CI'}
-          </Button>
-        ) : null}
         <Button onClick={() => void handleRelaunchApp()} disabled={updateStatus.kind !== 'ready-to-restart'}>
           重启上位机
         </Button>
@@ -1287,32 +1236,13 @@ const AdvancedConfigPage: React.FC = () => {
 
       {supersededUpdate && downloadedVersion ? (
         <Space wrap style={{ marginTop: 12 }}>
-          <Button onClick={() => void handleInstallDownloadedAppUpdate()} disabled={updateActionsDisabled} loading={isInstallingUpdate}>
+          <Button onClick={() => void handleInstallDownloadedAppUpdate()} loading={isInstallingUpdate}>
             {`仍安装已下载的 ${downloadedVersion}`}
           </Button>
-          <Button type="primary" onClick={() => void handleAcceptLatestAppUpdate()} disabled={updateActionsDisabled} loading={isInstallingUpdate}>
+          <Button type="primary" onClick={() => void handleAcceptLatestAppUpdate()} loading={isInstallingUpdate}>
             {`改为下载并安装 ${supersededUpdate.version}`}
           </Button>
         </Space>
-      ) : null}
-
-      {channelSwitchPreview ? (
-        <Modal
-          open
-          title={`切换到 ${APP_UPDATE_CHANNEL_LABELS[channelSwitchPreview.targetChannel]} 通道`}
-          okText="下载并安装"
-          onOk={() => void handleInstallChannelSwitch(channelSwitchPreview)}
-          onCancel={() => setChannelSwitchPreview(null)}
-          okButtonProps={{ disabled: isInstallingUpdate || updateStatus.kind === 'installer-launched' }}
-        >
-          <Descriptions column={1} size="small">
-            <Descriptions.Item label="当前版本">{channelSwitchPreview.currentVersion}</Descriptions.Item>
-            <Descriptions.Item label="目标版本">{channelSwitchPreview.version}</Descriptions.Item>
-          </Descriptions>
-          {channelSwitchPreview.isDowngrade ? (
-            <Alert type="warning" showIcon message="目标版本低于当前版本，下载并安装将降级上位机。" />
-          ) : null}
-        </Modal>
       ) : null}
     </Card>
   );

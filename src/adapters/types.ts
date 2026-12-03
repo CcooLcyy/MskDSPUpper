@@ -34,19 +34,6 @@ export interface AppUpdateInfo {
   rawJson: Record<string, unknown>;
 }
 
-export type AppUpdateChannel = 'ci' | 'stable';
-
-export interface AppUpdateChannelState {
-  currentChannel: AppUpdateChannel;
-  switchTarget: AppUpdateChannel | null;
-}
-
-export interface AppChannelSwitchInfo extends AppUpdateInfo {
-  packageId: string;
-  targetChannel: AppUpdateChannel;
-  isDowngrade: boolean;
-}
-
 export type AppUpdateDownloadEvent =
   | { event: 'Started'; data: { contentLength?: number } }
   | { event: 'Progress'; data: { chunkLength: number } }
@@ -60,7 +47,6 @@ export type AppUpdateStatusKind =
   | 'downloading'
   | 'ready-to-install'
   | 'installing'
-  | 'installer-launched'
   | 'ready-to-restart'
   | 'error';
 

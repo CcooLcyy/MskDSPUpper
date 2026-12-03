@@ -1,8 +1,7 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { readJsonFile, writeJsonFile, writeTextFile } from './lib/filesystem.mjs';
+import { readJsonFile, writeJsonFile } from './lib/filesystem.mjs';
 import { logInfo, resolveRepoRoot, setGithubOutput } from './lib/runtime.mjs';
 
 const { values } = parseArgs({
@@ -12,7 +11,6 @@ const { values } = parseArgs({
     endpoint: { type: 'string' },
     'bundle-targets': { type: 'string' },
     'updater-artifacts': { type: 'string' },
-    'install-source-hooks': { type: 'boolean' },
   },
 });
 
@@ -53,21 +51,6 @@ const outputPath = path.resolve(
   repoRoot,
   values.output ?? path.join('package', 'generated', 'tauri.ci.conf.json'),
 );
-
-if (values['install-source-hooks']) {
-  const channel = metadata?.channel;
-  if (values['bundle-targets'] !== 'nsis' || !['ci', 'stable', 'nightly'].includes(channel)) {
-    throw new Error('安装来源 Hook 需要现行通道的 NSIS 构建元数据');
-  }
-  const hookPath = path.join(path.dirname(outputPath), `install-source.${channel}.nsh`);
-  const template = fs.readFileSync(new URL('./install-source.nsh', import.meta.url), 'utf8');
-  writeTextFile(hookPath, `!define MSKDSP_UPPER_${channel.toUpperCase()}_INSTALLER\n${template}`);
-
-  tauriConfig.bundle.windows ??= {};
-  tauriConfig.bundle.windows.nsis ??= {};
-  tauriConfig.bundle.windows.nsis.installerHooks = path.relative(path.dirname(tauriConfigPath), hookPath)
-    .replaceAll(path.sep, '/');
-}
 
 writeJsonFile(outputPath, tauriConfig);
 logInfo('已生成 Tauri CI 配置', { outputPath });

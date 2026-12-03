@@ -13,8 +13,6 @@ import type {
   AgcGroupInfo,
   AgcTuningConfig,
   AgcTuningStatus,
-  AppChannelSwitchInfo,
-  AppUpdateChannelState,
   AppUpdateDownloadEvent,
   AppUpdateInfo,
   AppSettingsMap,
@@ -134,8 +132,7 @@ async function disposePendingAppUpdate(): Promise<void> {
   await invoke<void>('dispose_app_update');
 }
 
-async function withAppDownloadProgress(
-  transfer: (taskId: string) => Promise<AppUpdateInfo>,
+async function downloadAppUpdate(
   onEvent?: (event: AppUpdateDownloadEvent) => void,
 ): Promise<AppUpdateInfo> {
   const taskId = crypto.randomUUID();
@@ -145,24 +142,11 @@ async function withAppDownloadProgress(
       })
     : null;
   try {
-    return await transfer(taskId);
+    // 下载身份、断点文件和可安装状态统一由 Rust 管理。
+    return await invoke<AppUpdateInfo>('download_app_update', { taskId });
   } finally {
     unlisten?.();
   }
-}
-
-function downloadAppUpdate(onEvent?: (event: AppUpdateDownloadEvent) => void): Promise<AppUpdateInfo> {
-  return withAppDownloadProgress((taskId) => invoke<AppUpdateInfo>('download_app_update', { taskId }), onEvent);
-}
-
-function installAppChannelSwitch(
-  packageId: string,
-  onEvent?: (event: AppUpdateDownloadEvent) => void,
-): Promise<AppUpdateInfo> {
-  return withAppDownloadProgress(
-    (taskId) => invoke<AppUpdateInfo>('install_app_channel_switch', { packageId, taskId }),
-    onEvent,
-  );
 }
 
 async function installAppUpdate(): Promise<AppUpdateInfo> {
@@ -212,9 +196,6 @@ export const api = {
   stopModule: (moduleInfo: ModuleInfo) => invoke<void>('stop_module', { moduleInfo }),
 
   getAppVersion: () => getVersion(),
-  getAppUpdateChannelState: () => invoke<AppUpdateChannelState | null>('get_app_update_channel_state'),
-  checkAppChannelSwitch: () => invoke<AppChannelSwitchInfo | null>('check_app_channel_switch'),
-  installAppChannelSwitch,
   checkAppUpdate: () => invoke<AppUpdateInfo | null>('check_app_update'),
   downloadAppUpdate,
   installAppUpdate,

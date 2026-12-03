@@ -133,7 +133,7 @@ try {
     Invoke-Checked 'node' @('scripts/workflow/apply-channel-version.mjs', '--metadata-file', $release.metadata, '--backup-dir', $backupDir)
     Invoke-Checked 'node' @(
         'scripts/workflow/render-tauri-config.mjs', '--metadata-file', $release.metadata,
-        '--output', $release.config, '--bundle-targets', 'nsis', '--updater-artifacts', 'true', '--install-source-hooks'
+        '--output', $release.config, '--bundle-targets', 'nsis', '--updater-artifacts', 'true'
     )
     $tauriConfig = Get-Content -LiteralPath $release.config -Raw | ConvertFrom-Json -AsHashtable
     $tauriConfig.plugins.updater.endpoints = @()
@@ -210,8 +210,7 @@ process.exit(result.status ?? 1);
         $stageArguments += @('--dist-dir', $prebuiltDist)
     }
     Invoke-Checked 'node' $stageArguments
-    Invoke-Checked 'python' @('-B', 'scripts/gitlab/freeze_metadata.py', '--metadata', $release.metadata,
-        '--tauri-config', $release.config)
+    Invoke-Checked 'python' @('-B', 'scripts/gitlab/freeze_metadata.py', '--metadata', $release.metadata)
 } finally {
     Invoke-Checked 'node' @('scripts/workflow/restore-manifests.mjs', '--backup-dir', $backupDir)
 }

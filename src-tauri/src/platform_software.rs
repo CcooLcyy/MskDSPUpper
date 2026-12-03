@@ -127,17 +127,6 @@ impl PlatformCatalog {
         platform: &str,
         channel: &str,
     ) -> Result<Option<Package>, String> {
-        self.latest_matching(product, platform, channel, |_| true)
-            .await
-    }
-
-    pub async fn latest_matching(
-        &self,
-        product: &str,
-        platform: &str,
-        channel: &str,
-        accepts: impl Fn(&Package) -> bool,
-    ) -> Result<Option<Package>, String> {
         let mut client = self.client().await?;
         let mut request = tonic::Request::new(protocol::ListPackagesRequest {
             product: product.into(),
@@ -154,7 +143,6 @@ impl PlatformCatalog {
         for package in &packages {
             matches_selection(package, product, platform, channel)?;
         }
-        packages.retain(accepts);
         packages.sort_by(|a, b| {
             a.published_at
                 .cmp(&b.published_at)

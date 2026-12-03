@@ -80,28 +80,6 @@ test('metadata CLI rejects beta inputs and emits current channels without beta l
   }
 });
 
-test('platform NSIS config binds the install source hook to the build channel', (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'upper-nsis-config-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const script = fileURLToPath(new URL('../../scripts/workflow/render-tauri-config.mjs', import.meta.url));
-  const tauriDirectory = fileURLToPath(new URL('../../src-tauri/', import.meta.url));
-  const metadata = path.join(directory, 'metadata.json');
-  const output = path.join(directory, 'tauri.conf.json');
-  for (const channel of ['ci', 'stable', 'nightly']) {
-    fs.writeFileSync(metadata, JSON.stringify({ channel, effectiveVersion: '1.2.3' }));
-    const result = spawnSync(process.execPath, [script, '--metadata-file', metadata, '--output', output,
-      '--bundle-targets', 'nsis', '--install-source-hooks'], { encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: '' } });
-    assert.equal(result.status, 0, result.stderr);
-    const config = JSON.parse(fs.readFileSync(output, 'utf8'));
-    const hookPath = path.resolve(tauriDirectory, config.bundle.windows.nsis.installerHooks);
-    assert.equal(hookPath, path.join(directory, `install-source.${channel}.nsh`));
-    const hook = fs.readFileSync(hookPath, 'utf8');
-    assert.equal(hook.split('\n')[0], `!define MSKDSP_UPPER_${channel.toUpperCase()}_INSTALLER`);
-    assert.match(hook, /!macro NSIS_HOOK_POSTINSTALL/);
-    assert.match(hook, /!macro NSIS_HOOK_POSTUNINSTALL/);
-  }
-});
-
 // 验证交付物命名同时包含项目、渠道、时间戳、SHA 与平台信息。
 test('artifact base name is stable and channel aware', () => {
   const artifactName = createArtifactBaseName({

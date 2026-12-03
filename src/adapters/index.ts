@@ -1,8 +1,5 @@
 export type { LowerUpdateConnectionSettings, LowerUpdateCredentials } from '../utils/lower-update-connection';
 export type {
-  AppChannelSwitchInfo,
-  AppUpdateChannel,
-  AppUpdateChannelState,
   AppUpdateDownloadEvent,
   AppUpdateInfo,
   AppUpdateStatus,
