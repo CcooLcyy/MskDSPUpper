@@ -4,7 +4,7 @@ import type { AgcMemberConfig, DcEndpoint } from '../../adapters';
 import { PARAMETER_HELP } from '../help/parameter-help';
 import { controlEndpointKey } from '../../utils/control-mapping-editor';
 import type { AgcMemberEndpoints, AgcMemberPointKind } from '../../utils/agc-member-bindings';
-import { AGC_MEMBER_BOOLEAN_INPUTS } from '../../utils/agc-member-bindings';
+import { AGC_COMMUNICATION_STATE_TAG, AGC_MEMBER_BOOLEAN_INPUTS, buildAgcCommunicationSources } from '../../utils/agc-member-bindings';
 import type { ControlAllocationMode } from '../../utils/control-allocation';
 import { compareAgcDecimalTexts } from '../../utils/agc-decimal';
 import { getDecimalTextError, toDecimalInputText } from '../../utils/decimal-input';
@@ -40,6 +40,9 @@ export default function AgcMemberEditor({
   const maintenanceTag = Form.useWatch(['maintenance_status', 'tag'], { form, preserve: true });
   const configuredBooleanTags = { increase_block_input: increaseBlockTag, decrease_block_input: decreaseBlockTag, maintenance_status: maintenanceTag };
   const communicationBound = Boolean(endpoints.communication_state?.length) || Boolean(communicationTag);
+  const communicationSources = buildAgcCommunicationSources(
+    options, endpoints.p_meas ?? [], endpoints.communication_state ?? [], Boolean(communicationTag),
+  );
   const capacity = Form.useWatch('capacity_kw_decimal', form);
   const handleValuesChange = (changed: Partial<AgcMemberConfig>) => {
     if ('capacity_kw_decimal' in changed) {
@@ -53,16 +56,16 @@ export default function AgcMemberEditor({
     }
     onDirty();
   };
-  const pointPicker = (kind: AgcMemberPointKind, label: string) => {
+  const pointPicker = (kind: Exclude<AgcMemberPointKind, 'communication_state'>, label: string) => {
     const selected = endpoints[kind] ?? [];
     const multiple = selected.length > 1;
     const choices = options.filter((option) => {
       if (kind === 'maintenance_status') return option.booleanSource;
-      return (option.endpoint.tag === '__communication_state') === (kind === 'communication_state')
+      return option.endpoint.tag !== AGC_COMMUNICATION_STATE_TAG
         || selected.some((endpoint) => controlEndpointKey(endpoint) === option.value);
     });
     const booleanInput = AGC_MEMBER_BOOLEAN_INPUTS.some(([key]) => key === kind);
-    return <Form.Item label={label} required={kind !== 'communication_state' && !booleanInput}>
+    return <Form.Item label={label} required={!booleanInput}>
       <ConnectionPointSelect label={label} options={choices} selected={selected}
         loading={loading} disabled={loading || Boolean(error) || submitting}
         onChange={(values) => onSelect(kind, values)} />
@@ -96,8 +99,16 @@ export default function AgcMemberEditor({
       <Typography.Text strong className="agc-member-editor__section-title">绑定已有点位</Typography.Text>
       {pointPicker('p_meas', '有功测量点')}
       {controllable && pointPicker('p_set', '有功设定点')}
-      {pointPicker('communication_state', '通信状态点（可选）')}
-      {communicationBound && <Button type="link" size="small" onClick={() => onSelect('communication_state', [])}>清除通信状态关联</Button>}
+      <Form.Item label="通信状态来源（可选）">
+        <Select<string> aria-label="通信状态来源" showSearch optionFilterProp="label"
+          value={communicationSources.value} options={communicationSources.choices}
+          loading={loading} disabled={loading || Boolean(error) || submitting}
+          onChange={(value) => {
+            const source = communicationSources.choices.find((choice) => choice.value === value);
+            if (!source || source.disabled) return;
+            onSelect('communication_state', source.endpoint ? [source.endpoint] : []);
+          }} />
+      </Form.Item>
       {communicationBound && <Form.Item name="communication_timeout_ms" label="通信心跳超时（毫秒）"
         getValueProps={(value: number | undefined) => ({ value: value || 30000 })}
         rules={[{ validator: async (_rule, value) => {
@@ -105,7 +116,7 @@ export default function AgcMemberEditor({
         } }]}>
         <InputNumber min={1000} max={3600000} step={1000} precision={0} style={{ width: '100%' }} />
       </Form.Item>}
-      <Typography.Text type="secondary" className="agc-member-editor__note">关联后仅通信正常的可控成员参与调节；清空关联恢复原行为。默认超时 30000 毫秒。</Typography.Text>
+      {communicationBound && <Typography.Text type="secondary" className="agc-member-editor__note">关联后仅通信正常的可控成员参与调节，默认超时 30000 毫秒。</Typography.Text>}
       <Typography.Text type="secondary" className="agc-member-editor__note">工程量换算与点位读写在协议点表中配置，AGC 使用 kW 工程量。</Typography.Text>
       <Typography.Text strong className="agc-member-editor__section-title">控制参数</Typography.Text>
       <div className="agc-member-editor__limits">

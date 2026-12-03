@@ -1,17 +1,55 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { buildAgcMemberSignals, buildAgcMemberBindingEdits, collectAgcMemberMappingFields } from '../../src/utils/agc-member-bindings.ts';
+import { buildAgcCommunicationSources, buildAgcMemberSignals, buildAgcMemberBindingEdits, collectAgcMemberMappingFields } from '../../src/utils/agc-member-bindings.ts';
 import { memberCommunicationState } from '../../src/utils/agc-runtime-overview.ts';
 import { normalizeAgcMemberDecimalFields } from '../../src/utils/agc-decimal.ts';
 import { deriveConnTags } from '../../src/offline/workspace/derive-tags.ts';
 import { mergeControlRuntimeUpdates } from '../../src/utils/control-runtime-values.ts';
-import { controlMappingFieldKey } from '../../src/utils/control-mapping-editor.ts';
+import { controlEndpointKey, controlMappingFieldKey } from '../../src/utils/control-mapping-editor.ts';
 
 const signal = (tag) => ({ tag, unit: '', scale: 1, offset: 0, scale_decimal: '1', offset_decimal: '0' });
 const member = { member_name: '逆变器', controllable: true, capacity_kw: 100, weight: 1, min_kw: 0, max_kw: 100, p_meas: signal('p'), p_set: null, communication_state: signal('通信输入'), communication_timeout_ms: 30000 };
 const point = (value, extra = {}) => ({ value: { type: 'Int', value }, quality: 1, ts_ms: 100000, ...extra });
 const stateKey = controlMappingFieldKey({ direction: 'input', tag: '通信输入' });
+
+// 验证同名连接按模块区分，只有系统状态点可选，切换测量点不会改绑通信来源。
+test('通信状态来源优先展示测量连接并保留独立选择', () => {
+  const rtu = { module_name: 'ModbusRTU', conn_name: '1', tag: '__communication_state' };
+  const other = { ...rtu, module_name: 'OtherModule' };
+  const measurement = { ...rtu, tag: '有功' };
+  const otherMeasurement = { ...other, tag: '有功' };
+  const points = [other, measurement, rtu].map(endpoint => ({ value: controlEndpointKey(endpoint), label: endpoint.tag, endpoint }));
+  const created = buildAgcCommunicationSources(points, [measurement], [], false);
+  assert.equal(created.value, created.choices[0].value);
+  assert.equal(created.choices[0].label, '不关联');
+  assert.deepEqual(created.choices.slice(1).map(({ label, endpoint }) => [label, endpoint]), [
+    ['ModbusRTU / 1（有功测量点所属连接）', rtu],
+    ['OtherModule / 1', other],
+  ]);
+  const edited = buildAgcCommunicationSources(points, [otherMeasurement], [rtu], true);
+  assert.equal(edited.choices[1].endpoint, other);
+  assert.equal(edited.value, controlEndpointKey(rtu));
+});
+
+// 验证无法用单个可选连接回显的历史绑定保留原配置，仍可主动解除。
+test('通信状态来源保留多来源和当前未列出的历史配置', () => {
+  const oldSource = { module_name: 'ModbusRTU', conn_name: '1', tag: '__communication_state' };
+  const listed = { ...oldSource, conn_name: '2' };
+  const points = [{ value: controlEndpointKey(listed), label: listed.tag, endpoint: listed }];
+  for (const [selected, label] of [
+    [[oldSource], 'ModbusRTU / 1（已有绑定）'],
+    [[oldSource, listed], '保留已有来源（2 个）'],
+    [[], '已配置（未绑定来源）'],
+  ]) {
+    const model = buildAgcCommunicationSources(points, [], selected, true);
+    const current = model.choices.find(({ value }) => value === model.value);
+    assert.equal(current.label, label);
+    assert.equal(current.disabled, true);
+    assert.equal(model.choices[0].label, '不关联');
+    assert.equal(model.choices[2].endpoint, listed);
+  }
+});
 
 // 验证通信输入使用独立内部标签、保持原绑定，并正确解除旧路由。
 test('通信状态标签与绑定支持创建、保留、清除', () => {
