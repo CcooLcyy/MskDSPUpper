@@ -112,6 +112,7 @@ try {
     await save();
     const saved = (await values()).saves.at(-1);
     assert.equal(saved.createOnly, true);
+    assert.equal(saved.config.upper_limit_policy, 0);
     assert.deepEqual(saved.config.outputs, { p_total_meas: signal('AGC总有功测量点'), p_total_target: signal('AGC总有功目标点'), p_total_error: signal('AGC总有功偏差点') });
   });
   // 跨页签来回切换只更新同一份草稿，统一保存时携带未激活页签字段。
@@ -121,6 +122,8 @@ try {
     await dialog().locator('#control_mode').click();
     await page.locator('.ant-select-item-option-content').getByText('周期分配', { exact: true }).click();
     await dialog().locator('#command_control_period_seconds').fill('9');
+    await dialog().locator('#upper_limit_policy').click();
+    await page.locator('.ant-select-item-option-content').getByText('限幅执行', { exact: true }).click();
     const before = await values();
     await tab('成员设备');
     await tab('数据上送');
@@ -139,6 +142,12 @@ try {
     assert.equal(saved.config.control_mode, 2);
     assert.equal(saved.config.command_control_period_seconds, 9);
     assert.equal(saved.config.p_cmd.signal.tag, 'AGC总控点');
+    assert.equal(saved.config.upper_limit_policy, 1);
+    await page.getByText('跨页签验收组', { exact: true }).first().click();
+    await page.getByRole('button', { name: /编\s*辑/ }).click();
+    await dialog().getByText('限幅执行', { exact: true }).waitFor({ state: 'visible' });
+    await dialog().getByRole('button', { name: /取\s*消/ }).click();
+    await dialog().waitFor({ state: 'hidden' });
   });
   // 历史多目标路由与全部精确输出参数在修改其他字段后保持。
   await scenario('历史自定义输出和多目标路由保持', async () => {
@@ -151,6 +160,7 @@ try {
     await save();
     const current = await values();
     assert.equal(current.saves.at(-1).createOnly, false);
+    assert.equal(current.saves.at(-1).config.upper_limit_policy, 0);
     assert.deepEqual(current.saves.at(-1).config.outputs, historicalOutputs);
     assert.deepEqual(current.routes, oldRoutes);
     assert.deepEqual(current.routeWrites, []);

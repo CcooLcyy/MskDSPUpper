@@ -1255,9 +1255,14 @@ export interface AgcDerivedOutputs {
   p_total_error: AgcSignalSpec | null;
 }
 
+export const AgcUpperLimitPolicy = { Reject: 0, Clamp: 1 } as const;
+export type AgcUpperLimitPolicy = typeof AgcUpperLimitPolicy[keyof typeof AgcUpperLimitPolicy];
+
 export interface AgcGroupConfig {
   group_name: string;
   p_cmd: AgcValueSpec | null;
+  /** 同步绝对总有功指令的上越限处理，缺省为拒绝。 */
+  upper_limit_policy?: AgcUpperLimitPolicy;
   /** 0: 未指定（兼容事件触发），1: 事件触发，2: 周期分配。 */
   control_mode: number;
   /** 计算执行周期，单位秒；仅周期分配生效。 */

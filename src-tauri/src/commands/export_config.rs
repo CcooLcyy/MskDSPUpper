@@ -1311,6 +1311,23 @@ mod tests {
 
     #[test]
     fn snapshot_round_trips_through_protobuf() {
+        use crate::proto::agc_proto::UpperLimitPolicy;
+
+        let legacy_agc_group: super::AgcGroupConfigDto =
+            serde_json::from_value(serde_json::json!({
+                "group_name": "legacy-group",
+                "members": [],
+            }))
+            .unwrap();
+        assert_eq!(
+            legacy_agc_group.upper_limit_policy,
+            UpperLimitPolicy::Reject as i32
+        );
+        let clamp_agc_group = super::AgcGroupConfigDto {
+            group_name: "clamp-group".into(),
+            upper_limit_policy: UpperLimitPolicy::Clamp as i32,
+            ..legacy_agc_group.clone()
+        };
         let snapshot = FullConfigExportSnapshotDto {
             schema_version: 1,
             exported_at: "2026-04-10T10:00:00Z".to_string(),
@@ -1333,7 +1350,14 @@ mod tests {
                     mqtt: None,
                     links: Vec::new(),
                 },
-                agc: AgcExportConfigDto { groups: Vec::new() },
+                agc: AgcExportConfigDto {
+                    groups: [legacy_agc_group, clamp_agc_group]
+                        .into_iter()
+                        .map(|config| super::AgcExportTaskDto {
+                            upsert: super::AgcUpsertRequestDto { config },
+                        })
+                        .collect(),
+                },
                 avc: AvcExportConfigDto { groups: Vec::new() },
                 calc: CalcExportConfigDto { groups: Vec::new() },
                 data_bus: DataBusExportConfigDto {
@@ -1370,6 +1394,15 @@ mod tests {
         export.encode(&mut bytes).unwrap();
 
         let decoded_snapshot = super::decode_full_config_export(bytes.as_slice()).unwrap();
+        let agc_groups = &decoded_snapshot.config.agc.groups;
+        assert_eq!(
+            agc_groups[0].upsert.config.upper_limit_policy,
+            UpperLimitPolicy::Reject as i32
+        );
+        assert_eq!(
+            agc_groups[1].upsert.config.upper_limit_policy,
+            UpperLimitPolicy::Clamp as i32
+        );
         assert_eq!(decoded_snapshot.schema_version, 1);
         assert_eq!(decoded_snapshot.exported_at, "2026-04-10T10:00:00Z");
         assert_eq!(decoded_snapshot.source.manager_addr, "127.0.0.1:17000");

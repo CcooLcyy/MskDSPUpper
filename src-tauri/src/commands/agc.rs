@@ -7,7 +7,7 @@ use crate::grpc::agc::AgcClient;
 use crate::proto::agc_proto::{
     strategy_config, DefaultPointInfo, DeltaBase, DerivedOutputs, GroupConfig, GroupControlProfile,
     GroupInfo, MemberConfig, MemberControlProfile, SignalSpec, StrategyConfig, TuningConfig,
-    TuningStatus, ValueMode, ValueSpec, WeightedStrategyConfig,
+    TuningStatus, UpperLimitPolicy, ValueMode, ValueSpec, WeightedStrategyConfig,
 };
 use crate::state::AppState;
 
@@ -79,6 +79,9 @@ pub struct DerivedOutputsDto {
 pub struct GroupConfigDto {
     pub group_name: String,
     pub p_cmd: Option<ValueSpecDto>,
+    /// 同步绝对总有功指令的上越限处理，旧配置缺省为拒绝。
+    #[serde(default)]
+    pub upper_limit_policy: i32,
     /// 控制模式：0 未指定（兼容事件触发），1 事件触发，2 周期分配。
     #[serde(default)]
     pub control_mode: i32,
@@ -267,6 +270,7 @@ impl From<GroupConfig> for GroupConfigDto {
         Self {
             group_name: config.group_name,
             p_cmd: config.p_cmd.map(|value| value.into()),
+            upper_limit_policy: config.upper_limit_policy,
             control_mode: config.control_mode,
             calculation_execution_period_seconds: config.calculation_execution_period_seconds,
             command_control_period_seconds: config.command_control_period_seconds,
@@ -516,6 +520,7 @@ impl GroupConfigDto {
         GroupConfig {
             group_name: self.group_name.clone(),
             p_cmd: self.p_cmd.as_ref().map(|value| value.to_proto()),
+            upper_limit_policy: self.upper_limit_policy,
             control_mode: self.control_mode,
             calculation_execution_period_seconds: self.calculation_execution_period_seconds,
             command_control_period_seconds: self.command_control_period_seconds,
@@ -749,6 +754,9 @@ pub async fn agc_upsert_group(
     config: GroupConfigDto,
     create_only: bool,
 ) -> Result<GroupInfoDto, String> {
+    if UpperLimitPolicy::try_from(config.upper_limit_policy).is_err() {
+        return Err("AGC 总有功超上限处理仅支持越限拒绝或限幅执行".into());
+    }
     validate_control_timing(&config)?;
     validate_group_tag_uniqueness(&config)?;
     for member in &config.members {

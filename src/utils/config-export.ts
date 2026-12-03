@@ -2,6 +2,7 @@ import { parseTemplateBindings, positiveRevision } from '../features/modbus-temp
 import type { ModbusPointTable, ModbusPointTableSaveOptions } from '../adapters/types';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { api } from '../adapters';
+import { AgcUpperLimitPolicy } from '../adapters/types';
 import type {
   AgcControlProfile,
   AgcGroupConfig,
@@ -1356,7 +1357,13 @@ async function syncAgc(
       await upsertImportedControlGroups(
         MODULE_AGC,
         snapshot.config.agc.groups,
-        api.agcUpsertGroup,
+        async (config, createOnly) => {
+          const saved = await api.agcUpsertGroup(config, createOnly);
+          if (config.upper_limit_policy === AgcUpperLimitPolicy.Clamp
+            && saved.config?.upper_limit_policy !== AgcUpperLimitPolicy.Clamp) {
+            warnings.push(`AGC 控制组 ${config.group_name} 的限幅执行未得到设备确认，请核对设备版本和控制组配置`);
+          }
+        },
         api.agcStopGroup,
       );
 

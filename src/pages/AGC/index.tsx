@@ -27,6 +27,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
+import { AgcUpperLimitPolicy } from '../../adapters/types';
 import type {
   AgcDefaultPointInfo,
   AgcDerivedOutputs,
@@ -219,6 +220,7 @@ const buildEmptyConfig = (): AgcGroupConfig => ({
     delta_base: 0,
     base_tag: '',
   },
+  upper_limit_policy: AgcUpperLimitPolicy.Reject,
   control_mode: CONTROL_MODE_EVENT_TRIGGERED,
   calculation_execution_period_seconds: 1,
   command_control_period_seconds: 4,
@@ -595,6 +597,7 @@ const AGC: React.FC = () => {
         }
         return list[0]?.config?.group_name ?? null;
       });
+      return list;
     } catch (e) {
       messageApi.error(`刷新控制组失败: ${e}`);
     } finally {
@@ -757,6 +760,7 @@ const AGC: React.FC = () => {
     const config = normalizeAgcGroupConfigDecimalFields({
       group_name: selectedGroup.config.group_name,
       p_cmd: cloneValueSpec(selectedGroup.config.p_cmd),
+      upper_limit_policy: selectedGroup.config.upper_limit_policy ?? AgcUpperLimitPolicy.Reject,
       control_mode: effectiveControlMode(selectedGroup.config.control_mode),
       calculation_execution_period_seconds:
         selectedGroup.config.calculation_execution_period_seconds || 1,
@@ -780,6 +784,7 @@ const AGC: React.FC = () => {
     groupForm.setFieldsValue({
       group_name: config.group_name,
       p_cmd: config.p_cmd,
+      upper_limit_policy: config.upper_limit_policy,
       control_mode: config.control_mode,
       calculation_execution_period_seconds: config.calculation_execution_period_seconds,
       command_control_period_seconds: config.command_control_period_seconds,
@@ -851,7 +856,10 @@ const AGC: React.FC = () => {
     setAdvancedCommandKeys(draft.advancedCommandKeys);
     setGroupDirty(draft.groupDirty);
     groupForm.resetFields();
-    groupForm.setFieldsValue(structuredClone(draft.values));
+    groupForm.setFieldsValue({
+      ...structuredClone(draft.values),
+      upper_limit_policy: draft.values.upper_limit_policy ?? AgcUpperLimitPolicy.Reject,
+    });
     setMemberEditorOpen(Boolean(draft.member));
     setMemberDirty(Boolean(draft.member));
     if (draft.member) {
@@ -1337,6 +1345,7 @@ const AGC: React.FC = () => {
       const config = normalizeAgcGroupConfigDecimalFields({
         group_name: values.group_name.trim(),
         p_cmd: normalizeValueSpec(values.p_cmd),
+        upper_limit_policy: values.upper_limit_policy ?? AgcUpperLimitPolicy.Reject,
         control_mode: effectiveControlMode(values.control_mode),
         calculation_execution_period_seconds: values.calculation_execution_period_seconds ?? 1,
         command_control_period_seconds: values.command_control_period_seconds ?? 4,
@@ -1431,7 +1440,12 @@ const AGC: React.FC = () => {
         );
       }
       dismissGroupDraft();
-      await refreshGroups();
+      const refreshedGroups = await refreshGroups();
+      const savedConfig = refreshedGroups?.find((group) => group.config?.group_name === config.group_name)?.config;
+      if (config.upper_limit_policy === AgcUpperLimitPolicy.Clamp
+        && savedConfig && savedConfig.upper_limit_policy !== AgcUpperLimitPolicy.Clamp) {
+        messageApi.warning('设备未确认限幅执行，请核对设备版本和控制组配置。');
+      }
       setSelectedGroupName(config.group_name);
     } catch (e) {
       const routeSaveError = e instanceof ControlGroupRoutesError
@@ -1981,6 +1995,20 @@ const AGC: React.FC = () => {
                     </>
                   ) : null;
                 }}
+              </Form.Item>
+            </div>
+            <div style={{ maxWidth: 260 }}>
+              <Form.Item
+                name="upper_limit_policy"
+                label="总有功超上限处理"
+                tooltip="仅用于同步下发的绝对值总有功指令。限幅执行将指令限制到可执行上限。"
+              >
+                <Select<AgcUpperLimitPolicy>
+                  options={[
+                    { value: AgcUpperLimitPolicy.Reject, label: '越限拒绝' },
+                    { value: AgcUpperLimitPolicy.Clamp, label: '限幅执行' },
+                  ]}
+                />
               </Form.Item>
             </div>
             <Collapse ghost activeKey={advancedCommandKeys}
