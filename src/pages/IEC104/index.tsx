@@ -56,6 +56,7 @@ import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import { usePointerReorder } from '../../components/interaction/use-pointer-reorder';
 import { normalizeProtocolView, PROTOCOL_VIEW_QUERY_KEY } from '../../components/protocol/protocol-view';
 import {
+  renderProtocolRealtimePointValueCell,
   renderProtocolRealtimeQualityCell,
   renderProtocolRealtimeTimestampCell,
   renderProtocolRealtimeValueCell,
@@ -115,6 +116,7 @@ import { POINT_TYPE_FLOAT, POINT_TYPE_LABELS, POINT_TYPE_SINGLE, planIec104Batch
 import {
   buildIec104SimulationUpdates,
   resolveIec104RuntimeDisplay,
+  resolveIec104SlaveReportPreview,
 } from './simulation-realtime';
 import {
   COMMAND_EXECUTION_MODE_OPTIONS,
@@ -2829,7 +2831,7 @@ const IEC104: React.FC = () => {
         : '-',
     };
     const realtimeValueColumn = {
-      title: selectedSlaveStation ? '实时源值 / 临时模拟值' : '实时值',
+      title: selectedSlaveStation ? '上送值预览' : '实时值',
       key: 'realtime_value',
       width: 160,
       render: (_value: unknown, record: Iec104Point) => {
@@ -2839,10 +2841,14 @@ const IEC104: React.FC = () => {
           realtimeByTag[record.tag],
           selectedSlaveStation && record.fixed_value_enabled === true,
         );
-        return renderProtocolRealtimeValueCell(
-          display.update,
-          display.simulated ? undefined : realtimeRevisionByTag[record.tag]?.value,
-        );
+        const revision = display.simulated ? undefined : realtimeRevisionByTag[record.tag]?.value;
+        if (!selectedSlaveStation) return renderProtocolRealtimeValueCell(display.update, revision);
+
+        const preview = resolveIec104SlaveReportPreview(record, display);
+        if (record.fixed_value_enabled && preview) {
+          return <Tooltip title="固定上报值">{renderProtocolRealtimePointValueCell(preview, undefined)}</Tooltip>;
+        }
+        return renderProtocolRealtimePointValueCell(preview ?? undefined, revision);
       },
     };
     const realtimeTimestampColumn = {
@@ -2936,7 +2942,7 @@ const IEC104: React.FC = () => {
     };
 
     if (pointTableView === 'runtime') {
-      return [tagColumn, ioaColumn, typeColumn, businessTypeColumn, remoteControlColumn, ...(selectedSlaveStation ? [fixedValueColumn] : []), realtimeValueColumn, realtimeTimestampColumn, realtimeQualityColumn];
+      return [tagColumn, ioaColumn, typeColumn, businessTypeColumn, remoteControlColumn, realtimeValueColumn, realtimeTimestampColumn, realtimeQualityColumn];
     }
 
     return [

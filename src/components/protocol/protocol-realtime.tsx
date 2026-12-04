@@ -340,11 +340,18 @@ export function renderProtocolRealtimeValueCell(
   update: DcSourcePointUpdate | null | undefined,
   revision: number | null | undefined,
 ): React.ReactNode {
-  if (!update) {
+  return renderProtocolRealtimePointValueCell(update?.value, revision);
+}
+
+export function renderProtocolRealtimePointValueCell(
+  value: DcPointValue | null | undefined,
+  revision: number | null | undefined,
+): React.ReactNode {
+  if (value === undefined) {
     return renderProtocolRealtimePlaceholder();
   }
 
-  return renderProtocolRealtimeCell(formatProtocolRealtimeValue(update.value), revision);
+  return renderProtocolRealtimeCell(formatProtocolRealtimeValue(value), revision);
 }
 
 export function renderProtocolRealtimeTimestampCell(

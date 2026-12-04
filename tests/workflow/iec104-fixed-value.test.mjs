@@ -69,8 +69,7 @@ test('IEC104 固定值贯通编辑复制列表和协议边界', () => {
   assert.match(page, /fixed_value: source\.fixed_value/);
   assert.match(page, /disabled=\{isSinglePoint \|\| pointFixedValueEnabled\}/);
   assert.match(page, /固定值模式下不生效/);
-  assert.match(page, /固定上报值/);
-  assert.match(page, /实时源值/);
+  assert.match(page, /title: '固定上报值'/);
   assert.match(rust, /fixed_value_enabled: point\.fixed_value_enabled/);
   assert.match(rust, /fixed_value: self\.fixed_value/);
   assert.match(proto, /bool fixed_value_enabled = 13;/);
