@@ -1,4 +1,4 @@
-import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Tag, Typography } from 'antd';
 import { api } from '../../adapters';
 import type { DcPointUpdate, DcPointValue, DcSourcePointUpdate } from '../../adapters';
@@ -180,112 +180,83 @@ export function useProtocolRealtime(
   error: string | null;
 } {
   const normalizedTags = useMemo(() => normalizeTags(tags), [tags]);
-  const tagSignature = normalizedTags.join('\u0001');
   // 离线工作区没有实时数据：直接视为无查询，既不请求也不轮询。
   const realtimeEnabled = useCapability('realtime');
   const hasSelection = realtimeEnabled && Boolean(sourceConnId && normalizedTags.length > 0);
-  const activeConnIdRef = useRef<number | null>(sourceConnId ?? null);
-  const activeTagSetRef = useRef<Set<string>>(new Set(normalizedTags));
-  const snapshotRefreshInFlightRef = useRef(false);
+  const requestInFlight = useRef<Promise<boolean> | null>(null);
   const [realtimeState, setRealtimeState] = useState<ProtocolRealtimeState>(() => createEmptyRealtimeState());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const refreshLatestSnapshot = useEffectEvent(async (connId: number, targetTags: string[]) => {
-    if (snapshotRefreshInFlightRef.current) {
-      return;
-    }
-
-    snapshotRefreshInFlightRef.current = true;
-
-    try {
-      const updates = mode === 'destination'
-        ? (await api.dcGetLatest(connId, targetTags)).map(normalizeDestinationUpdate)
-        : await api.dcGetSourceLatest(connId, targetTags);
-      if (connId !== activeConnIdRef.current) {
-        return;
-      }
-
-      const activeTags = activeTagSetRef.current;
-      const updatesByTag = buildUpdateMap(updates, connId);
-      const currentUpdates = Object.fromEntries(
-        Object.entries(updatesByTag).filter(([tag]) => activeTags.has(tag)),
-      );
-      setRealtimeState((previous) => mergeRealtimeUpdates(previous, currentUpdates));
-      setError(null);
-    } catch (reason) {
-      if (connId === activeConnIdRef.current) {
-        setError(String(reason));
-      }
-    } finally {
-      snapshotRefreshInFlightRef.current = false;
-    }
-  });
-
   useEffect(() => {
-    activeConnIdRef.current = sourceConnId ?? null;
-    activeTagSetRef.current = new Set(normalizedTags);
-  }, [sourceConnId, normalizedTags]);
-
-  useEffect(() => {
-    if (!hasSelection || !sourceConnId) {
-      return;
-    }
-    console.info('协议实时值查询模式已启用', {
-      connId: sourceConnId,
-      mode,
-      tagCount: normalizedTags.length,
-    });
-  }, [hasSelection, sourceConnId, tagSignature, normalizedTags, mode]);
-
-  useEffect(() => {
-    let cancelled = false;
-
     if (!hasSelection || !sourceConnId) {
       setRealtimeState(createEmptyRealtimeState());
       setLoading(false);
       setError(null);
-      return () => {
-        cancelled = true;
-      };
+      return undefined;
     }
 
-    void (async () => {
-      setRealtimeState(createEmptyRealtimeState());
-      setLoading(true);
-      setError(null);
+    const connId = sourceConnId;
+    const activeTags = new Set(normalizedTags);
+    let cancelled = false;
+    let timer: number | undefined;
 
+    console.info('协议实时值查询模式已启用', { connId, mode, tagCount: normalizedTags.length });
+    setRealtimeState(createEmptyRealtimeState());
+    setLoading(true);
+    setError(null);
+
+    const readSnapshot = async () => {
       try {
-        await refreshLatestSnapshot(sourceConnId, normalizedTags);
+        const updates = mode === 'destination'
+          ? (await api.dcGetLatest(connId, normalizedTags)).map(normalizeDestinationUpdate)
+          : await api.dcGetSourceLatest(connId, normalizedTags);
+        if (cancelled) return false;
+
+        const updatesByTag = buildUpdateMap(updates, connId);
+        const currentUpdates = Object.fromEntries(
+          Object.entries(updatesByTag).filter(([tag]) => activeTags.has(tag)),
+        );
+        setRealtimeState((previous) => mergeRealtimeUpdates(previous, currentUpdates));
+        setError(null);
+        return true;
       } catch (reason) {
         if (!cancelled) {
           setError(String(reason));
         }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+        return false;
       }
-    })();
+    };
+
+    const refresh = async () => {
+      // 切换查询时等旧请求完成，已清理的查询会丢弃迟到结果。
+      if (requestInFlight.current) {
+        await requestInFlight.current;
+      }
+      if (cancelled) return;
+
+      const startedAt = performance.now();
+      const request = readSnapshot();
+      requestInFlight.current = request;
+      const succeeded = await request;
+      requestInFlight.current = null;
+      if (cancelled) return;
+
+      setLoading(false);
+      // 成功后按请求起点计间隔，失败后等待一个完整周期再重试。
+      const delayMs = succeeded
+        ? Math.max(0, Math.ceil(startedAt + PROTOCOL_SOURCE_LATEST_REFRESH_MS - performance.now()))
+        : PROTOCOL_SOURCE_LATEST_REFRESH_MS;
+      timer = window.setTimeout(() => { void refresh(); }, delayMs);
+    };
+
+    void refresh();
 
     return () => {
       cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [hasSelection, sourceConnId, tagSignature, normalizedTags, mode]);
-
-  useEffect(() => {
-    if (!hasSelection || !sourceConnId) {
-      return undefined;
-    }
-
-    const timer = window.setInterval(() => {
-      void refreshLatestSnapshot(sourceConnId, normalizedTags);
-    }, PROTOCOL_SOURCE_LATEST_REFRESH_MS);
-
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [hasSelection, sourceConnId, tagSignature, normalizedTags, mode]);
+  }, [hasSelection, sourceConnId, normalizedTags, mode]);
 
   return {
     realtimeByTag: hasSelection ? realtimeState.realtimeByTag : EMPTY_REALTIME_STATE.realtimeByTag,
