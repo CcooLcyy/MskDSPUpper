@@ -37,15 +37,11 @@ function createEmptyRealtimeCellRevision(): ProtocolRealtimeCellRevision {
   };
 }
 
-function createEmptyRealtimeState(): ProtocolRealtimeState {
-  return {
-    realtimeByTag: {},
-    realtimeRevisionByTag: {},
-  };
-}
-
 // 未启用查询时复用空映射，避免配置页面的输入使点表列缓存失效。
-const EMPTY_REALTIME_STATE = createEmptyRealtimeState();
+const EMPTY_REALTIME_STATE: ProtocolRealtimeState = {
+  realtimeByTag: {},
+  realtimeRevisionByTag: {},
+};
 
 function normalizeTags(tags: string[]): string[] {
   // Tags are DataCenter keys; preserve whitespace because it is part of the exact tag identity.
@@ -182,48 +178,56 @@ export function useProtocolRealtime(
   const normalizedTags = useMemo(() => normalizeTags(tags), [tags]);
   // 离线工作区没有实时数据：直接视为无查询，既不请求也不轮询。
   const realtimeEnabled = useCapability('realtime');
-  const hasSelection = realtimeEnabled && Boolean(sourceConnId && normalizedTags.length > 0);
+  const query = useMemo(() => (
+    realtimeEnabled && sourceConnId && normalizedTags.length > 0
+      ? { connId: sourceConnId, tags: normalizedTags, mode }
+      : null
+  ), [realtimeEnabled, sourceConnId, normalizedTags, mode]);
   const requestInFlight = useRef<Promise<boolean> | null>(null);
-  const [realtimeState, setRealtimeState] = useState<ProtocolRealtimeState>(() => createEmptyRealtimeState());
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{
+    query: NonNullable<typeof query>;
+    realtime: ProtocolRealtimeState;
+    error: string | null;
+  } | null>(null);
 
   useEffect(() => {
-    if (!hasSelection || !sourceConnId) {
-      setRealtimeState(createEmptyRealtimeState());
-      setLoading(false);
-      setError(null);
-      return undefined;
-    }
+    if (!query) return undefined;
 
-    const connId = sourceConnId;
-    const activeTags = new Set(normalizedTags);
+    const { connId, tags: queryTags, mode } = query;
+    const activeTags = new Set(queryTags);
     let cancelled = false;
     let timer: number | undefined;
 
-    console.info('协议实时值查询模式已启用', { connId, mode, tagCount: normalizedTags.length });
-    setRealtimeState(createEmptyRealtimeState());
-    setLoading(true);
-    setError(null);
+    console.info('协议实时值查询模式已启用', { connId, mode, tagCount: queryTags.length });
+
+    const publishResult = (updates: Record<string, DcSourcePointUpdate> | null, error: string | null) => {
+      if (cancelled) return;
+
+      setResult((previous) => {
+        const last = previous?.query === query ? previous : null;
+        const realtime = last?.realtime ?? EMPTY_REALTIME_STATE;
+        const next = updates ? mergeRealtimeUpdates(realtime, updates) : realtime;
+        return last && last.realtime === next && last.error === error
+          ? last
+          : { query, realtime: next, error };
+      });
+    };
 
     const readSnapshot = async () => {
       try {
         const updates = mode === 'destination'
-          ? (await api.dcGetLatest(connId, normalizedTags)).map(normalizeDestinationUpdate)
-          : await api.dcGetSourceLatest(connId, normalizedTags);
+          ? (await api.dcGetLatest(connId, queryTags)).map(normalizeDestinationUpdate)
+          : await api.dcGetSourceLatest(connId, queryTags);
         if (cancelled) return false;
 
         const updatesByTag = buildUpdateMap(updates, connId);
         const currentUpdates = Object.fromEntries(
           Object.entries(updatesByTag).filter(([tag]) => activeTags.has(tag)),
         );
-        setRealtimeState((previous) => mergeRealtimeUpdates(previous, currentUpdates));
-        setError(null);
+        publishResult(currentUpdates, null);
         return true;
       } catch (reason) {
-        if (!cancelled) {
-          setError(String(reason));
-        }
+        publishResult(null, String(reason));
         return false;
       }
     };
@@ -242,7 +246,6 @@ export function useProtocolRealtime(
       requestInFlight.current = null;
       if (cancelled) return;
 
-      setLoading(false);
       // 成功后按请求起点计间隔，失败后等待一个完整周期再重试。
       const delayMs = succeeded
         ? Math.max(0, Math.ceil(startedAt + PROTOCOL_SOURCE_LATEST_REFRESH_MS - performance.now()))
@@ -256,13 +259,14 @@ export function useProtocolRealtime(
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [hasSelection, sourceConnId, normalizedTags, mode]);
+  }, [query]);
 
+  // 切换或重新启用查询时，首个响应到达前只显示空映射和加载状态。
+  const current = query && result?.query === query ? result : null;
   return {
-    realtimeByTag: hasSelection ? realtimeState.realtimeByTag : EMPTY_REALTIME_STATE.realtimeByTag,
-    realtimeRevisionByTag: hasSelection ? realtimeState.realtimeRevisionByTag : EMPTY_REALTIME_STATE.realtimeRevisionByTag,
-    loading: hasSelection ? loading : false,
-    error: hasSelection ? error : null,
+    ...(current?.realtime ?? EMPTY_REALTIME_STATE),
+    loading: query !== null && current === null,
+    error: current?.error ?? null,
   };
 }
 

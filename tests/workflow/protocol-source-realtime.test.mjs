@@ -182,18 +182,25 @@ for (const [change, selection] of [
     const { render, requests, advance } = pollingFixture();
     render();
     await setImmediate();
-    advance(100);
-    render(selection);
-    advance(50);
-    assert.equal(requests.length, 1);
+    const oldPoint = { conn_id: 7, tag: 'P', value: { type: 'Int', value: 1 }, ts_ms: 1, quality: 1, sequence: 1 };
+    requests[0].resolve([oldPoint]);
+    await setImmediate();
+    assert.equal(render().realtimeByTag.P.value.value, 1);
 
-    requests[0].resolve([{ conn_id: 7, tag: 'P', value: { type: 'Int', value: 1 }, ts_ms: 1, quality: 1, sequence: 1 }]);
+    advance(500);
+    const switched = render(selection);
+    assert.equal(switched.realtimeByTag.P, undefined);
+    assert.equal(switched.loading, true);
+    advance(50);
+    assert.equal(requests.length, 2);
+
+    requests[1].resolve([oldPoint]);
     await setImmediate();
     advance(0);
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 3);
     assert.equal(render().realtimeByTag.P, undefined);
-    const { connId, tags, mode, start } = requests[1];
-    assert.deepEqual([connId, tags, mode, start], [...selection, 150]);
+    const { connId, tags, mode, start } = requests[2];
+    assert.deepEqual([connId, tags, mode, start], [...selection, 550]);
   });
 }
 
