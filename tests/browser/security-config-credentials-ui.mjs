@@ -66,6 +66,7 @@ try {
       pending: [],
       deferReads: false,
       directDefaultStored: false,
+      directDefaultPackaged: false,
     };
     let callback = 0;
     window.__TAURI_INTERNALS__ = {
@@ -85,7 +86,10 @@ try {
           };
           if (!saved && target.mode === 'direct') {
             summary.suggested_ssh_account = directDefaultAccount;
-            if (mock.directDefaultStored) summary.platform_default_ssh_account = directDefaultAccount;
+            if (mock.directDefaultStored || mock.directDefaultPackaged) {
+              summary.platform_default_ssh_account = directDefaultAccount;
+              summary.uses_packaged_default_ssh = mock.directDefaultPackaged;
+            }
           }
           if (mock.deferReads) return new Promise(resolve => mock.pending.push(() => resolve(summary)));
           return summary;
@@ -200,7 +204,27 @@ try {
 
   await open();
   await clear();
-  await page.evaluate(() => { window.__credentialMock.directDefaultStored = false; });
+  await page.evaluate(() => {
+    window.__credentialMock.directDefaultStored = false;
+    window.__credentialMock.directDefaultPackaged = true;
+  });
+  await open();
+  await dialog.getByText('随包默认凭据', { exact: true }).waitFor();
+  await dialog.getByText('SSH 上传账号 ' + directDefaultAccount, { exact: true }).waitFor();
+  assert.equal(await ssh.count(), 0);
+  assert.equal(await saveButton.count(), 0);
+  await dialog.getByRole('button', { name: '设置专用凭据', exact: true }).click();
+  assert.equal(await directAccount.inputValue(), directDefaultAccount);
+  assert.equal(await ssh.inputValue(), '');
+  const beforePackagedSave = (await mutations()).length;
+  await saveButton.click();
+  await dialog.getByText('请输入 SSH 密码', { exact: true }).waitFor();
+  assert.equal((await mutations()).length, beforePackagedSave);
+  await page.keyboard.press('Escape');
+  await closed();
+  results.push('随包默认凭据可直接使用，设置专用凭据时必须填写密码');
+
+  await page.evaluate(() => { window.__credentialMock.directDefaultPackaged = false; });
   await open();
   await dialog.getByText('未配置凭据', { exact: true }).waitFor();
   assert.equal(await directAccount.inputValue(), directDefaultAccount);

@@ -86,15 +86,17 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
 
   const { target } = settings;
   const defaultAccount = settings.platform_default_ssh_account;
+  const usesPackagedDefault = settings.uses_packaged_default_ssh;
   const initialSshAccount = profile?.ssh_account ?? defaultAccount ?? settings.suggested_ssh_account ?? (remote ? 'megsky' : '');
-  const canUseDefaultPassword = !remote && !profile && passwordAuth
+  const canSaveSystemDefault = !remote && !profile && !usesPackagedDefault;
+  const canUseDefaultPassword = canSaveSystemDefault && passwordAuth
     && (selectedAccount ?? initialSshAccount).trim() === defaultAccount;
   const save = (values: MaintenanceFields) => {
     const sshAccount = values.sshAccount.trim();
     const auth: LowerUpdateSshAuth = target.mode === 'remote' || values.authMethod !== 'certificate'
       ? { method: 'password', password: values.sshPassword ?? '' }
       : { method: 'certificate' };
-    const useDefaultSshPassword = target.mode === 'direct' && !profile && sshAccount === defaultAccount
+    const useDefaultSshPassword = canSaveSystemDefault && sshAccount === defaultAccount
       && auth.method === 'password' && !auth.password;
     const reuseSshPasswordForSudo = auth.method === 'password' && values.reuseSshPasswordForSudo;
     return run(() => saveModuleOpsMaintenance({
@@ -114,12 +116,13 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
           {target.mode === 'remote' ? `平台设备 ${target.device_id}` : `直连设备 ${target.manager_addr}`}
         </Typography.Text>
         <Tag color={profile || defaultAccount ? 'success' : 'default'}>
-          {profile ? '已保存凭据' : defaultAccount ? (remote ? '平台默认凭据' : '默认 SSH 凭据') : '未配置凭据'}
+          {profile ? '已保存凭据' : usesPackagedDefault ? '随包默认凭据'
+            : defaultAccount ? (remote ? '平台默认凭据' : '默认 SSH 凭据') : '未配置凭据'}
         </Tag>
       </Space>
     </Typography.Paragraph>
-    {remote && defaultAccount && !editing ? <Space wrap>
-      <Typography.Text>SSH 用户名 {defaultAccount}</Typography.Text>
+    {(remote || usesPackagedDefault) && defaultAccount && !editing ? <Space wrap>
+      <Typography.Text>{remote ? 'SSH 用户名' : 'SSH 上传账号'} {defaultAccount}</Typography.Text>
       <Button onClick={() => setEditing(true)}>设置专用凭据</Button>
     </Space> : <Form form={form} layout="vertical" disabled={busy} autoComplete="off" initialValues={{
       sshAccount: initialSshAccount,

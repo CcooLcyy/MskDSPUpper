@@ -64,7 +64,8 @@ function RemoteOpsView({ platformAvailable, visible }: { platformAvailable: bool
         {sshAccount && <>
           <Typography.Text type="secondary">SSH 账号</Typography.Text>
           <Typography.Text className="remote-ops-identity">{sshAccount}</Typography.Text>
-          {defaultAccount && !profile && <Tag>{target.mode === 'remote' ? '平台默认凭据' : '默认 SSH 凭据'}</Tag>}
+          {defaultAccount && !profile && <Tag>{selected?.settings?.uses_packaged_default_ssh
+            ? '随包默认凭据' : target.mode === 'remote' ? '平台默认凭据' : '默认 SSH 凭据'}</Tag>}
         </>}
       </div>}
       {target?.mode === 'remote' && !platformAvailable && <Alert className="remote-ops-alert" type="warning" showIcon

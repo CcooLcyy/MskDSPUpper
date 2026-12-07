@@ -13,6 +13,7 @@ export type ModuleOpsMaintenanceTarget =
 export type ModuleOpsMaintenanceState = {
   target: ModuleOpsMaintenanceTarget;
   platform_default_ssh_account?: string;
+  uses_packaged_default_ssh?: boolean;
   suggested_ssh_account?: string;
   profile: {
     ssh_account: string;
