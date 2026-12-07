@@ -2,10 +2,10 @@ import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { Alert, Button, Card, Checkbox, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Tag } from 'antd';
 import { api } from '../../adapters';
 import type { VerticalSecurityOperatorKind as Kind, VerticalSecurityOperatorRow as Row, VerticalSecurityOperatorResult as Result } from '../../adapters';
-import type { VerticalSecurityNetworkSnapshot } from '../../adapters/types';
+import type { VerticalSecurityAccessMode, VerticalSecurityNetworkAddresses } from '../../adapters/types';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
-import { getModuleOpsMaintenance, resolveModuleOpsMaintenance } from '../../utils/module-ops-maintenance';
+import { getModuleOpsMaintenance, readModuleOpsVerticalSecurityNetwork, resolveModuleOpsMaintenance } from '../../utils/module-ops-maintenance';
 import { buildAutoConfig, getSecurityDspConnectionRevision, getSecurityDspTarget, resolveSecurityDspConnection, uploadAutoConfig } from '../../utils/vertical-security-auto-config';
 import './SecurityOperator.css';
 
@@ -42,7 +42,7 @@ const pages: { key: Kind; label: string; fields: Field[] }[] = [
   ] },
 ];
 type Draft = { result: Result | null; rows: Row[]; dirty: boolean; stale: boolean };
-type DspNetworkBinding = { snapshot: VerticalSecurityNetworkSnapshot; sameTarget: () => boolean };
+type DspNetworkBinding = { addresses: VerticalSecurityNetworkAddresses; fingerprint: string; target: string; sameTarget: () => boolean };
 const emptyDraft = (): Draft => ({ result: null, rows: [], dirty: false, stale: false });
 const emptyPages = (): Record<Kind, Draft> => ({ network: emptyDraft(), routes: emptyDraft(), tunnels: emptyDraft(), policies: emptyDraft() });
 const cloneRows = (rows: Row[]): Row[] => rows.map(row => ({ ...row }));
@@ -60,9 +60,10 @@ const nextId = (rows: Row[]) => {
 const unusedCertificate = (kind: Kind, field: Field, row: Row) => kind === 'tunnels' && field.reference === 'certificates'
   && (row.mode === '2' || (field.key === 'backup_certificate' && row.backup_ip === '0.0.0.0'));
 
-export default function SecurityOperator({ sessionId, disabled = false, onBusyChange, onAutoConfigured, autoConfigurationAvailable = true }: {
+export default function SecurityOperator({ sessionId, mode = 'direct', deviceId, deviceLabel, connectionRevision, disabled = false, onBusyChange, onAutoConfigured }: {
   sessionId: string; disabled?: boolean; onBusyChange?: (busy: boolean) => void;
-  onAutoConfigured?: () => void | Promise<void>; autoConfigurationAvailable?: boolean;
+  mode?: VerticalSecurityAccessMode; deviceId?: string | null; deviceLabel?: string; connectionRevision?: number;
+  onAutoConfigured?: () => void | Promise<void>;
 }) {
   const [autoPlan, setAutoPlan] = useState<(DspNetworkBinding & { sessionId: string; certificates: string[]; certificate: string; results: Record<Kind, Result> }) | null>(null);
   const [kind, setKind] = useState<Kind>('network');
@@ -177,8 +178,25 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
   };
   const readDspNetwork = async (current: () => boolean): Promise<DspNetworkBinding> => {
     const selection = getModuleOpsConnectionChange();
+    const sameSelection = () => !selection.pending && getModuleOpsConnectionChange() === selection;
     const desktop = isPlatformDesktop();
     const maintenance = desktop ? await getModuleOpsMaintenance() : null;
+    if (mode === 'remote') {
+      if (!maintenance || maintenance.target.mode !== 'remote' || maintenance.target.device_id !== deviceId
+        || connectionRevision === undefined || !current() || !sameSelection()) {
+        throw new Error('模块运维的远程 DSP 连接与纵密登录会话不匹配，请重新登录后再试。');
+      }
+      if (!maintenance.profile) throw new Error('请先在「模块运维」为当前远程 DSP 保存 SSH 和 sudo 维护凭据。');
+      const result = await readModuleOpsVerticalSecurityNetwork(maintenance.target, connectionRevision);
+      if (!current() || !sameSelection()) throw new Error('DSP 连接目标已变化，请重新点击自动配置。');
+      if (result.state === 'missing') throw new Error('当前远程 DSP 未安装纵密网络脚本及服务，请先完成「DSP 网络配置」。');
+      if (result.state === 'incomplete') {
+        const missing = result.missing_file === 'service' ? '服务文件' : '脚本';
+        throw new Error(`当前远程 DSP 缺少纵密网络${missing}，请先完成「DSP 网络配置」。`);
+      }
+      if (!result.fingerprint) throw new Error('未取得当前远程 DSP 的网络配置指纹，请重新读取。');
+      return { addresses: result.addresses, fingerprint: result.fingerprint, target: maintenance.target.device_id, sameTarget: sameSelection };
+    }
     if (desktop && (!maintenance?.profile || maintenance.target.mode !== 'direct')) {
       throw new Error('请先在模块运维连接直连 DSP，并配置设备维护凭据。');
     }
@@ -190,7 +208,7 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
     const authMethod = auth.method;
     const legacyRevision = !desktop ? getSecurityDspConnectionRevision() : null;
     const sameTarget = () => {
-      if (selection.pending || getModuleOpsConnectionChange() !== selection) return false;
+      if (!sameSelection()) return false;
       if (desktop) return true;
       const target = getSecurityDspTarget();
       return legacyRevision === getSecurityDspConnectionRevision()
@@ -200,19 +218,18 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
     const snapshot = await api.getVerticalSecurityNetwork({ upload_account: uploadAccount, auth });
     if (!current() || !sameTarget()) throw new Error('DSP 连接目标已变化，请重新点击自动配置。');
     if (snapshot.upload_account !== uploadAccount || !snapshot.fingerprint || typeof snapshot.fingerprint !== 'string') throw new Error('DSP 配置读取结果与当前目标不匹配，请重新读取。');
-    buildAutoConfig(snapshot.addresses, '配置预检');
-    return { snapshot, sameTarget };
+    return { addresses: snapshot.addresses, fingerprint: snapshot.fingerprint, target: uploadAccount, sameTarget };
   };
   const prepareAutomatic = async () => {
     if (blocked || active.current || !mounted.current || currentSession.current !== sessionId) return;
     setError(null); setNotice(null);
-    if (!autoConfigurationAvailable) { setError('当前连接无法核对 DSP 网络配置，请使用直连自动配置或手动配置。'); return; }
     const token = generation.current;
     const current = () => mounted.current && generation.current === token && currentSession.current === sessionId;
     active.current = true; setBusy(true); onBusyChange?.(true);
     try {
       // 每次都读取当前 DSP 的实际配置，不以本地业务地址缓存放行。
       const binding = await readDspNetwork(() => current() && !disabledRef.current);
+      buildAutoConfig(binding.addresses, '配置预检');
       const { sameTarget } = binding;
       const results = {} as Record<Kind, Result>;
       for (const item of pages) {
@@ -229,7 +246,7 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
       const certificate = certificates.length === 1 ? certificates[0] : '';
       if (!current()) return;
       if (!sameTarget()) throw new Error('DSP 连接目标已变化，请重新点击自动配置。');
-      console.info('[纵密自动配置] 已读取当前 DSP 配置和纵密四页，等待确认', { target: binding.snapshot.upload_account });
+      console.info('[纵密自动配置] 已读取当前 DSP 配置和纵密四页，等待确认', { target: binding.target });
       setAutoPlan({ ...binding, sessionId, certificates, certificate, results });
     } catch (reason) {
       if (current()) setError(reason instanceof Error ? reason.message : String(reason));
@@ -249,8 +266,8 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
     try {
       if (!boundTarget()) throw new Error('DSP 连接目标已变化，请重新点击自动配置生成预览。');
       const fresh = await readDspNetwork(() => current() && !disabledRef.current);
-      if (!boundTarget() || fresh.snapshot.upload_account !== autoPlan.snapshot.upload_account || fresh.snapshot.fingerprint !== autoPlan.snapshot.fingerprint) throw new Error('DSP 网络配置已变化，请重新点击自动配置生成预览。');
-      const rows = buildAutoConfig(fresh.snapshot.addresses, autoPlan.certificate);
+      if (!boundTarget() || fresh.target !== autoPlan.target || fresh.fingerprint !== autoPlan.fingerprint) throw new Error('DSP 网络配置已变化，请重新点击自动配置生成预览。');
+      const rows = buildAutoConfig(fresh.addresses, autoPlan.certificate);
       setDrafts(Object.fromEntries(pages.map(item => [item.key, { result: autoPlan.results[item.key], rows: cloneRows(rows[item.key]), dirty: true, stale: false }])) as Record<Kind, Draft>);
       setAutoPlan(null);
       console.info('[纵密自动配置] 开始依次上传网络、路由、隧道、策略');
@@ -380,9 +397,10 @@ export default function SecurityOperator({ sessionId, disabled = false, onBusyCh
     </Card>
     {autoPlan && <Modal title="自动配置纵密装置" open width={1080} okText="依次上传并重启纵密" cancelText="取消" closable={!blocked} keyboard={!blocked} mask={{ closable: !blocked }} cancelButtonProps={{ disabled: blocked }} confirmLoading={busy} onCancel={() => { if (!blocked && !active.current) setAutoPlan(null); }} onOk={() => void performAutomatic()} okButtonProps={{ disabled: blocked || !autoPlan.certificate }}>
       <Alert type="warning" showIcon title="将按网络、路由、隧道、策略顺序覆盖配置并逐页上传" description="每页仅保留下方指定记录。四页全部上传并回读一致后，自动切换系统管理员账号重启纵密装置；任何一步失败立即停止，不重启 DSP。现有未上传草稿将被替换。" />
-      <p>当前 DSP：<strong>{autoPlan.snapshot.upload_account}</strong>。配置以本次从 DSP 读取的业务地址为准。</p>
+      <p>当前 DSP：<strong>{mode === 'remote' ? deviceLabel || autoPlan.target : autoPlan.target}</strong>。配置以本次从 DSP 读取的业务地址为准。</p>
+      {mode === 'remote' && <Alert type="warning" showIcon title="修改网络或路由可能中断远程管理连接及业务通信。" />}
       <p>主站证书<Select aria-label="自动配置主站证书" disabled={blocked} style={{ minWidth: 300 }} value={autoPlan.certificate || undefined} placeholder="请选择管理员已导入的主站证书" options={autoPlan.certificates.map(value => ({ value, label: value }))} onChange={certificate => { if (!blocked && !active.current) setAutoPlan(previous => previous ? { ...previous, certificate } : null); }} /></p>
-      {autoPlan.certificate && pages.map(item => <section key={item.key}><h4>{item.label}</h4><Table<Row> size="small" pagination={false} rowKey={(_, index) => String(index)} scroll={{ x: item.fields.length * 130 }} dataSource={buildAutoConfig(autoPlan.snapshot.addresses, autoPlan.certificate)[item.key]} columns={item.fields.map(field => ({ title: field.label, dataIndex: field.key, width: 130, render: (value: string) => item.key === 'tunnels' && field.key === 'backup_certificate' ? '不使用' : field.options?.find(([code]) => code === value)?.[1] ?? (value || '—') }))} /></section>)}
+      {autoPlan.certificate && pages.map(item => <section key={item.key}><h4>{item.label}</h4><Table<Row> size="small" pagination={false} rowKey={(_, index) => String(index)} scroll={{ x: item.fields.length * 130 }} dataSource={buildAutoConfig(autoPlan.addresses, autoPlan.certificate)[item.key]} columns={item.fields.map(field => ({ title: field.label, dataIndex: field.key, width: 130, render: (value: string) => item.key === 'tunnels' && field.key === 'backup_certificate' ? '不使用' : field.options?.find(([code]) => code === value)?.[1] ?? (value || '—') }))} /></section>)}
     </Modal>}
     {editor && <Modal title={`${editor.index === null ? '新增' : '编辑'}${page.label}`} open width={760} onCancel={() => setEditor(null)} okText="确认草稿" cancelText="取消" onOk={applyEdit} okButtonProps={{ disabled: unavailable || certificateMissing || tunnelMissing }}>
       {kind === 'network' && <p>网络描述请使用最多 10 个英文字符、数字或符号。</p>}

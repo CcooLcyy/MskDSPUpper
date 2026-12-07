@@ -35,7 +35,8 @@ async function fixture(t, options = {}) {
   const effects = new Map();
   let cursor = 0;
   let pendingEffects = [];
-  let retained = auth({ request_id: 'retained', mode: 'direct', role: options.role ?? 2 });
+  const target = options.target ?? { mode: 'direct', connectionRevision: 0 };
+  let retained = auth({ request_id: 'retained', mode: target.mode, device_id: target.deviceId, role: options.role ?? 2 });
   const listeners = new Set();
   const calls = [];
   const api = {
@@ -92,7 +93,7 @@ async function fixture(t, options = {}) {
   };
   loaded._compile(ts.transpileModule(readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText, filename);
   let tree;
-  let props = { mode: 'direct', accessBusy: false, onLockChange() {} };
+  let props = { ...target, accessBusy: false, onLockChange() {} };
   const render = changes => {
     props = { ...props, ...changes }; cursor = 0; pendingEffects = [];
     tree = loaded.exports.default(props);
@@ -129,6 +130,22 @@ test('四页完成回调前不切号；完成后依次退出操作员、认证�
   assert.equal(f.retained(), null);
   assert.equal(f.find('SecurityAdmin'), undefined);
   assert.ok(f.nodes().some(node => node.props.title === '重启命令已发送，等待设备恢复后核实。'));
+});
+
+test('远程工作台使用登录目标生成配置，完成后认证同一目标的管理员', async t => {
+  const target = { mode: 'remote', deviceId: 'dsp-a', deviceLabel: '远程 DSP A', connectionRevision: 27 };
+  const f = await fixture(t, { target });
+  const operator = f.find('SecurityOperator').props;
+  for (const key of Object.keys(target)) assert.equal(operator[key], target[key]);
+  assert.deepEqual(f.calls, []);
+  await operator.onAutoConfigured();
+  assert.deepEqual(f.calls.map(call => call[0]), ['logout', 'login', 'admin', 'logout']);
+  const request = f.calls[1][1];
+  assert.equal(request.mode, target.mode);
+  assert.equal(request.device_id, target.deviceId);
+  assert.equal(request.connection_revision, target.connectionRevision);
+  assert.equal(request.role, 1);
+  assert.deepEqual(f.calls[2][1], { session_id: 'admin-session', action: 'reboot_device' });
 });
 
 test('退出操作员失败保留原身份，不登录管理员或发送重启', async t => {

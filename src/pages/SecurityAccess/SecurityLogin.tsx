@@ -452,7 +452,10 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
       isCurrent={() => activationRef.current === activation}
       onCancel={() => void finishActivation(activation, false)}
       onActivated={() => void finishActivation(activation, true)} />}
-    {session?.state === 'authenticated' && session.role === 2 && session.session_id && <SecurityOperator key={session.session_id} sessionId={session.session_id} disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} autoConfigurationAvailable={mode === 'direct'} onAutoConfigured={completeAutoConfiguration} />}
+    {session?.state === 'authenticated' && session.role === 2 && session.session_id && <SecurityOperator
+      key={session.session_id} sessionId={session.session_id} mode={session.mode} deviceId={session.device_id}
+      deviceLabel={deviceLabel} connectionRevision={connectionRevision}
+      disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} onAutoConfigured={completeAutoConfiguration} />}
     {session?.state === 'authenticated' && session.role === 1 && session.session_id && <SecurityAdmin key={session.session_id} sessionId={session.session_id} remote={session.mode === 'remote'} disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} onRebootDevice={rebootCurrentDevice} />}
   </section>;
 }

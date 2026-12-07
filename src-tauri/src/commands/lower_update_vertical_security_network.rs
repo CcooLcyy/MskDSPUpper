@@ -42,7 +42,10 @@ pub struct VerticalSecurityNetworkResultDto {
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ModuleOpsVerticalSecurityNetwork {
-    Configured { addresses: VerticalSecurityNetworkAddressesDto },
+    Configured {
+        addresses: VerticalSecurityNetworkAddressesDto,
+        fingerprint: String,
+    },
     Missing,
     Incomplete { missing_file: MissingInstalledFile },
 }
@@ -182,6 +185,15 @@ fn parse_addresses(bytes: &[u8]) -> Result<VerticalSecurityNetworkAddressesDto, 
     })
 }
 
+fn parse_script_snapshot(
+    output: &str,
+) -> Result<(VerticalSecurityNetworkAddressesDto, String), String> {
+    let bytes = decode_script(output)?;
+    let addresses = parse_addresses(&bytes)?;
+    let fingerprint = format!("{:x}", Sha256::digest(&bytes));
+    Ok((addresses, fingerprint))
+}
+
 pub(super) async fn read(
     request: VerticalSecurityNetworkRequestDto,
 ) -> Result<VerticalSecurityNetworkResultDto, String> {
@@ -196,9 +208,7 @@ pub(super) async fn read(
         // 不把远端stdout/stderr写入错误或日志，其中可能包含脚本正文和非预期数据。
         return Err("未找到可读取的已安装纵密脚本及服务，请先完成 DSP 网络配置".into());
     }
-    let bytes = decode_script(&output.stdout)?;
-    let addresses = parse_addresses(&bytes)?;
-    let fingerprint = format!("{:x}", Sha256::digest(&bytes));
+    let (addresses, fingerprint) = parse_script_snapshot(&output.stdout)?;
     tracing::info!("已只读获取 DSP 正式安装的纵密业务地址，不要求 PPP 就绪");
     Ok(VerticalSecurityNetworkResultDto {
         upload_account: credential_target(&target), fingerprint, addresses,
@@ -212,9 +222,13 @@ fn parse_module_ops_read_output(
         Some(0) if output.stdout.trim() == MISSING_MARKER => {
             Ok(ModuleOpsVerticalSecurityNetwork::Missing)
         }
-        Some(0) => Ok(ModuleOpsVerticalSecurityNetwork::Configured {
-            addresses: parse_addresses(&decode_script(&output.stdout)?)?,
-        }),
+        Some(0) => {
+            let (addresses, fingerprint) = parse_script_snapshot(&output.stdout)?;
+            Ok(ModuleOpsVerticalSecurityNetwork::Configured {
+                addresses,
+                fingerprint,
+            })
+        }
         Some(MISSING_SERVICE) => Ok(ModuleOpsVerticalSecurityNetwork::Incomplete {
             missing_file: MissingInstalledFile::Service,
         }),
@@ -232,8 +246,12 @@ fn parse_module_ops_read_output(
 pub async fn read_module_ops_vertical_security_network(
     state: State<'_, AppState>,
     target: ModuleOpsMaintenanceTarget,
+    expected_connection_revision: Option<u64>,
 ) -> Result<ModuleOpsVerticalSecurityNetwork, String> {
     let (selection, target) = selected_target(&state.conn_manager, Some(&target))?;
+    if expected_connection_revision.is_some_and(|revision| revision != selection.revision) {
+        return Err("模块运维的 DSP 连接已切换或失效，请刷新后重试".into());
+    }
     let connection = load_resolved_profile(&selection, target)?;
     let ssh_target = resolve_vertical_security_ssh_target(
         &state,
@@ -372,7 +390,7 @@ mod tests {
         assert!(parse_module_ops_read_output(output(Some(0), String::new())).is_err());
     }
 
-    // 沿用正式脚本夹具，确认模块运维读回类型传递全部业务地址。
+    // 沿用正式脚本夹具，确认模块运维读回全部业务地址和原始字节指纹。
     #[test]
     fn module_ops_read_returns_the_configured_addresses_in_wire_format() {
         let command = module_ops_read_command();
@@ -388,7 +406,9 @@ mod tests {
             assert!(!command.contains(forbidden), "提权回读仅执行固定的文件探测和读取");
         }
 
-        let stdout = generated_fixture().bytes()
+        let script = generated_fixture().replace('\n', "\r\n");
+        let fingerprint = format!("{:x}", Sha256::digest(script.as_bytes()));
+        let stdout = script.bytes()
             .map(|byte| format!("{byte:02x}"))
             .collect::<Vec<_>>()
             .join(" ");
@@ -402,6 +422,7 @@ mod tests {
             serde_json::to_value(result).unwrap(),
             serde_json::json!({
                 "state": "configured",
+                "fingerprint": fingerprint,
                 "addresses": {
                     "device": "MskDSP",
                     "localRtuAddress": "30.19.80.177",

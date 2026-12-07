@@ -17,7 +17,7 @@ const initialReads = (sessionId = 'session-a') => kinds.map(kind => ({ session_i
 
 // 执行真实组件事件，只替换 React 渲染器及设备 IPC 边界；不连接设备。
 function fixture(implementation = async request => response(request.kind, request.rows), initialProps = {}, maintenance) {
-  const slots = [], effects = new Set(), calls = [], busyChanges = [], networkCalls = [];
+  const slots = [], effects = new Set(), calls = [], busyChanges = [], networkCalls = [], remoteNetworkCalls = [];
   let networkImplementation = async request => ({ upload_account: request.upload_account, fingerprint: 'dsp-current-config', addresses: automaticAddresses });
   let cursor = 0, tree, props = { sessionId: 'session-a', onBusyChange: value => busyChanges.push(value), ...initialProps };
   const react = {
@@ -42,6 +42,10 @@ function fixture(implementation = async request => response(request.kind, reques
     if (name.endsWith('module-ops-connection')) return moduleConnection;
     if (name.endsWith('module-ops-maintenance')) return {
       getModuleOpsMaintenance: async () => maintenance.state,
+      readModuleOpsVerticalSecurityNetwork: (target, revision) => {
+        remoteNetworkCalls.push([target, revision]);
+        return maintenance.readNetwork();
+      },
       resolveModuleOpsMaintenance: async target => {
         assert.deepEqual(target, maintenance.state.target);
         return maintenance.connection;
@@ -65,7 +69,7 @@ function fixture(implementation = async request => response(request.kind, reques
   const edit = index => { rowActions(index).find(node => node.type === 'Button' && node.props.children === '编辑').props.onClick(); render(); };
   const settle = async (turns = 6) => { for (let i = 0; i < turns; i += 1) { await new Promise(setImmediate); render(); } };
   render(); render();
-  return { calls, busyChanges, networkCalls, setNetworkImplementation: value => { networkImplementation = value; }, render, nodes, button, table, modal, switchPage, rowActions, change, read, edit, settle, setImplementation: value => { implementation = value; }, strictReplay: () => { effects.forEach(id => slots[id]?.cleanup?.()); effects.forEach(id => { slots[id].cleanup = slots[id].effect(); }); render(); }, unmount: () => effects.forEach(id => slots[id]?.cleanup?.()) };
+  return { calls, busyChanges, networkCalls, remoteNetworkCalls, setNetworkImplementation: value => { networkImplementation = value; }, render, nodes, button, table, modal, switchPage, rowActions, change, read, edit, settle, setImplementation: value => { implementation = value; }, strictReplay: () => { effects.forEach(id => slots[id]?.cleanup?.()); effects.forEach(id => { slots[id].cleanup = slots[id].effect(); }); render(); }, unmount: () => effects.forEach(id => slots[id]?.cleanup?.()) };
 }
 
 // 每个原有手动操作用例先验证四项初读，再建立独立业务调用基线。
@@ -406,6 +410,85 @@ test('桌面自动配置通过当前直连 DSP 的维护凭据读取真实脚本
     assert.deepEqual(f.networkCalls, [{ upload_account, auth }]);
     assert.equal(f.modal().props.title, '自动配置纵密装置');
   } finally { f.unmount(); }
+});
+
+const remoteTarget = { mode: 'remote', endpoint: 'https://platform.example.test', device_id: 'dsp-a' };
+const remoteOperator = { mode: 'remote', deviceId: remoteTarget.device_id, deviceLabel: '远程 DSP A', connectionRevision: 27 };
+const remoteProfile = { ssh_account: 'fixture', auth_method: 'password', reuse_ssh_password_for_sudo: true };
+const remoteNetwork = { state: 'configured', fingerprint: 'remote-script', addresses: { ...automaticAddresses, localSecurityAddress: '203.0.113.9' } };
+
+test('平台远程读登录目标生成预览，确认时复读同一连接再上传四页', async () => {
+  let completed = 0;
+  const f = fixture(undefined, { ...remoteOperator, onAutoConfigured: () => { completed += 1; } }, {
+    state: { target: remoteTarget, profile: remoteProfile },
+    readNetwork: async () => remoteNetwork,
+  });
+  try {
+    await f.settle();
+    f.calls.length = 0;
+    f.button('自动配置').props.onClick(); await f.settle();
+    assert.deepEqual(f.remoteNetworkCalls, [[remoteTarget, remoteOperator.connectionRevision]]);
+    assert.deepEqual(f.networkCalls, []);
+    assert.deepEqual(f.calls, initialReads());
+    assert.equal(f.nodes(f.modal()).find(node => node.type === 'strong').props.children, remoteOperator.deviceLabel);
+    f.calls.length = 0;
+    f.modal().props.onOk(); await f.settle();
+    assert.deepEqual(f.remoteNetworkCalls, [[remoteTarget, remoteOperator.connectionRevision], [remoteTarget, remoteOperator.connectionRevision]]);
+    const writes = f.calls.filter(request => request.action === 'save');
+    assert.deepEqual(writes.map(request => request.kind), kinds);
+    assert.ok(writes.every(request => request.session_id === 'session-a'));
+    assert.equal(writes[0].rows[1].ip, remoteNetwork.addresses.localSecurityAddress);
+    assert.equal(completed, 1);
+  } finally { f.unmount(); }
+});
+
+test('平台远程缺少维护凭据、目标不一致或脚本不可用时保留手动配置', async () => {
+  for (const scenario of [
+    { target: remoteTarget, profile: null, error: 'SSH 和 sudo 维护凭据', reads: 0 },
+    { target: { ...remoteTarget, device_id: 'dsp-b' }, profile: remoteProfile, error: '纵密登录会话不匹配', reads: 0 },
+    { target: remoteTarget, profile: remoteProfile, result: { state: 'missing' }, error: '未安装纵密网络脚本及服务', reads: 1 },
+    { target: remoteTarget, profile: remoteProfile, result: { state: 'incomplete', missing_file: 'service' }, error: '缺少纵密网络服务文件', reads: 1 },
+  ]) {
+    const f = fixture(undefined, remoteOperator, {
+      state: { target: scenario.target, profile: scenario.profile },
+      readNetwork: async () => scenario.result,
+    });
+    try {
+      await f.settle();
+      f.calls.length = 0;
+      f.button('自动配置').props.onClick(); await f.settle();
+      assert.equal(f.remoteNetworkCalls.length, scenario.reads);
+      assert.deepEqual(f.networkCalls, []);
+      assert.deepEqual(f.calls, []);
+      assert.equal(f.modal(), undefined);
+      assert.ok(f.nodes().some(node => node.type === 'Alert' && node.props.title?.includes(scenario.error)));
+      assert.equal(f.button('读取配置').props.disabled, false);
+      assert.equal(f.button('新增').props.disabled, false);
+    } finally { f.unmount(); }
+  }
+});
+
+test('平台远程预览后连接或脚本发生变化时停止上传和重启', async () => {
+  for (const change of ['connection', 'fingerprint']) {
+    let network = remoteNetwork;
+    let completed = 0;
+    const f = fixture(undefined, { ...remoteOperator, onAutoConfigured: () => { completed += 1; } }, {
+      state: { target: remoteTarget, profile: remoteProfile },
+      readNetwork: async () => network,
+    });
+    try {
+      await f.settle();
+      f.button('自动配置').props.onClick(); await f.settle();
+      f.calls.length = 0;
+      if (change === 'connection') moduleConnection.notifyModuleOpsConnectionChange();
+      else network = { ...network, fingerprint: 'changed-script' };
+      f.modal().props.onOk(); await f.settle();
+      assert.equal(f.remoteNetworkCalls.length, change === 'connection' ? 1 : 2);
+      assert.deepEqual(f.calls, []);
+      assert.equal(f.modal(), undefined);
+      assert.equal(completed, 0);
+    } finally { f.unmount(); }
+  }
 });
 
 function automaticStorage() {

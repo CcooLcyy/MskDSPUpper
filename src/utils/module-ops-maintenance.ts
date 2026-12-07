@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   LowerUpdateRemoteTarget,
   LowerUpdateSshAuth,
+  VerticalSecurityNetworkAddresses,
   VerticalSecurityStatusRequest,
 } from '../adapters/types';
 
@@ -28,6 +29,17 @@ export function resolveModuleOpsMaintenance(
   target: ModuleOpsMaintenanceTarget,
 ): Promise<VerticalSecurityStatusRequest> {
   return invoke('resolve_module_ops_maintenance', { target });
+}
+
+export function readModuleOpsVerticalSecurityNetwork(
+  target: ModuleOpsMaintenanceTarget,
+  expectedConnectionRevision: number,
+): Promise<
+  | { state: 'configured'; addresses: VerticalSecurityNetworkAddresses; fingerprint: string }
+  | { state: 'missing' }
+  | { state: 'incomplete'; missing_file: 'service' | 'script' }
+> {
+  return invoke('read_module_ops_vertical_security_network', { target, expectedConnectionRevision });
 }
 
 export function saveModuleOpsMaintenance(request: {
