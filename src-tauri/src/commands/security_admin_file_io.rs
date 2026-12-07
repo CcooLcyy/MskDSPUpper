@@ -124,6 +124,24 @@ pub(super) fn parse_ppp_ipv4(text: &str) -> Option<String> {
     Some(ip.to_string())
 }
 
+pub(super) fn parse_ppp_interface_ipv4(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let _index = fields.next()?.strip_suffix(':')?.parse::<u32>().ok()?;
+        if fields.next()? != "ppp0" || fields.next()? != "inet" {
+            return None;
+        }
+        let local = fields.next()?;
+        let address = match local.split_once('/') {
+            Some((address, _)) => address,
+            // 点对点接口可将前缀写在对端地址上。
+            None if fields.next() == Some("peer") => local,
+            None => return None,
+        };
+        parse_ppp_ipv4(address)
+    })
+}
+
 pub(crate) fn matches_sim_target(current_host: &str, saved_host: &str, remote: bool) -> bool {
     !remote && !current_host.is_empty() && current_host.eq_ignore_ascii_case(saved_host)
 }
@@ -224,6 +242,20 @@ mod tests {
         ] {
             assert_eq!(parse_ppp_ipv4(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn ppp_interface_output_keeps_the_first_usable_local_address() {
+        let addresses = "3: eth0 inet 192.0.2.5/24 scope global eth0\n\
+            8: ppp0 inet 169.254.10.20/32 scope link ppp0\n\
+            8: ppp0 inet 10.20.30.40 peer 10.20.30.1/32 scope global ppp0\n\
+            8: ppp0 inet 10.20.40.50/32 scope global ppp0";
+        assert_eq!(parse_ppp_interface_ipv4(addresses), Some("10.20.30.40".into()));
+        assert_eq!(
+            parse_ppp_interface_ipv4("8: ppp0 inet 10.20.40.50/32 scope global ppp0"),
+            Some("10.20.40.50".into())
+        );
+        assert_eq!(parse_ppp_interface_ipv4("3: eth0 inet 192.0.2.5/24 scope global eth0"), None);
     }
 
     // 仅当前直连主机可以复用 SSH 凭据，远程和其他设备不得触发查询。

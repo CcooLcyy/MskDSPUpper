@@ -1092,7 +1092,12 @@ fn saved_ppp_ssh_target(
     })
 }
 
-/// 仅复用与本次直连 DSP 完全匹配的已保存 SSH 身份，读取 ppp0 地址；不提权。
+fn default_ppp_ssh_target(host: &str) -> Option<LowerUpdateUploadTarget> {
+    let target = parse_upload_account(DEFAULT_DIRECT_SSH_ACCOUNT).ok()?;
+    (target.host == host).then_some(target)
+}
+
+/// 通过与本次直连 DSP 匹配的 SSH 身份读取系统 ppp0 地址，无需提权。
 pub(super) async fn query_saved_ppp_address(
     state: &AppState,
     connection: &ConnectionTarget,
@@ -1112,15 +1117,11 @@ pub(super) async fn query_saved_ppp_address(
     let address = connection.manager_addr.as_str();
     let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
     let saved = state.settings_store.load()?;
-    let Some((settings, target)) = saved_ppp_ssh_target(saved_connection_history(&saved)?, host)
-    else {
-        tracing::info!("没有与当前 DSP 匹配的已保存 SSH 连接");
-        return Ok(None);
-    };
-    let auth = match settings.auth_method.as_str() {
-        "certificate" => SecretAuth(LowerUpdateSshAuthDto::Certificate),
-        "password" if settings.remember_password => {
-            let password = {
+    let mut saved_ssh = None;
+    if let Some((settings, target)) = saved_ppp_ssh_target(saved_connection_history(&saved)?, host) {
+        let auth = match settings.auth_method.as_str() {
+            "certificate" => Some(LowerUpdateSshAuthDto::Certificate),
+            "password" if settings.remember_password => {
                 let _guard = LOWER_UPDATE_CREDENTIAL_LOCK
                     .lock()
                     .map_err(|_| "SSH 凭据锁已损坏")?;
@@ -1128,20 +1129,34 @@ pub(super) async fn query_saved_ppp_address(
                     &mut WindowsLowerUpdateCredentialStore,
                     &credential_target(&target),
                 )?
-            };
-            let Some(password) = password else {
+                .map(|password| LowerUpdateSshAuthDto::Password { password })
+            }
+            _ => None,
+        };
+        saved_ssh = auth.map(|auth| (target, SecretAuth(auth)));
+    }
+    let (target, auth) = match saved_ssh {
+        Some(connection) => connection,
+        None => {
+            let Some(target) = default_ppp_ssh_target(host) else {
+                tracing::info!("没有与当前 DSP 匹配的可用 SSH 凭据");
                 return Ok(None);
             };
-            SecretAuth(LowerUpdateSshAuthDto::Password { password })
+            let Some(password) = read_packaged_ssh_default(state.runtime_paths.executable_dir())?
+            else {
+                tracing::info!("没有为当前默认 DSP 提供安装包 SSH 凭据");
+                return Ok(None);
+            };
+            tracing::info!("使用当前默认 DSP 的安装包 SSH 凭据查询 ppp0");
+            (target, SecretAuth(LowerUpdateSshAuthDto::Password { password }))
         }
-        _ => return Ok(None),
     };
     let mut changes = connection.changes.clone();
     if !matches!(changes.has_changed(), Ok(false)) {
         return Ok(None);
     }
     // 只读取固定接口的 IPv4，不接受前端传入的命令、接口或主机。
-    let command = "ip -4 -o addr show dev ppp0 2>/dev/null | awk '{split($4,a,\"/\"); print a[1]}'";
+    let command = "ip -4 -o addr show dev ppp0";
     let output = tokio::select! {
         biased;
         _ = changes.changed() => return Ok(None),
@@ -5027,6 +5042,14 @@ mod tests {
             super::read_packaged_ssh_default(directory.path()).unwrap().as_deref(),
             Some("fixture packaged password")
         );
+    }
+
+    #[test]
+    fn ppp_lookup_reuses_packaged_credentials_only_for_the_default_dsp() {
+        let target = super::default_ppp_ssh_target("192.168.1.219").unwrap();
+        assert_eq!(super::credential_target(&target), super::DEFAULT_DIRECT_SSH_ACCOUNT);
+        assert!(super::default_ppp_ssh_target("192.168.1.220").is_none());
+        assert!(super::default_ppp_ssh_target("").is_none());
     }
 
     #[test]

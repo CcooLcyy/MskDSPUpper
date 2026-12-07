@@ -53,7 +53,7 @@ pub async fn get_vertical_security_sim_ip(
 
     // 旧设备及由外部拨号程序管理的 ppp0 仍通过同一台 DSP 的 SSH 读取。
     let text = super::lower_update::query_saved_ppp_address(&state, &target).await?;
-    let address = text.as_deref().and_then(file_io::parse_ppp_ipv4);
+    let address = text.as_deref().and_then(file_io::parse_ppp_interface_ipv4);
     tracing::info!(
         available = address.is_some(),
         "当前 DSP 的 SSH SIM 卡地址查询完成"
