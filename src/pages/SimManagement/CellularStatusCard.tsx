@@ -9,7 +9,8 @@ const modes = ['未识别', '5G SA', '5G NSA', '4G LTE', '其他制式'];
 const peers = ['未检测（未配置目标）', '未检测', 'TCP 可达', 'TCP 不可达'];
 
 export default function CellularStatusCard({ status }: { status: CellularStatus }) {
-  const phaseColor = status.phase === 7 ? 'success' : status.phase === 9 ? 'error' : status.phase === 1 ? 'default' : 'processing';
+  const online = status.phase === 7;
+  const phaseColor = online ? 'success' : status.phase === 9 ? 'error' : status.phase === 1 ? 'default' : 'processing';
   const disabled = status.phase === 1;
   const unchecked = disabled ? '未检查' : '未识别';
   return <Card title="蜂窝拨号状态" size="small">
@@ -29,8 +30,8 @@ export default function CellularStatusCard({ status }: { status: CellularStatus 
     ]} />
     <Space orientation="vertical" style={{ width: '100%' }}>
       {status.detail && <Typography.Text type="secondary">{status.detail}</Typography.Text>}
-      {status.fallback_reason && <Alert type="warning" showIcon title="制式回落" description={status.fallback_reason} />}
-      {status.last_error && <Alert type="error" showIcon title="最近一次拨号错误" description={<Space orientation="vertical" size={2}>
+      {!online && status.fallback_reason && <Alert type="warning" showIcon title="制式回落" description={status.fallback_reason} />}
+      {!online && status.last_error && <Alert type="error" showIcon title="最近一次拨号错误" description={<Space orientation="vertical" size={2}>
         <span>{status.last_error}</span>
         <Space size={12} wrap>
           {status.last_error_code && <span>错误码 {status.last_error_code}</span>}
