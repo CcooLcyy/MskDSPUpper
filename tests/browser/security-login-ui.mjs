@@ -513,12 +513,31 @@ try {
   assert.equal(await loginButton().isDisabled(), true);
   assert.equal(await page.getByText('已登录纵密装置', { exact: true }).count(), 0);
   await activationModal().getByRole('button', { name: '填写激活申请' }).click();
+  const regionSelect = label => activationModal().getByRole('combobox', { name: label, exact: true });
+  const chooseRegion = async (label, name) => {
+    const select = regionSelect(label);
+    await select.click();
+    await select.fill(name);
+    const listId = await select.getAttribute('aria-controls');
+    assert.ok(listId, '地区下拉必须关联候选列表');
+    await page.locator(`[id=${JSON.stringify(listId)}]`).locator('..')
+      .locator('.ant-select-item-option-content').getByText(name, { exact: true }).click();
+  };
+  assert.equal(await regionSelect('市').isDisabled(), true);
+  await chooseRegion('省', '广东省');
+  await chooseRegion('市', '广州市');
+  await chooseRegion('区县', '越秀区');
+  await chooseRegion('省', '浙江省');
+  await activationModal().getByText('请选择市', { exact: true }).waitFor();
+  assert.equal(await regionSelect('区县').isDisabled(), true, '换省后清空市和区县');
+  await chooseRegion('市', '杭州市');
+  await chooseRegion('区县', '西湖区');
+  await chooseRegion('市', '宁波市');
+  await activationModal().getByText('请选择区县（选填）', { exact: true }).waitFor();
   const values = {
     实施人员姓名: 'fixture-secret-name',
     实施人员联系方式: '13912345678',
     实施人员单位名称: '施工单位',
-    省: '测试省',
-    市: '测试市',
     详细地址: '测试地址',
     最终用户名称: '测试电站',
   };
@@ -530,7 +549,7 @@ try {
   const exportedApplication = (await calls()).find(call => call.command === 'export_vertical_security_activation').args;
   assert.deepEqual(exportedApplication, { challengeId: 'fixture-activation', request: {
     output_path: '激活申请.zip', name: values.实施人员姓名, phone: values.实施人员联系方式, organization: values.实施人员单位名称,
-    province: values.省, city: values.市, district: '', address: values.详细地址, end_user: values.最终用户名称,
+    province: '浙江省', city: '宁波市', district: '', address: values.详细地址, end_user: values.最终用户名称,
     identity_path: 'fixture-identity.png', address_photo_path: 'fixture-address.png', remote_note_path: null,
   } });
   await assertNoPersistedSecret();

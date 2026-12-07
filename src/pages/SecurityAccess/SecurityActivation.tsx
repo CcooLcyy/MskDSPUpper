@@ -1,8 +1,9 @@
 import { useRef, useState } from 'react';
-import { Alert, Button, Col, Form, Input, Modal, Row, Space, Typography } from 'antd';
+import { Alert, Button, Checkbox, Col, Form, Input, Modal, Row, Select, Space, Typography } from 'antd';
 import { FileOutlined, UploadOutlined } from '@ant-design/icons';
 import { api } from '../../adapters';
 import type { VerticalSecurityActivationExportRequest, VerticalSecurityActivationFileKind } from '../../adapters';
+import activationRegions from './activation-regions.json';
 import type { ActivationChallenge } from './login-state';
 
 type Application = Omit<VerticalSecurityActivationExportRequest, 'output_path' | 'district' | 'remote_note_path'>
@@ -18,6 +19,10 @@ const ATTACHMENTS: { field: Attachment; kind: VerticalSecurityActivationFileKind
 
 const REQUIRED_TEXT = [{ required: true, whitespace: true, message: '请填写此项' }];
 const REQUIRED_FILE = [{ required: true, message: '请选择文件' }];
+const REQUIRED_REGION = [{ required: true, message: '请选择此项' }];
+const REGIONS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = activationRegions;
+const regionOptions = (names: readonly string[]) => names.map(name => ({ label: name, value: name }));
+const PROVINCE_OPTIONS = regionOptions(Object.keys(REGIONS));
 
 export default function SecurityActivation({ challenge, target, disabled, isCurrent, onCancel, onActivated }: {
   challenge: ActivationChallenge;
@@ -29,6 +34,7 @@ export default function SecurityActivation({ challenge, target, disabled, isCurr
 }) {
   const [form] = Form.useForm<Application>();
   const [applicationOpen, setApplicationOpen] = useState(false);
+  const [manualRegion, setManualRegion] = useState(false);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -36,6 +42,17 @@ export default function SecurityActivation({ challenge, target, disabled, isCurr
   const running = useRef(false);
   const blocked = disabled || expired || operation !== null;
   const { challengeId, serial } = challenge;
+  const province = Form.useWatch('province', form);
+  const city = Form.useWatch('city', form);
+  const cities: Readonly<Record<string, readonly string[]>> = province && Object.hasOwn(REGIONS, province)
+    ? REGIONS[province] : {};
+  const cityOptions = regionOptions(Object.keys(cities));
+  const districtOptions = regionOptions(city && Object.hasOwn(cities, city) ? cities[city] : []);
+
+  const changeRegionMode = (manual: boolean) => {
+    if (!manual) form.resetFields(['province', 'city', 'district']);
+    setManualRegion(manual);
+  };
 
   const run = async (kind: Operation, action: () => Promise<void>, failure: string) => {
     if (blocked || running.current || !isCurrent()) return;
@@ -111,10 +128,32 @@ export default function SecurityActivation({ challenge, target, disabled, isCurr
       </Row>
       <Form.Item name="organization" label="实施人员单位名称" rules={REQUIRED_TEXT}><Input maxLength={48} /></Form.Item>
       <Row gutter={12}>
-        <Col xs={24} sm={8}><Form.Item name="province" label="省" rules={REQUIRED_TEXT}><Input /></Form.Item></Col>
-        <Col xs={24} sm={8}><Form.Item name="city" label="市" rules={REQUIRED_TEXT}><Input /></Form.Item></Col>
-        <Col xs={24} sm={8}><Form.Item name="district" label="区县"><Input /></Form.Item></Col>
+        <Col xs={24} sm={8}>
+          <Form.Item name="province" label="省" rules={manualRegion ? REQUIRED_TEXT : REQUIRED_REGION}>
+            {manualRegion ? <Input /> : <Select aria-label="省" options={PROVINCE_OPTIONS}
+              showSearch={{ optionFilterProp: 'label' }} placeholder="请选择省"
+              onChange={() => form.resetFields(['city', 'district'])} />}
+          </Form.Item>
+        </Col>
+        <Col xs={24} sm={8}>
+          <Form.Item name="city" label="市" rules={manualRegion ? REQUIRED_TEXT : REQUIRED_REGION}>
+            {manualRegion ? <Input /> : <Select aria-label="市" options={cityOptions}
+              showSearch={{ optionFilterProp: 'label' }} disabled={blocked || !cityOptions.length}
+              placeholder={province ? '请选择市' : '请先选择省'}
+              onChange={() => form.resetFields(['district'])} />}
+          </Form.Item>
+        </Col>
+        <Col xs={24} sm={8}>
+          <Form.Item name="district" label="区县">
+            {manualRegion ? <Input /> : <Select aria-label="区县" options={districtOptions}
+              showSearch={{ optionFilterProp: 'label' }} allowClear disabled={blocked || !districtOptions.length}
+              placeholder={city && !districtOptions.length ? '无可选区县' : '请选择区县（选填）'} />}
+          </Form.Item>
+        </Col>
       </Row>
+      <Form.Item>
+        <Checkbox checked={manualRegion} onChange={event => changeRegionMode(event.target.checked)}>手动填写地区</Checkbox>
+      </Form.Item>
       <Form.Item name="address" label="详细地址" rules={REQUIRED_TEXT}><Input maxLength={48} /></Form.Item>
       <Form.Item name="end_user" label="最终用户名称" rules={REQUIRED_TEXT}><Input maxLength={48} /></Form.Item>
       {ATTACHMENTS.map(attachment => <Form.Item key={attachment.field} label={attachment.label} htmlFor={`activation-${attachment.field}`} required={attachment.required}>
