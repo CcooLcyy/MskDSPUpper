@@ -26,11 +26,44 @@ const quantity = (value: string, unit: string) => value ? `${value}${unit ? ` ${
 
 type Snapshot = { group: AvcGroupInfo; info: AvcLocalVoltagePolicyInfo };
 
+type CachedVoltage = { value: string; unit: string; state: string };
+
 type Props = {
   groupName: string;
   connId: number;
   groupBusy: boolean;
+  remoteEnabled: boolean | null;
+  cachedVoltage: CachedVoltage | null;
 };
+
+function LocalRuntimeCards({ info, unit, cachedVoltage }: { info: AvcLocalVoltagePolicyInfo | undefined; unit: string; cachedVoltage: CachedVoltage | null }) {
+  const state = info && (policyStates[info.state] ?? policyStates[0]);
+  const band = info?.active_band_index === undefined ? undefined : info.policy?.bands[info.active_band_index];
+  const measuredVoltage = info?.measured_voltage;
+  const voltageValue = measuredVoltage || cachedVoltage?.value || '—';
+  const voltageUnit = measuredVoltage ? unit : cachedVoltage?.unit;
+  return <div className="agc-runtime-power-grid">
+    <article aria-label="当前电压" className="agc-runtime-power-card">
+      <Typography.Text type="secondary">当前电压</Typography.Text>
+      <div className="agc-runtime-power-value">{voltageValue} {voltageUnit && <span>{voltageUnit}</span>}</div>
+      <Typography.Text type={measuredVoltage || cachedVoltage?.state === '新鲜 · 有效' ? 'secondary' : 'warning'}>
+        {measuredVoltage ? '就地策略使用的实测值' : cachedVoltage ? `下位机发布值 · ${cachedVoltage.state}` : '暂无就地策略量测'}
+      </Typography.Text>
+    </article>
+    <article aria-label="生效电压区间" className="agc-runtime-power-card">
+      <Typography.Text type="secondary">生效电压区间</Typography.Text>
+      <div className="agc-runtime-power-value">
+        {band ? `${band.lower_voltage}～${band.upper_voltage}` : '—'} {band && unit && <span>{unit}</span>}
+      </div>
+      <Typography.Text type="secondary">{band ? <AvcLocalVoltageBandRange band={band} /> : info?.policy ? '暂无生效时段' : info ? '尚未应用策略' : '暂无策略数据'}</Typography.Text>
+    </article>
+    <article aria-label="就地策略状态" className="agc-runtime-power-card">
+      <Typography.Text type="secondary">就地策略状态</Typography.Text>
+      <div className="agc-runtime-power-value">{state ? <Tag color={state.color}>{state.label}</Tag> : '—'}</div>
+      <Typography.Text type="secondary">{info?.detail || (state ? '下位机策略状态' : '暂无策略数据')}</Typography.Text>
+    </article>
+  </div>;
+}
 
 function PolicyRuntime({ info, unit }: { info: AvcLocalVoltagePolicyInfo; unit: string }) {
   const state = policyStates[info.state] ?? policyStates[0];
@@ -52,7 +85,7 @@ function PolicyRuntime({ info, unit }: { info: AvcLocalVoltagePolicyInfo; unit: 
   </Space>;
 }
 
-function PolicySession({ groupName, connId, groupBusy, revision }: Props & { revision: number }) {
+function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVoltage, revision }: Props & { revision: number }) {
   const { token } = theme.useToken();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [readError, setReadError] = useState('');
@@ -127,7 +160,7 @@ function PolicySession({ groupName, connId, groupBusy, revision }: Props & { rev
     : readError ? '无法确认下位机当前状态，暂不可编辑。'
     : !snapshot ? '正在读取下位机策略与状态…'
     : !isRunningState(snapshot.group.state) ? '控制组未运行，策略只读。'
-    : snapshot.group.remote_enabled !== false ? '当前不是就地模式，策略只读。'
+    : remoteEnabled === true || snapshot.group.remote_enabled !== false ? '确认就地模式后可编辑策略。'
     : '';
   const canEdit = !readOnlyReason && !saving;
   const showDraft = view === 'draft' && (canEdit || saving || !!draft);
@@ -180,8 +213,10 @@ function PolicySession({ groupName, connId, groupBusy, revision }: Props & { rev
     setOpen(true);
   };
 
-  return <section aria-label="就地调节策略" style={{ paddingTop: 10, borderTop: `1px solid ${token.colorBorderSecondary}` }}>
-    <Space orientation="vertical" size={6} style={{ width: '100%' }}>
+  const showLocalRuntime = remoteEnabled === false;
+  return <section aria-label="就地调节策略">
+    {showLocalRuntime && <LocalRuntimeCards info={snapshot?.group.remote_enabled === false ? appliedInfo : undefined} unit={unit} cachedVoltage={cachedVoltage} />}
+    <Space orientation="vertical" size={6} style={{ width: '100%', paddingTop: 10, marginTop: showLocalRuntime ? 12 : 0, borderTop: `1px solid ${token.colorBorderSecondary}` }}>
       <Space wrap size={8}>
         <Typography.Text strong>就地调节策略</Typography.Text>
         {(snapshot || draft) && <Button size="small" onClick={openPolicy}>{canEdit ? '配置分时电压' : '查看分时电压'}</Button>}
@@ -190,7 +225,6 @@ function PolicySession({ groupName, connId, groupBusy, revision }: Props & { rev
       </Space>
       {readError && <Alert type="warning" showIcon title="读取就地调节策略失败" description={readError} />}
       {readOnlyReason && <Typography.Text type="secondary">{readOnlyReason}</Typography.Text>}
-      {appliedInfo && <PolicyRuntime info={appliedInfo} unit={unit} />}
     </Space>
     <Modal
       title={`就地分时电压上下限 · ${groupName}`}

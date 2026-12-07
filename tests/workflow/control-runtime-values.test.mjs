@@ -86,9 +86,11 @@ test('远方就地优先使用切换回读，直到收到更新的本组状态�
 
 // 验证 AGC、AVC 页面都查询源端值并使用统一合并逻辑。
 test('AGC and AVC runtime monitors include source latest values', () => {
+  assert.match(agcSource, /api\.dcGetLatest\(selectedGroup\.conn_id, tags\)/);
+  assert.match(agcSource, /api\.dcGetSourceLatest\(selectedGroup\.conn_id, tags\)/);
+  assert.match(avcSource, /api\.dcGetLatest\(selectedGroup\.conn_id, observedRuntimeTags\)/);
+  assert.match(avcSource, /api\.dcGetSourceLatest\(selectedGroup\.conn_id, observedRuntimeTags\)/);
   for (const source of [agcSource, avcSource]) {
-    assert.match(source, /api\.dcGetLatest\(selectedGroup\.conn_id, tags\)/);
-    assert.match(source, /api\.dcGetSourceLatest\(selectedGroup\.conn_id, tags\)/);
     assert.match(source, /mergeControlRuntimeUpdates\(/);
     assert.match(source, /readControlRuntimeBool\(/);
   }

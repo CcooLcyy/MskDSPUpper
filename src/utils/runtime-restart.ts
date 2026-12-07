@@ -108,11 +108,10 @@ export async function runWithRuntimeRestart(options: {
     await options.stop();
     result.stoppedBeforeRun = true;
 
-    if (options.loadState) {
-      await waitUntilNotRunning(options.loadState);
-    }
-
     try {
+      if (options.loadState) {
+        await waitUntilNotRunning(options.loadState);
+      }
       await options.run();
     } catch (operationError) {
       try {

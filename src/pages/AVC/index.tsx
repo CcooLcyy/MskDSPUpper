@@ -4,7 +4,6 @@ import {
   Button,
   Card,
   Collapse,
-  Descriptions,
   Form,
   Input,
   InputNumber,
@@ -16,22 +15,13 @@ import {
   Table,
   Tabs,
   Tag,
-  Tooltip,
   Typography,
 } from 'antd';
-import {
-  DeleteOutlined,
-  EditOutlined,
-  PauseCircleOutlined,
-  PlayCircleOutlined,
-  PlusOutlined,
-  ReloadOutlined,
-} from '@ant-design/icons';
+import { EditOutlined, PlusOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
 import { getAppMode } from '../../offline/mode';
-import CapabilityGate from '../../offline/ui/CapabilityGate.tsx';
 import type {
   AvcDefaultPointInfo,
   AvcGroupConfig,
@@ -53,10 +43,9 @@ import type { ControlGroupDraft } from '../../components/control/control-group-d
 import { useConfigDraft } from '../../drafts/config-drafts';
 import ControlMappingsEditor from '../../components/control/ControlMappingsEditor';
 import ControlRouteRetry from '../../components/control/ControlRouteRetry';
-import ControlRemoteOperationButton from '../../components/control/ControlRemoteOperationButton';
 import usePendingControlRoutes from '../../components/control/usePendingControlRoutes';
 import ControlRuntimeStatus from '../../components/control/ControlRuntimeStatus';
-import AvcLocalVoltagePolicyPanel from '../../components/control/AvcLocalVoltagePolicyPanel';
+import AvcRuntimeOverview from '../../components/control/AvcRuntimeOverview';
 import type { ControlMappingField } from '../../utils/control-mapping-editor';
 import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import {
@@ -121,8 +110,10 @@ type AvcGroupFormValues = {
 
 type GroupOperation = 'start' | 'stop' | 'delete' | 'remote-operation';
 
-type RuntimeMonitorStatus = {
-  error: string | null;
+type RuntimeSnapshot = {
+  connId: number;
+  updates: Record<string, DcPointUpdate>;
+  publishedUpdates: Record<string, DcPointUpdate>;
 };
 
 const inferAllocationMode = (members: AvcMemberConfig[]): AllocationMode => {
@@ -211,9 +202,7 @@ const DELTA_BASE_OPTIONS = Object.entries(DELTA_BASE_LABELS)
   .filter(([value]) => Number(value) > 0)
   .map(([value, label]) => ({ value: Number(value), label }));
 
-const EMPTY_RUNTIME_STATUS: RuntimeMonitorStatus = {
-  error: null,
-};
+const EMPTY_RUNTIME_UPDATES: Record<string, DcPointUpdate> = {};
 
 const DEFAULT_VOLTAGE_SIGNAL: AvcSignalSpec = {
   tag: '',
@@ -367,27 +356,6 @@ const normalizeVoltageControl = (
     kp: config.kp ?? 0,
     deadband: config.deadband ?? 0,
   };
-};
-
-const formatSignal = (signal: AvcSignalSpec | null | undefined): string => {
-  if (!signal?.tag) {
-    return '-';
-  }
-
-  const unitPart = signal.unit ? ` (${signal.unit})` : '';
-  return `${signal.tag}${unitPart} | scale=${formatAutoRealtimeNumber(signal.scale)}, offset=${formatAutoRealtimeNumber(signal.offset)}`;
-};
-
-const formatValueSpec = (spec: AvcValueSpec | null | undefined): string => {
-  if (!spec?.signal?.tag) {
-    return '-';
-  }
-
-  const basePart =
-    spec.mode === 2
-      ? `，基准=${DELTA_BASE_LABELS[spec.delta_base] ?? spec.delta_base}${spec.delta_base === 3 && spec.base_tag ? `:${spec.base_tag}` : ''}`
-      : '';
-  return `${formatSignal(spec.signal)} | ${VALUE_MODE_LABELS[spec.mode] ?? spec.mode}${basePart}`;
 };
 
 const formatPointValue = (update: DcPointUpdate | null | undefined): string => {
@@ -640,11 +608,6 @@ const collectObservedTags = (group: AvcGroupInfo | null): string[] => {
   return Array.from(tags);
 };
 
-const findDefaultPointByKind = (
-  points: AvcDefaultPointInfo[],
-  kind: number,
-): AvcDefaultPointInfo | null => points.find((point) => point.kind === kind) ?? null;
-
 type GroupDraft = ControlGroupDraft<AvcGroupConfig, AvcGroupFormValues, AvcMemberConfig, AvcMemberEndpoints> & {
   baseline: string;
   editorTab?: string;
@@ -659,7 +622,7 @@ const AVC: React.FC = () => {
   const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
-  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeMonitorStatus>(EMPTY_RUNTIME_STATUS);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [groupOperation, setGroupOperation] = useState<GroupOperation | null>(null);
   const [remoteOperationReadback, setRemoteOperationReadback] = useState<RemoteOperationReadback | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -682,7 +645,8 @@ const AVC: React.FC = () => {
   const [pendingRouteError, setPendingRouteError] = usePendingControlRoutes('AVC');
   const mappings = useControlMappings('AVC', memberModalOpen);
   const [groupDraftBaseline, setGroupDraftBaseline] = useState('');
-  const [runtimeUpdates, setRuntimeUpdates] = useState<Record<string, DcPointUpdate>>({});
+  const [runtimeSnapshot, setRuntimeSnapshot] = useState<RuntimeSnapshot | null>(null);
+  const groupSubmittingRef = useRef(false);
   const groupOperationRef = useRef<GroupOperation | null>(null);
   const runtimeRequestIdRef = useRef(0);
   const runtimeErrorToastRef = useRef<{ text: string; at: number } | null>(null);
@@ -746,7 +710,13 @@ const AVC: React.FC = () => {
     )));
   }, []);
   const selectedConfig = selectedGroup?.config ?? null;
-  const stateInfo = STATE_MAP[selectedGroup?.state ?? 0] ?? STATE_MAP[0];
+  const observedRuntimeTags = useMemo(() => collectObservedTags(selectedGroup), [selectedGroup]);
+  const currentSnapshot = runtimeSnapshot?.connId === selectedGroup?.conn_id ? runtimeSnapshot : null;
+  const runtimeUpdates = currentSnapshot?.updates ?? EMPTY_RUNTIME_UPDATES;
+  const runtimeMaxAgeMs = Math.max(30000, Math.max(
+    selectedConfig?.calculation_execution_period_seconds || 1,
+    selectedConfig?.command_control_period_seconds || 4,
+  ) * 3000);
   const currentView = normalizeControlView(searchParams.get(CONTROL_VIEW_QUERY_KEY));
   const functionEnabled = readControlRuntimeBool(
     runtimeUpdates,
@@ -759,10 +729,11 @@ const AVC: React.FC = () => {
     ? readRemoteOperation(selectedGroup, remotePoint, remoteOperationReadback)
     : null;
   const connectionTarget = getModuleOpsConnectionChange();
-  const remoteOperationDisabled = loading || groupOperation !== null || !!connectionTarget.pending || selectedGroup?.state === 3;
+  const groupBusy = groupOperation !== null || groupSubmitting;
+  const remoteOperationDisabled = loading || groupBusy || !!connectionTarget.pending || selectedGroup?.state === 3;
 
   const beginGroupOperation = useCallback((operation: GroupOperation) => {
-    if (groupOperationRef.current) {
+    if (groupOperationRef.current || groupSubmittingRef.current) {
       return false;
     }
     groupOperationRef.current = operation;
@@ -779,32 +750,6 @@ const AVC: React.FC = () => {
     const group = await api.avcGetGroup(groupName);
     return group.state;
   }, []);
-
-  const runSelectedGroupStopped = useCallback(
-    async (operation: () => Promise<void>, groupName: string) => {
-      if (!selectedGroupName) {
-        await operation();
-        return {
-          stoppedBeforeRun: false,
-          restartedAfterRun: false,
-          retriedAfterRunningPrecondition: false,
-          restartError: null,
-        };
-      }
-
-      const originalGroupName = editingGroup?.group_name ?? groupName;
-      return runWithRuntimeRestart({
-        initialState: selectedGroup?.state ?? null,
-        loadState: () => getGroupState(originalGroupName),
-        stop: () => api.avcStopGroup(originalGroupName),
-        run: operation,
-        start: () => api.avcStartGroup(groupName),
-        restoreStart: () => api.avcStartGroup(originalGroupName),
-        failOnRestartError: false,
-      });
-    },
-    [editingGroup?.group_name, getGroupState, selectedGroup?.state, selectedGroupName],
-  );
 
   const refreshGroups = useCallback(async () => {
     setLoading(true);
@@ -827,17 +772,9 @@ const AVC: React.FC = () => {
   const refreshRuntime = useCallback(async () => {
     const requestId = runtimeRequestIdRef.current + 1;
     runtimeRequestIdRef.current = requestId;
-    if (!selectedGroup?.conn_id) {
-      setRuntimeUpdates({});
-      setRuntimeStatus(EMPTY_RUNTIME_STATUS);
-      setRuntimeLoading(false);
-      return;
-    }
-
-    const tags = collectObservedTags(selectedGroup);
-    if (tags.length === 0) {
-      setRuntimeUpdates({});
-      setRuntimeStatus({ error: null });
+    if (!selectedGroup?.conn_id || observedRuntimeTags.length === 0) {
+      setRuntimeSnapshot(null);
+      setRuntimeError(null);
       setRuntimeLoading(false);
       return;
     }
@@ -845,21 +782,24 @@ const AVC: React.FC = () => {
     setRuntimeLoading(true);
     try {
       const [destinationUpdates, sourceUpdates] = await Promise.all([
-        api.dcGetLatest(selectedGroup.conn_id, tags),
-        api.dcGetSourceLatest(selectedGroup.conn_id, tags),
+        api.dcGetLatest(selectedGroup.conn_id, observedRuntimeTags),
+        api.dcGetSourceLatest(selectedGroup.conn_id, observedRuntimeTags),
       ]);
       if (requestId !== runtimeRequestIdRef.current) {
         return;
       }
-      const nextUpdates = mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates);
-      setRuntimeUpdates(nextUpdates);
-      setRuntimeStatus({ error: null });
+      setRuntimeSnapshot({
+        connId: selectedGroup.conn_id,
+        updates: mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates),
+        publishedUpdates: mergeControlRuntimeUpdates([], sourceUpdates),
+      });
+      setRuntimeError(null);
     } catch (error) {
       if (requestId !== runtimeRequestIdRef.current) {
         return;
       }
       const errorText = formatErrorText(error);
-      setRuntimeStatus({ error: errorText });
+      setRuntimeError(errorText);
       const now = Date.now();
       const previousToast = runtimeErrorToastRef.current;
       if (!previousToast || previousToast.text !== errorText || now - previousToast.at >= 30000) {
@@ -871,7 +811,7 @@ const AVC: React.FC = () => {
         setRuntimeLoading(false);
       }
     }
-  }, [messageApi, selectedGroup]);
+  }, [messageApi, observedRuntimeTags, selectedGroup?.conn_id]);
 
   useEffect(() => {
     void refreshGroups();
@@ -880,8 +820,8 @@ const AVC: React.FC = () => {
   useEffect(() => {
     if ((currentView !== 'strategy' && currentView !== 'default-points') || !selectedGroup?.conn_id) {
       runtimeRequestIdRef.current += 1;
-      setRuntimeUpdates({});
-      setRuntimeStatus(EMPTY_RUNTIME_STATUS);
+      setRuntimeSnapshot(null);
+      setRuntimeError(null);
       setRuntimeLoading(false);
       return;
     }
@@ -901,9 +841,11 @@ const AVC: React.FC = () => {
   }, [currentView, selectedGroupName]);
 
   const handleSelectGroup = useCallback((groupName: string) => {
-    if (groupOperationRef.current) {
+    if (groupOperationRef.current || groupSubmittingRef.current) {
       return;
     }
+    runtimeRequestIdRef.current += 1;
+    setRuntimeError(null);
     setSelectedGroupName(groupName);
   }, []);
 
@@ -943,9 +885,10 @@ const AVC: React.FC = () => {
   }, [groupForm, mappings, messageApi, pendingRouteError, readGroupDraft]);
 
   const openEditGroup = useCallback(() => {
+    if (groupOperationRef.current || groupSubmittingRef.current) return;
     if (readGroupDraft('avc')) { messageApi.info('请先继续编辑或放弃现有草稿'); return; }
     if (pendingRouteError) { messageApi.warning('请先完成待处理映射的重试，再修改控制组配置'); return; }
-    if (!selectedConfig) {
+    if (!selectedConfig || (selectedGroup?.state !== 1 && selectedGroup?.state !== 2)) {
       return;
     }
 
@@ -963,7 +906,7 @@ const AVC: React.FC = () => {
     setGroupDraftBaseline(controlDraftFingerprint({ values: groupForm.getFieldsValue(true), members: selectedConfig.members.map(cloneMember), allocation: inferAllocationMode(selectedConfig.members) }));
     void mappings.open(selectedConfig.group_name, selectedGroup?.conn_id);
     setGroupModalOpen(true);
-  }, [groupForm, mappings, selectedConfig, selectedGroup?.conn_id, messageApi, pendingRouteError, readGroupDraft]);
+  }, [groupForm, mappings, selectedConfig, selectedGroup, messageApi, pendingRouteError, readGroupDraft]);
 
   const openRenameGroup = useCallback(() => {
     if (pendingRouteError) { messageApi.warning('请先完成待处理映射的重试，再修改控制组配置'); return; }
@@ -1145,7 +1088,7 @@ const AVC: React.FC = () => {
   };
 
   const resumeGroupDraft = () => {
-    if (pendingRouteError) return;
+    if (groupOperationRef.current || groupSubmittingRef.current || pendingRouteError) return;
     const draft = readGroupDraft('avc');
     if (!draft) return;
     setDraftOriginal(draft.original);
@@ -1175,18 +1118,13 @@ const AVC: React.FC = () => {
   };
 
   const handleGroupSubmit = useCallback(async () => {
-    if (groupSubmitting || memberModalOpen || memberSubmitting || mappings.loading || mappings.error || pendingRouteError) return;
+    if (groupSubmittingRef.current || groupOperationRef.current || memberModalOpen || memberSubmitting || mappings.loading || mappings.error || pendingRouteError) return;
+    groupSubmittingRef.current = true;
     setGroupSubmitting(true);
     let savedGroup: AvcGroupInfo | null = null;
     let savedGroupName = '';
     let plannedRouteCount = 0;
     try {
-      if (editingGroup && draftOriginal) {
-        const latest = await api.avcGetGroup(editingGroup.group_name);
-        if (latest.conn_id !== draftOriginal.connId || controlDraftFingerprint(latest.config) !== draftOriginal.fingerprint) {
-          throw new Error('控制组已被其他操作修改，请核对当前配置后重新编辑');
-        }
-      }
       const values = await groupForm.validateFields().catch((error: unknown) => {
         const first = (error as { errorFields?: Array<{ name: Array<string | number> }> }).errorFields?.[0];
         if (!first) throw error;
@@ -1199,7 +1137,7 @@ const AVC: React.FC = () => {
         throw new Error('请检查基础与总控页中标记的配置项');
       });
       const config: AvcGroupConfig = {
-        group_name: values.group_name.trim(),
+        group_name: editingGroup?.group_name ?? values.group_name.trim(),
         control_mode: effectiveControlMode(values.control_mode),
         calculation_execution_period_seconds: values.calculation_execution_period_seconds ?? 1,
         command_control_period_seconds: values.command_control_period_seconds ?? 4,
@@ -1263,6 +1201,18 @@ const AVC: React.FC = () => {
       plannedRouteCount = plan.routes.length + plan.removedRoutes.length;
       const createRoutes = plannedRouteCount > 0;
       const createOnly = !editingGroup;
+      const currentGroup = editingGroup ? await api.avcGetGroup(editingGroup.group_name) : null;
+      if (currentGroup && draftOriginal && (
+        currentGroup.conn_id !== draftOriginal.connId || controlDraftFingerprint(currentGroup.config) !== draftOriginal.fingerprint
+      )) {
+        throw new Error('控制组已被其他操作修改，请核对当前配置后重新编辑');
+      }
+      if (currentGroup && currentGroup.state !== 1 && currentGroup.state !== 2) {
+        throw new Error('当前控制组状态不允许保存，请刷新后核对');
+      }
+      if (currentGroup?.state === 2) {
+        console.info('AVC 将在保存配置前停止控制组', { 控制组: config.group_name });
+      }
       let routesSubmitted = 0;
       const saveGroup = async () => {
         const result = await saveControlGroupWithOptionalRoutes({
@@ -1277,15 +1227,14 @@ const AVC: React.FC = () => {
         });
         routesSubmitted = result.routesSubmitted;
       };
-      const restartResult = createOnly
-        ? await runWithRuntimeRestart({
-          initialState: null,
-          stop: () => api.avcStopGroup(config.group_name),
-          run: saveGroup,
-          start: () => api.avcStartGroup(config.group_name),
-          failOnRestartError: false,
-        })
-        : await runSelectedGroupStopped(saveGroup, config.group_name);
+      const restartResult = await runWithRuntimeRestart({
+        initialState: currentGroup?.state ?? null,
+        loadState: currentGroup ? () => getGroupState(config.group_name) : undefined,
+        stop: () => api.avcStopGroup(config.group_name),
+        run: saveGroup,
+        start: () => api.avcStartGroup(config.group_name),
+        failOnRestartError: false,
+      });
       console.info('AVC 控制组保存完成', {
         控制组: config.group_name,
         操作: createOnly ? '创建' : '更新',
@@ -1343,7 +1292,9 @@ const AVC: React.FC = () => {
         return;
       }
       messageApi.error(`保存 AVC 控制组失败: ${error instanceof Error ? error.message : String(error)}`);
+      if (error instanceof RuntimeRestartError) await refreshGroups();
     } finally {
+      groupSubmittingRef.current = false;
       setGroupSubmitting(false);
     }
   }, [
@@ -1351,7 +1302,7 @@ const AVC: React.FC = () => {
     dismissGroupDraft,
     draftOriginal,
     editingGroup,
-    groupSubmitting,
+    getGroupState,
     groupForm,
     memberModalOpen,
     memberSubmitting,
@@ -1359,7 +1310,6 @@ const AVC: React.FC = () => {
     membersDraft,
     messageApi,
     refreshGroups,
-    runSelectedGroupStopped,
     mappings,
     pendingRouteError,
     setPendingRouteError,
@@ -1485,10 +1435,10 @@ const AVC: React.FC = () => {
     modalApi.confirm({ title: '放弃未暂存的成员改动？', content: '当前成员改动尚未暂存到控制组草稿。', okText: '放弃改动', cancelText: '继续编辑', onOk: () => { console.info('AVC 成员草稿已放弃'); setMemberModalOpen(false); } });
   };
 
-  const editDisabled = !selectedGroup || selectedGroup.state !== 1 || groupOperation !== null || !!pendingRouteError;
-  const renameDisabled = !selectedGroup || selectedGroup.state !== 1 || groupOperation !== null || !!pendingRouteError;
-  const startDisabled = !selectedGroup || selectedGroup.state !== 1 || groupOperation !== null;
-  const stopDisabled = !selectedGroup || selectedGroup.state !== 2 || groupOperation !== null;
+  const editDisabled = !selectedGroup || (selectedGroup.state !== 1 && selectedGroup.state !== 2) || groupBusy || !!pendingRouteError;
+  const renameDisabled = !selectedGroup || selectedGroup.state !== 1 || groupBusy || !!pendingRouteError;
+  const startDisabled = !selectedGroup || selectedGroup.state !== 1 || groupBusy;
+  const stopDisabled = !selectedGroup || selectedGroup.state !== 2 || groupBusy;
   const controlGroupListItems = useMemo(
     () => groups.map((item) => ({
       name: item.config?.group_name ?? `group_${item.conn_id}`,
@@ -1502,105 +1452,6 @@ const AVC: React.FC = () => {
     })),
     [groups],
   );
-
-  const importantRuntimeRows = useMemo(() => {
-    if (!selectedGroup) {
-      return [];
-    }
-
-    const rows: Array<{ label: string; tag: string }> = [];
-    if (selectedConfig?.voltage_meas?.tag) {
-      rows.push({ label: '电压量测', tag: selectedConfig.voltage_meas.tag });
-    }
-    if (selectedConfig?.voltage_cmd?.tag) {
-      rows.push({ label: '目标电压命令', tag: selectedConfig.voltage_cmd.tag });
-    }
-    if (selectedConfig?.q_total_cmd?.signal?.tag) {
-      rows.push({ label: '总无功命令', tag: selectedConfig.q_total_cmd.signal.tag });
-    }
-
-    [
-      { kind: 6, fallback: '当前电压' },
-      { kind: 7, fallback: '总无功目标' },
-      { kind: 8, fallback: '总无功实测' },
-      { kind: 9, fallback: '总无功偏差' },
-      { kind: 10, fallback: '电压偏差' },
-      { kind: 5, fallback: '调节返回值' },
-    ].forEach((item) => {
-      const point = findDefaultPointByKind(selectedGroup.default_points, item.kind);
-      if (point?.tag) {
-        rows.push({ label: DEFAULT_POINT_KIND_LABELS[item.kind] ?? item.fallback, tag: point.tag });
-      }
-    });
-
-    return rows;
-  }, [selectedConfig, selectedGroup]);
-
-  const memberColumns: ColumnsType<AvcMemberConfig> = [
-    {
-      title: '成员名称',
-      dataIndex: 'member_name',
-      key: 'member_name',
-      width: 180,
-      render: (value: string) => <Text strong>{value}</Text>,
-    },
-    {
-      title: '权重',
-      dataIndex: 'weight',
-      key: 'weight',
-      width: 90,
-      render: (value: number) => formatAutoRealtimeNumber(value),
-    },
-    {
-      title: '无功下限 (kVar)',
-      dataIndex: 'q_min_kvar',
-      key: 'q_min_kvar',
-      width: 120,
-      render: (value: number) => formatAutoRealtimeNumber(value),
-    },
-    {
-      title: '无功上限 (kVar)',
-      dataIndex: 'q_max_kvar',
-      key: 'q_max_kvar',
-      width: 120,
-      render: (value: number) => formatAutoRealtimeNumber(value),
-    },
-    {
-      title: '测量点',
-      key: 'q_meas',
-      width: 180,
-      render: (_, record) => record.q_meas?.tag || '-',
-    },
-    {
-      title: '测量值',
-      key: 'q_meas_value',
-      width: 140,
-      render: (_, record) => formatPointValue(record.q_meas?.tag ? runtimeUpdates[record.q_meas.tag] : null),
-    },
-    {
-      title: '设定点',
-      key: 'q_set',
-      width: 180,
-      render: (_, record) => record.q_set?.signal?.tag || '-',
-    },
-    {
-      title: '设定值',
-      key: 'q_set_value',
-      width: 140,
-      render: (_, record) =>
-        formatPointValue(record.q_set?.signal?.tag ? runtimeUpdates[record.q_set.signal.tag] : null),
-    },
-    {
-      title: '可控',
-      key: 'controllable',
-      width: 90,
-      render: (_, record) => (
-        <Tag color={record.controllable ? 'green' : 'default'}>
-          {record.controllable ? '是' : '否'}
-        </Tag>
-      ),
-    },
-  ];
 
   const defaultPointColumns: ColumnsType<AvcDefaultPointInfo> = [
     {
@@ -1633,7 +1484,7 @@ const AVC: React.FC = () => {
     <div className="protocol-page">
       {groupDraftAvailable && !groupModalOpen && (
         <Alert type="warning" showIcon title="未保存 · 草稿已暂存" action={<Space wrap>
-          <Button size="small" disabled={loading || !!pendingRouteError} onClick={resumeGroupDraft}>继续编辑</Button>
+          <Button size="small" disabled={loading || groupBusy || !!pendingRouteError} onClick={resumeGroupDraft}>继续编辑</Button>
           <Popconfirm title="放弃控制组草稿？" onConfirm={dismissGroupDraft}>
             <Button size="small">放弃草稿</Button>
           </Popconfirm>
@@ -1660,235 +1511,36 @@ const AVC: React.FC = () => {
             onCreate={openCreateGroup}
           />
 
-          {!selectedConfig ? (
+          {!selectedGroup?.config ? (
             <ControlEmptyState moduleName="AVC" onCreate={openCreateGroup} />
-          ) : <div
-            style={{
-              flex: 1,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 0,
-              minWidth: 0,
-              minHeight: 0,
-              overflow: 'hidden',
-            }}
-          >
-            <div className="protocol-top-row control-top-row" style={{ flex: '0 1 360px', minHeight: 240 }}>
-              <Card
-                title="组配置"
-                size="small"
-                bordered
-                className="protocol-log-card control-summary-card"
-                style={{ flex: 1, minHeight: 0 }}
-                extra={
-                  selectedConfig ? (
-                    <Space>
-                      <Tooltip title={pendingRouteError ? '请先重试待处理映射，再编辑控制组' : selectedGroup?.state === 2 ? 'AVC 控制组运行中，请先停止控制组后再编辑' : editDisabled ? '仅停止状态允许编辑控制组' : undefined}>
-                        <span><Button type="link" size="small" icon={<EditOutlined />} disabled={editDisabled} onClick={openEditGroup}>
-                          编辑
-                        </Button></span>
-                      </Tooltip>
-                      <Button type="link" size="small" disabled={renameDisabled} onClick={openRenameGroup}>
-                        重命名
-                      </Button>
-                      <Popconfirm
-                        title={`确认删除 ${selectedConfig.group_name}？${selectedGroup?.state === 2 ? ' 删除前会停止正在运行的控制组。' : ''}`}
-                        onConfirm={() => void handleDeleteGroup(selectedConfig.group_name)}
-                      >
-                        <Button
-                          type="link"
-                          size="small"
-                          danger
-                          icon={<DeleteOutlined />}
-                          loading={groupOperation === 'delete'}
-                          disabled={groupOperation !== null || !!pendingRouteError}
-                        >
-                          {selectedGroup?.state === 3 ? '重试删除' : '删除'}
-                        </Button>
-                      </Popconfirm>
-                    </Space>
-                  ) : undefined
-                }
-              >
-                <div className="protocol-log-scroll">
-                  {selectedConfig ? (
-                    <Descriptions size="small" column={2}>
-                      <Descriptions.Item label="控制组名称">{selectedConfig.group_name}</Descriptions.Item>
-                      <Descriptions.Item label="连接 ID">{selectedGroup?.conn_id ?? '-'}</Descriptions.Item>
-                      <Descriptions.Item label="控制状态">
-                        <Tag color={stateInfo.color}>{stateInfo.label}</Tag>
-                      </Descriptions.Item>
-                      <Descriptions.Item label="AVC功能投入">
-                        <Tag color={functionEnabled ? 'green' : 'default'}>
-                          {functionEnabled ? '投入' : '退出'}
-                        </Tag>
-                      </Descriptions.Item>
-                      <Descriptions.Item label="AVC远方操作">
-                        <Space wrap>
-                          <Tag color={remoteEnabled ? 'green' : 'default'}>
-                            {remoteEnabled === null ? '未知' : remoteEnabled ? '远方' : '就地'}
-                          </Tag>
-                          <ControlRemoteOperationButton
-                            groupName={selectedConfig.group_name}
-                            remoteEnabled={remoteEnabled}
-                            loading={groupOperation === 'remote-operation'}
-                            disabled={remoteOperationDisabled}
-                            onChange={(enabled) => void handleRemoteOperation(enabled)}
-                          />
-                        </Space>
-                      </Descriptions.Item>
-                      <Descriptions.Item label="分配方式">
-                        {allocationModeLabel(selectedConfig.members)}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="控制方式">
-                        {CONTROL_MODE_LABELS[selectedConfig.control_mode ?? 0] ?? '事件触发（兼容）'}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="命令模式">
-                        {selectedConfig.voltage_cmd ? '目标电压模式' : '总无功模式'}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="成员数量">
-                        {selectedConfig.members.length}
-                      </Descriptions.Item>
-                      {effectiveControlMode(selectedConfig.control_mode) === CONTROL_MODE_PERIODIC_ALLOCATION ? (
-                        <Descriptions.Item label="控制周期" span={2}>
-                          计算 {selectedConfig.calculation_execution_period_seconds} 秒 / 命令 {selectedConfig.command_control_period_seconds} 秒
-                        </Descriptions.Item>
-                      ) : null}
-                      <Descriptions.Item label="电压量测点" span={2}>
-                        <Text className="control-summary-value" title={formatSignal(selectedConfig.voltage_meas)}>
-                          {selectedConfig.voltage_meas?.tag || '-'}
-                        </Text>
-                      </Descriptions.Item>
-                      <Descriptions.Item label="命令点" span={2}>
-                        <Text
-                          className="control-summary-value"
-                          title={selectedConfig.voltage_cmd ? formatSignal(selectedConfig.voltage_cmd) : formatValueSpec(selectedConfig.q_total_cmd)}
-                        >
-                          {selectedConfig.voltage_cmd?.tag || selectedConfig.q_total_cmd?.signal?.tag || '-'}
-                        </Text>
-                      </Descriptions.Item>
-                      <Descriptions.Item label="调节参数" span={2}>
-                        {selectedConfig.voltage_control
-                          ? `kp=${selectedConfig.voltage_control.kp}，deadband=${selectedConfig.voltage_control.deadband}`
-                          : '当前模式下不使用'}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="最近错误" span={2}>
-                        {selectedGroup?.last_error || '无错误'}
-                      </Descriptions.Item>
-                    </Descriptions>
-                  ) : (
-                    <Text type="secondary">请先在左侧选择控制组</Text>
-                  )}
-                </div>
-              </Card>
-
-              <Card
-                title="运行状态"
-                size="small"
-                bordered
-                className="protocol-log-card control-runtime-card"
-                style={{ width: 360, flexShrink: 0, minHeight: 0 }}
-                extra={
-                  <Button
-                    type="text"
-                    size="small"
-                    icon={<ReloadOutlined />}
-                    loading={runtimeLoading}
-                    onClick={() => void refreshRuntime()}
-                    disabled={!selectedGroup}
-                  />
-                }
-              >
-                <div className="protocol-log-scroll">
-                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                    <div>
-                      <Text type="secondary" style={{ marginRight: 12 }}>当前状态</Text>
-                      <Tag color={stateInfo.color}>{stateInfo.label}</Tag>
-                    </div>
-                    <div>
-                      <Text type="secondary" style={{ marginRight: 12 }}>AVC功能</Text>
-                      <Tag color={functionEnabled ? 'green' : 'default'}>
-                        {functionEnabled ? '投入' : '退出'}
-                      </Tag>
-                      <Text type="secondary" style={{ margin: '0 12px 0 20px' }}>远方操作</Text>
-                      <Tag color={remoteEnabled ? 'green' : 'default'}>
-                        {remoteEnabled === null ? '未知' : remoteEnabled ? '远方' : '就地'}
-                      </Tag>
-                    </div>
-                    {selectedGroup && <CapabilityGate need="runtime.read">
-                      <AvcLocalVoltagePolicyPanel
-                        groupName={selectedConfig.group_name}
-                        connId={selectedGroup.conn_id}
-                        groupBusy={groupOperation !== null}
-                      />
-                    </CapabilityGate>}
-                    <div>
-                      <ControlRuntimeStatus
-                        updates={runtimeUpdates}
-                        tags={collectObservedTags(selectedGroup)}
-                        maxAgeMs={Math.max(30000, Math.max(selectedConfig?.calculation_execution_period_seconds || 1, selectedConfig?.command_control_period_seconds || 4) * 3000)}
-                        offline={!!runtimeStatus.error}
-                      />
-                      {runtimeStatus.error ? <Text type="danger" style={{ display: 'block' }}>{runtimeStatus.error}</Text> : null}
-                    </div>
-                    <div>
-                      <Text type="secondary" style={{ display: 'block', marginBottom: 4 }}>运行控制</Text>
-                      {/* 离线工作区没有运行态，隐藏启动/停止控制组按钮 */}
-                      <CapabilityGate need="runtime.control">
-                        <Space wrap>
-                          <Button
-                            type="primary"
-                            icon={<PlayCircleOutlined />}
-                            style={{ background: '#4caf50', borderColor: '#4caf50' }}
-                            disabled={startDisabled}
-                            loading={groupOperation === 'start'}
-                            onClick={() => void handleStartGroup()}
-                          >
-                            启动控制组
-                          </Button>
-                          <Button
-                            danger
-                            icon={<PauseCircleOutlined />}
-                            disabled={stopDisabled}
-                            loading={groupOperation === 'stop'}
-                            onClick={() => void handleStopGroup()}
-                          >
-                            停止控制组
-                          </Button>
-                        </Space>
-                      </CapabilityGate>
-                    </div>
-                    {importantRuntimeRows.length > 0 ? (
-                      importantRuntimeRows.map((item) => (
-                        <div key={item.tag}>
-                          <Text type="secondary" style={{ display: 'block' }}>{item.label}</Text>
-                          <Text>
-                            {item.tag} | {formatPointValue(runtimeUpdates[item.tag])}
-                          </Text>
-                        </div>
-                      ))
-                    ) : (
-                      <Text type="secondary">暂无可监视点位</Text>
-                    )}
-                  </Space>
-                </div>
-              </Card>
-            </div>
-
-            <Card title="成员配置" size="small" bordered className="protocol-point-card">
-              <div className="protocol-table-scroll">
-                <Table
-                  rowKey={(record, index) => `${record.member_name}-${index}`}
-                  columns={memberColumns}
-                  dataSource={selectedConfig?.members ?? []}
-                  pagination={false}
-                  size="small"
-                  scroll={{ x: 1240 }}
-                  locale={{ emptyText: selectedConfig ? '暂无成员配置' : '请先选择控制组' }}
-                />
-              </div>
-            </Card>
-          </div>}
+          ) : <AvcRuntimeOverview
+            key={selectedGroup.conn_id}
+            group={selectedGroup}
+            updates={runtimeUpdates}
+            publishedUpdates={currentSnapshot?.publishedUpdates ?? EMPTY_RUNTIME_UPDATES}
+            observedTags={observedRuntimeTags}
+            maxAgeMs={runtimeMaxAgeMs}
+            error={runtimeError}
+            loading={runtimeLoading}
+            operation={groupOperation}
+            groupBusy={groupBusy}
+            functionEnabled={functionEnabled}
+            remoteEnabled={remoteEnabled}
+            remoteOperationDisabled={remoteOperationDisabled}
+            pendingRouteError={!!pendingRouteError}
+            editDisabled={editDisabled}
+            renameDisabled={renameDisabled}
+            startDisabled={startDisabled}
+            stopDisabled={stopDisabled}
+            allocationLabel={allocationModeLabel(selectedGroup.config.members)}
+            onEdit={openEditGroup}
+            onRename={openRenameGroup}
+            onDelete={() => void handleDeleteGroup(selectedGroup.config!.group_name)}
+            onStart={() => void handleStartGroup()}
+            onStop={() => void handleStopGroup()}
+            onRefresh={() => void refreshRuntime()}
+            onRemoteOperation={(enabled) => void handleRemoteOperation(enabled)}
+          />}
         </ResizableSplit>
       ) : currentView === 'default-points' ? (
         <ResizableSplit
@@ -1917,11 +1569,11 @@ const AVC: React.FC = () => {
             <div style={{ marginBottom: 12 }}>
               <ControlRuntimeStatus
                 updates={runtimeUpdates}
-                tags={collectObservedTags(selectedGroup)}
-                maxAgeMs={Math.max(30000, Math.max(selectedConfig?.calculation_execution_period_seconds || 1, selectedConfig?.command_control_period_seconds || 4) * 3000)}
-                offline={!!runtimeStatus.error}
+                tags={observedRuntimeTags}
+                maxAgeMs={runtimeMaxAgeMs}
+                offline={!!runtimeError}
               />
-              {runtimeStatus.error ? <Text type="danger" style={{ display: 'block' }}>{runtimeStatus.error}</Text> : null}
+              {runtimeError ? <Text type="danger" style={{ display: 'block' }}>{runtimeError}</Text> : null}
             </div>
             <div className="protocol-table-scroll">
               <Table
@@ -1952,14 +1604,14 @@ const AVC: React.FC = () => {
       <ControlRouteRetry error={pendingRouteError} onComplete={() => setPendingRouteError(null)} onFailure={setPendingRouteError} />
 
       <Modal
-        title={editingGroup ? '编辑 AVC 控制组' : '新增 AVC 控制组'}
+        title={editingGroup ? `编辑 AVC 控制组 · ${editingGroup.group_name}` : '新增 AVC 控制组'}
         open={groupModalOpen}
         onOk={() => void handleGroupSubmit()}
         onCancel={closeGroupDraft}
         okText="保存控制组并建立路由"
         cancelText="取消"
         confirmLoading={groupSubmitting}
-        okButtonProps={{ disabled: memberModalOpen || memberSubmitting || mappings.loading || !!mappings.error || !!pendingRouteError }}
+        okButtonProps={{ disabled: groupOperation !== null || memberModalOpen || memberSubmitting || mappings.loading || !!mappings.error || !!pendingRouteError }}
         maskClosable={!groupSubmitting && !memberModalOpen}
         closable={!groupSubmitting && !memberModalOpen}
         keyboard={!groupSubmitting && !memberModalOpen}
@@ -1973,6 +1625,15 @@ const AVC: React.FC = () => {
         </div>}
       >
         <Form form={groupForm} component="div" layout="vertical" size="small" disabled={groupSubmitting}>
+          {editingGroup && (
+            <Alert
+              type={selectedGroup?.state === 2 ? 'warning' : 'info'}
+              showIcon
+              title="若控制组正在运行，保存时会先停止控制组，保存后尝试恢复运行。"
+              description="停组会清除已接收的远方指令和就地调节的临时状态。"
+              style={{ marginBottom: 12 }}
+            />
+          )}
           {pendingRouteError ? <Alert type="warning" showIcon title="已有控制组配置保存成功、映射尚未完成，请先重试映射，再保存新的配置。" style={{ marginBottom: 12 }} /> : null}
           <Tabs className="control-group-tabs" activeKey={groupEditorTab}
             onChange={(key) => {

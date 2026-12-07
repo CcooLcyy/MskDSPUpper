@@ -3,6 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 const source = readFileSync(new URL('../../src/pages/AVC/index.tsx', import.meta.url), 'utf8');
+const runtimeOverviewSource = readFileSync(
+  new URL('../../src/components/control/AvcRuntimeOverview.tsx', import.meta.url),
+  'utf8',
+);
 
 // 验证组弹窗读取映射基线，保存使用字段差异计划，失败计划保留在弹窗外供重试。
 test('AVC integrates mapping baseline, staged save and retained retry', () => {
@@ -37,21 +41,38 @@ test('AVC reports the three default reactive power points through output mapping
   assert.match(source, /const planFields = \[\s*\.\.\.buildAvcMappingFields\(config\),\s*\.\.\.AVC_REPORT_FIELDS,/);
 });
 
-// 验证成员只暂存、关闭草稿需确认、运行中编辑有原因提示。
-test('AVC protects group and member drafts and explains stopped editing', () => {
+// 验证成员只暂存，放弃草稿时需要确认。
+test('AVC protects group and member drafts', () => {
   assert.match(source, /okText="确认成员"/);
   assert.match(source, /保存控制组时下发成员与路由/);
   assert.match(source, /closeGroupDraft/);
   assert.match(source, /closeMemberDraft/);
   assert.match(source, /放弃未保存的控制组改动/);
   assert.match(source, /放弃未暂存的成员改动/);
-  assert.match(source, /AVC 控制组运行中，请先停止控制组后再编辑/);
+});
+
+// 运行中的组可以打开或恢复草稿，停组操作留到表单及映射计划通过后的保存阶段。
+test('AVC permits editing while running and uses the current group state at save time', () => {
+  const openEditGroup = source.match(/const openEditGroup = [\s\S]*?(?=const openRenameGroup)/)?.[0] ?? '';
+  const resumeGroupDraft = source.match(/const resumeGroupDraft = [\s\S]*?(?=const handleGroupSubmit)/)?.[0] ?? '';
+  assert.match(source, /const editDisabled = !selectedGroup \|\| \(selectedGroup\.state !== 1 && selectedGroup\.state !== 2\) \|\| groupBusy \|\| !!pendingRouteError/);
+  assert.match(openEditGroup, /selectedGroup\?\.state !== 1 && selectedGroup\?\.state !== 2/);
+  for (const editor of [openEditGroup, resumeGroupDraft]) {
+    assert.match(editor, /setGroupModalOpen\(true\)/);
+    assert.doesNotMatch(editor, /avcStopGroup|runWithRuntimeRestart/);
+  }
+  assert.match(source, /\{editingGroup && \(\s*<Alert[\s\S]*?保存时会先停止控制组[\s\S]*?清除已接收的远方指令和就地调节的临时状态/);
+  assert.match(
+    source,
+    /groupForm\.validateFields\(\)[\s\S]*?const plan = mappings\.plan\([\s\S]*?const currentGroup = editingGroup \? await api\.avcGetGroup\(editingGroup\.group_name\) : null[\s\S]*?controlDraftFingerprint\(currentGroup\.config\) !== draftOriginal\.fingerprint[\s\S]*?runWithRuntimeRestart\(\{\s*initialState: currentGroup\?\.state \?\? null,/,
+  );
 });
 
 // 验证监视使用点值时间与质量，并保留查询错误，快速选点失败不伪装为空列表。
 test('AVC reports runtime freshness and endpoint loading errors', () => {
-  assert.match(source, /<ControlRuntimeStatus/);
-  assert.match(source, /offline=\{!!runtimeStatus\.error\}/);
+  assert.match(runtimeOverviewSource, /<ControlRuntimeStatus\b[^>]*maxAgeMs=\{maxAgeMs\}/);
+  assert.match(source, /<AvcRuntimeOverview\b[^>]*maxAgeMs=\{runtimeMaxAgeMs\}[^>]*error=\{runtimeError\}/);
+  assert.match(source, /<ControlRuntimeStatus\b[^>]*maxAgeMs=\{runtimeMaxAgeMs\}[^>]*offline=\{!!runtimeError\}/);
   assert.match(source, /Math\.max\(30000,/);
   assert.doesNotMatch(source, /updatedAt: Date\.now\(\)/);
   assert.match(source, /<AvcMemberEditor/);

@@ -20,6 +20,22 @@ test('runtime restart stops, runs, then starts when initial state is running', a
   assert.equal(result.retriedAfterRunningPrecondition, false);
 });
 
+// 停止后的状态回读失败时，尝试恢复运行，并保留读回错误供界面提示。
+test('runtime restart restores the group when reading the stopped state fails', async () => {
+  const calls = [];
+  const readError = new Error('停止后读取控制组状态失败');
+
+  await assert.rejects(runWithRuntimeRestart({
+    initialState: 2,
+    stop: async () => calls.push('stop'),
+    loadState: async () => { throw readError; },
+    run: async () => calls.push('run'),
+    start: async () => calls.push('start'),
+  }), (error) => error === readError);
+
+  assert.deepEqual(calls, ['stop', 'start']);
+});
+
 // 已停止的分组不应额外调用停止或启动，只执行保存操作。
 test('runtime restart only runs when initial state is stopped', async () => {
   const calls = [];
