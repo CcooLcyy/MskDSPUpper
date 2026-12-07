@@ -101,6 +101,17 @@ try {
   assert.equal(await ssh().inputValue(), '');
   results.push('新设备默认不记住密码');
 
+  await page.getByRole('button', {name:'测试：切换页面'}).click();
+  await page.getByRole('button', {name:'测试：切换页面'}).click();
+  await waitRequest();
+  const defaultPassword = 'fixture-platform-default-ssh';
+  await settle({ ssh_password: defaultPassword, sudo_password: '', reuse_ssh_password_for_sudo: true, is_platform_default: true });
+  await assertValue(ssh(), defaultPassword);
+  assert.equal(await remember().getAttribute('aria-checked'), 'false');
+  assert.equal(await sudo().count(), 0);
+  assert.equal(await page.getByText('已记住密码', {exact:true}).count(), 0);
+  results.push('平台默认密码预填 SSH 并默认复用 sudo，无需记住密码');
+
   // 重新进入页面模拟已存在的系统凭据，普通页面设置不保存密码。
   await page.getByRole('button', {name:'测试：切换页面'}).click();
   await page.getByRole('button', {name:'测试：切换页面'}).click();
@@ -166,7 +177,7 @@ try {
   results.push('平台切换独立读取，关闭记住立即删除对应保存记录');
 
   const local = await page.evaluate(()=>JSON.stringify({...localStorage}));
-  for(const secret of [saved.ssh_password,saved.sudo_password,'fixture-device-b-secret','fixture-user-edited','fixture-replacement-ssh','fixture-replacement-sudo']) assert.equal(local.includes(secret),false);
+  for(const secret of [defaultPassword,saved.ssh_password,saved.sudo_password,'fixture-device-b-secret','fixture-user-edited','fixture-replacement-ssh','fixture-replacement-sudo']) assert.equal(local.includes(secret),false);
   assert.equal(await page.evaluate(()=>window.__remoteCredentialsMock.calls.some(c=>/^(submit_|install_|upload_|save_remote_)/.test(c.command))),false);
   assert.deepEqual(failures,[]);
   results.push('全程无部署及保存调用，普通存储不含密码');

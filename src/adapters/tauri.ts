@@ -265,7 +265,7 @@ export const api = {
   clearLowerUpdatePassword: (uploadAccount: string) =>
     invoke<void>('clear_lower_update_password', { uploadAccount }),
   getRemoteLowerUpdateCredentials: (remote: LowerUpdateRemoteTarget, sshUser: string) =>
-    invoke<RemoteLowerUpdateCredentials | null>('get_remote_lower_update_credentials', { remote, sshUser }),
+    invoke<(RemoteLowerUpdateCredentials & { is_platform_default?: boolean }) | null>('get_remote_lower_update_credentials', { remote, sshUser }),
   saveRemoteLowerUpdateCredentials: (remote: LowerUpdateRemoteTarget, sshUser: string, sshPassword: string, sudoPassword: string, reuseSshPasswordForSudo: boolean) =>
     invoke<void>('save_remote_lower_update_credentials', { remote, sshUser, sshPassword, sudoPassword, reuseSshPasswordForSudo }),
   clearRemoteLowerUpdateCredentials: (remote: LowerUpdateRemoteTarget, sshUser: string) =>

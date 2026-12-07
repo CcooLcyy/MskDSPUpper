@@ -540,8 +540,10 @@ const AdvancedConfigPage: React.FC = () => {
         if (cancelled || !credentials) return;
         if (guard.canApply(token, 'ssh')) {
           setTargetSshPassword(current => current || credentials.ssh_password);
-          setRememberPassword(true);
-          setHasSavedRemoteCredentials(true);
+          if (!credentials.is_platform_default) {
+            setRememberPassword(true);
+            setHasSavedRemoteCredentials(true);
+          }
         }
         if (guard.canApply(token, 'sudo')) {
           setReuseSshPasswordForSudo(credentials.reuse_ssh_password_for_sudo);
@@ -1141,7 +1143,7 @@ const AdvancedConfigPage: React.FC = () => {
         // 保存状态只更新原目标的标识，不覆盖密码框中之后的编辑。
         const saved = await api.getRemoteLowerUpdateCredentials(remoteTarget, remoteSshUser.trim()).catch(() => null);
         if (deploymentPageMountedRef.current && credentialAccountRef.current === credentialAccount) {
-          setHasSavedRemoteCredentials(Boolean(saved));
+          setHasSavedRemoteCredentials(Boolean(saved && !saved.is_platform_default));
         }
       }
       if (deploymentPageMountedRef.current) {

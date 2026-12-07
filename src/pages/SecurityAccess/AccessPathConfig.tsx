@@ -3,6 +3,7 @@ import { Alert, Badge, Button, Form, Input, Modal, Segmented, Space, Switch, Typ
 import { NodeIndexOutlined } from '@ant-design/icons';
 import { api } from '../../adapters';
 import type { LowerUpdateSshAuth, VerticalSecurityAccessMode, VerticalSecurityAccessPathResult } from '../../adapters';
+import { createLowerUpdateCredentialReadGuard } from '../../utils/lower-update-connection';
 
 const DEFAULT_UPLOAD_ACCOUNT = 'megsky@192.168.1.219:10022';
 const REQUIRED_PHASES = ['preflight', 'addresses', 'routes', 'forwarding', 'verification', 'persistence'] as const;
@@ -45,6 +46,7 @@ export default function AccessPathConfig({ disabled, mode = 'direct', deviceId, 
   const mountedRef = useRef(false);
   const runningRef = useRef(false);
   const secretInputs = useRef<Array<HTMLInputElement | null>>([]);
+  const credentialReadGuardRef = useRef(createLowerUpdateCredentialReadGuard());
   const verifiedApplied = isVerifiedApplied(result);
 
   useEffect(() => {
@@ -56,7 +58,26 @@ export default function AccessPathConfig({ disabled, mode = 'direct', deviceId, 
     };
   }, []);
 
-  const clearSecrets = () => { setSshPassword(''); setSudoPassword(''); };
+  useEffect(() => {
+    if (!open || remote || authMethod !== 'password' || uploadAccount.trim() !== DEFAULT_UPLOAD_ACCOUNT) return;
+    const credentialReadGuard = credentialReadGuardRef.current;
+    const token = credentialReadGuard.begin();
+    let cancelled = false;
+    void api.getLowerUpdatePassword(DEFAULT_UPLOAD_ACCOUNT).then(password => {
+      if (!cancelled && password && credentialReadGuard.canApply(token, 'ssh')) {
+        setSshPassword(password);
+      }
+    }).catch(() => {
+      // 系统凭据不可用时仍允许手动输入。
+    });
+    return () => { cancelled = true; };
+  }, [open, remote, authMethod, uploadAccount]);
+
+  const clearSecrets = () => {
+    credentialReadGuardRef.current.invalidate();
+    setSshPassword('');
+    setSudoPassword('');
+  };
   const close = () => {
     if (runningRef.current) return;
     clearSecrets(); setOpen(false);
@@ -108,9 +129,9 @@ export default function AccessPathConfig({ disabled, mode = 'direct', deviceId, 
       <div className="security-path-preview"><strong>固定访问路径</strong><p>{remote ? '上位机 → 平台 → 所选 DSP → DSP 108 口 → 纵密 11.22.33.44:8888' : '电脑（11.22.33.0/24） → DSP 101 口（11.22.33.1/32） → DSP 108 口（11.22.33.2/32） → 纵密 11.22.33.44'}</p><p>配置维护地址、目标及回程路由，仅为 11.22.33.44 代理 ARP，关闭 101 口原有的自动代理。启用全局 IPv4 转发，并添加限定此路径的转发和 SNAT。{remote ? '复用既有维护脚本，保留 101 口现场维护路径；本次远程检测经平台内部管理通道往返。' : '回包经 DSP 返回电脑，不限定纵密访问端口。'}</p><p>安装独立的 systemd 服务，设备开机后自动恢复此维护通路；不依赖 PPP 或纵密业务服务，不配置 107、业务 DNAT 或默认路由。配置完成不代表目标已可达，需要另行检查。</p></div>
       <Alert type="warning" showIcon title="应用后独立开机恢复维护通路" description="应用会修改目标 DSP 网络，并安装和启用维护通路开机恢复服务。首次应用及开机恢复启用均确认成功，才显示已应用。启用全局 IPv4 转发可能改变内核默认参数；失败会尽力恢复本次变更，但不能保证恢复全部状态。执行中不能关闭窗口；操作中断不代表配置已撤销。" />
       <Form layout="vertical" className="security-path-form" disabled={busy} autoComplete="off">
-        {remote ? <Form.Item label="DSP SSH 用户名"><Input aria-label="访问通路 SSH 用户名" value={sshUser} onChange={event => setSshUser(event.target.value)} /></Form.Item> : <Form.Item label="DSP SSH 上传账号"><Input aria-label="访问通路 SSH 上传账号" value={uploadAccount} placeholder="user@设备地址:SSH端口" onChange={event => setUploadAccount(event.target.value)} /></Form.Item>}
+        {remote ? <Form.Item label="DSP SSH 用户名"><Input aria-label="访问通路 SSH 用户名" value={sshUser} onChange={event => setSshUser(event.target.value)} /></Form.Item> : <Form.Item label="DSP SSH 上传账号"><Input aria-label="访问通路 SSH 上传账号" value={uploadAccount} placeholder="user@设备地址:SSH端口" onChange={event => { clearSecrets(); setUploadAccount(event.target.value); }} /></Form.Item>}
         {!remote && <Form.Item label="SSH 认证方式"><Segmented aria-label="访问通路 SSH 认证方式" block value={authMethod} options={[{ label: '密码', value: 'password' }, { label: '证书', value: 'certificate' }]} onChange={value => { clearSecrets(); setAuthMethod(value as LowerUpdateSshAuth['method']); }} /></Form.Item>}
-        {authMethod === 'password' && <Form.Item label="SSH 密码"><Input.Password aria-label="访问通路 SSH 密码" value={sshPassword} autoComplete="off" onChange={event => setSshPassword(event.target.value)} ref={node => { secretInputs.current[0] = node?.input ?? null; }} /></Form.Item>}
+        {authMethod === 'password' && <Form.Item label="SSH 密码"><Input.Password aria-label="访问通路 SSH 密码" value={sshPassword} autoComplete="off" onChange={event => { credentialReadGuardRef.current.markEdited('ssh'); setSshPassword(event.target.value); }} ref={node => { secretInputs.current[0] = node?.input ?? null; }} /></Form.Item>}
         {authMethod === 'certificate' && <Typography.Paragraph type="secondary">使用本机已有的 SSH 密钥认证；这与纵密登录的连接证书不同。</Typography.Paragraph>}
         <Form.Item label="sudo 密码"><Space><Switch aria-label="访问通路 sudo 与 SSH 密码相同" checked={authMethod === 'password' && reuseSshPasswordForSudo} disabled={busy || authMethod === 'certificate'} onChange={value => { setReuseSshPasswordForSudo(value); setSudoPassword(''); }} /><span>与 SSH 密码相同</span></Space></Form.Item>
         {(authMethod === 'certificate' || !reuseSshPasswordForSudo) && <Form.Item label="独立 sudo 密码"><Input.Password aria-label="访问通路独立 sudo 密码" value={sudoPassword} autoComplete="off" onChange={event => setSudoPassword(event.target.value)} ref={node => { secretInputs.current[1] = node?.input ?? null; }} /></Form.Item>}

@@ -15,7 +15,7 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 const KEYRING_SERVICE: &str = "mskdsp-module-ops:maintenance";
-const PLATFORM_SSH_DEFAULT_USER: &str = "megsky";
+pub(super) const PLATFORM_SSH_DEFAULT_USER: &str = "megsky";
 const PLATFORM_SSH_DEFAULT_SERVICE: &str = "mskdsp-platform-ssh-default";
 const DIRECT_SSH_DEFAULT_PORT: u16 = 10022;
 const PROFILE_MISSING: &str = "请先在模块运维保存当前 DSP 的维护凭据";
@@ -129,7 +129,7 @@ fn load_profile(target: &ModuleOpsMaintenanceTarget) -> Result<Option<StoredProf
         .transpose()
 }
 
-fn load_platform_ssh_default(endpoint: &str) -> Result<Option<Zeroizing<String>>, String> {
+pub(super) fn load_platform_ssh_default(endpoint: &str) -> Result<Option<Zeroizing<String>>, String> {
     let entry = keyring::Entry::new_with_target(
         &format!("{PLATFORM_SSH_DEFAULT_SERVICE}:{endpoint}"),
         PLATFORM_SSH_DEFAULT_SERVICE,

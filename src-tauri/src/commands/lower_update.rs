@@ -1768,6 +1768,13 @@ pub struct RemoteLowerUpdateCredentialsDto {
     pub reuse_ssh_password_for_sudo: bool,
 }
 
+#[derive(Serialize)]
+pub struct RemoteLowerUpdateCredentialResponse {
+    #[serde(flatten)]
+    credentials: RemoteLowerUpdateCredentialsDto,
+    is_platform_default: bool,
+}
+
 fn remote_lower_update_credential_target(
     remote: &LowerUpdateRemoteTargetDto,
     ssh_user: &str,
@@ -1838,15 +1845,34 @@ fn clear_remote_lower_update_credentials_with_store(
 pub fn get_remote_lower_update_credentials(
     remote: LowerUpdateRemoteTargetDto,
     ssh_user: String,
-) -> Result<Option<RemoteLowerUpdateCredentialsDto>, String> {
+) -> Result<Option<RemoteLowerUpdateCredentialResponse>, String> {
     let _guard = LOWER_UPDATE_CREDENTIAL_LOCK
         .lock()
         .map_err(|_| "下位机更新凭据锁已损坏".to_string())?;
-    get_remote_lower_update_credentials_with_store(
+    if let Some(credentials) = get_remote_lower_update_credentials_with_store(
         &mut WindowsLowerUpdateCredentialStore,
         &remote,
         &ssh_user,
-    )
+    )? {
+        return Ok(Some(RemoteLowerUpdateCredentialResponse {
+            credentials,
+            is_platform_default: false,
+        }));
+    }
+    if ssh_user.trim() != module_ops_maintenance::PLATFORM_SSH_DEFAULT_USER {
+        return Ok(None);
+    }
+    let endpoint = crate::platform_software::validate_endpoint(remote.endpoint.trim())?;
+    Ok(module_ops_maintenance::load_platform_ssh_default(&endpoint)?.map(|password| {
+        RemoteLowerUpdateCredentialResponse {
+            credentials: RemoteLowerUpdateCredentialsDto {
+                ssh_password: password.to_string(),
+                sudo_password: String::new(),
+                reuse_ssh_password_for_sudo: true,
+            },
+            is_platform_default: true,
+        }
+    }))
 }
 
 #[tauri::command]

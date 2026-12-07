@@ -85,6 +85,7 @@ async function openFixture(options = {}) {
         if (command === 'get_vertical_security_login_capabilities') return { direct_available: true, remote_available: false, password_change_available: false, reason: '虚构 TLS 能力，仅用于 UI 测试' };
         if (command === 'get_vertical_security_login_locks') return [];
         if (command === 'get_vertical_security_certificate_profile') { if (mock.profileFailure) throw new Error('fixture profile failure'); return profile(); }
+        if (command === 'get_lower_update_password') return initial.savedSshPassword ?? null;
         if (command === 'configure_vertical_security_access_path') return new Promise((resolve, reject) => { mock.pathResolve = resolve; mock.pathReject = reject; });
         if (command === 'check_vertical_security_access') return new Promise(resolve => { mock.checkResolve = resolve; });
         if (command === 'close_vertical_security_access') return;
@@ -279,7 +280,33 @@ try {
     assert.equal((await calls('configure_vertical_security_certificate_profile')).length, 0);
     assert.equal(await page.getByLabel('纵密密码', { exact: true }).count(), 0);
   });
-  await check('默认账号的 SSH 密码留空，关闭和提交后清除手填密码', async () => {
+  await check('默认直连账号预填本机凭据，提交时复用 sudo，切换账号后清空', async () => {
+    const savedSshPassword = 'fixture-saved-ssh';
+    await openFixture({ savedSshPassword }); await openPath();
+    const account = dialog().getByLabel('访问通路 SSH 上传账号', { exact: true });
+    const password = dialog().getByLabel('访问通路 SSH 密码', { exact: true });
+    const waitForSavedPassword = () => page.waitForFunction(value =>
+      document.querySelector('input[aria-label="访问通路 SSH 密码"]')?.value === value, savedSshPassword);
+    await waitForSavedPassword();
+    const [read] = await calls('get_lower_update_password');
+    assert.equal(read.args.uploadAccount, 'megsky@192.168.1.219:10022');
+    assert.equal((await sensitiveCalls()).length, 0);
+    await dialog().getByRole('button', { name: '应用访问通路', exact: true }).click();
+    await page.waitForFunction(() => Boolean(window.__securityPathMock.pathResolve));
+    const [applied] = await calls('configure_vertical_security_access_path');
+    assert.deepEqual(applied.args.request.auth, { method: 'password', password: savedSshPassword });
+    assert.equal(applied.args.request.sudo_password, savedSshPassword);
+    assert.equal(await password.inputValue(), '');
+    await resolvePath();
+    await dialog().getByText('访问通路已应用', { exact: true }).waitFor();
+    await dialog().getByRole('button', { name: /关\s*闭/ }).click();
+    await openPath();
+    await waitForSavedPassword();
+    await account.fill('fixture@fixture-host:10022');
+    assert.equal(await password.inputValue(), '');
+    assert.equal((await calls('get_lower_update_password')).length, 2);
+  });
+  await check('没有本机凭据时 SSH 密码留空，关闭和提交后清除手填密码', async () => {
     await openFixture(); await openPath();
     assert.equal((await sensitiveCalls()).length, 0);
     assert.equal(await dialog().getByLabel('访问通路 SSH 上传账号', { exact: true }).inputValue(), 'megsky@192.168.1.219:10022');
