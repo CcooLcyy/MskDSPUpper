@@ -310,6 +310,7 @@ jobs:
           workspaces: src-tauri -> target
           cache-targets: 'true'
           cache-bin: 'false'
+          save-if: 'false'
 
       - name: 记录 Rust 缓存命中
         if: needs.prebuild.result != 'success'
@@ -331,6 +332,7 @@ jobs:
           BUNDLE_PREBUILT: ${{ needs.prebuild.result == 'success' && 'true' || 'false' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          MSKDSP_PACKAGED_DEFAULT_SSH_PASSWORD: ${{ secrets.MSKDSP_PACKAGED_DEFAULT_SSH_PASSWORD }}
         run: ./scripts/workflow/build-platform-package.ps1 -BundlePrebuilt:($env:BUNDLE_PREBUILT -eq 'true')
 
       - name: 保存冻结安装包

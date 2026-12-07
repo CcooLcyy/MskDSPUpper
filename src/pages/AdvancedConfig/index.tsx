@@ -690,7 +690,7 @@ const AdvancedConfigPage: React.FC = () => {
     const guard = credentialReadGuardRef.current;
     const token = guard.begin();
     setIsLoadingSavedSshPassword(true);
-    void api.getLowerUpdateCredentials(targetUploadAccount.trim())
+    void api.getLowerUpdateCredentials(targetUploadAccount.trim(), true)
       .then((credentials) => {
         if (cancelled) return;
         if (lowerUpdateAuthMethod === 'password' && credentials.ssh_password !== null && guard.canApply(token, 'ssh')) {

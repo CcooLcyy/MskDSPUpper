@@ -135,6 +135,18 @@ test('签名验证恢复夹具原始字节，打包保留 Tauri 更新签名', (
   assert.match(packager, /finally\s*\{\s*Invoke-Checked 'node' @\('scripts\/workflow\/restore-manifests\.mjs'/);
 });
 
+test('所有签名安装包使用打包环境的默认 SSH 凭据', () => {
+  const secret = 'MSKDSP_PACKAGED_DEFAULT_SSH_PASSWORD';
+  for (const name of ['verify', 'checks', 'prebuild', 'publish']) {
+    assert.equal(job(name).includes(secret), false);
+  }
+  assert.ok(job('package').includes('          ' + secret + ': ${{ secrets.' + secret + ' }}'));
+  assert.match(packager, /\[string\]::IsNullOrWhiteSpace\(\$packagedSshPassword\)/);
+  assertOrder(packager, '重新生成的 Tauri 配置与预构建产物不一致', '$tauriConfig.bundle.resources[');
+  assertOrder(packager, 'Remove-Item Env:MSKDSP_PACKAGED_DEFAULT_SSH_PASSWORD', 'scripts/gitlab/release_policy.py');
+  assertOrder(packager, 'Remove-Item -LiteralPath $temporarySshDefault', 'stage-release.mjs');
+});
+
 test('发布仅接受常规主干或标签运行，并行打包产物须先验证签名', () => {
   const packageJob = job('package');
   const publish = job('publish');

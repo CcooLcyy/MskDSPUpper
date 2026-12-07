@@ -24,6 +24,8 @@ Beta 发布、GitLab 流水线和 R2 更新源工作流已退役。GitLab 配置
 
 发布前在 GitHub 配置分支与标签保护、签名及发布环境。构建验证由对应提交的 CI 执行。
 
+`upper-signing` 环境的 `MSKDSP_PACKAGED_DEFAULT_SSH_PASSWORD` 提供签名安装包内的默认 SSH 凭据，适用于 `main`、`release/X.Y` 和正式版本标签。上位机仅为默认直连账号和默认平台的 `megsky` 使用随包凭据。本机已保存的凭据优先。凭据有可能从安装包中提取。
+
 ## 验收
 
 覆盖 main 发布 CI、release 只保留产物、Beta 来源被拒绝、版本线不符及未保护引用被拒绝、正式标签与冻结 SHA 相等、远端 main/release 历史包含旧提交、错误版本线和无祖先关系被拒绝、签名摘要不匹配拒绝及 Stable 回执丢失后同通道确认。尚未运行的 CI 不视为验证通过。

@@ -22,6 +22,13 @@ if ($Prebuild -and ($env:TAURI_SIGNING_PRIVATE_KEY -or $env:TAURI_SIGNING_PRIVAT
 if (-not $Prebuild -and -not $env:TAURI_SIGNING_PRIVATE_KEY) {
     throw '缺少现有上位机 Tauri 签名私钥，停止打包'
 }
+if (-not $Prebuild) {
+    $packagedSshPassword = $env:MSKDSP_PACKAGED_DEFAULT_SSH_PASSWORD
+    if ([string]::IsNullOrWhiteSpace($packagedSshPassword)) {
+        throw '缺少上位机安装包的默认 SSH 凭据，停止打包'
+    }
+    Remove-Item Env:MSKDSP_PACKAGED_DEFAULT_SSH_PASSWORD
+}
 
 $releaseJson = Invoke-Checked 'python' @('-B', 'scripts/gitlab/release_policy.py')
 $release = $releaseJson | ConvertFrom-Json
@@ -199,8 +206,24 @@ process.exit(result.status ?? 1);
         $buildLog = 'package/logs/tauri-release-bundle.log'
         $tauriArguments = @('bundle', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config)
     }
-    Invoke-Checked 'node' (@('-e', $tauriBuild) + $tauriArguments) 2>&1 |
-        Tee-Object -FilePath $buildLog
+    $sshDefaultResource = 'dsp-ssh-default'
+    $temporarySshDefault = Join-Path (Resolve-Path -LiteralPath 'package').Path ('.ssh-default-' + [guid]::NewGuid())
+    $relativeSshDefault = [IO.Path]::GetRelativePath((Resolve-Path -LiteralPath 'src-tauri').Path, $temporarySshDefault)
+    try {
+        [IO.File]::WriteAllText($temporarySshDefault, $packagedSshPassword, [Text.UTF8Encoding]::new($false))
+        Remove-Variable packagedSshPassword
+        $tauriConfig.bundle.resources ??= @{}
+        $tauriConfig.bundle.resources[$relativeSshDefault.Replace('\', '/')] = $sshDefaultResource
+        $tauriConfig | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $release.config -Encoding utf8NoBOM
+        Invoke-Checked 'node' (@('-e', $tauriBuild) + $tauriArguments) 2>&1 |
+            Tee-Object -FilePath $buildLog
+    } finally {
+        Remove-Item -LiteralPath $temporarySshDefault -ErrorAction SilentlyContinue
+        $copiedSshDefault = Join-Path $releaseDir $sshDefaultResource
+        if (Test-Path -LiteralPath $copiedSshDefault -PathType Leaf) {
+            Remove-Item -LiteralPath $copiedSshDefault
+        }
+    }
 
     $stageArguments = @(
         'scripts/workflow/stage-release.mjs', '--metadata-file', $release.metadata,

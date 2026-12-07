@@ -1544,6 +1544,17 @@ fn credential_target(target: &LowerUpdateUploadTarget) -> String {
     format!("{}@{}:{}", target.user, target.host, target.port)
 }
 
+const DEFAULT_DIRECT_SSH_ACCOUNT: &str = "megsky@192.168.1.219:10022";
+const PACKAGED_SSH_DEFAULT_RESOURCE: &str = "dsp-ssh-default";
+
+fn read_packaged_ssh_default(executable_dir: &Path) -> Result<Option<String>, String> {
+    match std_fs::read_to_string(executable_dir.join(PACKAGED_SSH_DEFAULT_RESOURCE)) {
+        Ok(password) => Ok((!password.is_empty()).then_some(password)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("读取安装包默认 SSH 密码失败".into()),
+    }
+}
+
 fn ssh_credential_entry(target_name: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new("mskdsp-lower-update:ssh", target_name)
         .map_err(|e| format!("创建 SSH 凭据项失败: {e}"))
@@ -1857,6 +1868,7 @@ fn clear_remote_lower_update_credentials_with_store(
 pub fn get_remote_lower_update_credentials(
     remote: LowerUpdateRemoteTargetDto,
     ssh_user: String,
+    state: State<'_, AppState>,
 ) -> Result<Option<RemoteLowerUpdateCredentialResponse>, String> {
     let _guard = LOWER_UPDATE_CREDENTIAL_LOCK
         .lock()
@@ -1875,10 +1887,17 @@ pub fn get_remote_lower_update_credentials(
         return Ok(None);
     }
     let endpoint = crate::platform_software::validate_endpoint(remote.endpoint.trim())?;
-    Ok(module_ops_maintenance::load_platform_ssh_default(&endpoint)?.map(|password| {
+    let password = match module_ops_maintenance::load_platform_ssh_default(&endpoint)? {
+        Some(password) => Some(password.to_string()),
+        None if endpoint == crate::platform_software::DEFAULT_ENDPOINT => {
+            read_packaged_ssh_default(state.runtime_paths.executable_dir())?
+        }
+        None => None,
+    };
+    Ok(password.map(|password| {
         RemoteLowerUpdateCredentialResponse {
             credentials: RemoteLowerUpdateCredentialsDto {
-                ssh_password: password.to_string(),
+                ssh_password: password,
                 sudo_password: String::new(),
                 reuse_ssh_password_for_sudo: true,
             },
@@ -1928,6 +1947,8 @@ pub fn clear_remote_lower_update_credentials(
 #[tauri::command]
 pub fn get_lower_update_credentials(
     upload_account: String,
+    include_packaged_default: Option<bool>,
+    state: State<'_, AppState>,
 ) -> Result<LowerUpdateCredentialsDto, String> {
     let _guard = LOWER_UPDATE_CREDENTIAL_LOCK
         .lock()
@@ -1939,7 +1960,14 @@ pub fn get_lower_update_credentials(
     if result.is_err() {
         tracing::warn!(target = %log_detail(&upload_account), "读取下位机更新凭据失败");
     }
-    result
+    let mut credentials = result?;
+    if include_packaged_default == Some(true)
+        && credentials.ssh_password.is_none()
+        && upload_account.trim() == DEFAULT_DIRECT_SSH_ACCOUNT
+    {
+        credentials.ssh_password = read_packaged_ssh_default(state.runtime_paths.executable_dir())?;
+    }
+    Ok(credentials)
 }
 
 #[tauri::command]
@@ -2084,13 +2112,16 @@ fn log_detail(value: &str) -> String {
 }
 
 #[tauri::command]
-pub fn get_lower_update_password(upload_account: String) -> Result<Option<String>, String> {
+pub fn get_lower_update_password(
+    upload_account: String,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let _guard = LOWER_UPDATE_CREDENTIAL_LOCK
         .lock()
         .map_err(|_| "下位机更新凭据锁已损坏".to_string())?;
     let target = parse_upload_account(&upload_account)?;
     let target_name = credential_target(&target);
-    match ssh_credential_entry(&target_name)?.get_password() {
+    let password = match ssh_credential_entry(&target_name)?.get_password() {
         Ok(password) => Ok(Some(password)),
         Err(keyring::Error::NoEntry) => migrate_legacy_ssh_password(&target_name),
         Err(error) => {
@@ -2102,7 +2133,11 @@ pub fn get_lower_update_password(upload_account: String) -> Result<Option<String
             );
             Err(format!("读取已保存 SSH 密码失败: {error}"))
         }
+    }?;
+    if password.is_none() && target_name == DEFAULT_DIRECT_SSH_ACCOUNT {
+        return read_packaged_ssh_default(state.runtime_paths.executable_dir());
     }
+    Ok(password)
 }
 
 #[tauri::command]
@@ -4978,6 +5013,20 @@ mod tests {
             endpoint: endpoint.into(),
             device_id: device_id.into(),
         }
+    }
+
+    #[test]
+    fn packaged_default_is_read_from_the_install_directory_if_present() {
+        let directory = tempfile::tempdir().unwrap();
+        let resource = directory.path().join(super::PACKAGED_SSH_DEFAULT_RESOURCE);
+        assert!(super::read_packaged_ssh_default(directory.path()).unwrap().is_none());
+        std::fs::write(&resource, "").unwrap();
+        assert!(super::read_packaged_ssh_default(directory.path()).unwrap().is_none());
+        std::fs::write(resource, "fixture packaged password").unwrap();
+        assert_eq!(
+            super::read_packaged_ssh_default(directory.path()).unwrap().as_deref(),
+            Some("fixture packaged password")
+        );
     }
 
     #[test]
