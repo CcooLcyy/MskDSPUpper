@@ -13,6 +13,14 @@ mod tests;
 /// 直连读取的建连和 RPC 共用同一个五秒预算。
 const DIRECT_MODULE_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) fn resolve_outer_address(address: &str, manager_host: &str) -> String {
+    if address.starts_with("0.0.0.0:") {
+        address.replacen("0.0.0.0", manager_host, 1)
+    } else {
+        address.to_owned()
+    }
+}
+
 /// 封装 ModuleManager gRPC 调用
 pub struct ModuleManagerClient<'a> {
     conn: &'a ConnectionManager,
@@ -78,11 +86,7 @@ impl<'a> ModuleManagerClient<'a> {
         let mut addrs = HashMap::new();
         for info in &infos {
             if !info.outer_grpc_server.is_empty() {
-                let resolved = if info.outer_grpc_server.starts_with("0.0.0.0:") {
-                    info.outer_grpc_server.replacen("0.0.0.0", &manager_host, 1)
-                } else {
-                    info.outer_grpc_server.clone()
-                };
+                let resolved = resolve_outer_address(&info.outer_grpc_server, &manager_host);
                 addrs.insert(info.module_name.clone(), resolved);
             }
         }

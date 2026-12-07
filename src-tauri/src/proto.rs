@@ -41,6 +41,10 @@ pub mod calc_proto {
     include!("proto_gen/calc_proto.rs");
 }
 
+pub mod cellular_dialer_proto {
+    include!("proto_gen/cellular_dialer_proto.rs");
+}
+
 pub mod config_pusher_proto {
     include!("proto_gen/config_pusher_proto.rs");
 }

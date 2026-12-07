@@ -19,6 +19,7 @@ import {
   SecurityLoginPage,
   SecurityConfigPage,
   SettingsPage,
+  SimManagementPage,
   SoftwareUpdatePage,
 } from './route-components';
 
@@ -57,6 +58,14 @@ export const router = createBrowserRouter([
         path: 'remote-ops',
         // 由主布局持续挂载，保留跨页面的 SSH 会话。
         element: null,
+      },
+      {
+        path: 'sim-management',
+        element: (
+          <RouteSuspense>
+            <SimManagementPage />
+          </RouteSuspense>
+        ),
       },
       {
         path: 'protocol/iec104',

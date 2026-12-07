@@ -4,6 +4,7 @@ pub mod app_storage;
 pub mod app_update;
 pub mod avc;
 pub mod calc;
+pub mod cellular_dialer;
 pub mod control_orchestrator;
 pub mod data_center;
 pub mod dlt645;

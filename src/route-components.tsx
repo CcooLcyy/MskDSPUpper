@@ -4,6 +4,7 @@ export const OverviewPage = lazy(() => import('./pages/Overview'));
 export const ModuleOpsPage = lazy(() => import('./pages/ModuleOps'));
 export const AlertsLogsPage = lazy(() => import('./pages/AlertsLogs'));
 export const RemoteOpsPage = lazy(() => import('./pages/RemoteOps'));
+export const SimManagementPage = lazy(() => import('./pages/SimManagement'));
 export const IEC104Page = lazy(() => import('./pages/IEC104'));
 export const IEC61850Page = lazy(() => import('./pages/IEC61850'));
 export const ModbusRTUPage = lazy(() => import('./pages/ModbusRTU'));

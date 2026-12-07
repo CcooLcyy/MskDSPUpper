@@ -37,10 +37,11 @@ const { Sider, Header, Content } = Layout;
 const { Text } = Typography;
 const IEC104_PATH = '/protocol/iec104';
 const REMOTE_OPS_PATH = '/remote-ops';
+const SIM_MANAGEMENT_PATH = '/sim-management';
 
 const configDraftPages = new Set([
   '/calc', '/data-bus', '/control', '/control-orchestrator',
-  IEC104_PATH, '/protocol/iec61850', '/protocol/modbus-rtu', '/protocol/modbus-tcp', '/protocol/dlt645',
+  IEC104_PATH, '/protocol/iec61850', '/protocol/modbus-rtu', '/protocol/modbus-tcp', '/protocol/dlt645', SIM_MANAGEMENT_PATH,
 ]);
 
 function DraftMenuLabel({ page, label }: { page: string; label: string }) {
@@ -72,6 +73,7 @@ const menuItems: MenuItemConfig[] = [
     children: [
       { key: '/module-ops', label: '模块运维' },
       { key: REMOTE_OPS_PATH, label: '远程运维', desktopOnly: true },
+      { key: SIM_MANAGEMENT_PATH, label: 'SIM卡管理', desktopOnly: true },
     ],
   },
   {
