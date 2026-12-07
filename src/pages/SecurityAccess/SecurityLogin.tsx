@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, Badge, Button, Card, Form, Input, Select, Space, Tag, Typography } from 'antd';
 import { FileOutlined, LoginOutlined, LogoutOutlined } from '@ant-design/icons';
 import { api } from '../../adapters';
@@ -10,11 +10,12 @@ import type {
   VerticalSecurityLoginResult,
   VerticalSecurityOneClickLoginRequest,
 } from '../../adapters';
-import { canAttemptLogin, getBuiltinCertificateMode, getCertificateMatchPresentation, isAuthenticatedLogin, LOGIN_STAGES, loginContextMatches, getOneClickLoginUsername, type LoginIdentity } from './login-state';
+import { canAttemptLogin, getActivationChallenge, getBuiltinCertificateMode, getCertificateMatchPresentation, isAuthenticatedLogin, LOGIN_STAGES, loginContextMatches, getOneClickLoginUsername, type ActivationChallenge, type LoginIdentity } from './login-state';
 import { reportLoginConnectionFailure } from './access-state';
 import { checkRetainedLogin, clearRetainedLogin, getRetainedLogin, retainLogin, subscribeRetainedLoginInvalidation } from './login-session';
 import { formatLockCountdown, getLockSeconds, getLoginLockSeconds, restoreLoginLocks, updateLoginLock, type LoginLock } from './login-lockout';
 import SecurityAdmin from './SecurityAdmin';
+import SecurityActivation from './SecurityActivation';
 import SecurityOperator from './SecurityOperator';
 
 const ROLE_OPTIONS = [{ value: 1, label: '系统管理员' }, { value: 2, label: '安全操作员' }];
@@ -48,6 +49,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
   const [adminBusy, setAdminBusy] = useState(false);
   const [autoRestartBusy, setAutoRestartBusy] = useState(false);
   const [result, setResult] = useState<VerticalSecurityLoginResult | null>(null);
+  const [activation, setActivation] = useState<ActivationChallenge | null>(null);
   const [session, setSession] = useState<VerticalSecurityLoginResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -56,12 +58,13 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
   const mountedRef = useRef(false);
   const generationRef = useRef(0);
   const activeRef = useRef<ActiveRequest | null>(null);
+  const activationRef = useRef<ActivationChallenge | null>(null);
   const sessionRef = useRef<string | null>(null);
   const restoringRef = useRef(getRetainedLogin()?.session_id ?? null);
   const secretInputs = useRef<Array<HTMLInputElement | null>>([]);
   const autoRestartRef = useRef(false);
   const expectedRebootRef = useRef<string | null>(null);
-  const locked = busy || certificateBusy || logoutBusy || autoRestartBusy || Boolean(session) || Boolean(getRetainedLogin());
+  const locked = busy || cancelling || certificateBusy || logoutBusy || autoRestartBusy || Boolean(activation) || Boolean(session) || Boolean(getRetainedLogin());
   const target = mode === 'direct' ? { mode, connection_revision: connectionRevision } as const
     : deviceId ? { mode, device_id: deviceId, connection_revision: connectionRevision } as const : null;
   const allowed = !initializing && Boolean(target) && canAttemptLogin(mode, deviceId, capabilities, profile);
@@ -72,6 +75,22 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
   const builtinSummary = appliedBuiltinMode === 'auto' ? '内置配套证书 · 自动匹配' : appliedBuiltinMode === 'old' ? '内置配套证书 · 仅旧版' : '内置配套证书 · 仅新版';
 
   useEffect(() => { onAuthenticatedChange?.(Boolean(session)); }, [session, onAuthenticatedChange]);
+
+  useLayoutEffect(() => {
+    const cancel = api.cancelVerticalSecurityLogin;
+    return () => {
+      generationRef.current += 1;
+      const active = activeRef.current;
+      if (active) {
+        active.cancelled = true;
+        activeRef.current = null;
+        void cancel(active.identity.request_id).catch(() => {});
+      }
+      const challenge = activationRef.current;
+      activationRef.current = null;
+      if (challenge) void cancel(challenge.challengeId).catch(() => {});
+    };
+  }, [mode, deviceId, connectionRevision]);
 
   useEffect(() => {
     if (!loginLocks.some(lock => getLockSeconds(lock, performance.now()) > 0)) return;
@@ -122,9 +141,6 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
       current = false;
       unsubscribe();
       mountedRef.current = false;
-      generationRef.current += 1;
-      const active = activeRef.current;
-      if (active) { active.cancelled = true; void api.cancelVerticalSecurityLogin(active.identity.request_id).catch(() => {}); }
       for (const input of inputs) if (input) input.value = '';
     };
   }, [mode, deviceId, connectionRevision]);
@@ -136,7 +152,8 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
   };
   const cleanupReturnedConnection = async (value: VerticalSecurityLoginResult, requestId: string) => {
     await cleanupReturnedSession(value);
-    const id = value.challenge_id?.trim() ? value.challenge_id : value.state === 'password_change_required' ? requestId : null;
+    const id = value.challenge_id?.trim() ? value.challenge_id
+      : (value.state === 'password_change_required' || value.state === 'activation_required') ? requestId : null;
     if (id) { try { await api.cancelVerticalSecurityLogin(id); } catch { /* 后端到期清理仍会关闭该临时连接。 */ } }
   };
 
@@ -168,7 +185,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
   };
 
   const login = async (requestedRole = role, restartAfterLogin = false) => {
-    if (!target || !allowed || (!restartAfterLogin && locked) || accessBusy || activeRef.current
+    if (!target || !allowed || (!restartAfterLogin && locked) || accessBusy || activeRef.current || activationRef.current
       || (restartAfterLogin && (!autoRestartRef.current || sessionRef.current))) return;
     const requestedUsername = getOneClickLoginUsername(requestedRole);
     if (getLoginLockSeconds(loginLocks, { mode, device_id: deviceId, username: requestedUsername }, performance.now()) > 0) {
@@ -202,6 +219,23 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
         console.info('[纵密登录] 收到装置账号锁定应答，按有效剩余时间等待');
       }
       reportLoginConnectionFailure(value);
+      if (value.state === 'activation_required') {
+        const challenge = getActivationChallenge(identity, value);
+        if (!challenge) {
+          await cleanupReturnedConnection(value, identity.request_id);
+          if (mountedRef.current && !active.cancelled && generationRef.current === active.generation) {
+            setError('装置激活应答不完整，请重新登录后再试。');
+          }
+        } else {
+          activationRef.current = challenge;
+          setActivation(challenge);
+          setResult(value);
+        }
+        if (restartAfterLogin && mountedRef.current && !active.cancelled && generationRef.current === active.generation) {
+          setNotice('四页配置已上传，装置需要先激活。请在激活后登录管理员执行重启。');
+        }
+        return;
+      }
       if (value.state === 'authenticated') {
         if (!isAuthenticatedLogin(identity, value)) {
           await cleanupReturnedConnection(value, identity.request_id);
@@ -280,6 +314,25 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
         generationRef.current += 1; activeRef.current = null;
         if (mountedRef.current) { setBusy(false); setCancelling(false); setResult(null); }
       }
+    }
+  };
+
+  const finishActivation = async (challenge: ActivationChallenge, activated: boolean) => {
+    if (activationRef.current !== challenge) return;
+    activationRef.current = null;
+    setActivation(null); setResult(null);
+    if (activated) {
+      setNotice('License 导入成功，请重新登录纵密装置。');
+      return;
+    }
+    setCancelling(true);
+    const generation = generationRef.current;
+    try {
+      await api.cancelVerticalSecurityLogin(challenge.challengeId);
+    } catch {
+      if (mountedRef.current && generationRef.current === generation) setError('关闭激活连接未获确认，请重新登录。');
+    } finally {
+      if (mountedRef.current && generationRef.current === generation) setCancelling(false);
     }
   };
 
@@ -386,13 +439,19 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
             title={seconds > 0 ? `纵密账号 ${lock.username} 已锁定，剩余 ${formatLockCountdown(seconds)}` : `纵密账号 ${lock.username} 的锁定等待时间已结束`}
             description={seconds > 0 ? '等待时间由纵密装置返回，期间不能再次提交该账号的登录请求。' : '可手动重新尝试登录，是否解锁以纵密装置应答为准。'} />;
         })}
-        {result && !session && !(result.code === 'account_locked' && result.lock_seconds !== null && result.lock_seconds > 0) && <Alert className="security-access-notice" type={result.state === 'failed' ? 'error' : 'warning'} showIcon title={result.state === 'unverified_response' ? '装置应答尚未验证，未建立登录会话' : '纵密尚未登录'} description={<>{result.message}{result.code === 'account_locked' && result.lock_seconds === null && <p>装置未提供有效剩余时间，无法显示倒计时。</p>}{result.code === 'account_locked' && result.lock_seconds === 0 && <p>装置返回剩余 0 秒，可手动重新尝试登录。</p>}</>} />}
+        {result && !session && result.state !== 'activation_required' && !(result.code === 'account_locked' && result.lock_seconds !== null && result.lock_seconds > 0) && <Alert className="security-access-notice" type={result.state === 'failed' ? 'error' : 'warning'} showIcon title={result.state === 'unverified_response' ? '装置应答尚未验证，未建立登录会话' : '纵密尚未登录'} description={<>{result.message}{result.code === 'account_locked' && result.lock_seconds === null && <p>装置未提供有效剩余时间，无法显示倒计时。</p>}{result.code === 'account_locked' && result.lock_seconds === 0 && <p>装置返回剩余 0 秒，可手动重新尝试登录。</p>}</>} />}
       </Card>
       <aside className="security-login-progress" aria-labelledby="security-login-progress-title"><h2 id="security-login-progress-title">登录进度</h2><div aria-live="polite">{LOGIN_STAGES.map(stage => {
         const step = result?.steps.find(item => item.id === stage.id);
         return <div className="security-access-step" key={stage.id}><Badge status={step?.state === 'success' ? 'success' : step?.state === 'failed' ? 'error' : step?.state === 'unsupported' ? 'warning' : 'default'} /><div><strong>{stage.name}</strong><p>{step?.message || (busy ? '等待装置返回本次检查结果' : '尚未执行')}</p></div><span>{step?.state === 'success' ? '通过' : step?.state === 'failed' ? '失败' : step?.state === 'unsupported' ? '不支持' : '待确认'}</span></div>;
       })}</div>{certificateMatch ? <Alert className="security-access-notice" type={certificateMatch.legacy ? 'warning' : 'info'} showIcon title={certificateMatch.label} description={<>{certificateMatch.compatibility}{certificateMatch.legacy && <p>仅此固定纵密目标、精确配套旧证书允许受限日期与名称兼容；不代表账号已经通过认证。</p>}</>} /> : profile?.source === 'builtin' && <p className="security-login-hint">证书组别待 TLS 匹配确认。</p>}<p className="security-access-boundary">使用纵密装置账号与连接证书。网络检查与身份认证分别显示；ICMP 无响应不阻止尝试登录。</p></aside>
     </div>}
+    {activation && <SecurityActivation key={activation.challengeId} challenge={activation}
+      target={mode === 'direct' ? `直连${deviceLabel ? ` · ${deviceLabel}` : ''}` : `平台远程 · ${deviceLabel || deviceId}`}
+      disabled={accessBusy || busy || autoRestartBusy}
+      isCurrent={() => activationRef.current === activation}
+      onCancel={() => void finishActivation(activation, false)}
+      onActivated={() => void finishActivation(activation, true)} />}
     {session?.state === 'authenticated' && session.role === 2 && session.session_id && <SecurityOperator key={session.session_id} sessionId={session.session_id} disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} autoConfigurationAvailable={mode === 'direct'} onAutoConfigured={completeAutoConfiguration} />}
     {session?.state === 'authenticated' && session.role === 1 && session.session_id && <SecurityAdmin key={session.session_id} sessionId={session.session_id} remote={session.mode === 'remote'} disabled={logoutBusy || accessBusy || autoRestartBusy} onBusyChange={setAdminBusy} onRebootDevice={rebootCurrentDevice} />}
   </section>;

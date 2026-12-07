@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 pub(super) enum ConnectionKind {
     Challenge,
     Changing,
+    Activation,
     Authenticated,
 }
 
@@ -25,6 +26,7 @@ pub(super) struct ConnectionContext {
     pub username: String,
     pub role: u8,
     pub device_version: Option<String>,
+    pub activation_serial: Option<String>,
     pub generation: u64,
     pub kind: ConnectionKind,
     pub expires_at: Instant,
@@ -48,6 +50,10 @@ pub(super) struct StoredConnection {
 
 enum ConnectionCommand {
     Password(PasswordCommand),
+    ImportActivation {
+        license: Zeroizing<Vec<u8>>,
+        result: oneshot::Sender<Result<(), String>>,
+    },
     Admin {
         request: AdminRequest,
         result: oneshot::Sender<Result<AdminResult, String>>,
@@ -95,8 +101,9 @@ impl SecurityLoginManager {
         if !(1..=3).contains(&context.role)
             || context.expires_at <= Instant::now()
             || (context.kind == ConnectionKind::Challenge) != old_digest.is_some()
+            || (context.kind == ConnectionKind::Activation) != context.activation_serial.is_some()
         {
-            return Err("纵密连接身份或临时改密资料无效");
+            return Err("纵密连接身份或临时连接资料无效");
         }
         if target_changed(context.target_changes.as_ref()) || context.remote.as_ref().is_some_and(|remote| !remote.active()) {
             return Err("模块运维的连接已变化或失效，请重新登录");
@@ -138,7 +145,6 @@ impl SecurityLoginManager {
         let actor_id = id.clone();
         tokio::spawn(async move {
             // 桥接任务随认证会话释放，平台会话切换也会终止桥接与管理流。
-            let _remote = remote;
             let mut tunnel = tunnel;
             let mut stream = stream;
             let mut unexpected = [0_u8; 1];
@@ -176,6 +182,52 @@ impl SecurityLoginManager {
                         };
                         let _ = command.result.send(outcome);
                         break;
+                    }
+                    ConnectionCommand::ImportActivation { license, mut result } => {
+                        if kind != ConnectionKind::Activation || result.is_closed() {
+                            break;
+                        }
+                        let remote_closed = async {
+                            match &remote {
+                                Some(remote) if remote.active() => wait_canceled(remote.subscribe()).await,
+                                Some(_) => {},
+                                None => std::future::pending().await,
+                            }
+                        };
+                        let outcome = tokio::select! { biased;
+                            _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err("导入已取消"),
+                            _ = remote_closed => Err("平台远程连接已失效"),
+                            _ = tokio::time::sleep_until(deadline.into()) => Err("激活连接已到期"),
+                            _ = result.closed() => Err("导入已中断"),
+                            outcome = tokio::time::timeout(Duration::from_secs(8), protocol::import_activation_license(&mut stream, &license)) => {
+                                outcome.unwrap_or(Err("导入应答超时"))
+                            }
+                        };
+                        // 明确拒绝时允许人工另选文件。成功或结果不确定时销毁此连接。
+                        let rejected = matches!(outcome, Ok(false));
+                        if let Some(manager) = weak.upgrade() {
+                            let mut inner = manager.inner.lock();
+                            if rejected {
+                                if let Some(entry) = inner.connections.get_mut(&actor_id) {
+                                    entry.admin_busy = false;
+                                }
+                            } else if let Some(entry) = inner.connections.remove(&actor_id) {
+                                entry.close();
+                            }
+                        }
+                        tracing::info!(
+                            accepted = matches!(outcome, Ok(true)),
+                            rejected,
+                            "纵密激活文件导入结束"
+                        );
+                        let response = match outcome {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err("装置拒绝了 License，请选择对应装置的厂商授权文件".into()),
+                            Err(message) => Err(format!("{message}，请重新登录并核实原装置的激活状态")),
+                        };
+                        if result.send(response).is_err() || !rejected {
+                            break;
+                        }
                     }
                     ConnectionCommand::Operator { request, mut result } => {
                         let permitted = kind == ConnectionKind::Authenticated
@@ -370,6 +422,45 @@ impl SecurityLoginManager {
         inner.connections.contains_key(id)
     }
 
+    pub(super) fn activation_serial(&self, id: &str) -> Result<String, String> {
+        let mut inner = self.inner.lock();
+        Self::prune(&mut inner);
+        inner
+            .connections
+            .get(id)
+            .filter(|entry| entry.context.kind == ConnectionKind::Activation)
+            .and_then(|entry| entry.context.activation_serial.clone())
+            .ok_or_else(|| "激活连接已失效，请重新登录纵密装置".into())
+    }
+
+    pub(super) async fn import_activation(
+        &self,
+        id: &str,
+        license: Zeroizing<Vec<u8>>,
+    ) -> Result<(), String> {
+        let (result, reply) = oneshot::channel();
+        {
+            let mut inner = self.inner.lock();
+            Self::prune(&mut inner);
+            let entry = inner
+                .connections
+                .get_mut(id)
+                .filter(|entry| entry.context.kind == ConnectionKind::Activation)
+                .ok_or("激活连接已失效，请重新登录纵密装置")?;
+            if entry.admin_busy {
+                return Err("正在导入 License，请等待装置应答".into());
+            }
+            entry
+                .commands
+                .try_send(ConnectionCommand::ImportActivation { license, result })
+                .map_err(|_| "激活连接已失效，请重新登录纵密装置")?;
+            entry.admin_busy = true;
+        }
+        reply
+            .await
+            .map_err(|_| "导入结果未确认，请重新登录并核实激活状态".to_string())?
+    }
+
     pub(super) fn close_session(&self, id: &str) -> Result<(), String> {
         let mut inner = self.inner.lock();
         // 配置上传与显式退出互斥；到期、断线及取消仍可强制撤销连接。
@@ -458,6 +549,7 @@ mod tests {
             username: "fixture".into(),
             role: 1,
             device_version: Some("fixture".into()),
+            activation_serial: None,
             generation: 0,
             kind,
             expires_at: Instant::now() + Duration::from_secs(60),

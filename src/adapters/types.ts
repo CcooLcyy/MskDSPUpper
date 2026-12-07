@@ -372,7 +372,7 @@ export interface VerticalSecurityLoginStep {
 
 export interface VerticalSecurityLoginResult {
   request_id: string;
-  state: 'authenticated' | 'password_change_required' | 'failed' | 'unsupported' | 'unverified_response';
+  state: 'authenticated' | 'password_change_required' | 'activation_required' | 'failed' | 'unsupported' | 'unverified_response';
   code: string;
   message: string;
   target_ip: string;
@@ -380,6 +380,7 @@ export interface VerticalSecurityLoginResult {
   device_id: string | null;
   session_id: string | null;
   challenge_id: string | null;
+  activation_serial?: string | null;
   username: string | null;
   role: VerticalSecurityRole | null;
   lock_seconds: number | null;
@@ -388,6 +389,23 @@ export interface VerticalSecurityLoginResult {
   certificate_group?: 'old' | 'new' | null;
   legacy_compatibility?: boolean;
   steps: VerticalSecurityLoginStep[];
+}
+
+export type VerticalSecurityActivationFileKind = 'identity' | 'address' | 'remote_note' | 'license';
+
+export interface VerticalSecurityActivationExportRequest {
+  output_path: string;
+  name: string;
+  phone: string;
+  organization: string;
+  province: string;
+  city: string;
+  district: string;
+  address: string;
+  end_user: string;
+  identity_path: string;
+  address_photo_path: string;
+  remote_note_path: string | null;
 }
 
 export interface VerticalSecurityPasswordChangeRequest {

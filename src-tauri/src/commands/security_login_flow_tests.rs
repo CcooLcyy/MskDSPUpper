@@ -170,12 +170,16 @@ fn accepted(expired: bool) -> Reply {
 }
 
 async fn read_named_command(peer: &mut tokio::io::DuplexStream, command: i32, expected: &str) {
+    read_command(peer, command, expected.as_bytes()).await;
+}
+
+async fn read_command(peer: &mut tokio::io::DuplexStream, command: i32, expected: &[u8]) {
     assert_eq!(peer.read_i32().await.unwrap(), command);
     let length = peer.read_i32().await.unwrap();
     assert_eq!(length as usize, expected.len());
-    let mut name = vec![0; length as usize];
-    peer.read_exact(&mut name).await.unwrap();
-    assert_eq!(name, expected.as_bytes());
+    let mut payload = vec![0; expected.len()];
+    peer.read_exact(&mut payload).await.unwrap();
+    assert_eq!(payload.as_slice(), expected);
 }
 
 async fn serve_file(peer: &mut tokio::io::DuplexStream, name: &str, body: &[u8]) {
@@ -200,6 +204,222 @@ async fn serve_returned_file(
     peer.write_i32(6).await.unwrap();
     peer.write_i32(1).await.unwrap();
     read_named_command(peer, 6, "").await;
+}
+
+const ACTIVATION_SERIAL: &str = "fixture-serial";
+
+async fn activation_challenge(
+    manager: &Arc<SecurityLoginManager>,
+    credentials: AuthenticationContext,
+) -> (LoginResult, tokio::io::DuplexStream) {
+    let mut request = result();
+    if let Some(remote) = &credentials.remote {
+        request.mode = LoginMode::Remote;
+        request.device_id = Some(remote.device.device_id.clone());
+    }
+    let (_cancel, _guard) = manager.begin(&request.request_id).unwrap();
+    let (client, mut peer) = tokio::io::duplex(1024);
+    let serve_details = async {
+        read_command(&mut peer, 998, b"").await;
+        peer.write_i32(998).await.unwrap();
+        peer.write_i32(128).await.unwrap();
+        let mut serial = [0; 64];
+        serial[..ACTIVATION_SERIAL.len()].copy_from_slice(ACTIVATION_SERIAL.as_bytes());
+        serial[ACTIVATION_SERIAL.len()] = b' ';
+        peer.write_all(&serial).await.unwrap();
+        peer.write_all(&[0xff; 64]).await.unwrap();
+    };
+    let (response, ()) = tokio::join!(
+        complete_login(
+            manager,
+            request,
+            credentials,
+            client,
+            Reply::LicenseRequired,
+            None,
+        ),
+        serve_details,
+    );
+    (response, peer)
+}
+
+// 同一连接先取序列号再导入；明确拒绝允许另选文件，成功后必须重新登录。
+#[tokio::test]
+async fn security_login_flow_activation_retries_only_after_rejection_and_closes_on_success() {
+    let manager = Arc::new(SecurityLoginManager::default());
+    let (response, mut peer) = activation_challenge(&manager, credentials(true)).await;
+    assert_eq!(response.state, "activation_required");
+    assert_eq!(response.code, "license_required");
+    assert_eq!(response.activation_serial.as_deref(), Some(ACTIVATION_SERIAL));
+    assert!(response.session_id.is_none());
+    assert!(response.username.is_none());
+    assert!(response.role.is_none());
+    assert!(response.device_version.is_none());
+    assert_eq!(response.steps[3].state, "pending");
+    let id = response.challenge_id.unwrap();
+    assert_ne!(id, response.request_id);
+    assert_eq!(manager.activation_serial(&id).unwrap(), ACTIVATION_SERIAL);
+    assert!(manager.activation_serial(&response.request_id).is_err());
+
+    let admin_request = || AdminRequest {
+        session_id: id.clone(),
+        action: "status".into(),
+        certificate_type: None,
+        name: None,
+        data: None,
+        tunnel_id: None,
+    };
+    assert!(manager.run_admin(admin_request()).await.is_err());
+    assert!(
+        !manager
+            .change_password(&id, Zeroizing::new("Fixture@2468X".into()))
+            .await
+            .changed
+    );
+    assert!(manager.close_session(&id).is_err());
+
+    let rejected = b"fixture-rejected";
+    let reply_rejected = async {
+        read_command(&mut peer, 999, rejected).await;
+        peer.write_i32(999).await.unwrap();
+        peer.write_i32(0).await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        manager.import_activation(&id, Zeroizing::new(rejected.to_vec())),
+        reply_rejected,
+    );
+    assert!(outcome.unwrap_err().contains("装置拒绝"));
+    assert_eq!(manager.activation_serial(&id).unwrap(), ACTIVATION_SERIAL);
+
+    let license = b"\x00fixture-license\xff";
+    let owner = manager.clone();
+    let challenge_id = id.clone();
+    let import = tokio::spawn(async move {
+        owner.import_activation(&challenge_id, Zeroizing::new(license.to_vec())).await
+    });
+    read_command(&mut peer, 999, license).await;
+    let duplicate = manager.import_activation(&id, Zeroizing::new(license.to_vec()));
+    assert!(tokio::time::timeout(Duration::from_secs(1), duplicate)
+        .await
+        .unwrap()
+        .is_err());
+    peer.write_i32(999).await.unwrap();
+    peer.write_i32(1).await.unwrap();
+    import.await.unwrap().unwrap();
+    assert!(!manager.connection_active(&id));
+    assert!(manager.activation_serial(&id).is_err());
+    assert!(manager.run_admin(admin_request()).await.is_err());
+    assert!(manager.import_activation(&id, Zeroizing::new(license.to_vec())).await.is_err());
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+// 应答命令不匹配或缺失结果字段时，销毁挑战，禁止继续使用结果未确认的连接。
+#[tokio::test]
+async fn security_login_flow_activation_closes_on_invalid_import_reply() {
+    for reply_command in [998, 999] {
+        let manager = Arc::new(SecurityLoginManager::default());
+        let (response, mut peer) = activation_challenge(&manager, credentials(false)).await;
+        let id = response.challenge_id.unwrap();
+        let license = b"fixture-license";
+        let invalid_reply = async {
+            read_command(&mut peer, 999, license).await;
+            peer.write_i32(reply_command).await.unwrap();
+            if reply_command == 998 {
+                peer.write_i32(1).await.unwrap();
+            } else {
+                peer.shutdown().await.unwrap();
+            }
+        };
+        let (outcome, ()) = tokio::join!(
+            manager.import_activation(&id, Zeroizing::new(license.to_vec())),
+            invalid_reply,
+        );
+        assert!(outcome.is_err());
+        assert!(!manager.connection_active(&id));
+        assert!(manager.import_activation(&id, Zeroizing::new(license.to_vec())).await.is_err());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
+// 提交后等待应答时，取消请求、更换目标或撤销平台远程连接都会立即关闭原连接。
+#[tokio::test]
+async fn security_login_flow_activation_revokes_inflight_import() {
+    use crate::{platform_auth::PlatformAuthManager, remote_access::RemoteDevice};
+
+    enum Revocation {
+        CancelRequest,
+        SwitchTarget,
+        DisconnectRemote,
+    }
+
+    for revocation in [
+        Revocation::CancelRequest,
+        Revocation::SwitchTarget,
+        Revocation::DisconnectRemote,
+    ] {
+        let manager = Arc::new(SecurityLoginManager::default());
+        let connection = crate::grpc::connection::ConnectionManager::new("fixture-a:17000".into());
+        let remote = matches!(revocation, Revocation::DisconnectRemote).then(|| {
+            let auth = Arc::new(PlatformAuthManager::test_session("http://127.0.0.1:1".into()));
+            RemoteConnection::new(
+                RemoteDevice {
+                    device_id: "fixture-dsp".into(),
+                    display_name: "测试 DSP".into(),
+                    online: true,
+                    allow_grpc: false,
+                    allow_ssh: true,
+                    services: vec!["vertical-security".into()],
+                    agent_version: "fixture".into(),
+                },
+                auth,
+            )
+            .unwrap()
+        });
+        let mut authentication = credentials(false);
+        authentication.role = 2;
+        authentication.target_changes = Some(connection.connection_target().changes);
+        authentication.remote = remote.clone();
+        let (response, mut peer) = activation_challenge(&manager, authentication).await;
+        let id = response.challenge_id.unwrap();
+        let operator_request = OperatorRequest {
+            session_id: id.clone(),
+            action: "read".into(),
+            kind: "network".into(),
+            revision: None,
+            rows: None,
+        };
+        assert!(manager.run_operator(operator_request).await.is_err());
+
+        let license = b"fixture-license";
+        let owner = manager.clone();
+        let challenge_id = id.clone();
+        let import = tokio::spawn(async move {
+            owner.import_activation(&challenge_id, Zeroizing::new(license.to_vec())).await
+        });
+        read_command(&mut peer, 999, license).await;
+        let expected_error = match revocation {
+            Revocation::CancelRequest => {
+                manager.cancel(&response.request_id).unwrap();
+                "导入已取消"
+            }
+            Revocation::SwitchTarget => {
+                assert!(connection.set_manager_addr("fixture-b:17000".into()));
+                "导入已取消"
+            }
+            Revocation::DisconnectRemote => {
+                remote.unwrap().cancel();
+                "平台远程连接已失效"
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(1), import)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outcome.unwrap_err().contains(expected_error));
+        assert!(manager.activation_serial(&id).is_err());
+        assert!(manager.import_activation(&id, Zeroizing::new(license.to_vec())).await.is_err());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
 }
 
 // 默认密码和设备过期各自触发绑定当前身份的挑战，均不读取业务资料或创建已登录会话。

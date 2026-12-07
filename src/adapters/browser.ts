@@ -92,6 +92,8 @@ import type {
   VerticalSecurityLoginRequest,
   VerticalSecurityOneClickLoginRequest,
   VerticalSecurityLoginResult,
+  VerticalSecurityActivationFileKind,
+  VerticalSecurityActivationExportRequest,
   VerticalSecurityPasswordChangeRequest,
   VerticalSecurityPasswordChangeResult,
   VerticalSecurityAdminRequest,
@@ -2239,6 +2241,21 @@ export const browserApi: typeof tauriApi = {
     steps: [],
   }),
   cancelVerticalSecurityLogin: async (requestId: string): Promise<void> => { void requestId; },
+  exportVerticalSecurityActivation: async (challengeId: string, request: VerticalSecurityActivationExportRequest): Promise<void> => {
+    void challengeId; void request;
+    throw new Error('请在桌面端导出纵密激活申请。');
+  },
+  importVerticalSecurityActivation: async (challengeId: string, licensePath: string): Promise<void> => {
+    void challengeId; void licensePath;
+    throw new Error('请在桌面端导入纵密 License。');
+  },
+  selectVerticalSecurityActivationFile: async (kind: VerticalSecurityActivationFileKind): Promise<string | null> => {
+    void kind;
+    throw new Error('请在桌面端选择纵密激活文件。');
+  },
+  selectVerticalSecurityActivationOutput: async (): Promise<string | null> => {
+    throw new Error('请在桌面端保存纵密激活申请。');
+  },
   isVerticalSecurityLoginActive: async (connectionId: string): Promise<boolean> => { void connectionId; return false; },
   logoutVerticalSecurity: async (sessionId: string): Promise<void> => {
     void sessionId;

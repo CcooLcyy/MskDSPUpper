@@ -29,6 +29,77 @@ pub(super) enum Reply {
     Accepted(LoginInfo),
 }
 
+const ACTIVATION_DETAILS: i32 = 998;
+const ACTIVATION_IMPORT: i32 = 999;
+pub(super) const MAX_LICENSE_BYTES: usize = 256;
+
+pub(super) async fn read_activation_serial<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<String, &'static str> {
+    send_activation_command(stream, ACTIVATION_DETAILS, &[]).await?;
+    let payload_size = read_activation_response(stream, ACTIVATION_DETAILS).await?;
+    if payload_size != 128 {
+        return Err("装置激活资料长度无效");
+    }
+    let mut body = [0; 128];
+    stream
+        .read_exact(&mut body)
+        .await
+        .map_err(|_| "装置激活资料不完整")?;
+    // 原厂使用两个 64 字节字段，只将第一个字段中的序列号用于申请。
+    let serial = std::str::from_utf8(&body[..64])
+        .map_err(|_| "装置序列号编码无效")?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if serial.is_empty() || serial.chars().any(|c| c.is_control() || matches!(c, ',' | '，')) {
+        return Err("装置序列号格式无效");
+    }
+    Ok(serial.into())
+}
+
+pub(super) async fn import_activation_license<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    license: &[u8],
+) -> Result<bool, &'static str> {
+    if !(1..=MAX_LICENSE_BYTES).contains(&license.len()) {
+        return Err("所选 License 文件大小无效");
+    }
+    send_activation_command(stream, ACTIVATION_IMPORT, license).await?;
+    Ok(read_activation_response(stream, ACTIVATION_IMPORT).await? != 0)
+}
+
+async fn send_activation_command<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    command: i32,
+    payload: &[u8],
+) -> Result<(), &'static str> {
+    let mut frame = Zeroizing::new(Vec::with_capacity(8 + payload.len()));
+    frame.extend_from_slice(&command.to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream
+        .write_all(&frame)
+        .await
+        .map_err(|_| "无法发送装置激活请求")?;
+    stream.flush().await.map_err(|_| "无法发送装置激活请求")
+}
+
+async fn read_activation_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    command: i32,
+) -> Result<i32, &'static str> {
+    let reply = stream
+        .read_i32()
+        .await
+        .map_err(|_| "装置激活应答不完整")?;
+    if reply != command {
+        return Err("装置激活应答命令不匹配");
+    }
+    stream
+        .read_i32()
+        .await
+        .map_err(|_| "装置激活应答不完整")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct DeviceInfo {
     pub(super) version: String,

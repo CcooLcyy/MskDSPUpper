@@ -9,6 +9,7 @@ import type {
 } from '../../adapters/types.ts';
 
 export type LoginIdentity = Omit<VerticalSecurityLoginRequest, 'password'>;
+export type ActivationChallenge = { challengeId: string; serial: string };
 
 export function getOneClickLoginUsername(role: VerticalSecurityOneClickLoginRequest['role']): string {
   return role === 1 ? 'admin' : 'secure';
@@ -25,6 +26,17 @@ export function loginContextMatches(request: LoginIdentity, result: VerticalSecu
     && result.target_ip === '11.22.33.44'
     && result.mode === request.mode
     && result.device_id === (request.mode === 'remote' ? request.device_id : null);
+}
+
+export function getActivationChallenge(request: LoginIdentity, result: VerticalSecurityLoginResult): ActivationChallenge | null {
+  if (!loginContextMatches(request, result) || result.state !== 'activation_required' || result.code !== 'license_required'
+    || result.session_id !== null || result.username !== null || result.role !== null
+    || !result.challenge_id?.trim() || !result.activation_serial?.trim()
+    || (result.certificate_group === 'old') !== (result.legacy_compatibility === true)
+    || result.steps.length !== LOGIN_STAGES.length
+    || !LOGIN_STAGES.every(({ id }) => result.steps.some(step => step.id === id
+      && step.state === (id === 'connect' || id === 'tls' ? 'success' : 'pending')))) return null;
+  return { challengeId: result.challenge_id, serial: result.activation_serial };
 }
 
 export function isAuthenticatedLogin(request: LoginIdentity, result: VerticalSecurityLoginResult): boolean {

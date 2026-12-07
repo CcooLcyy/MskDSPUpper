@@ -44,6 +44,10 @@ mod protocol;
 use protocol::{read_login_reply, Reply};
 use sessions::{ConnectionContext, ConnectionKind, StoredConnection};
 
+#[path = "security_activation_request.rs"]
+mod activation_request;
+pub use activation_request::ActivationExportRequest;
+
 #[path = "security_login_lockout.rs"]
 mod lockout;
 pub use lockout::LoginLockStatus;
@@ -175,6 +179,7 @@ pub struct LoginResult {
     device_id: Option<String>,
     session_id: Option<String>,
     challenge_id: Option<String>,
+    activation_serial: Option<String>,
     username: Option<String>,
     role: Option<u8>,
     lock_seconds: Option<u32>,
@@ -196,6 +201,7 @@ impl LoginResult {
             device_id: request.device_id.clone(),
             session_id: None,
             challenge_id: None,
+            activation_serial: None,
             username: None,
             role: None,
             lock_seconds: None,
@@ -275,7 +281,7 @@ impl Drop for RequestGuard<'_> {
 }
 impl SecurityLoginManager {
     fn advance_configuration(inner: &mut LoginInner) -> u64 {
-        tracing::info!("证书配置开始变化，立即取消纵密请求并关闭已有身份和改密连接");
+        tracing::info!("证书配置开始变化，立即取消纵密请求并关闭已保留的连接");
         inner.config_generation = inner.config_generation.wrapping_add(1);
         for sender in inner.pending.values() {
             let _ = sender.send(true);
@@ -286,7 +292,7 @@ impl SecurityLoginManager {
         inner.config_generation
     }
     pub fn cancel_all(&self) {
-        tracing::info!("清理纵密登录请求、临时改密连接与已登录身份，保留进程证书配置");
+        tracing::info!("清理纵密登录请求、临时连接与已登录身份，保留进程证书配置");
         let mut inner = self.inner.lock();
         for cancellation in inner.pending.values() {
             let _ = cancellation.send(true);
@@ -754,7 +760,10 @@ fn apply_reply(result: LoginResult, reply: Reply) -> LoginResult {
             "ukey_attempt_limit",
             "纵密 UKey 连接尝试次数超过限制，请停止重试并检查装置",
         ),
-        Reply::LicenseRequired => ("license_required", "设备要求处理许可，许可流程尚未接入"),
+        Reply::LicenseRequired => (
+            "license_required",
+            "装置要求激活，未取得完整的装置激活资料",
+        ),
         Reply::Accepted(_) => {
             return result.failure(
                 2,
@@ -815,6 +824,49 @@ where
             *seconds,
         );
     }
+    if matches!(reply, Reply::LicenseRequired) {
+        let serial = match tokio::time::timeout(
+            Duration::from_secs(8),
+            protocol::read_activation_serial(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(serial)) => serial,
+            Ok(Err(message)) => return result.failure(2, "activation_details_invalid", message),
+            Err(_) => {
+                return result.failure(
+                    2,
+                    "activation_details_timeout",
+                    "读取装置激活资料超时，请重新登录",
+                );
+            }
+        };
+        let context = ConnectionContext {
+            request_id: result.request_id.clone(),
+            username: credentials.username,
+            role: credentials.role,
+            generation: credentials.generation,
+            kind: ConnectionKind::Activation,
+            device_version: None,
+            activation_serial: Some(serial.clone()),
+            expires_at: Instant::now() + Duration::from_secs(600),
+            remote: credentials.remote,
+            target_changes: credentials.target_changes,
+        };
+        let id = match manager.retain_connection(context, stream, None, tunnel) {
+            Ok(id) => id,
+            Err(message) => return result.failure(2, "activation_unavailable", message),
+        };
+        result.state = "activation_required";
+        result.code = "license_required";
+        result.message = "装置需要激活，请生成申请或导入厂商签发的 License".into();
+        result.challenge_id = Some(id);
+        result.activation_serial = Some(serial);
+        result.steps[2].message = "装置需要先完成激活".into();
+        result.steps[3].message = "激活后重新登录并读取装置资料".into();
+        tracing::info!("已读取纵密激活资料并保留临时连接");
+        return result;
+    }
     let Reply::Accepted(info) = reply else {
         return apply_reply(result, reply);
     };
@@ -830,6 +882,7 @@ where
             generation: credentials.generation,
             kind: ConnectionKind::Challenge,
             device_version: None,
+            activation_serial: None,
             expires_at: Instant::now() + Duration::from_secs(300),
             remote: credentials.remote,
             target_changes: credentials.target_changes,
@@ -885,6 +938,7 @@ where
             generation: credentials.generation,
             kind: ConnectionKind::Authenticated,
             device_version: Some(info.version.clone()),
+            activation_serial: None,
             expires_at: Instant::now() + Duration::from_secs(900),
             remote: credentials.remote,
             target_changes: credentials.target_changes,
@@ -1149,7 +1203,7 @@ async fn connect_and_authenticate(
     }
     let exchange = exchange_credentials_once(&mut stream, &packet);
     let reply = tokio::time::timeout(Duration::from_secs(8), exchange).await;
-    // 只有合法应答可转交临时改密或已认证连接，其余分支关闭流。
+    // 合法应答可转交临时激活、改密或已认证连接，其余分支关闭流。
     match reply {
         Ok(Ok(reply)) => complete_login(manager, result, credentials, stream, reply, connection.tunnel).await,
         Ok(Err(message)) => {
@@ -1598,6 +1652,51 @@ pub async fn run_vertical_security_operator(
     request: OperatorRequest,
 ) -> Result<OperatorResult, String> {
     state.security_login.run_operator(request).await
+}
+#[tauri::command]
+pub async fn export_vertical_security_activation(
+    state: tauri::State<'_, AppState>,
+    challenge_id: String,
+    request: ActivationExportRequest,
+) -> Result<(), String> {
+    validate_request_id(&challenge_id).map_err(str::to_string)?;
+    let serial = state.security_login.activation_serial(&challenge_id)?;
+    tokio::task::spawn_blocking(move || activation_request::export(request, &serial))
+        .await
+        .map_err(|_| "生成激活申请文件失败")??;
+    tracing::info!("已保存纵密激活申请文件");
+    Ok(())
+}
+#[tauri::command]
+pub async fn import_vertical_security_activation(
+    state: tauri::State<'_, AppState>,
+    challenge_id: String,
+    license_path: String,
+) -> Result<(), String> {
+    validate_request_id(&challenge_id).map_err(str::to_string)?;
+    let license = tokio::task::spawn_blocking(move || {
+        let path = Path::new(&license_path);
+        let metadata = path.metadata().map_err(|_| "无法读取所选 License 文件")?;
+        if !metadata.is_file() || !(1..=protocol::MAX_LICENSE_BYTES as u64).contains(&metadata.len())
+        {
+            return Err("请选择厂商签发的 License 文件，文件大小必须在 1 到 256 字节之间");
+        }
+        let file = std::fs::File::open(path).map_err(|_| "无法打开所选 License 文件")?;
+        let mut data = Zeroizing::new(Vec::with_capacity(protocol::MAX_LICENSE_BYTES + 1));
+        file.take(protocol::MAX_LICENSE_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "无法读取所选 License 文件")?;
+        if data.is_empty() || data.len() > protocol::MAX_LICENSE_BYTES {
+            return Err("所选 License 文件大小无效，请重新选择");
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(|_| "读取 License 文件失败")??;
+    state
+        .security_login
+        .import_activation(&challenge_id, license)
+        .await
 }
 #[tauri::command]
 pub fn cancel_vertical_security_login(

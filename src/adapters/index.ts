@@ -50,6 +50,8 @@ export type {
   VerticalSecurityOneClickLoginRequest,
   VerticalSecurityLoginStep,
   VerticalSecurityLoginResult,
+  VerticalSecurityActivationFileKind,
+  VerticalSecurityActivationExportRequest,
   VerticalSecurityPasswordChangeRequest,
   VerticalSecurityPasswordChangeResult,
   VerticalSecurityAdminAction,

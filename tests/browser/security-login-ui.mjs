@@ -66,6 +66,7 @@ async function openFixture(options = {}) {
       deferTarget: false,
       targetReads: [],
       sessionRevisions: new Map(),
+      licenseSelections: [],
     };
     const profile = () => ({
       configured: mock.configured,
@@ -85,7 +86,18 @@ async function openFixture(options = {}) {
         if (command === 'get_vertical_security_login_capabilities') return mock.capabilities;
         if (command === 'get_vertical_security_login_locks') return mock.locks.map(({ deadline, ...lock }) => ({ ...lock, lock_seconds: Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) })).filter(lock => lock.lock_seconds > 0);
         if (command === 'get_vertical_security_certificate_profile') return profile();
-        if (command === 'plugin:dialog|open') return args.options.title.includes('PKCS12') ? 'C:\\fixture\\client.p12' : 'C:\\fixture\\trust.pem';
+        if (command === 'plugin:dialog|open') {
+          if (args.options.title === '选择厂商签发的 License' && mock.deferLicenseSelection) {
+            return new Promise(resolve => mock.licenseSelections.push(resolve));
+          }
+          const files = {
+            '选择身份证明照片': 'fixture-identity.png',
+            '选择地址名称照片': 'fixture-address.png',
+            '选择异地激活说明': 'fixture-note.pdf',
+            '选择厂商签发的 License': 'fixture-license.txt',
+          };
+          return files[args.options.title] ?? (args.options.title.includes('PKCS12') ? 'C:\\fixture\\client.p12' : 'C:\\fixture\\trust.pem');
+        }
         if (command === 'configure_vertical_security_certificate_profile') {
           if (mock.configureError) throw new Error(mock.configureError);
           mock.configured = true;
@@ -95,6 +107,7 @@ async function openFixture(options = {}) {
         if (command === 'check_vertical_security_access') return new Promise((resolve, reject) => mock.checks.push({ resolve, reject }));
         if (command === 'logout_vertical_security') return mock.deferLogout ? new Promise((resolve, reject) => mock.logouts.push({ resolve, reject })) : null;
         if (command === 'cancel_vertical_security_login' || command === 'close_vertical_security_access') return null;
+        if (command === 'import_vertical_security_activation' && mock.activationError) throw new Error(mock.activationError);
         if (command === 'change_vertical_security_password') return new Promise((resolve, reject) => mock.changes.push({ resolve, reject, request: args.request }));
         if (command === 'is_vertical_security_login_active') {
           const revision = mock.sessionRevisions.get(args.connectionId);
@@ -187,6 +200,13 @@ async function resolveLogin(patch = {}) {
 async function requirePasswordChange(patch = {}) {
   await resolveLogin({ state: 'password_change_required', code: 'default_password', message: 'fixture 默认密码必须修改', session_id: null, challenge_id: 'fixture-challenge', device_version: null,
     steps: ['connect', 'tls', 'authenticate', 'initialize'].map(id => ({ id, name: id, state: id === 'initialize' ? 'pending' : 'success', message: id === 'initialize' ? '修改密码后重新登录，再读取装置信息' : 'fixture 阶段完成' })), ...patch });
+}
+async function requireActivation(id = 'fixture-activation') {
+  await resolveLogin({
+    state: 'activation_required', code: 'license_required', activation_serial: 'fixture-serial',
+    session_id: null, challenge_id: id, device_version: null, username: null, role: null,
+    steps: ['connect', 'tls', 'authenticate', 'initialize'].map((stage, index) => ({ id: stage, name: stage, state: index < 2 ? 'success' : 'pending', message: 'fixture 激活阶段' })),
+  });
 }
 const calls = () => page.evaluate(() => window.__securityLoginMock.calls);
 async function assertNoPersistedSecret() {
@@ -482,6 +502,81 @@ try {
     assert.equal((await calls()).some(call => call.command === 'change_vertical_security_password'), false);
   }
   results.push('后台未完成改密的应答拒绝建立身份并清理，不暴露手动改密表单');
+
+  await openFixture();
+  await submitLogin();
+  await requireActivation();
+  const activationModal = () => page.getByRole('dialog', { name: '首次激活纵密装置' });
+  const importLicense = () => activationModal().getByRole('button', { name: '选择并导入 License' }).click();
+  const licenseImported = () => page.getByText('License 导入成功，请重新登录纵密装置。', { exact: true }).waitFor();
+  await activationModal().getByText('fixture-serial', { exact: true }).waitFor();
+  assert.equal(await loginButton().isDisabled(), true);
+  assert.equal(await page.getByText('已登录纵密装置', { exact: true }).count(), 0);
+  await activationModal().getByRole('button', { name: '填写激活申请' }).click();
+  const values = {
+    实施人员姓名: 'fixture-secret-name',
+    实施人员联系方式: '13912345678',
+    实施人员单位名称: '施工单位',
+    省: '测试省',
+    市: '测试市',
+    详细地址: '测试地址',
+    最终用户名称: '测试电站',
+  };
+  for (const [label, value] of Object.entries(values)) await activationModal().getByLabel(label, { exact: true }).fill(value);
+  await activationModal().getByRole('button', { name: '选择身份证明照片' }).click();
+  await activationModal().getByRole('button', { name: '选择地址名称照片' }).click();
+  await activationModal().getByRole('button', { name: '保存激活申请' }).click();
+  await activationModal().getByText('激活申请已保存', { exact: true }).waitFor();
+  const exportedApplication = (await calls()).find(call => call.command === 'export_vertical_security_activation').args;
+  assert.deepEqual(exportedApplication, { challengeId: 'fixture-activation', request: {
+    output_path: '激活申请.zip', name: values.实施人员姓名, phone: values.实施人员联系方式, organization: values.实施人员单位名称,
+    province: values.省, city: values.市, district: '', address: values.详细地址, end_user: values.最终用户名称,
+    identity_path: 'fixture-identity.png', address_photo_path: 'fixture-address.png', remote_note_path: null,
+  } });
+  await assertNoPersistedSecret();
+  await activationModal().getByRole('button', { name: '关闭', exact: true }).click();
+  await page.waitForFunction(() => window.__securityLoginMock.calls.some(call => call.command === 'cancel_vertical_security_login' && call.args.requestId === 'fixture-activation'));
+  await submitLogin();
+  await requireActivation('fixture-next-activation');
+  await importLicense();
+  await licenseImported();
+  assert.equal((await calls()).filter(call => call.command === 'login_vertical_security_one_click').length, 2);
+  assert.deepEqual((await calls()).find(call => call.command === 'import_vertical_security_activation').args, { challengeId: 'fixture-next-activation', licensePath: 'fixture-license.txt' });
+  results.push('直连首次激活可导出申请，关闭后重新登录可导入已有 License，成功后等待手动登录');
+
+  await openFixture({ target: remoteTarget('fixture-activation-dsp', '激活目标 DSP', 8) });
+  await submitLogin();
+  await requireActivation();
+  await activationModal().getByText('当前目标 平台远程 · 激活目标 DSP', { exact: false }).waitFor();
+  await page.evaluate(() => { window.__securityLoginMock.activationError = '装置拒绝该 License'; });
+  await importLicense();
+  await activationModal().getByText('装置拒绝该 License', { exact: true }).waitFor();
+  await page.evaluate(() => { window.__securityLoginMock.deferLicenseSelection = true; });
+  await importLicense();
+  await page.waitForFunction(() => window.__securityLoginMock.licenseSelections.length === 1);
+  await beginTargetChange();
+  await activationModal().waitFor({ state: 'detached' });
+  const replacement = remoteTarget('fixture-replacement-dsp', '新目标 DSP', 9);
+  await finishTargetChange(replacement);
+  await loginButton().waitFor();
+  await page.evaluate(() => {
+    const mock = window.__securityLoginMock;
+    mock.activationError = null;
+    mock.deferLicenseSelection = false;
+    mock.licenseSelections.shift()('fixture-late-license.txt');
+  });
+  assert.equal((await calls()).some(call => call.command === 'cancel_vertical_security_login' && call.args.requestId === 'fixture-activation'), true);
+  const replacementLogin = await submitLogin();
+  assert.equal(replacementLogin.device_id, replacement.device_id);
+  await requireActivation('fixture-replacement-activation');
+  await importLicense();
+  await licenseImported();
+  assert.deepEqual((await calls()).filter(call => call.command === 'import_vertical_security_activation').map(call => call.args), [
+    { challengeId: 'fixture-activation', licensePath: 'fixture-license.txt' },
+    { challengeId: 'fixture-replacement-activation', licensePath: 'fixture-license.txt' },
+  ], '切换目标后迟到的文件选择不能发送导入请求');
+  assert.equal((await calls()).filter(call => call.command === 'login_vertical_security_one_click').length, 2);
+  results.push('平台远程保留导入错误，切换 DSP 时撤销原挑战并丢弃迟到文件，新目标可直接导入 License');
 
   await openFixture();
   await page.getByRole('combobox', { name: '纵密登录角色', exact: true }).click();

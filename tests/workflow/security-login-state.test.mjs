@@ -36,6 +36,25 @@ test('远程会话必须精确匹配当前DSP，不重写原始用户名', () =>
   assert.equal(loginContextMatches(remote, { ...result(), mode: 'remote', device_id: 'other' }), false);
 });
 
+test('首次激活需要当前连接的序列号和独立挑战，且尚未建立身份', () => {
+  for (const identity of [request, { ...request, mode: 'remote', device_id: 'fixture-dsp' }]) {
+    const challenge = {
+      ...result(), mode: identity.mode, device_id: identity.device_id ?? null,
+      state: 'activation_required', code: 'license_required',
+      challenge_id: 'fixture-activation', activation_serial: 'fixture-serial', role: null, username: null, session_id: null,
+      steps: result().steps.map(step => step.id === 'authenticate' || step.id === 'initialize' ? { ...step, state: 'pending' } : step),
+    };
+    assert.deepEqual(loginState.getActivationChallenge(identity, challenge), { challengeId: 'fixture-activation', serial: 'fixture-serial' });
+    assert.equal(isAuthenticatedLogin(identity, challenge), false);
+    for (const [key, value] of Object.entries({
+      request_id: 'other', target_ip: '127.0.0.1', device_id: 'other', activation_serial: ' ', challenge_id: null,
+      session_id: 'unexpected', role: 2, username: 'secure', code: 'unknown', steps: result().steps,
+    })) {
+      assert.equal(loginState.getActivationChallenge(identity, { ...challenge, [key]: value }), null, key);
+    }
+  }
+});
+
 test('能力和证书加载完成前不发登录，ICMP不作为登录条件', () => {
   assert.equal(canAttemptLogin('direct', undefined, null, profile), false);
   assert.equal(canAttemptLogin('direct', undefined, capabilities, null), false);

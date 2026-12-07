@@ -85,6 +85,8 @@ import type {
   VerticalSecurityLoginRequest,
   VerticalSecurityOneClickLoginRequest,
   VerticalSecurityLoginResult,
+  VerticalSecurityActivationFileKind,
+  VerticalSecurityActivationExportRequest,
   VerticalSecurityPasswordChangeRequest,
   VerticalSecurityPasswordChangeResult,
   VerticalSecurityAdminRequest,
@@ -307,6 +309,28 @@ export const api = {
     invoke<VerticalSecurityLoginResult>('login_vertical_security_one_click', { request }),
   cancelVerticalSecurityLogin: (requestId: string) =>
     invoke<void>('cancel_vertical_security_login', { requestId }),
+  exportVerticalSecurityActivation: (challengeId: string, request: VerticalSecurityActivationExportRequest) =>
+    invoke<void>('export_vertical_security_activation', { challengeId, request }),
+  importVerticalSecurityActivation: (challengeId: string, licensePath: string) =>
+    invoke<void>('import_vertical_security_activation', { challengeId, licensePath }),
+  selectVerticalSecurityActivationFile: async (kind: VerticalSecurityActivationFileKind): Promise<string | null> => {
+    const titles = {
+      identity: '选择身份证明照片',
+      address: '选择地址名称照片',
+      remote_note: '选择异地激活说明',
+      license: '选择厂商签发的 License',
+    };
+    const options = { title: titles[kind], directory: false, multiple: false };
+    const selected = await open(kind === 'identity' || kind === 'address'
+      ? { ...options, filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }] }
+      : options);
+    return typeof selected === 'string' ? selected : null;
+  },
+  selectVerticalSecurityActivationOutput: () => save({
+    title: '保存纵密激活申请',
+    defaultPath: '激活申请.zip',
+    filters: [{ name: '纵密激活申请', extensions: ['zip'] }],
+  }),
   logoutVerticalSecurity: (sessionId: string) =>
     invoke<void>('logout_vertical_security', { sessionId }),
   isVerticalSecurityLoginActive: (connectionId: string) =>
