@@ -242,7 +242,8 @@ export default function SecurityAccess() {
               {mode === 'direct' ? '检查直连' : '检查远程通路'}
             </Button>
             <AccessPathConfig key={configTarget} mode={mode} deviceId={deviceId} deviceName={selectedDevice?.display_name}
-              disabled={locked || (mode === 'remote' && !remoteConfigAvailable)} onBusyChange={setPathBusy} onApplied={clearResult} />
+              remoteEndpoint={connection?.endpoint ?? undefined} disabled={locked || (mode === 'remote' && !remoteConfigAvailable)}
+              onBusyChange={setPathBusy} onApplied={clearResult} />
             {busy && !connected && <Button onClick={clearResult}>取消检查</Button>}
           </Space>
           <p className="security-access-action-hint">{mode === 'direct' ? '首次使用先配置访问通路，再手动检查直连。' : '通过所选 DSP 的远程 SSH 配置维护通路，再手动检测纵密管理连接。'}</p>

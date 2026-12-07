@@ -320,6 +320,7 @@ export interface VerticalSecurityCertificateRequest {
 
 export interface VerticalSecurityAccessPathRequest {
   device_id?: string;
+  platform_endpoint?: string;
   upload_account: string;
   auth: LowerUpdateSshAuth;
   sudo_password: string;

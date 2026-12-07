@@ -86,6 +86,7 @@ async function openFixture(options = {}) {
         if (command === 'get_vertical_security_login_locks') return [];
         if (command === 'get_vertical_security_certificate_profile') { if (mock.profileFailure) throw new Error('fixture profile failure'); return profile(); }
         if (command === 'get_lower_update_password') return initial.savedSshPassword ?? null;
+        if (command === 'get_remote_lower_update_credentials') return args.sshUser === 'megsky' ? initial.remoteCredentials ?? null : null;
         if (command === 'configure_vertical_security_access_path') return new Promise((resolve, reject) => { mock.pathResolve = resolve; mock.pathReject = reject; });
         if (command === 'check_vertical_security_access') return new Promise(resolve => { mock.checkResolve = resolve; });
         if (command === 'close_vertical_security_access') return;
@@ -121,7 +122,8 @@ const connectionBar = () => page.locator('.security-access-connection-bar');
 const refreshConnection = () => connectionBar().getByRole('button', { name: '刷新连接状态', exact: true }).click();
 const checkButton = () => page.getByRole('button', { name: /检查直连|检查远程通路/ });
 const configButton = () => page.getByRole('button', { name: /配置纵密访问通路/ });
-const remoteConnection = (deviceId = 'fixture-dsp', active = true) => ({ remote: true, device_id: deviceId, active });
+const remoteEndpoint = 'https://platform.example';
+const remoteConnection = (deviceId = 'fixture-dsp', active = true) => ({ remote: true, device_id: deviceId, endpoint: remoteEndpoint, active });
 async function assertInheritedTarget(deviceId, displayName = deviceId) {
   await connectionBar().getByText('平台远程', { exact: true }).waitFor();
   await page.getByText(`目标 DSP：${displayName}`, { exact: true }).waitFor();
@@ -435,6 +437,28 @@ try {
     assert.equal(await checkButton().isDisabled(), true);
     assert.equal((await sensitiveCalls()).length, 0);
   });
+  await check('远程弹窗按平台、设备和用户名读取凭据，预填后等待用户应用', async () => {
+    const password = 'fixture-platform-ssh';
+    await openFixture({ connection: remoteConnection(), remoteCredentials: {
+      ssh_password: password, sudo_password: '', reuse_ssh_password_for_sudo: true, is_platform_default: true,
+    } });
+    await openPath();
+    await page.waitForFunction(value =>
+      document.querySelector('input[aria-label="访问通路 SSH 密码"]')?.value === value, password);
+    assert.deepEqual((await calls('get_remote_lower_update_credentials'))[0].args, {
+      remote: { endpoint: remoteEndpoint, device_id: 'fixture-dsp' }, sshUser: 'megsky',
+    });
+    assert.equal((await sensitiveCalls()).length, 0);
+    await dialog().getByRole('button', { name: '应用访问通路', exact: true }).click();
+    await page.waitForFunction(() => Boolean(window.__securityPathMock.pathResolve));
+    assert.deepEqual((await calls('configure_vertical_security_access_path'))[0].args.request, {
+      upload_account: 'megsky@remote:22', device_id: 'fixture-dsp', platform_endpoint: remoteEndpoint,
+      auth: { method: 'password', password }, sudo_password: password,
+    });
+    assert.equal(await dialog().getByLabel('访问通路 SSH 密码', { exact: true }).inputValue(), '');
+    await resolvePath();
+    await dialog().getByText('访问通路已应用', { exact: true }).waitFor();
+  });
   await check('远程配置和检查使用模块运维目标，切换目标后清除旧检查结果', async () => {
     await openFixture({ connection: remoteConnection(), remoteAvailable: true });
     await assertInheritedTarget('fixture-dsp', '测试 DSP');
@@ -442,11 +466,11 @@ try {
     await dialog().getByText('目标 DSP：测试 DSP', { exact: true }).waitFor();
     assert.equal(await dialog().getByLabel('访问通路 SSH 上传账号', { exact: true }).count(), 0, '远程模式只输入设备SSH用户名，不输入现场主机地址');
     await dialog().getByLabel('访问通路 SSH 用户名', { exact: true }).fill('fixture');
-    assert.equal(await dialog().getByLabel('访问通路 SSH 密码', { exact: true }).inputValue(), '', '远程目标不得预填真机密码');
+    assert.equal(await dialog().getByLabel('访问通路 SSH 密码', { exact: true }).inputValue(), '', '无凭据时保留空密码');
     await dialog().getByLabel('访问通路 SSH 密码', { exact: true }).fill('fixture-remote-secret');
     await dialog().getByRole('button', { name: '应用访问通路', exact: true }).click();
     await page.waitForFunction(() => Boolean(window.__securityPathMock.pathResolve));
-    assert.deepEqual((await calls('configure_vertical_security_access_path'))[0].args.request, { upload_account: 'fixture@remote:22', device_id: 'fixture-dsp', auth: { method: 'password', password: 'fixture-remote-secret' }, sudo_password: 'fixture-remote-secret' });
+    assert.deepEqual((await calls('configure_vertical_security_access_path'))[0].args.request, { upload_account: 'fixture@remote:22', device_id: 'fixture-dsp', platform_endpoint: remoteEndpoint, auth: { method: 'password', password: 'fixture-remote-secret' }, sudo_password: 'fixture-remote-secret' });
     assert.equal(await configButton().isDisabled(), true);
     assert.equal(await checkButton().isDisabled(), true);
     assert.equal(await dialog().getByLabel('访问通路 SSH 密码', { exact: true }).inputValue(), '');

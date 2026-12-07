@@ -43,6 +43,8 @@ const PHASES: [(&str, &str, &str); 6] = [
 pub struct AccessPathRequest {
     #[serde(default)]
     pub device_id: Option<String>,
+    #[serde(default)]
+    pub platform_endpoint: Option<String>,
     pub upload_account: String,
     #[serde(deserialize_with = "deserialize_auth")]
     pub auth: LowerUpdateSshAuthDto,
@@ -348,6 +350,13 @@ pub async fn configure_vertical_security_access_path(
                 ))
             }
         };
+        if request
+            .platform_endpoint
+            .as_ref()
+            .is_some_and(|expected| expected != &endpoint)
+        {
+            return Ok(not_started("平台登录已切换，已停止通路配置；请重新选择设备"));
+        }
         remote_generation = Some(generation);
         Some(LowerUpdateRemoteTargetDto {
             endpoint,
@@ -431,13 +440,19 @@ mod tests {
 
     // 远程目标必须显式绑定设备，缺省请求仍保留直连兼容。
     #[test]
-    fn remote_path_request_binds_device_without_changing_direct_requests() {
+    fn remote_path_request_binds_platform_and_device_without_changing_direct_requests() {
         let direct: AccessPathRequest = serde_json::from_value(valid_request()).unwrap();
         assert!(direct.device_id.is_none());
+        assert!(direct.platform_endpoint.is_none());
         let mut remote = valid_request();
         remote["device_id"] = json!("field-original");
+        remote["platform_endpoint"] = json!("https://platform.example");
         let request: AccessPathRequest = serde_json::from_value(remote).unwrap();
         assert_eq!(request.device_id.as_deref(), Some("field-original"));
+        assert_eq!(
+            request.platform_endpoint.as_deref(),
+            Some("https://platform.example")
+        );
     }
 
     // 远程请求不允许使用空设备或证书认证进入SSH连接阶段。
