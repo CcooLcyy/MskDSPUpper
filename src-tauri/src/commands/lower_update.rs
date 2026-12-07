@@ -25,7 +25,10 @@ mod remote_update_tests;
 #[cfg(test)]
 #[path = "lower_update_recovery_direct_tests.rs"]
 mod recovery_direct_tests;
-use crate::{grpc::connection::ConnectionManager, state::AppState};
+use crate::{
+    grpc::connection::{ConnectionManager, ConnectionTarget},
+    state::AppState,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State};
@@ -1078,8 +1081,22 @@ async fn execute_user_ssh_command(
     }
 }
 
-/// 仅复用与当前直连 DSP 完全匹配的已保存 SSH 身份，读取 ppp0 地址；不提权。
-pub(super) async fn query_saved_ppp_address(state: &AppState) -> Result<Option<String>, String> {
+fn saved_ppp_ssh_target(
+    history: Vec<LowerUpdateConnectionSettingsDto>,
+    host: &str,
+) -> Option<(LowerUpdateConnectionSettingsDto, LowerUpdateUploadTarget)> {
+    history.into_iter().find_map(|settings| {
+        let target = parse_upload_account(&settings.upload_account).ok()?;
+        super::security_admin_files::matches_sim_target(host, &target.host, false)
+            .then_some((settings, target))
+    })
+}
+
+/// 仅复用与本次直连 DSP 完全匹配的已保存 SSH 身份，读取 ppp0 地址；不提权。
+pub(super) async fn query_saved_ppp_address(
+    state: &AppState,
+    connection: &ConnectionTarget,
+) -> Result<Option<String>, String> {
     use zeroize::Zeroize;
     struct SecretAuth(LowerUpdateSshAuthDto);
     impl Drop for SecretAuth {
@@ -1089,26 +1106,17 @@ pub(super) async fn query_saved_ppp_address(state: &AppState) -> Result<Option<S
             }
         }
     }
-    let snapshot = state.conn_manager.runtime_refresh_snapshot();
-    if snapshot.connection.is_remote() {
+    if connection.remote.is_some() || !matches!(connection.changes.has_changed(), Ok(false)) {
         return Ok(None);
     }
-    let host = snapshot.connection.manager_host();
+    let address = connection.manager_addr.as_str();
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
     let saved = state.settings_store.load()?;
-    let Some(value) = saved.get(super::app_storage::LOWER_UPDATE_CONNECTION_KEY) else {
+    let Some((settings, target)) = saved_ppp_ssh_target(saved_connection_history(&saved)?, host)
+    else {
+        tracing::info!("没有与当前 DSP 匹配的已保存 SSH 连接");
         return Ok(None);
     };
-    let settings: LowerUpdateConnectionSettingsDto =
-        serde_json::from_value(value.clone()).map_err(|_| "已保存的 SSH 连接配置无效")?;
-    let settings = settings.normalize()?;
-    let target = parse_upload_account(&settings.upload_account)?;
-    if !super::security_admin_files::matches_sim_target(
-        &host,
-        &target.host,
-        snapshot.connection.is_remote(),
-    ) {
-        return Ok(None);
-    }
     let auth = match settings.auth_method.as_str() {
         "certificate" => SecretAuth(LowerUpdateSshAuthDto::Certificate),
         "password" if settings.remember_password => {
@@ -1128,17 +1136,21 @@ pub(super) async fn query_saved_ppp_address(state: &AppState) -> Result<Option<S
         }
         _ => return Ok(None),
     };
-    if !state.conn_manager.runtime_refresh_is_current(&snapshot) {
+    let mut changes = connection.changes.clone();
+    if !matches!(changes.has_changed(), Ok(false)) {
         return Ok(None);
     }
     // 只读取固定接口的 IPv4，不接受前端传入的命令、接口或主机。
     let command = "ip -4 -o addr show dev ppp0 2>/dev/null | awk '{split($4,a,\"/\"); print a[1]}'";
-    let output = tokio::time::timeout(
-        Duration::from_secs(8),
-        execute_user_ssh_command(&target, &auth.0, command),
-    )
-    .await;
-    if !state.conn_manager.runtime_refresh_is_current(&snapshot) {
+    let output = tokio::select! {
+        biased;
+        _ = changes.changed() => return Ok(None),
+        output = tokio::time::timeout(
+            Duration::from_secs(8),
+            execute_user_ssh_command(&target, &auth.0, command),
+        ) => output,
+    };
+    if !matches!(changes.has_changed(), Ok(false)) {
         return Ok(None);
     }
     match output {
@@ -5199,6 +5211,32 @@ mod tests {
             reuse_ssh_password_for_sudo: false,
             remember_password: true,
         }
+    }
+
+    #[test]
+    fn csr_ssh_selects_the_connected_dsp_from_update_history() {
+        use super::super::app_storage::{
+            LOWER_UPDATE_CONNECTION_HISTORY_KEY, LOWER_UPDATE_CONNECTION_KEY,
+        };
+        let current = connection_settings();
+        let mut latest = connection_settings();
+        latest.upload_account = "user@other:22".into();
+        let saved = std::collections::BTreeMap::from([
+            (
+                LOWER_UPDATE_CONNECTION_KEY.into(),
+                serde_json::to_value(&latest).unwrap(),
+            ),
+            (
+                LOWER_UPDATE_CONNECTION_HISTORY_KEY.into(),
+                serde_json::to_value([latest, current]).unwrap(),
+            ),
+        ]);
+
+        let history = super::saved_connection_history(&saved).unwrap();
+        let (_, target) = super::saved_ppp_ssh_target(history.clone(), "DEVICE").unwrap();
+        assert_eq!(target.user, "megsky");
+        assert_eq!(target.port, 10022);
+        assert!(super::saved_ppp_ssh_target(history, "missing").is_none());
     }
 
     // 旧最近设置在已有空历史或缺失对应历史时仍补入末尾，已满 20 条时保持容量。

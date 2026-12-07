@@ -35,11 +35,28 @@ pub fn save_vertical_security_file(path: String, data: Vec<u8>) -> Result<String
 pub async fn get_vertical_security_sim_ip(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let text = super::lower_update::query_saved_ppp_address(&state).await?;
+    let manager = state.conn_manager.as_ref();
+    let target = manager.connection_target();
+    if target.remote.is_some() {
+        return Ok(None);
+    }
+
+    let address = super::cellular_dialer::read_direct_status(manager, &target)
+        .await
+        .ok()
+        .filter(|status| status.interface_name == "ppp0")
+        .and_then(|status| file_io::parse_ppp_ipv4(&status.ipv4));
+    if address.is_some() && matches!(target.changes.has_changed(), Ok(false)) {
+        tracing::info!("已从当前 DSP 的拨号状态读取 ppp0 IPv4");
+        return Ok(address);
+    }
+
+    // 旧设备及由外部拨号程序管理的 ppp0 仍通过同一台 DSP 的 SSH 读取。
+    let text = super::lower_update::query_saved_ppp_address(&state, &target).await?;
     let address = text.as_deref().and_then(file_io::parse_ppp_ipv4);
     tracing::info!(
         available = address.is_some(),
-        "当前 DSP 的 SIM 卡地址只读查询完成"
+        "当前 DSP 的 SSH SIM 卡地址查询完成"
     );
     Ok(address)
 }

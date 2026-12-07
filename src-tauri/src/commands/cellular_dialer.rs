@@ -258,6 +258,21 @@ async fn dialer_client(
     Ok(CellularDialerServiceClient::new(channel))
 }
 
+pub(super) async fn read_direct_status(
+    manager: &ConnectionManager,
+    target: &ConnectionTarget,
+) -> CommandResult<DialerStatus> {
+    on_target(manager, DirectTarget::from(target), |address| async move {
+        let mut client = dialer_client(manager, &address).await?;
+        client
+            .get_status(Empty {})
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|error| CellularError::rpc("读取拨号状态", error))
+    })
+    .await
+}
+
 #[tauri::command]
 pub fn get_cellular_target(state: State<'_, AppState>) -> CellularTarget {
     let target = state.conn_manager.connection_target();
