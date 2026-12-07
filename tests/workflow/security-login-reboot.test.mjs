@@ -69,6 +69,7 @@ async function fixture(t, options = {}) {
       const id = cursor++;
       if (!effects.has(id) || deps.some((value, index) => value !== effects.get(id).deps[index])) pendingEffects.push({ id, effect, deps });
     },
+    useLayoutEffect(effect, deps) { react.useEffect(effect, deps); },
   };
   const element = (type, props) => ({ type, props: props ?? {} });
   const widgets = Object.fromEntries(['Alert', 'Badge', 'Button', 'Card', 'Input', 'Select', 'Space', 'Tag'].map(name => [name, name]));
@@ -89,6 +90,7 @@ async function fixture(t, options = {}) {
     if (name === './access-state') return { reportLoginConnectionFailure() {} };
     if (name === './SecurityOperator') return { default: 'SecurityOperator' };
     if (name === './SecurityAdmin') return { default: 'SecurityAdmin' };
+    if (name === './SecurityActivation') return { default: 'SecurityActivation' };
     return require(name);
   };
   loaded._compile(ts.transpileModule(readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText, filename);
