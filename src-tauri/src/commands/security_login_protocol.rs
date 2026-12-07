@@ -37,7 +37,10 @@ pub(super) async fn read_activation_serial<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> Result<String, &'static str> {
     send_activation_command(stream, ACTIVATION_DETAILS, &[]).await?;
-    let payload_size = read_activation_response(stream, ACTIVATION_DETAILS).await?;
+    let (command, payload_size) = read_activation_response(stream).await?;
+    if command != ACTIVATION_DETAILS {
+        return Err("装置激活应答命令不匹配");
+    }
     if payload_size != 128 {
         return Err("装置激活资料长度无效");
     }
@@ -49,7 +52,7 @@ pub(super) async fn read_activation_serial<S: AsyncRead + AsyncWrite + Unpin>(
     // 原厂使用两个 64 字节字段，只将第一个字段中的序列号用于申请。
     let serial = std::str::from_utf8(&body[..64])
         .map_err(|_| "装置序列号编码无效")?
-        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        .trim_matches(|c: char| c <= '\u{20}');
     if serial.is_empty() || serial.chars().any(|c| c.is_control() || matches!(c, ',' | '，')) {
         return Err("装置序列号格式无效");
     }
@@ -64,7 +67,9 @@ pub(super) async fn import_activation_license<S: AsyncRead + AsyncWrite + Unpin>
         return Err("所选 License 文件大小无效");
     }
     send_activation_command(stream, ACTIVATION_IMPORT, license).await?;
-    Ok(read_activation_response(stream, ACTIVATION_IMPORT).await? != 0)
+    // 厂商 sendXu 读完两个大端整数，首字段不参与判断，第二个整数非零表示导入成功。
+    let (_, result) = read_activation_response(stream).await?;
+    Ok(result != 0)
 }
 
 async fn send_activation_command<S: AsyncWrite + Unpin>(
@@ -85,19 +90,16 @@ async fn send_activation_command<S: AsyncWrite + Unpin>(
 
 async fn read_activation_response<S: AsyncRead + Unpin>(
     stream: &mut S,
-    command: i32,
-) -> Result<i32, &'static str> {
-    let reply = stream
+) -> Result<(i32, i32), &'static str> {
+    let first = stream
         .read_i32()
         .await
         .map_err(|_| "装置激活应答不完整")?;
-    if reply != command {
-        return Err("装置激活应答命令不匹配");
-    }
-    stream
+    let second = stream
         .read_i32()
         .await
-        .map_err(|_| "装置激活应答不完整")
+        .map_err(|_| "装置激活应答不完整")?;
+    Ok((first, second))
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -224,8 +224,11 @@ async fn activation_challenge(
         peer.write_i32(998).await.unwrap();
         peer.write_i32(128).await.unwrap();
         let mut serial = [0; 64];
-        serial[..ACTIVATION_SERIAL.len()].copy_from_slice(ACTIVATION_SERIAL.as_bytes());
-        serial[ACTIVATION_SERIAL.len()] = b' ';
+        serial[0] = 0x1f;
+        let end = 1 + ACTIVATION_SERIAL.len();
+        serial[1..end].copy_from_slice(ACTIVATION_SERIAL.as_bytes());
+        serial[end] = b' ';
+        serial[end + 1] = 0x0b;
         peer.write_all(&serial).await.unwrap();
         peer.write_all(&[0xff; 64]).await.unwrap();
     };
@@ -243,7 +246,7 @@ async fn activation_challenge(
     (response, peer)
 }
 
-// 同一连接先取序列号再导入；明确拒绝允许另选文件，成功后必须重新登录。
+// 同一连接先取序列号再导入；只有应答次字段决定结果，成功后必须重新登录。
 #[tokio::test]
 async fn security_login_flow_activation_retries_only_after_rejection_and_closes_on_success() {
     let manager = Arc::new(SecurityLoginManager::default());
@@ -281,7 +284,7 @@ async fn security_login_flow_activation_retries_only_after_rejection_and_closes_
     let rejected = b"fixture-rejected";
     let reply_rejected = async {
         read_command(&mut peer, 999, rejected).await;
-        peer.write_i32(999).await.unwrap();
+        peer.write_i32(0).await.unwrap();
         peer.write_i32(0).await.unwrap();
     };
     let (outcome, ()) = tokio::join!(
@@ -303,8 +306,8 @@ async fn security_login_flow_activation_retries_only_after_rejection_and_closes_
         .await
         .unwrap()
         .is_err());
-    peer.write_i32(999).await.unwrap();
-    peer.write_i32(1).await.unwrap();
+    peer.write_i32(0).await.unwrap();
+    peer.write_i32(-1).await.unwrap();
     import.await.unwrap().unwrap();
     assert!(!manager.connection_active(&id));
     assert!(manager.activation_serial(&id).is_err());
@@ -313,22 +316,20 @@ async fn security_login_flow_activation_retries_only_after_rejection_and_closes_
     assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
 }
 
-// 应答命令不匹配或缺失结果字段时，销毁挑战，禁止继续使用结果未确认的连接。
+// 应答缺失首字段或结果字段时，销毁挑战，禁止继续使用结果未确认的连接。
 #[tokio::test]
 async fn security_login_flow_activation_closes_on_invalid_import_reply() {
-    for reply_command in [998, 999] {
+    for first_field in [None, Some(999)] {
         let manager = Arc::new(SecurityLoginManager::default());
         let (response, mut peer) = activation_challenge(&manager, credentials(false)).await;
         let id = response.challenge_id.unwrap();
         let license = b"fixture-license";
         let invalid_reply = async {
             read_command(&mut peer, 999, license).await;
-            peer.write_i32(reply_command).await.unwrap();
-            if reply_command == 998 {
-                peer.write_i32(1).await.unwrap();
-            } else {
-                peer.shutdown().await.unwrap();
+            if let Some(value) = first_field {
+                peer.write_i32(value).await.unwrap();
             }
+            peer.shutdown().await.unwrap();
         };
         let (outcome, ()) = tokio::join!(
             manager.import_activation(&id, Zeroizing::new(license.to_vec())),
