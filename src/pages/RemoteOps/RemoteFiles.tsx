@@ -95,7 +95,11 @@ function RemoteFileRow({ fileActions, ...rowProps }: RemoteFileRowProps) {
 
 const fileTableComponents = { body: { row: RemoteFileRow } };
 
-export default function RemoteFiles({ sessionId, visible }: { sessionId: string; visible: boolean }) {
+export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
+  sessionId: string;
+  visible: boolean;
+  onTransferChange: (sessionId: string, active: boolean) => void;
+}) {
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [pathInput, setPathInput] = useState('');
   const [directoryError, setDirectoryError] = useState('');
@@ -141,8 +145,9 @@ export default function RemoteFiles({ sessionId, visible }: { sessionId: string;
     return () => {
       directoryGeneration.current += 1;
       operationToken.current = null;
+      onTransferChange(sessionId, false);
     };
-  }, [readDirectory]);
+  }, [onTransferChange, readDirectory, sessionId]);
 
   function startOperation(operation: ActiveOperation) {
     if (operationToken.current || directoryBusy) return null;
@@ -163,6 +168,7 @@ export default function RemoteFiles({ sessionId, visible }: { sessionId: string;
     const transfer: ActiveDownload = { kind: 'download', path, name: entry.name, directory: entry.kind === 'directory', progress: null };
     const token = startOperation(transfer);
     if (!token) return;
+    onTransferChange(sessionId, true);
     try {
       const progress = new Channel<DownloadProgress>(value => {
         if (operationToken.current === token) setActiveOperation({ ...transfer, progress: value });
@@ -173,6 +179,7 @@ export default function RemoteFiles({ sessionId, visible }: { sessionId: string;
         setOperationFeedback({ type: 'error', title: `下载失败：${sshUiError(error)}`, downloadPath: path });
       }
     } finally {
+      if (operationToken.current === token) onTransferChange(sessionId, false);
       endOperation(token);
     }
   }
@@ -190,6 +197,7 @@ export default function RemoteFiles({ sessionId, visible }: { sessionId: string;
       if (!paths.length) return;
 
       requested = true;
+      onTransferChange(sessionId, true);
       const count = await invoke<number>('remote_ssh_upload', { sessionId, directory, paths });
       if (operationToken.current === token) setOperationFeedback({ type: 'success', title: `已上传 ${count} 项` });
     } catch (error) {
@@ -198,7 +206,10 @@ export default function RemoteFiles({ sessionId, visible }: { sessionId: string;
         setOperationFeedback({ type: 'error', title: `${action}：${sshUiError(error)}` });
       }
     } finally {
-      if (requested && operationToken.current === token) await readDirectory(directory);
+      if (requested && operationToken.current === token) {
+        onTransferChange(sessionId, false);
+        await readDirectory(directory);
+      }
       endOperation(token);
     }
   }
@@ -290,7 +301,7 @@ export default function RemoteFiles({ sessionId, visible }: { sessionId: string;
         {downloadInPreview && <DownloadStatus transfer={download} />}
         {feedbackInPreview && feedback}
       </>} />}
-    <Modal open={deleteTarget !== null}
+    <Modal open={visible && deleteTarget !== null}
       title={deleteTarget?.kind === 'directory' ? '确认删除远程文件夹' : '确认删除远程文件'}
       okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }}
       confirmLoading={deleting} cancelButtonProps={{ disabled: deleting, autoFocus: true }}

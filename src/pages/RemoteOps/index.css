@@ -14,8 +14,8 @@
 
 .remote-ops-workspace,
 .remote-ops-workspace > .ant-card-body,
-.remote-ops-tabs,
-.remote-ops-tabs > .ant-tabs-content-holder,
+:is(.remote-ops-tabs, .remote-ops-terminal-tabs),
+:is(.remote-ops-tabs, .remote-ops-terminal-tabs) > .ant-tabs-content-holder,
 .remote-ops-tabs .ant-tabs-content,
 .remote-ops-tabs .ant-tabs-tabpane-active {
   display: flex;
@@ -32,6 +32,10 @@
 
 .remote-ops-tabs {
   min-height: 120px;
+}
+
+.remote-ops-terminal-tabs > .ant-tabs-nav {
+  margin-bottom: 6px;
 }
 
 .remote-ops-controls {

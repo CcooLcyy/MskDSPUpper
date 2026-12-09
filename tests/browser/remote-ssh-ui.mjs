@@ -756,6 +756,64 @@ try {
     });
     assert.equal(await page.evaluate(() => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_upload').length), 2);
     results.push('平台暂不可用时使用本机默认 SSH 凭据直连浏览，登录失效关闭会话并忽略迟到的本地选择');
+
+    await page.goto(fixtureUrl);
+    await openWorkspace();
+    await page.waitForFunction(() => window.__sshMock.resolveOpen);
+    await page.evaluate(() => {
+      const mock = window.__sshMock;
+      mock.firstTabEvents = mock.events;
+      mock.resolveOpen('fixture-tab-a');
+      mock.events.onmessage({ type: 'connected' });
+    });
+    const sshSection = page.getByRole('tab', { name: 'SSH 终端', exact: true });
+    const filesSection = page.getByRole('tab', { name: '远程文件', exact: true });
+    const sshTab = number => page.getByRole('tab', { name: `SSH ${number}`, exact: true });
+    const addSshTab = page.getByRole('button', { name: '新建 SSH 标签', exact: true });
+    const connectedNotice = page.getByText('SSH 已连接', { exact: true });
+    const terminalRows = page.locator('.xterm-rows:visible');
+    await connectedNotice.waitFor();
+    assert.ok((await sshTab(1).boundingBox()).y > (await sshSection.boundingBox()).y);
+    await addSshTab.click();
+    await page.waitForFunction(() => window.__sshMock.events !== window.__sshMock.firstTabEvents);
+    await page.evaluate(() => {
+      const mock = window.__sshMock;
+      const output = text => ({ type: 'data', bytes: Array.from(new TextEncoder().encode(text)) });
+      mock.resolveOpen('fixture-tab-b');
+      mock.events.onmessage({ type: 'connected' });
+      mock.firstTabEvents.onmessage(output('session A output'));
+      mock.events.onmessage(output('session B output'));
+    });
+    await connectedNotice.waitFor();
+    await terminalRows.getByText('session B output').waitFor();
+    assert.equal(await terminalRows.getByText('session A output').count(), 0);
+    await sshTab(1).click();
+    await terminalRows.getByText('session A output').waitFor();
+    assert.equal(await terminalRows.getByText('session B output').count(), 0);
+    await filesSection.click();
+    await sshTab(1).waitFor({ state: 'hidden' });
+    await page.getByRole('row', { name: /logs/ }).getByRole('cell', { name: '目录', exact: true }).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '下载', exact: true }).click();
+    await page.waitForFunction(() => window.__sshMock.calls.some(call =>
+      call.command === 'remote_ssh_download' && call.sessionId === 'fixture-tab-a'));
+    await sshSection.click();
+    await sshTab(2).click();
+    await filesSection.click();
+    await page.getByText('正在下载 logs', { exact: true }).waitFor();
+    await sshSection.click();
+    await page.locator('.ant-tabs-tab').filter({ has: sshTab(1) })
+      .getByRole('button', { name: '关闭 SSH 标签', exact: true }).click();
+    const closeTabDialog = page.getByRole('dialog', { name: '关闭 SSH 标签？', exact: true });
+    await closeTabDialog.getByRole('button', { name: '关闭标签', exact: true }).click();
+    await sshTab(1).waitFor({ state: 'detached' });
+    await terminalRows.getByText('session B output').waitFor();
+    await filesSection.click();
+    await page.waitForFunction(() => window.__sshMock.calls.some(call =>
+      call.command === 'remote_ssh_read_dir' && call.sessionId === 'fixture-tab-b'));
+    const closedTabs = await page.evaluate(() => window.__sshMock.calls
+      .filter(call => call.command === 'remote_ssh_close').map(call => call.sessionId));
+    assert.deepEqual(closedTabs, ['fixture-tab-a']);
+    results.push('两行标签布局、终端输出隔离、文件传输保活和关闭标签后的会话切换');
   }
   assert.deepEqual(failures, [], '页面不应存在未捕获异常');
   const report = { results, pageErrors: failures, output };
