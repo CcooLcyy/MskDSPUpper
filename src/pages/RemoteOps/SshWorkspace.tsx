@@ -1,7 +1,8 @@
 import { useCallback, useReducer, useState } from 'react';
 import { Alert, Button, Card, Modal, Tabs, Typography } from 'antd';
+import { PlusOutlined } from '@ant-design/icons';
 import type { ModuleOpsMaintenanceTarget } from '../../utils/module-ops-maintenance';
-import { initialSshTabs, sshTabLimit, sshTabsReducer, type SshTerminalStatus } from '../../utils/remote-ssh-tabs';
+import { initialSshTabs, sshTabsReducer, type SshTerminalStatus } from '../../utils/remote-ssh-tabs';
 import RemoteFiles from './RemoteFiles';
 import SshTerminal from './SshTerminal';
 
@@ -71,12 +72,12 @@ export default function SshWorkspace({ target, canOpen, visible }: {
     <Tabs className="remote-ops-tabs" activeKey={section} onChange={setSection} destroyOnHidden={false} items={[
       { key: 'terminal', label: 'SSH 终端', children: <Tabs className="remote-ops-terminal-tabs"
         type="editable-card" size="small" activeKey={activeKey} animated={false} destroyOnHidden={false}
-        hideAdd={!shouldConnect || tabs.length >= sshTabLimit}
-        locale={{ addAriaLabel: '新建 SSH 标签', removeAriaLabel: '关闭 SSH 标签' }}
+        hideAdd locale={{ removeAriaLabel: '关闭 SSH 标签' }}
+        tabBarExtraContent={{ right: <Button size="small" icon={<PlusOutlined />} aria-label="新建 SSH 标签"
+          title="新建 SSH 标签" disabled={!shouldConnect} onClick={() => dispatch({ type: 'add' })} /> }}
         onChange={key => dispatch({ type: 'select', key })}
         onEdit={(key, action) => {
-          if (action === 'add') dispatch({ type: 'add' });
-          else if (typeof key === 'string') requestClose(key);
+          if (action === 'remove' && typeof key === 'string') requestClose(key);
         }}
         items={tabs.map(tab => ({
           key: tab.key,

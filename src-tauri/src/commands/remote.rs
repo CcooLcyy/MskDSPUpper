@@ -350,9 +350,6 @@ pub async fn remote_ssh_open(
     if !auth.remote_generation_valid(generation) {
         return Err("平台登录已切换，请重新连接".into());
     }
-    if sessions.len() >= 4 {
-        return Err("终端数量已达到上限，请先关闭现有终端".into());
-    }
     let worker_manager = manager.clone();
     let worker_id = id.clone();
     let task = tokio::spawn(async move {

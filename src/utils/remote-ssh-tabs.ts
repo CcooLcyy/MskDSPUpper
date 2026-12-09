@@ -24,8 +24,6 @@ type SshTabsAction =
   | { type: 'retry'; key: string }
   | { type: 'status'; key: string; revision: number; status: SshTerminalStatus };
 
-export const sshTabLimit = 4;
-
 function newTab(number: number): SshTab {
   return { key: String(number), number, revision: 0, status: { kind: 'initializing' } };
 }
@@ -44,7 +42,6 @@ function withTabs(state: SshTabsState, tabs: SshTab[]): SshTabsState {
 
 export function sshTabsReducer(state: SshTabsState, action: SshTabsAction): SshTabsState {
   if (action.type === 'add') {
-    if (state.tabs.length >= sshTabLimit) return state;
     const tab = newTab(state.nextNumber);
     return { ...state, tabs: [...state.tabs, tab], activeKey: tab.key, nextNumber: state.nextNumber + 1 };
   }

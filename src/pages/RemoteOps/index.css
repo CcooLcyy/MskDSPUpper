@@ -38,6 +38,10 @@
   margin-bottom: 6px;
 }
 
+.remote-ops-terminal-tabs > .ant-tabs-nav .ant-tabs-extra-content {
+  padding-inline-start: 8px;
+}
+
 .remote-ops-controls {
   display: flex;
   flex-wrap: wrap;

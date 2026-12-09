@@ -814,6 +814,35 @@ try {
       .filter(call => call.command === 'remote_ssh_close').map(call => call.sessionId));
     assert.deepEqual(closedTabs, ['fixture-tab-a']);
     results.push('两行标签布局、终端输出隔离、文件传输保活和关闭标签后的会话切换');
+
+    await sshSection.click();
+    await page.setViewportSize({ width: 400, height: 1000 });
+    for (let number = 3; number <= 8; number += 1) {
+      await addSshTab.click();
+      await page.waitForFunction(count => window.__sshMock.calls.filter(call => call.command === 'remote_ssh_open').length === count, number);
+      await page.evaluate(id => {
+        const mock = window.__sshMock;
+        mock.resolveOpen(id);
+        mock.events.onmessage({ type: 'connected' });
+      }, `fixture-tab-${number}`);
+      await connectedNotice.waitFor();
+    }
+    const tabStrip = page.locator('.remote-ops-terminal-tabs > .ant-tabs-nav .ant-tabs-nav-wrap');
+    const tabList = tabStrip.locator('.ant-tabs-nav-list');
+    const scrolledRight = ([list, expected]) => {
+      const offset = list.parentElement.getBoundingClientRect().left - list.getBoundingClientRect().left;
+      return expected ? offset > 1 : Math.abs(offset) < 1;
+    };
+    const tabListHandle = await tabList.elementHandle();
+    await page.waitForFunction(scrolledRight, [tabListHandle, true]);
+    const addPosition = await addSshTab.boundingBox();
+    await tabStrip.hover();
+    await page.mouse.wheel(0, -1000);
+    await page.waitForFunction(scrolledRight, [tabListHandle, false]);
+    await page.mouse.wheel(0, 1000);
+    await page.waitForFunction(scrolledRight, [tabListHandle, true]);
+    assert.deepEqual(await addSshTab.boundingBox(), addPosition);
+    results.push('可连续新建多个 SSH 标签，滚轮左右浏览标签时新建按钮固定在右侧');
   }
   assert.deepEqual(failures, [], '页面不应存在未捕获异常');
   const report = { results, pageErrors: failures, output };
