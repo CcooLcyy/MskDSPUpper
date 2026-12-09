@@ -38,6 +38,11 @@
   margin-bottom: 6px;
 }
 
+.remote-ops-terminal-tabs.ant-tabs > .ant-tabs-nav > .ant-tabs-nav-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
 .remote-ops-terminal-tabs > .ant-tabs-nav .ant-tabs-extra-content {
   padding-inline-start: 8px;
 }

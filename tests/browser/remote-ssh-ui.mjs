@@ -770,10 +770,17 @@ try {
     const filesSection = page.getByRole('tab', { name: '远程文件', exact: true });
     const sshTab = number => page.getByRole('tab', { name: `SSH ${number}`, exact: true });
     const addSshTab = page.getByRole('button', { name: '新建 SSH 标签', exact: true });
+    const expectAddAfterTab = async number => {
+      const tab = await page.locator('.ant-tabs-tab').filter({ has: sshTab(number) }).boundingBox();
+      const add = await addSshTab.boundingBox();
+      const gap = add.x - (tab.x + tab.width);
+      assert.ok(gap >= 0 && gap <= 16, `新建按钮应紧跟 SSH ${number}，实际间距为 ${gap}px`);
+    };
     const connectedNotice = page.getByText('SSH 已连接', { exact: true });
     const terminalRows = page.locator('.xterm-rows:visible');
     await connectedNotice.waitFor();
     assert.ok((await sshTab(1).boundingBox()).y > (await sshSection.boundingBox()).y);
+    await expectAddAfterTab(1);
     await addSshTab.click();
     await page.waitForFunction(() => window.__sshMock.events !== window.__sshMock.firstTabEvents);
     await page.evaluate(() => {
@@ -785,6 +792,7 @@ try {
       mock.events.onmessage(output('session B output'));
     });
     await connectedNotice.waitFor();
+    await expectAddAfterTab(2);
     await terminalRows.getByText('session B output').waitFor();
     assert.equal(await terminalRows.getByText('session A output').count(), 0);
     await sshTab(1).click();
