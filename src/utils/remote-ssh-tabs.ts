@@ -19,7 +19,9 @@ interface SshTabsState {
 
 type SshTabsAction =
   | { type: 'add' }
-  | { type: 'select' | 'close' | 'retry'; key: string }
+  | { type: 'select'; key: string }
+  | { type: 'close'; key: string }
+  | { type: 'retry'; key: string }
   | { type: 'status'; key: string; revision: number; status: SshTerminalStatus };
 
 export const sshTabLimit = 4;
