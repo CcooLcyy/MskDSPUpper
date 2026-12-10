@@ -1,0 +1,114 @@
+.iec104-point-workspace {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.iec104-current-connection,
+.iec104-point-toolbar,
+.iec104-point-selection {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid #3e3e42;
+  background: #2d2d30;
+}
+
+.iec104-current-connection {
+  background: #262628;
+}
+
+.iec104-current-connection-name,
+.iec104-point-heading,
+.iec104-point-search,
+.iec104-point-commands,
+.iec104-connection-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.iec104-current-connection-name {
+  max-width: 100%;
+}
+
+.iec104-current-connection-name > :first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.iec104-current-connection-name > :last-child {
+  min-width: 0;
+}
+
+.iec104-point-heading,
+.iec104-point-commands,
+.iec104-connection-actions {
+  flex-wrap: wrap;
+}
+
+.iec104-point-search {
+  flex: 1 1 200px;
+}
+
+.iec104-point-search .ant-input-affix-wrapper {
+  min-width: 0;
+  max-width: 260px;
+}
+
+.iec104-point-commands {
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+
+.iec104-point-workspace .protocol-point-filter-panel {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.iec104-point-filter-select {
+  flex: 0 1 188px;
+  min-width: 0;
+}
+
+.iec104-point-workspace > .protocol-table-scroll {
+  flex: 1 1 auto;
+  min-height: 112px;
+}
+
+.iec104-point-empty {
+  display: flex;
+  flex: 1 0 112px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+}
+
+.iec104-connection-details {
+  display: grid;
+  gap: 8px;
+  width: min(420px, calc(100vw - 40px));
+  max-height: min(62dvh, 480px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.iec104-connection-details summary {
+  margin-block: 4px;
+}
+
+.iec104-connection-actions {
+  justify-content: flex-end;
+}

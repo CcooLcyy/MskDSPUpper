@@ -63,7 +63,7 @@ test('IEC104 IOA 筛选仅匹配所选业务类别', () => {
 test('IEC104 页面使用 IOA 业务类别筛选并显示归类结果', () => {
   assert.match(pageSource, /const \[ioaCategoryFilter, setIoaCategoryFilter\] = useState<IoaCategoryFilterKey>\(\)/);
   assert.match(pageSource, /matchesIoaCategoryFilter\(point\.ioa, ioaCategoryFilter\)/);
-  assert.match(pageSource, /placeholder="全部业务类别"[\s\S]*options=\{IOA_CATEGORY_FILTER_OPTIONS\}/);
+  assert.match(pageSource, /placeholder="全部 IOA 类别"[\s\S]*options=\{IOA_CATEGORY_FILTER_OPTIONS\}/);
   assert.match(pageSource, /getIoaCategoryFilterByIoa\(ioa\)[\s\S]*getIoaCategoryLabel\(category\)/);
   assert.match(pageSource, /business_type/);
   assert.match(pageSource, /业务类型/);

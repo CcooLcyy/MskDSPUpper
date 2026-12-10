@@ -423,81 +423,6 @@
   overflow: hidden;
 }
 
-.iec104-page .protocol-top-row {
-  display: flex;
-  align-items: stretch;
-}
-
-.iec104-connection-shell {
-  display: flex;
-  min-width: 0;
-}
-
-.iec104-connection-card {
-  display: flex;
-  width: 100%;
-  min-width: 0;
-  flex-direction: column;
-}
-
-.iec104-connection-card > .ant-card-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-}
-
-.iec104-connection-card .ant-card-head {
-  min-height: 52px;
-}
-
-.iec104-connection-card .ant-card-head-title,
-.iec104-connection-card .ant-card-extra {
-  min-width: 0;
-}
-
-.iec104-connection-card .ant-card-extra {
-  max-width: 76%;
-}
-
-.iec104-connection-title {
-  min-width: 0;
-  row-gap: 4px;
-}
-
-.iec104-connection-name {
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.iec104-connection-actions {
-  justify-content: flex-end;
-  row-gap: 4px;
-}
-
-.iec104-connection-descriptions .ant-descriptions-item-content {
-  min-width: 0;
-}
-
-.iec104-connection-empty {
-  display: grid;
-  min-height: 126px;
-  place-items: center;
-}
-
-.iec104-last-error {
-  margin-top: 14px;
-}
-
-.iec104-page .protocol-point-card .ant-card-extra {
-  max-width: 80%;
-}
-
-.iec104-page .protocol-point-card .ant-card-extra > .ant-space {
-  justify-content: flex-end;
-}
-
 .iec104-import-batch-toolbar {
   display: flex;
   align-items: center;
@@ -1014,9 +939,7 @@
   .modbus-page .modbus-connection-card .ant-card-extra,
   .modbus-page .protocol-point-card .ant-card-extra,
   .dlt645-page .dlt645-connection-card .ant-card-extra,
-  .dlt645-page .protocol-point-card .ant-card-extra,
-  .iec104-page .iec104-connection-card .ant-card-extra,
-  .iec104-page .protocol-point-card .ant-card-extra {
+  .dlt645-page .protocol-point-card .ant-card-extra {
     max-width: 100%;
   }
 }
@@ -1074,9 +997,7 @@
   .modbus-connection-card .ant-card-extra,
   .modbus-page .protocol-point-card .ant-card-extra,
   .dlt645-page .dlt645-connection-card .ant-card-extra,
-  .dlt645-page .protocol-point-card .ant-card-extra,
-  .iec104-page .iec104-connection-card .ant-card-extra,
-  .iec104-page .protocol-point-card .ant-card-extra {
+  .dlt645-page .protocol-point-card .ant-card-extra {
     width: 100%;
   }
 
@@ -1133,14 +1054,8 @@
 
   .modbus-connection-actions,
   .modbus-page .protocol-point-card .ant-card-extra > .ant-space,
-  .dlt645-connection-actions,
-  .iec104-connection-actions,
-  .iec104-page .protocol-point-card .ant-card-extra > .ant-space {
+  .dlt645-connection-actions {
     justify-content: flex-start;
-  }
-
-  .iec104-connection-name {
-    max-width: min(52vw, 240px);
   }
 }
 

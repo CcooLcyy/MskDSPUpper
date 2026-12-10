@@ -13,6 +13,7 @@ import {
   InputNumber,
   message,
   Modal,
+  Popover,
   Popconfirm,
   Row,
   Select,
@@ -43,6 +44,7 @@ import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useSearchParams } from 'react-router-dom';
 import Iec104PointTable from './PointTable';
+import Iec104ConnectionPicker, { Iec104ConnectionStatusDot } from './ConnectionPicker';
 import BatchEditFields from './BatchEditFields';
 import ManualSimulationEditor from './ManualSimulationEditor';
 import SimulationPeriodicControl from './SimulationPeriodicControl';
@@ -143,6 +145,7 @@ import {
   getIec104FixedValueError,
   normalizeIec104FixedValueFields,
 } from './fixed-value';
+import './point-workspace.css';
 
 const { Text } = Typography;
 
@@ -196,6 +199,15 @@ const CONNECTION_STATE_LABEL_MAP: Record<number, string> = {
   1: 'TCP 已断开',
   0: 'TCP 状态未知',
 };
+
+const getConnectionStateColor = (link: Iec104LinkInfo) =>
+  CONNECTION_STATE_COLOR_MAP[link.state === 1 ? 0 : link.connection_state] ?? CONNECTION_STATE_COLOR_MAP[0];
+
+const getConnectionStateLabel = (link: Iec104LinkInfo) => link.state === 1
+  ? '链路已停止，TCP 未连接'
+  : CONNECTION_STATE_LABEL_MAP[link.connection_state] ?? CONNECTION_STATE_LABEL_MAP[0];
+
+const EMPTY_POINTS: Iec104Point[] = [];
 
 const DEFAULT_POINT_FORM_VALUES = DEFAULT_IEC104_ENGINEERING_DECIMALS;
 const DEFAULT_POINT_ENGINEERING_FIELDS = createIec104EngineeringFields(DEFAULT_POINT_FORM_VALUES);
@@ -549,6 +561,17 @@ const IoaInput: React.FC<IoaInputProps> = ({
 const formatEndpoint = (ep: { ip: string; port: number } | null): string =>
   ep ? `${ep.ip}:${ep.port}` : '-';
 
+const getEndpointLabel = ({ config }: Iec104LinkInfo) =>
+  config ? formatEndpoint(config.role === ROLE_SERVER ? config.local : config.remote) : '-';
+
+const getRoleLabel = ({ config }: Iec104LinkInfo) => {
+  if (!config) return '-';
+  const role = ROLE_LABELS[config.role] ?? '未知角色';
+  if (config.station_role === STATION_ROLE_MASTER) return `控制站 · ${role}`;
+  if (config.station_role === STATION_ROLE_SLAVE) return `被控站 · ${role}`;
+  return role;
+};
+
 const formatAllowedClientIp = (ep: { ip: string; port: number } | null): string => {
   const ip = ep?.ip.trim();
   return !ip || ip === '0.0.0.0' || ip === '::' ? '任意来源' : ip;
@@ -584,7 +607,10 @@ const isSimulationSupported = (config: Iec104LinkConfig | null | undefined): boo
 const IEC104: React.FC = () => {
   const [links, setLinks] = useState<Iec104LinkInfo[]>([]);
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
+  const [connectionPickerOpen, setConnectionPickerOpen] = useState(false);
+  const [connectionDetailsOpen, setConnectionDetailsOpen] = useState(false);
   const [points, setPoints] = useState<Iec104Point[]>([]);
+  const [pointTableRead, setPointTableRead] = useState<{ connName: string; error: string | null } | null>(null);
   const [simulationSnapshot, setSimulationSnapshot] = useState<Iec104SimulationSnapshot | null>(null);
   const [simulationLoading, setSimulationLoading] = useState(false);
   const [simulationModalOpen, setSimulationModalOpen] = useState(false);
@@ -727,6 +753,9 @@ const IEC104: React.FC = () => {
   const selectedLink = links.find(
     (l) => l.config?.conn_name === selectedConn,
   ) ?? null;
+  const activePointTableRead = pointTableRead?.connName === selectedConn ? pointTableRead : null;
+  const pointTableReady = activePointTableRead !== null && activePointTableRead.error === null;
+  const pointTableError = activePointTableRead?.error;
   const selectedSlaveStation = isSlaveStationConfig(selectedLink?.config);
   const pointFixedValueAvailable = canUseIec104FixedValue({
     ioa: pointIoa, point_type: pointType, business_type: pointBusinessType,
@@ -739,8 +768,8 @@ const IEC104: React.FC = () => {
   const remoteEndpointIpSpan = linkRole === ROLE_CLIENT ? 18 : 9;
   const remoteEndpointPortSpan = linkRole === ROLE_CLIENT ? 6 : 3;
   const realtimeTags = useMemo(
-    () => points.map((point) => point.tag),
-    [points],
+    () => pointTableReady ? points.map((point) => point.tag) : [],
+    [points, pointTableReady],
   );
   const realtimeQueryMode: ProtocolRealtimeQueryMode = isSlaveStationConfig(selectedLink?.config)
     ? 'destination'
@@ -807,9 +836,17 @@ const IEC104: React.FC = () => {
     setPointTypeFilter(undefined);
     setIoaCategoryFilter(undefined);
   }, []);
-  const actionsDisabled = simulationLoading
+  const handleSelectConnection = useCallback((connName: string) => {
+    setSelectedConn(connName);
+    setConnectionPickerOpen(false);
+    if (connName !== selectedConn) {
+      setSelectedPointTags([]);
+      setPointDeleteConfirmMode(null);
+      clearPointFilters();
+    }
+  }, [clearPointFilters, selectedConn]);
+  const connectionActionsDisabled = simulationLoading
     || manualSimulationConn !== null
-    || pointsLoading
     || pointSubmitting
     || importSubmitting
     || runtimeAction !== null
@@ -819,7 +856,15 @@ const IEC104: React.FC = () => {
     || batchPointModalOpen
     || importPointModalOpen
     || ioaAdjustModalOpen;
-  const pointDeleteDisabled = !selectedConn || points.length === 0 || actionsDisabled;
+  const actionsDisabled = connectionActionsDisabled || pointsLoading;
+  const pointActionsDisabled = actionsDisabled || !pointTableReady;
+  const pointDeleteDisabled = points.length === 0 || pointActionsDisabled;
+  const showPointSelectionActions = pointTableView === 'config' && selectedPointTags.length > 0;
+  const hiddenSelectedPointCount = useMemo(() => {
+    if (selectedPointTags.length === 0 || !hasPointFilters) return 0;
+    const visibleTags = new Set(visiblePoints.map((point) => point.tag));
+    return selectedPointTags.filter((tag) => !visibleTags.has(tag)).length;
+  }, [hasPointFilters, selectedPointTags, visiblePoints]);
   const selectedPointDeleteDisabled = pointDeleteDisabled
     || pointTableView !== 'config'
     || selectedPointTags.length === 0;
@@ -974,15 +1019,9 @@ const IEC104: React.FC = () => {
           count: list.length,
           silent: Boolean(options?.silent),
         });
-        setSelectedConn((current) => {
-          if (current && !list.some((item) => item.config?.conn_name === current)) {
-            return null;
-          }
-          if (!current && list.length === 1 && list[0].config?.conn_name) {
-            return list[0].config.conn_name;
-          }
-          return current;
-        });
+        setSelectedConn((current) => current && list.some((item) => item.config?.conn_name === current)
+          ? current
+          : list.find((item) => item.config?.conn_name && item.state !== 3)?.config?.conn_name ?? null);
       } catch (error) {
         const errorText = formatErrorText(error);
         setLinks((current) => current.map((link) => ({ ...link, connection_state: 0 })));
@@ -1012,6 +1051,7 @@ const IEC104: React.FC = () => {
       const requestId = pointLoadRequestRef.current + 1;
       pointLoadRequestRef.current = requestId;
       setPoints([]);
+      setPointTableRead(null);
       setSimulationSnapshot(null);
       setPointsLoading(true);
       try {
@@ -1023,12 +1063,12 @@ const IEC104: React.FC = () => {
           setPoints(pt.points.map((point) => normalizeIec104PointEngineeringFields(
             normalizeIec104FixedValueFields(normalizeRemoteControlFields(point)),
           )));
+          setPointTableRead({ connName, error: null });
         } catch (error) {
           if (requestId !== pointLoadRequestRef.current) {
             return;
           }
-          setPoints([]);
-          messageApi.error(`加载 IEC104 点表失败: ${error}`);
+          setPointTableRead({ connName, error: formatErrorText(error) || '暂时无法读取点表' });
           return;
         }
 
@@ -1048,7 +1088,7 @@ const IEC104: React.FC = () => {
         }
       }
     },
-    [messageApi],
+    [],
   );
 
   const handleGenerateSimulation = useCallback(async () => {
@@ -1269,6 +1309,7 @@ const IEC104: React.FC = () => {
     } else {
       pointLoadRequestRef.current += 1;
       setPoints([]);
+      setPointTableRead(null);
       setPointsLoading(false);
     }
   }, [selectedConn, loadPoints]);
@@ -1341,6 +1382,7 @@ const IEC104: React.FC = () => {
       point_with_time: c.point_with_time,
       time_sync_tag: c.time_sync_tag,
     });
+    setConnectionDetailsOpen(false);
     setLinkModalOpen(true);
   }, [selectedLink, linkFormDraft]);
 
@@ -1591,6 +1633,7 @@ const IEC104: React.FC = () => {
 
         await refreshLinks();
         setSelectedConn(nextConnName);
+        setConnectionPickerOpen(false);
 
         if (pointCopyError) {
           messageApi.error(`连接已复制为 ${nextConnName}，但复制点表失败: ${pointCopyError}`);
@@ -2330,7 +2373,7 @@ const IEC104: React.FC = () => {
     }
   }, [handleDeleteAllPoints, handleDeleteSelectedPoints, pointDeleteConfirmMode]);
 
-  const pointAddDisabled = !selectedConn || actionsDisabled;
+  const pointAddDisabled = pointActionsDisabled;
   const pointAddMenuItems: MenuProps['items'] = [
     {
       key: 'single',
@@ -2895,8 +2938,7 @@ const IEC104: React.FC = () => {
     const actionColumn = {
       title: '操作',
       key: 'action',
-      width: 132,
-      fixed: 'right' as const,
+      width: 108,
       render: (_value: unknown, record: Iec104Point) => {
         const originalIndex = pointIndexByTag.get(record.tag);
         if (originalIndex === undefined) {
@@ -2910,7 +2952,7 @@ const IEC104: React.FC = () => {
                 size="small"
                 icon={<EditOutlined />}
                 aria-label={`编辑点位 ${record.tag}`}
-                disabled={actionsDisabled}
+                disabled={pointActionsDisabled}
                 onClick={() => openEditPoint(originalIndex)}
               />
             </Tooltip>
@@ -2920,7 +2962,7 @@ const IEC104: React.FC = () => {
                 size="small"
                 icon={<CopyOutlined />}
                 aria-label={`复制点位 ${record.tag}`}
-                disabled={actionsDisabled}
+                disabled={pointActionsDisabled}
                 onClick={() => openCopyPoint(originalIndex)}
               />
             </Tooltip>
@@ -2932,7 +2974,7 @@ const IEC104: React.FC = () => {
                   danger
                   icon={<DeleteOutlined />}
                   aria-label={`删除点位 ${record.tag}`}
-                  disabled={actionsDisabled}
+                  disabled={pointActionsDisabled}
                 />
               </Tooltip>
             </Popconfirm>
@@ -2942,7 +2984,7 @@ const IEC104: React.FC = () => {
     };
 
     if (pointTableView === 'runtime') {
-      return [tagColumn, ioaColumn, typeColumn, businessTypeColumn, remoteControlColumn, realtimeValueColumn, realtimeTimestampColumn, realtimeQualityColumn];
+      return [tagColumn, ioaColumn, realtimeValueColumn, realtimeTimestampColumn, realtimeQualityColumn, businessTypeColumn, typeColumn, remoteControlColumn];
     }
 
     return [
@@ -2979,7 +3021,7 @@ const IEC104: React.FC = () => {
       actionColumn,
     ];
   }, [
-    actionsDisabled,
+    pointActionsDisabled,
     handleDeletePoint,
     openCopyPoint,
     openEditPoint,
@@ -2992,12 +3034,13 @@ const IEC104: React.FC = () => {
   ]);
 
   const handlePointSelectionChange = useCallback((tags: string[]) => setSelectedPointTags(tags), []);
-  const pointTableEmptyText = useMemo(() => selectedConn
-    ? points.length > 0
-      ? <Space direction="vertical" size={4}><Text type="secondary">没有符合当前筛选条件的点位</Text>{hasPointFilters ? <Button type="link" size="small" onClick={clearPointFilters}>清除筛选</Button> : null}</Space>
-      : <Space direction="vertical" size={6}><Text type="secondary">暂无点位</Text><Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={openCreatePoint}>添加第一点位</Button></Space>
-    : '请先选择连接',
-  [selectedConn, points.length, hasPointFilters, clearPointFilters, actionsDisabled, openCreatePoint]);
+  const pointTableEmptyText = useMemo(() => {
+    if (!pointTableReady) return '正在读取点表';
+    if (points.length > 0) {
+      return <Space direction="vertical" size={4}><Text type="secondary">没有符合当前筛选条件的点位</Text>{hasPointFilters ? <Button type="link" size="small" onClick={clearPointFilters}>清除筛选</Button> : null}</Space>;
+    }
+    return <Space direction="vertical" size={6}><Text type="secondary">暂无点位</Text><Button type="primary" size="small" icon={<PlusOutlined />} disabled={pointActionsDisabled} onClick={openCreatePoint}>添加第一点位</Button></Space>;
+  }, [points.length, hasPointFilters, clearPointFilters, pointTableReady, pointActionsDisabled, openCreatePoint]);
 
   const importPointColumns: ColumnsType<ImportedPointDraft> = [
     {
@@ -3218,6 +3261,16 @@ const IEC104: React.FC = () => {
   // ── Render ──
 
   const stateInfo = STATE_MAP[selectedLink?.state ?? 0] ?? STATE_MAP[0];
+  const pointTableReadAlert = pointTableError && selectedConn ? (
+    <Alert
+      className="iec104-page-alert"
+      type="error"
+      showIcon
+      title="加载 IEC104 点表失败"
+      description={pointTableError}
+      action={<Button size="small" disabled={actionsDisabled} onClick={() => void loadPoints(selectedConn)}>重试读取</Button>}
+    />
+  ) : null;
 
   return (
     <div className="protocol-page iec104-page">
@@ -3242,152 +3295,89 @@ const IEC104: React.FC = () => {
           description={`点表配置仍可继续；实时数据流错误：${realtimeError}`}
         />
       ) : null}
+      {currentView === 'soe' ? pointTableReadAlert : null}
 
       {currentView === 'config' ? (
-        <ResizableSplit
-          className="protocol-config-view"
-          orientation="vertical"
-          defaultSize={360}
-          minSize={240}
-          maxSize={620}
-          storageKey="mskdsp.layout.iec104.config"
-        >
-          <ResizableSplit
-            className="protocol-top-row"
-            defaultSize={240}
-            minSize={200}
-            maxSize={420}
-            storageKey="mskdsp.layout.iec104.connection"
-          >
-            <ProtocolConnectionList
-              title="连接列表"
-              addButtonText="新增连接"
-              width="100%"
-              loading={loading}
-              links={links}
-              selectedConn={selectedConn}
-              actionsDisabled={actionsDisabled}
-              getItemActionsDisabled={(item) => item.state === 3}
-              onSelect={setSelectedConn}
-              onCreate={openCreateLink}
-              onCopy={(connName) => void handleCopyLink(connName)}
-              onDelete={(connName) => void handleDeleteLink(connName)}
-              onRefresh={() => void refreshLinks()}
-              getStateColor={(item) => LIST_STATE_COLOR_MAP[item.state] ?? '#8c8c8c'}
-              getConnectionStateColor={(item) => CONNECTION_STATE_COLOR_MAP[item.connection_state] ?? CONNECTION_STATE_COLOR_MAP[0]}
-              getConnectionStateLabel={(item) => CONNECTION_STATE_LABEL_MAP[item.connection_state] ?? CONNECTION_STATE_LABEL_MAP[0]}
-              getStateLabel={(item) => STATE_MAP[item.state]?.label ?? '未知状态'}
-              getDescription={(item) => {
-                const config = item.config;
-                if (!config) return STATE_MAP[item.state]?.label ?? '未知状态';
-                const endpoint = config.role === ROLE_SERVER ? config.local : config.remote;
-                return `${STATE_MAP[item.state]?.label ?? '未知状态'} · ${CONNECTION_STATE_LABEL_MAP[item.connection_state] ?? 'TCP 状态未知'} · ${ROLE_LABELS[config.role] ?? '未知角色'} · ${formatEndpoint(endpoint)}`;
-              }}
-              getDeleteTitle={(connName) => `确认删除 ${connName}？`}
-            />
-
-            <div className="iec104-connection-shell">
-              <Card
-                title={(
-                  <Space size={8} wrap className="iec104-connection-title">
-                    <span className="iec104-connection-name">{selectedLink?.config?.conn_name || '连接详情'}</span>
-                    {selectedLink?.config ? <Tag color={stateInfo.color}>{stateInfo.label}</Tag> : null}
-                    {selectedLink?.config ? <Text type="secondary">{ROLE_LABELS[selectedLink.config.role] ?? '未知角色'}</Text> : null}
-                  </Space>
-                )}
-                size="small"
-                bordered
-                className="iec104-connection-card"
-                extra={(
-                  <Space wrap className="iec104-connection-actions">
-                    {selectedLink?.config ? (
-                      <>
-                        <Button icon={<EditOutlined />} disabled={actionsDisabled || selectedLink.state === 3} onClick={openEditLink}>
-                          编辑配置
-                        </Button>
-                        {/* 离线工作区没有运行态，隐藏连接/断开与对时按钮 */}
-                        <CapabilityGate need="runtime.control">
-                          <Button
-                            type="primary"
-                            icon={<LinkOutlined />}
-                            disabled={selectedLink.state !== 1 || actionsDisabled}
-                            loading={runtimeAction === 'start'}
-                            onClick={() => void handleStartLink()}
-                          >
-                            {runtimeAction === 'start' ? '连接中…' : '连接'}
-                          </Button>
-                        </CapabilityGate>
-                        <CapabilityGate need="runtime.control">
-                          <Popconfirm title="确认断开连接？" description="断开后将停止 IEC104 链路。" onConfirm={() => void handleStopLink()} disabled={selectedLink.state !== 2 || actionsDisabled}>
-                            <Button danger icon={<DisconnectOutlined />} disabled={selectedLink.state !== 2 || actionsDisabled} loading={runtimeAction === 'stop'}>
-                              {runtimeAction === 'stop' ? '断开中…' : '断开'}
-                            </Button>
-                          </Popconfirm>
-                        </CapabilityGate>
-                        <CapabilityGate need="runtime.control">
-                          <Button icon={<ClockCircleOutlined />} disabled={selectedLink.state !== 2 || actionsDisabled} onClick={() => void handleTimeSync()}>
-                            手工对时
-                          </Button>
-                        </CapabilityGate>
-                        <Tooltip title="后端暂不支持总召唤">
-                          <Button icon={<ThunderboltOutlined />} disabled>
-                            总召唤
-                          </Button>
-                        </Tooltip>
-                      </>
-                    ) : null}
-                  </Space>
-                )}
-              >
-                {selectedLink?.config ? (
-                  <>
-                    <Descriptions size="small" column={{ xs: 1, sm: 2, lg: 3 }} colon={false} className="iec104-connection-descriptions">
-                      <Descriptions.Item label="站点角色">{STATION_ROLE_LABELS[selectedLink.config.station_role] ?? selectedLink.config.station_role}</Descriptions.Item>
-                      <Descriptions.Item label="公共地址 (CA)">{selectedLink.config.ca}</Descriptions.Item>
-                      <Descriptions.Item label="源地址 (OA)">{selectedLink.config.oa}</Descriptions.Item>
-                      {selectedLink.config.role !== ROLE_CLIENT ? <Descriptions.Item label="本地端点">{formatEndpoint(selectedLink.config.local)}</Descriptions.Item> : null}
-                      {selectedLink.config.role === ROLE_SERVER ? <Descriptions.Item label="允许的主站 IP">{formatAllowedClientIp(selectedLink.config.remote)}</Descriptions.Item> : null}
-                      {selectedLink.config.role === ROLE_SERVER ? <Descriptions.Item label="要求主站在线">{selectedLink.config.require_peer_online ? '启用' : '关闭'}</Descriptions.Item> : null}
-                      {selectedLink.config.role !== ROLE_SERVER ? <Descriptions.Item label="远程端点">{formatEndpoint(selectedLink.config.remote)}</Descriptions.Item> : null}
-                      <Descriptions.Item label="APCI 参数">{formatApci(selectedLink.config.apci)}</Descriptions.Item>
-                      <Descriptions.Item label="对时标签">{selectedLink.config.time_sync_tag || '-'}</Descriptions.Item>
-                      <Descriptions.Item label="点位状态">{points.length > 0 ? <Tag color="success">已配置 {points.length} 个点位</Tag> : <Tag color="warning">未配置</Tag>}</Descriptions.Item>
-                    </Descriptions>
-                    {selectedLink.last_error ? <Alert className="iec104-last-error" type="error" showIcon message="最近错误" description={selectedLink.last_error} /> : null}
-                  </>
-                ) : (
-                  <div className="iec104-connection-empty"><Text type="secondary">请从左侧选择连接，或新建一条连接。</Text></div>
-                )}
-              </Card>
+        <section className="iec104-point-workspace">
+          <div className="iec104-current-connection">
+            <div className="iec104-current-connection-name">
+              <Text type="secondary">当前连接</Text>
+              {selectedLink ? <Iec104ConnectionStatusDot color={getConnectionStateColor(selectedLink)} label={getConnectionStateLabel(selectedLink)} /> : null}
+              <Text strong ellipsis={{ tooltip: true }}>{selectedConn ?? (loading ? '正在读取连接' : '尚未选择')}</Text>
             </div>
-          </ResizableSplit>
-
-          <Card
-            title={(
-              <Space size={8} wrap>
-                <span>点表配置 (Tag ↔ IOA)</span>
-                {selectedConn ? <Text type="secondary">显示 {visiblePoints.length}/{points.length} 个点位</Text> : null}
-                {pointTableView === 'runtime' && realtimeLoading && selectedConn ? <Text type="secondary">实时数据连接中</Text> : null}
-              </Space>
-            )}
-            size="small"
-            bordered
-            className="protocol-point-card"
-            extra={(
-              <Space wrap>
-                <Button
+            <Button size="small" icon={<LinkOutlined />} aria-haspopup="dialog" disabled={connectionActionsDisabled} onClick={() => {
+              setConnectionDetailsOpen(false);
+              setPointDeleteConfirmMode(null);
+              setConnectionPickerOpen(true);
+            }}>切换连接</Button>
+            {selectedLink?.config ? (
+              <Popover
+                title={selectedLink.config.conn_name}
+                styles={{ root: { maxWidth: 'calc(100vw - 16px)', overflowWrap: 'anywhere' } }}
+                trigger="click"
+                placement="bottomLeft"
+                open={connectionDetailsOpen}
+                onOpenChange={setConnectionDetailsOpen}
+                content={
+                  <div className="iec104-connection-details">
+                    <Descriptions size="small" column={1} colon={false}>
+                      <Descriptions.Item label="链路状态"><Tag color={stateInfo.color}>{stateInfo.label}</Tag></Descriptions.Item>
+                      <Descriptions.Item label="TCP 会话"><Iec104ConnectionStatusDot color={getConnectionStateColor(selectedLink)} label={getConnectionStateLabel(selectedLink)} /></Descriptions.Item>
+                      <Descriptions.Item label="站点角色">{getRoleLabel(selectedLink)}</Descriptions.Item>
+                      <Descriptions.Item label="公共地址 (CA)">{selectedLink.config.ca}</Descriptions.Item>
+                      {selectedLink.config.role !== ROLE_CLIENT ? <Descriptions.Item label="本地端点">{formatEndpoint(selectedLink.config.local)}</Descriptions.Item> : null}
+                      {selectedLink.config.role !== ROLE_SERVER ? <Descriptions.Item label="远程端点">{formatEndpoint(selectedLink.config.remote)}</Descriptions.Item> : null}
+                    </Descriptions>
+                    <details>
+                      <summary>更多连接参数</summary>
+                      <Descriptions size="small" column={1} colon={false}>
+                        <Descriptions.Item label="源地址 (OA)">{selectedLink.config.oa}</Descriptions.Item>
+                        {selectedLink.config.role === ROLE_SERVER ? <Descriptions.Item label="允许的主站 IP">{formatAllowedClientIp(selectedLink.config.remote)}</Descriptions.Item> : null}
+                        {selectedLink.config.role === ROLE_SERVER ? <Descriptions.Item label="要求主站在线">{selectedLink.config.require_peer_online ? '启用' : '关闭'}</Descriptions.Item> : null}
+                        <Descriptions.Item label="APCI 参数">{formatApci(selectedLink.config.apci)}</Descriptions.Item>
+                        <Descriptions.Item label="对时标签">{selectedLink.config.time_sync_tag || '-'}</Descriptions.Item>
+                      </Descriptions>
+                    </details>
+                    {selectedLink.last_error ? <Alert type="error" showIcon title="最近错误" description={selectedLink.last_error} /> : null}
+                    <div className="iec104-connection-actions">
+                      <Button size="small" icon={<EditOutlined />} disabled={connectionActionsDisabled || selectedLink.state === 3} onClick={openEditLink}>
+                        编辑配置
+                      </Button>
+                      <CapabilityGate need="runtime.control">
+                        {selectedLink.state === 2 ? (
+                          <Popconfirm title="确认停止链路？" description="停止后将断开 IEC104 会话。" onConfirm={() => void handleStopLink()} disabled={connectionActionsDisabled}>
+                            <Button danger size="small" icon={<DisconnectOutlined />} disabled={connectionActionsDisabled} loading={runtimeAction === 'stop'}>停止链路</Button>
+                          </Popconfirm>
+                        ) : (
+                          <Button size="small" icon={<LinkOutlined />} disabled={selectedLink.state !== 1 || connectionActionsDisabled} loading={runtimeAction === 'start'} onClick={() => void handleStartLink()}>启动链路</Button>
+                        )}
+                        <Button size="small" icon={<ClockCircleOutlined />} disabled={selectedLink.state !== 2 || actionsDisabled} onClick={() => void handleTimeSync()}>手工对时</Button>
+                      </CapabilityGate>
+                    </div>
+                  </div>
+                }
+              >
+                <Button size="small" type="text" aria-expanded={connectionDetailsOpen}>连接详情</Button>
+              </Popover>
+            ) : null}
+          </div>
+          <div className="iec104-point-toolbar">
+            <div className="iec104-point-heading">
+              <Text strong>点表</Text>
+              {pointTableReady ? <Text type="secondary">{hasPointFilters ? `显示 ${visiblePoints.length}/${points.length} 个点位` : `${points.length} 个点位`}</Text> : null}
+              {pointTableView === 'runtime' && realtimeLoading && selectedConn ? <Text type="secondary">实时数据连接中</Text> : null}
+            </div>
+            {pointTableReady ? (
+              <div className="iec104-point-search">
+                <Input
+                  allowClear
                   size="small"
-                  icon={<ThunderboltOutlined />}
-                  disabled={!selectedConn}
-                  onClick={() => setSimulationModalOpen(true)}
-                >
-                  模拟数据
-                </Button>
-                <Segmented<'config' | 'runtime'>
-                  size="small"
-                  value={pointTableView}
-                  options={[{ label: '配置视图', value: 'config' }, { label: '运行视图', value: 'runtime' }]}
-                  onChange={setPointTableView}
+                  prefix={<SearchOutlined />}
+                  placeholder="搜索 Tag 或 IOA"
+                  aria-label="搜索 Tag 或 IOA"
+                  value={pointSearch}
+                  disabled={points.length === 0}
+                  onChange={(event) => setPointSearch(event.target.value)}
                 />
                 <Button
                   size="small"
@@ -3398,104 +3388,123 @@ const IEC104: React.FC = () => {
                 >
                   筛选{pointFilterCount > 0 ? ` (${pointFilterCount})` : ''}
                 </Button>
-                <Popconfirm
-                  title={pointDeleteConfirmMode === 'all' ? '确认删除全部点位？' : '确认删除选中点位？'}
-                  description={pointDeleteConfirmMode === 'all'
-                    ? `当前连接的 ${points.length} 个点位将被清空`
-                    : `当前选中的 ${selectedPointTags.length} 个点位将被删除`}
-                  open={pointDeleteConfirmMode !== null}
-                  onConfirm={handlePointDeleteConfirm}
-                  onCancel={() => setPointDeleteConfirmMode(null)}
-                >
-                  <Dropdown
-                    menu={{ items: pointDeleteMenuItems, onClick: handlePointDeleteMenuClick }}
-                    trigger={['click']}
-                    placement="bottomRight"
-                    arrow
-                    disabled={pointDeleteDisabled}
-                  >
-                    <Button danger size="small" icon={<DeleteOutlined />} disabled={pointDeleteDisabled}>
-                      删除点位
-                    </Button>
-                  </Dropdown>
-                </Popconfirm>
+              </div>
+            ) : null}
+            {pointTableReady ? (
+              <div className="iec104-point-commands">
+                <Segmented<'config' | 'runtime'>
+                  size="small"
+                  value={pointTableView}
+                  options={[{ label: '配置视图', value: 'config' }, { label: '运行视图', value: 'runtime' }]}
+                  onChange={setPointTableView}
+                />
                 <Button
                   size="small"
                   icon={<ThunderboltOutlined />}
-                  disabled={!selectedConn || pointTableView !== 'config' || (!ioaConfigDraft && selectedPointTags.length === 0) || actionsDisabled}
-                  onClick={openIoaAdjustModal}
+                  disabled={pointActionsDisabled}
+                  onClick={() => setSimulationModalOpen(true)}
                 >
-                  IOA 调整{ioaConfigDraft ? ' · 有草稿' : selectedPointTags.length > 0 ? ` (${selectedPointTags.length})` : ''}
+                  模拟数据
                 </Button>
-                <Button
-                  size="small"
-                  icon={<EditOutlined />}
-                  disabled={!selectedConn || pointTableView !== 'config' || (!batchEditConfigDraft && selectedPointTags.length === 0) || actionsDisabled}
-                  onClick={openBatchEditModal}
-                >
-                  批量编辑{batchEditConfigDraft ? ' · 有草稿' : selectedPointTags.length > 0 ? ` (${selectedPointTags.length})` : ''}
-                </Button>
-                <Dropdown
-                  menu={{ items: pointAddMenuItems, onClick: handlePointAddMenuClick }}
-                  trigger={['click']}
-                  placement="bottomRight"
-                  arrow
-                  disabled={pointAddDisabled}
-                >
-                  <Button type="primary" size="small" icon={<PlusOutlined />} disabled={pointAddDisabled}>
-                    添加点位
-                  </Button>
-                </Dropdown>
-              </Space>
-            )}
-          >
-            {filterExpanded ? (
-              <div className="protocol-point-filter-panel" id="iec104-point-filters">
-                <Input
-                  allowClear
-                  size="small"
-                  prefix={<SearchOutlined />}
-                  placeholder="搜索 Tag 或 IOA"
-                  value={pointSearch}
-                  disabled={!selectedConn || points.length === 0}
-                  onChange={(event) => setPointSearch(event.target.value)}
-                  style={{ width: 190 }}
-                />
-                <Select<IoaCategoryFilterKey>
-                  allowClear
-                  size="small"
-                  placeholder="全部业务类别"
-                  value={ioaCategoryFilter}
-                  options={IOA_CATEGORY_FILTER_OPTIONS}
-                  onChange={setIoaCategoryFilter}
-                  disabled={!selectedConn || points.length === 0}
-                  style={{ width: 190 }}
-                />
-                <Select<number>
-                  allowClear
-                  size="small"
-                  placeholder="全部编码类型"
-                  value={pointTypeFilter}
-                  options={Object.entries(POINT_TYPE_LABELS).map(([value, label]) => ({ value: Number(value), label }))}
-                  onChange={setPointTypeFilter}
-                  disabled={!selectedConn || points.length === 0}
-                  style={{ width: 190 }}
-                />
-                <Button type="text" size="small" icon={<ClearOutlined />} disabled={!hasPointFilters} onClick={clearPointFilters}>清除筛选</Button>
+                {pointTableView === 'config' ? (
+                  <>
+                    <Popconfirm
+                      title={pointDeleteConfirmMode === 'all' ? '确认删除全部点位？' : '确认删除选中点位？'}
+                      description={pointDeleteConfirmMode === 'all'
+                        ? `当前连接的 ${points.length} 个点位将被清空`
+                        : `当前选中的 ${selectedPointTags.length} 个点位将被删除${hiddenSelectedPointCount > 0 ? `，其中 ${hiddenSelectedPointCount} 个不在当前筛选结果中` : ''}`}
+                      open={pointDeleteConfirmMode !== null}
+                      onConfirm={handlePointDeleteConfirm}
+                      onCancel={() => setPointDeleteConfirmMode(null)}
+                    >
+                      <Dropdown
+                        menu={{ items: pointDeleteMenuItems, onClick: handlePointDeleteMenuClick }}
+                        trigger={['click']}
+                        placement="bottomRight"
+                        arrow
+                        disabled={pointDeleteDisabled}
+                      >
+                        <Button danger size="small" icon={<DeleteOutlined />} disabled={pointDeleteDisabled}>
+                          删除点位
+                        </Button>
+                      </Dropdown>
+                    </Popconfirm>
+                    <Dropdown
+                      menu={{ items: pointAddMenuItems, onClick: handlePointAddMenuClick }}
+                      trigger={['click']}
+                      placement="bottomRight"
+                      arrow
+                      disabled={pointAddDisabled}
+                    >
+                      <Button type="primary" size="small" icon={<PlusOutlined />} disabled={pointAddDisabled}>
+                        添加点位
+                      </Button>
+                    </Dropdown>
+                  </>
+                ) : null}
               </div>
             ) : null}
+          </div>
+          {pointTableReady && pointTableView === 'config' && (showPointSelectionActions || ioaConfigDraft || batchEditConfigDraft) ? (
+            <div className="iec104-point-selection">
+              {showPointSelectionActions ? <Text type="secondary">
+                已选 {selectedPointTags.length} 个{hiddenSelectedPointCount > 0 ? ` · 筛选外 ${hiddenSelectedPointCount} 个` : ''}
+              </Text> : null}
+              {showPointSelectionActions || ioaConfigDraft ? (
+                <Button size="small" icon={<ThunderboltOutlined />} disabled={pointActionsDisabled} onClick={openIoaAdjustModal}>
+                  IOA 调整{ioaConfigDraft ? ' · 有草稿' : ''}
+                </Button>
+              ) : null}
+              {showPointSelectionActions || batchEditConfigDraft ? (
+                <Button size="small" icon={<EditOutlined />} disabled={pointActionsDisabled} onClick={openBatchEditModal}>
+                  批量编辑{batchEditConfigDraft ? ' · 有草稿' : ''}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {pointTableReady && filterExpanded ? (
+            <div className="protocol-point-filter-panel" id="iec104-point-filters">
+              <Select<IoaCategoryFilterKey>
+                allowClear
+                size="small"
+                placeholder="全部 IOA 类别"
+                value={ioaCategoryFilter}
+                options={IOA_CATEGORY_FILTER_OPTIONS}
+                onChange={setIoaCategoryFilter}
+                disabled={points.length === 0}
+                className="iec104-point-filter-select"
+              />
+              <Select<number>
+                allowClear
+                size="small"
+                placeholder="全部编码类型"
+                value={pointTypeFilter}
+                options={Object.entries(POINT_TYPE_LABELS).map(([value, label]) => ({ value: Number(value), label }))}
+                onChange={setPointTypeFilter}
+                disabled={points.length === 0}
+                className="iec104-point-filter-select"
+              />
+              <Button type="text" size="small" icon={<ClearOutlined />} disabled={!hasPointFilters} onClick={clearPointFilters}>清除筛选</Button>
+            </div>
+          ) : null}
+          {selectedConn === null ? (
+            <div className="iec104-point-empty">
+              <Text type="secondary">{loading ? '正在读取连接' : '创建或选择连接后查看点表'}</Text>
+              {!loading && links.length === 0 && !refreshError ? <Button type="primary" size="small" icon={<PlusOutlined />} disabled={connectionActionsDisabled} onClick={openCreateLink}>新增连接</Button> : null}
+            </div>
+          ) : pointTableReadAlert ?? (
             <Iec104PointTable
               columns={pointColumns}
-              points={visiblePoints}
-              selectedTags={selectedPointTags}
-              selectionEnabled={pointTableView === 'config'}
+              points={pointTableReady ? visiblePoints : EMPTY_POINTS}
+              selectedTags={pointTableReady ? selectedPointTags : []}
+              selectionEnabled={pointTableReady && pointTableView === 'config'}
               onSelectionChange={handlePointSelectionChange}
-              loading={pointsLoading || (pointTableView === 'runtime' && realtimeLoading)}
+              loading={pointsLoading || !pointTableReady || (pointTableView === 'runtime' && realtimeLoading)}
               runtime={pointTableView === 'runtime'}
               emptyText={pointTableEmptyText}
             />
-          </Card>
-        </ResizableSplit>
+          )}
+        </section>
       ) : currentView === 'soe' ? (
         <ResizableSplit
           className="protocol-config-view protocol-soe-view"
@@ -3663,6 +3672,29 @@ const IEC104: React.FC = () => {
             onSave={handleSaveManualSimulation} onCancel={() => setManualSimulationConn(null)} />
         ) : null}
       </CapabilityGate>
+
+      <Iec104ConnectionPicker
+        open={currentView === 'config' && connectionPickerOpen}
+        selectedConn={selectedConn}
+        links={links}
+        loading={loading}
+        refreshError={refreshError}
+        actionsDisabled={connectionActionsDisabled}
+        restoreFocus={!linkModalOpen}
+        onClose={() => setConnectionPickerOpen(false)}
+        onSelect={handleSelectConnection}
+        onCreate={() => {
+          setConnectionPickerOpen(false);
+          openCreateLink();
+        }}
+        onRefresh={() => void refreshLinks()}
+        onCopy={(connName) => void handleCopyLink(connName)}
+        onDelete={handleDeleteLink}
+        getEndpointLabel={getEndpointLabel}
+        getRoleLabel={getRoleLabel}
+        getConnectionStateColor={getConnectionStateColor}
+        getConnectionStateLabel={getConnectionStateLabel}
+      />
 
       {/* Link Modal */}
       <Modal

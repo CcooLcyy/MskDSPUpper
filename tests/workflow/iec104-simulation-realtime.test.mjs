@@ -178,13 +178,14 @@ test('IEC104 runtime columns use the simulation display resolver', () => {
   assert.match(pageSource, /resolveIec104SlaveReportPreview\(record, display\)/);
   assert.match(
     pageSource,
-    /if \(pointTableView === 'runtime'\) \{\s*return \[[^\]\n]*remoteControlColumn, realtimeValueColumn/,
+    /if \(pointTableView === 'runtime'\) \{\s*return \[\s*tagColumn,\s*ioaColumn,\s*realtimeValueColumn,\s*realtimeTimestampColumn,\s*realtimeQualityColumn,[^\]]*\bremoteControlColumn\b/,
   );
   assert.match(
     pageSource,
     /display\.simulated[\s\S]*<Tag color="warning">模拟<\/Tag>[\s\S]*renderProtocolRealtimeQualityCell\(display\.update/,
   );
-  assert.match(pageSource, /const actionsDisabled = simulationLoading/);
+  assert.match(pageSource, /const connectionActionsDisabled = simulationLoading/);
+  assert.match(pageSource, /const actionsDisabled = connectionActionsDisabled \|\| pointsLoading/);
   assert.match(pageSource, /setSimulationSnapshot\(\{ conn_name: selectedConn, points: \[\] \}\)/);
 });
 

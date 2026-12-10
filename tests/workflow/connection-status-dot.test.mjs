@@ -4,6 +4,7 @@ import test from 'node:test';
 
 const listSource = readFileSync(new URL('../../src/components/protocol/ProtocolConnectionList.tsx', import.meta.url), 'utf8');
 const iec104Source = readFileSync(new URL('../../src/pages/IEC104/index.tsx', import.meta.url), 'utf8');
+const iec104ConnectionPickerSource = readFileSync(new URL('../../src/pages/IEC104/ConnectionPicker.tsx', import.meta.url), 'utf8');
 const iec61850Source = readFileSync(new URL('../../src/pages/IEC61850/index.tsx', import.meta.url), 'utf8');
 const modbusSource = readFileSync(new URL('../../src/pages/ModbusRTU/index.tsx', import.meta.url), 'utf8');
 const dlt645Source = readFileSync(new URL('../../src/pages/DLT645/index.tsx', import.meta.url), 'utf8');
@@ -36,6 +37,31 @@ test('IEC104 页面按 TCP 状态显示连接点并自动刷新', () => {
   assert.match(iec104Source, /document\.addEventListener\('visibilitychange', refreshWhenVisible\)/);
   assert.match(iec104Source, /setLinks\(\(current\) => current\.map\(\(link\) => \(\{ \.\.\.link, connection_state: 0 \}\)\)\)/);
   assert.match(iec104Source, /连接功能已启动/);
+});
+
+test('IEC104 点表和连接选择器使用带 TCP 状态说明的状态点', () => {
+  assert.match(iec104Source, /const getConnectionStateColor = [^;]+CONNECTION_STATE_COLOR_MAP\[[^\]]*link\.connection_state\]/);
+  assert.match(iec104Source, /const getConnectionStateLabel = [^;]+CONNECTION_STATE_LABEL_MAP\[link\.connection_state\]/);
+  assert.match(iec104Source, /<Iec104ConnectionStatusDot\s+color=\{getConnectionStateColor\(selectedLink\)\}\s+label=\{getConnectionStateLabel\(selectedLink\)\}\s*\/>/);
+  assert.match(iec104ConnectionPickerSource, /<Iec104ConnectionStatusDot color=\{getConnectionStateColor\(link\)\} label=\{getConnectionStateLabel\(link\)\}/);
+  assert.match(iec104ConnectionPickerSource, /<Tooltip title=\{label\}>\s*<span[^>]*role="img"\s+aria-label=\{label\}/);
+});
+
+test('IEC104 通过切换连接按钮打开选择器，只有选择连接才切换点表', () => {
+  assert.match(iec104Source, /\[connectionPickerOpen, setConnectionPickerOpen\] = useState\(false\)/);
+  assert.match(iec104Source, /onClick=\{\(\) => \{\s*setConnectionDetailsOpen\(false\);\s*setPointDeleteConfirmMode\(null\);\s*setConnectionPickerOpen\(true\);\s*\}\}>\s*切换连接\s*<\/Button>/);
+  const picker = iec104Source.match(/<Iec104ConnectionPicker\b[\s\S]*?\/>/)?.[0];
+  assert.ok(picker, '点表必须接入连接选择器');
+  assert.match(picker, /open=\{currentView === 'config' && connectionPickerOpen\}/);
+  assert.match(picker, /selectedConn=\{selectedConn\}/);
+  assert.match(picker, /onSelect=\{handleSelectConnection\}/);
+  assert.match(picker, /onClose=\{\(\) => setConnectionPickerOpen\(false\)\}/);
+  const selectConnection = iec104Source.match(/const handleSelectConnection = useCallback\([\s\S]*?\n  \},/)?.[0];
+  assert.ok(selectConnection, '缺少切换连接处理器');
+  assert.match(selectConnection, /setSelectedConn\(connName\);\s*setConnectionPickerOpen\(false\);/);
+  assert.match(iec104ConnectionPickerSource, /onClick=\{\(\) => onSelect\(name\)\}/);
+  assert.match(iec104ConnectionPickerSource, /onCancel=\{onClose\}/);
+  assert.match(iec104ConnectionPickerSource, /onClick=\{onClose\}>\s*返回点表\s*<\/Button>/);
 });
 
 // 验证 IEC61850 页面依据任一已连接 MMS 通道显示绿色状态点。

@@ -1,0 +1,185 @@
+.iec104-connection-status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.iec104-connection-picker.ant-modal .iec104-connection-picker-container {
+  --iec104-picker-padding: clamp(12px, 2.5vw, 24px);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  height: 100%;
+  padding: 0;
+  border-radius: 0;
+}
+
+.iec104-connection-picker.ant-modal .ant-modal-header.iec104-connection-picker-header {
+  display: flex;
+  align-items: center;
+  min-height: 57px;
+  padding: 12px var(--iec104-picker-padding);
+  padding-inline-end: calc(var(--iec104-picker-padding) + 112px);
+  border-radius: 0;
+}
+
+.iec104-connection-picker .iec104-connection-picker-back {
+  position: absolute;
+  inset-block-start: 12px;
+  inset-inline-end: var(--iec104-picker-padding);
+}
+
+.iec104-connection-picker.ant-modal .ant-modal-body.iec104-connection-picker-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 12px var(--iec104-picker-padding);
+}
+
+.iec104-connection-picker-toolbar,
+.iec104-connection-picker-filter,
+.iec104-connection-picker-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.iec104-connection-picker-toolbar {
+  justify-content: space-between;
+}
+
+.iec104-connection-picker-filter {
+  flex: 1 1 300px;
+}
+
+.iec104-connection-picker-search {
+  flex: 1 1 200px;
+  min-width: 0;
+  max-width: 320px;
+}
+
+.iec104-connection-picker-count {
+  color: #aaa;
+  white-space: nowrap;
+}
+
+.iec104-connection-picker-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.iec104-connection-picker-empty {
+  display: grid;
+  min-height: 120px;
+  place-items: center;
+}
+
+.iec104-connection-picker-list {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+.iec104-connection-picker-list th,
+.iec104-connection-picker-list td {
+  padding: 10px;
+  border-bottom: 1px solid #3e3e42;
+  background: #2d2d30;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.iec104-connection-picker-list th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  color: #ccc;
+  font-weight: 500;
+}
+
+.iec104-connection-picker-row:hover td,
+.iec104-connection-picker-row:focus-within td {
+  background: #37373d;
+}
+
+.iec104-connection-picker-row[aria-current='true'] td {
+  background: #203341;
+}
+
+.iec104-connection-picker-name {
+  font-weight: 600;
+}
+
+.iec104-connection-picker-list .iec104-connection-picker-tcp {
+  width: 52px;
+  text-align: center;
+}
+
+.iec104-connection-picker-role {
+  width: 140px;
+}
+
+.iec104-connection-picker-endpoint {
+  width: 165px;
+}
+
+.iec104-connection-picker-ca {
+  width: 52px;
+}
+
+.iec104-connection-picker-list .iec104-connection-picker-actions {
+  width: 154px;
+  text-align: end;
+}
+
+.iec104-connection-picker-compact {
+  display: none;
+}
+
+.iec104-connection-picker-current {
+  display: inline-block;
+  margin-inline-start: 6px;
+  color: #83c7fa;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.iec104-connection-picker-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+@media (max-width: 740px) {
+  .iec104-connection-picker-role,
+  .iec104-connection-picker-endpoint,
+  .iec104-connection-picker-ca {
+    display: none;
+  }
+
+  .iec104-connection-picker-compact {
+    display: block;
+    color: #aaa;
+    font-size: 12px;
+  }
+
+  .iec104-connection-picker-list th,
+  .iec104-connection-picker-list td {
+    padding-inline: 6px;
+  }
+
+  .iec104-connection-picker-list .iec104-connection-picker-tcp {
+    width: 42px;
+  }
+
+  .iec104-connection-picker-list .iec104-connection-picker-actions {
+    width: 138px;
+  }
+}

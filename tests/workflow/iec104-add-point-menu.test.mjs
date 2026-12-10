@@ -11,7 +11,10 @@ test('IEC104 添加点位下拉菜单提供单个、批量和数据总线入口'
   assert.match(pageSource, /key: 'batch',\s*label: batchPointConfigDraft \? '批量添加点位 · 有草稿' : '批量添加点位'/);
   assert.match(pageSource, /key: 'import',[\s\S]*label: '从数据总线导入'/);
   assert.match(pageSource, /menu=\{\{ items: pointAddMenuItems, onClick: handlePointAddMenuClick \}\}/);
-  assert.match(pageSource, /const pointAddDisabled = !selectedConn \|\| actionsDisabled;/);
+  assert.match(pageSource, /const pointAddDisabled = pointActionsDisabled;/);
+  assert.match(pageSource, /const pointActionsDisabled = actionsDisabled \|\| !pointTableReady;/);
+  assert.match(pageSource, /const activePointTableRead = pointTableRead\?\.connName === selectedConn \? pointTableRead : null;/);
+  assert.match(pageSource, /const pointTableReady = activePointTableRead !== null && activePointTableRead\.error === null;/);
   assert.match(pageSource, /<Button type="primary" size="small" icon=\{<PlusOutlined \/>\} disabled=\{pointAddDisabled\}>[\s\S]*添加点位/);
 });
 
