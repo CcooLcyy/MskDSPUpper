@@ -3837,33 +3837,33 @@ const IEC104: React.FC = () => {
 
           <Text type="secondary" style={{ display: 'block', margin: '8px 0 4px' }}>传输控制参数</Text>
           <Row gutter={16}>
-            <Col xs={12} sm={8} xl={4}>
-              <Form.Item name="k" label="发送窗口" tooltip={PARAMETER_HELP.iec104.apciK}>
+            <Col xs={12} sm={8}>
+              <Form.Item name="k" label="发送窗口（k）" tooltip={PARAMETER_HELP.iec104.apciK}>
                 <InputNumber min={1} max={32767} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} sm={8} xl={4}>
-              <Form.Item name="w" label="确认阈值" tooltip={PARAMETER_HELP.iec104.apciW}>
+            <Col xs={12} sm={8}>
+              <Form.Item name="w" label="确认阈值（w）" tooltip={PARAMETER_HELP.iec104.apciW}>
                 <InputNumber min={1} max={32767} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} sm={8} xl={4}>
-              <Form.Item name="t0" label="连接超时" tooltip={PARAMETER_HELP.iec104.apciT0}>
+            <Col xs={12} sm={8}>
+              <Form.Item name="t0" label="连接超时（t0）" tooltip={PARAMETER_HELP.iec104.apciT0}>
                 <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} sm={8} xl={4}>
-              <Form.Item name="t1" label="确认超时" tooltip={PARAMETER_HELP.iec104.apciT1}>
+            <Col xs={12} sm={8}>
+              <Form.Item name="t1" label="确认超时（t1）" tooltip={PARAMETER_HELP.iec104.apciT1}>
                 <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} sm={8} xl={4}>
-              <Form.Item name="t2" label="确认延时" tooltip={PARAMETER_HELP.iec104.apciT2}>
+            <Col xs={12} sm={8}>
+              <Form.Item name="t2" label="确认延时（t2）" tooltip={PARAMETER_HELP.iec104.apciT2}>
                 <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} sm={8} xl={4}>
-              <Form.Item name="t3" label="空闲检测" tooltip={PARAMETER_HELP.iec104.apciT3}>
+            <Col xs={12} sm={8}>
+              <Form.Item name="t3" label="空闲检测（t3）" tooltip={PARAMETER_HELP.iec104.apciT3}>
                 <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
               </Form.Item>
             </Col>
