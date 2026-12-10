@@ -84,16 +84,17 @@ export default function PcdTemplateModal({ connectionName, onClose, onSaved }: P
   }, [selection]);
 
   const preview = useMemo(() => entry && context ? buildPcdPreview(entry, context.table) : [], [context, entry]);
+  const addable = preview.filter((row) => row.status === 'add');
   const checkedSet = new Set(checked);
-  const chosen = preview.filter((row) => row.status === 'add' && checkedSet.has(row.key));
+  const chosen = addable.filter((row) => checkedSet.has(row.key));
   const batch: PcdTemplateSelection = { points: [], blocks: [] };
   for (const row of chosen) {
     if (row.kind === 'point') batch.points.push(row.value.point);
     else batch.blocks.push(row.value.block);
   }
   const itemCount = batch.blocks.reduce((count, block) => count + block.items.length, 0);
-  const selectReadOnly = preview.filter((row) => row.status === 'add'
-    && (row.kind === 'block' || row.value.point.access === 1)).map((row) => row.key);
+  const selectReadOnly = addable.filter((row) => row.kind === 'block' || row.value.point.access === 1)
+    .map((row) => row.key);
   const isBusy = loading || loadingTemplate || applying;
 
   function refresh() {
@@ -182,6 +183,8 @@ export default function PcdTemplateModal({ connectionName, onClose, onSaved }: P
               <Space wrap>
                 <Segmented<'point' | 'block'> value={tab} onChange={setTab}
                   options={[{ value: 'point', label: `单点 (${entry.points.length})` }, { value: 'block', label: `数据块 (${entry.blocks.length})` }]} />
+                <Button size="small" disabled={isBusy || !addable.length}
+                  onClick={() => setChecked(addable.map((row) => row.key))}>全选可添加项</Button>
                 <Button size="small" disabled={isBusy || !selectReadOnly.length}
                   onClick={() => setChecked([...new Set([...checked, ...selectReadOnly])])}>全选可添加的只读项</Button>
                 <Button size="small" disabled={isBusy || !checked.length} onClick={() => setChecked([])}>清空已选</Button>
@@ -205,7 +208,6 @@ export default function PcdTemplateModal({ connectionName, onClose, onSaved }: P
                   ]}
                   rowSelection={{
                     selectedRowKeys: checked.filter((key) => visibleKeys.has(key)),
-                    hideSelectAll: true,
                     getCheckboxProps: (row) => ({ disabled: isBusy || row.status !== 'add' }),
                     onChange: (keys) => setChecked([...checked.filter((key) => !visibleKeys.has(key)), ...keys.map(String)]),
                   }}
