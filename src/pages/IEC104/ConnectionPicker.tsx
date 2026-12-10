@@ -8,7 +8,7 @@ import {
   ReloadOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
-import { Alert, Button, Empty, Input, Modal, Spin, Tooltip, theme } from 'antd';
+import { Alert, Button, Empty, Input, Modal, Spin, Tooltip } from 'antd';
 import type { InputRef } from 'antd';
 import type { Iec104LinkInfo } from '../../adapters/types';
 import './connection-picker.css';
@@ -68,7 +68,6 @@ export default function Iec104ConnectionPicker({
   const [query, setQuery] = useState('');
   const searchRef = useRef<InputRef>(null);
   const [modal, confirmationHolder] = Modal.useModal();
-  const { token } = theme.useToken();
   const search = query.trim().toLowerCase();
   const rows = links.map((link) => ({
     link,
@@ -93,34 +92,25 @@ export default function Iec104ConnectionPicker({
   return (
     <Modal
       open={open}
+      centered
       title="选择 IEC104 连接"
       onCancel={onClose}
       afterOpenChange={(isOpen) => {
         if (isOpen) searchRef.current?.focus({ preventScroll: true });
         else setQuery('');
       }}
-      width="100%"
-      style={{ top: 0, maxWidth: '100%', height: '100%', margin: 0, padding: 0 }}
-      closable={false}
+      width={860}
+      style={{ maxWidth: 'calc(100vw - clamp(24px, 8vw, 84px))' }}
       destroyOnHidden
-      footer={null}
+      footer={<Button icon={<ArrowLeftOutlined />} onClick={onClose}>返回点表</Button>}
       mask={{ closable: false }}
       focusable={{ focusTriggerAfterClose: restoreFocus }}
       className="iec104-connection-picker"
       classNames={{
-        header: 'iec104-connection-picker-header',
         container: 'iec104-connection-picker-container',
         body: 'iec104-connection-picker-body',
       }}
-      styles={{
-        wrapper: { overflow: 'hidden' },
-        container: { backgroundColor: token.colorBgLayout },
-        header: { backgroundColor: token.colorBgLayout },
-      }}
     >
-      <Button className="iec104-connection-picker-back" icon={<ArrowLeftOutlined />} onClick={onClose}>
-        返回点表
-      </Button>
       <div className="iec104-connection-picker-toolbar">
         <div className="iec104-connection-picker-filter">
           <Input
@@ -186,7 +176,7 @@ export default function Iec104ConnectionPicker({
                       {isCurrent && (
                         <span className="iec104-connection-picker-current"><CheckOutlined /> 当前连接</span>
                       )}
-                      <span className="iec104-connection-picker-compact">{role} · {endpoint}</span>
+                      <span className="iec104-connection-picker-compact">{role} · {endpoint}{link.config ? ` · CA ${link.config.ca}` : ''}</span>
                     </td>
                     <td className="iec104-connection-picker-role">{role}</td>
                     <td className="iec104-connection-picker-endpoint">{endpoint}</td>

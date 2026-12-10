@@ -10,25 +10,7 @@
   --iec104-picker-padding: clamp(12px, 2.5vw, 24px);
   display: flex;
   flex-direction: column;
-  box-sizing: border-box;
-  height: 100%;
-  padding: 0;
-  border-radius: 0;
-}
-
-.iec104-connection-picker.ant-modal .ant-modal-header.iec104-connection-picker-header {
-  display: flex;
-  align-items: center;
-  min-height: 57px;
-  padding: 12px var(--iec104-picker-padding);
-  padding-inline-end: calc(var(--iec104-picker-padding) + 112px);
-  border-radius: 0;
-}
-
-.iec104-connection-picker .iec104-connection-picker-back {
-  position: absolute;
-  inset-block-start: 12px;
-  inset-inline-end: var(--iec104-picker-padding);
+  max-height: min(76dvh, 600px);
 }
 
 .iec104-connection-picker.ant-modal .ant-modal-body.iec104-connection-picker-body {
@@ -37,6 +19,7 @@
   flex-direction: column;
   gap: 12px;
   min-height: 0;
+  overflow: auto;
   padding: 12px var(--iec104-picker-padding);
 }
 
@@ -50,6 +33,7 @@
 }
 
 .iec104-connection-picker-toolbar {
+  flex: 0 0 auto;
   justify-content: space-between;
 }
 
@@ -69,8 +53,9 @@
 }
 
 .iec104-connection-picker-scroll {
+  container: iec104-connection-list / inline-size;
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: min(84px, 25dvh);
   overflow: auto;
 }
 
@@ -157,7 +142,7 @@
   gap: 4px;
 }
 
-@media (max-width: 740px) {
+@container iec104-connection-list (max-width: 690px) {
   .iec104-connection-picker-role,
   .iec104-connection-picker-endpoint,
   .iec104-connection-picker-ca {
