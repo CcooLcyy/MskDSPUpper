@@ -195,15 +195,26 @@ async fn client(address: &str) -> Result<TemplateCatalogClient<Channel>, String>
     Ok(TemplateCatalogClient::new(channel).max_decoding_message_size(MESSAGE_LIMIT))
 }
 
-pub async fn list(auth: &PlatformAuthManager) -> Result<Vec<TemplateSummaryDto>, String> {
+#[derive(Clone, Copy)]
+pub enum CatalogProtocol {
+    Modbus,
+    Pcd,
+}
+
+pub async fn list(
+    auth: &PlatformAuthManager,
+    protocol: CatalogProtocol,
+) -> Result<Vec<TemplateSummaryDto>, String> {
     let (endpoint, token, generation) = auth.remote_credentials()?;
     let result = tokio::time::timeout(TIMEOUT, async {
-        client(&endpoint)
-            .await?
-            .list_templates(request(protocol::ListTemplatesRequest {}, &token)?)
-            .await
-            .map_err(status)
-            .map(|response| response.into_inner().templates)
+        let mut client = client(&endpoint).await?;
+        let request = request(protocol::ListTemplatesRequest {}, &token)?;
+        match protocol {
+            CatalogProtocol::Modbus => client.list_templates(request).await,
+            CatalogProtocol::Pcd => client.list_pcd_templates(request).await,
+        }
+        .map_err(status)
+        .map(|response| response.into_inner().templates)
     })
     .await
     .map_err(|_| "平台点表请求超时，请稍后重试".to_string())?;
@@ -253,6 +264,7 @@ pub async fn get(
     auth: &PlatformAuthManager,
     id: String,
     revision: Option<String>,
+    protocol: CatalogProtocol,
 ) -> Result<TemplateRecordDto, String> {
     if !valid_id(&id) {
         return Err("平台点表标识不合法".into());
@@ -265,18 +277,20 @@ pub async fn get(
     }
     let (endpoint, token, generation) = auth.remote_credentials()?;
     let result = tokio::time::timeout(TIMEOUT, async {
-        client(&endpoint)
-            .await?
-            .get_template(request(
-                protocol::GetTemplateRequest {
-                    id: id.clone(),
-                    revision: revision.clone(),
-                },
-                &token,
-            )?)
-            .await
-            .map_err(status)
-            .map(|response| response.into_inner())
+        let mut client = client(&endpoint).await?;
+        let request = request(
+            protocol::GetTemplateRequest {
+                id: id.clone(),
+                revision: revision.clone(),
+            },
+            &token,
+        )?;
+        match protocol {
+            CatalogProtocol::Modbus => client.get_template(request).await,
+            CatalogProtocol::Pcd => client.get_pcd_template(request).await,
+        }
+        .map_err(status)
+        .map(|response| response.into_inner())
     })
     .await
     .map_err(|_| "平台点表请求超时，请稍后重试".to_string())?;
@@ -293,7 +307,14 @@ pub async fn get(
     }
     let template: serde_json::Value = serde_json::from_str(&value.template_json)
         .map_err(|_| "平台点表内容不是合法 JSON".to_string())?;
-    crate::commands::modbus_templates::validate_template(&template)?;
+    match protocol {
+        CatalogProtocol::Modbus => crate::commands::modbus_templates::validate_template(&template)?,
+        CatalogProtocol::Pcd
+            if template["schema_version"].as_u64() == Some(1)
+                && template["protocol"].as_str() == Some("DLT645")
+                && template["protocol_variant"].as_str() == Some("PCD") => {}
+        CatalogProtocol::Pcd => return Err("平台返回了不支持的 PCD 模板".into()),
+    }
     tracing::info!(template_id = %id, revision = %value.revision, "已获取平台点表快照");
     Ok(TemplateRecordDto {
         id: value.id,

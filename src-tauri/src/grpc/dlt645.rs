@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use crate::grpc::connection::ConnectionManager;
 use crate::proto::dlt645_proto::{
-    dlt645_service_client::Dlt645ServiceClient, Block, DeleteLinkRequest, Empty, GetLinkRequest,
+    dlt645_service_client::Dlt645ServiceClient, AppendPointTableRequest, Block, DeleteLinkRequest, Empty, GetLinkRequest,
     GetConfigResponse, GetPointTableRequest, LinkConfig, LinkInfo, ListLinksResponse, MqttConfig,
     Point, PointTable, RenameLinkRequest, StartLinkRequest, StopLinkRequest, UpdateConfigRequest,
     UpdateConfigResponse, UpsertLinkRequest, UpsertPointTableRequest,
@@ -123,5 +123,11 @@ impl<'a> Dlt645Client<'a> {
             .get_point_table(GetPointTableRequest { conn_name })
             .await?;
         Ok(resp.into_inner())
+    }
+
+    pub async fn append_point_table(&self, request: AppendPointTableRequest) -> Result<()> {
+        let channel = self.conn.module_channel("DLT645").await?;
+        Dlt645ServiceClient::new(channel).append_point_table(request).await?;
+        Ok(())
     }
 }

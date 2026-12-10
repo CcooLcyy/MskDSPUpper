@@ -3,7 +3,7 @@ use tauri::State;
 
 use crate::grpc::dlt645::Dlt645Client;
 use crate::proto::dlt645_proto::{
-    Block, BlockItem, GetConfigResponse, LinkConfig, LinkInfo, MqttConfig as ProtoMqttConfig,
+    AppendPointTableRequest, Block, BlockItem, GetConfigResponse, LinkConfig, LinkInfo, MqttConfig as ProtoMqttConfig,
     Point, PointTable, UpdateConfigResponse,
 };
 use crate::state::AppState;
@@ -102,6 +102,26 @@ pub struct Dlt645PointTableDto {
     pub conn_name: String,
     pub points: Vec<Dlt645PointDto>,
     pub blocks: Vec<Dlt645BlockDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PcdTemplateContext {
+    link: Dlt645LinkInfoDto,
+    table: Dlt645PointTableDto,
+    runtime_generation: String,
+    auth_generation: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PcdTemplateApplyResult {
+    restart_error: Option<String>,
+    target_changed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PcdTemplateSelection {
+    points: Vec<Dlt645PointDto>,
+    blocks: Vec<Dlt645BlockDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -538,4 +558,145 @@ pub async fn dlt645_get_point_table(
         "获取协议点表完成"
     );
     Ok(table.into())
+}
+
+#[tauri::command]
+pub async fn dlt645_pcd_template_context(
+    state: State<'_, AppState>,
+    conn_name: String,
+) -> Result<PcdTemplateContext, String> {
+    let (_, _, auth_generation) = state.platform_auth.remote_credentials()?;
+    let manager = &state.conn_manager;
+    let snapshot = manager.runtime_operation_snapshot()?;
+    let client = Dlt645Client::new(&snapshot.connection);
+    let (link, table) = tokio::try_join!(
+        client.get_link(conn_name.clone()),
+        client.get_point_table(conn_name),
+    )
+    .map_err(|error| error.to_string())?;
+    if !manager.runtime_refresh_is_current(&snapshot)
+        || !state.platform_auth.remote_generation_valid(auth_generation)
+    {
+        return Err("设备连接或平台登录已变化，请重新打开模板".into());
+    }
+    if link.config.as_ref().map(|config| config.protocol_variant) != Some(2)
+        || !matches!(link.state, 1 | 2)
+        || link.conn_id == 0
+    {
+        return Err("请选择可配置的 DLT645 PCD 连接".into());
+    }
+    Ok(PcdTemplateContext {
+        link: link.into(),
+        table: table.into(),
+        runtime_generation: snapshot.generation().to_string(),
+        auth_generation: auth_generation.to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn dlt645_apply_pcd_template(
+    state: State<'_, AppState>,
+    expected: PcdTemplateContext,
+    selection: PcdTemplateSelection,
+) -> Result<PcdTemplateApplyResult, String> {
+    let (_, _, auth_generation) = state.platform_auth.remote_credentials()?;
+    let manager = &state.conn_manager;
+    let snapshot = manager.runtime_operation_snapshot()?;
+    let check_current = || {
+        if expected.runtime_generation != snapshot.generation().to_string()
+            || expected.auth_generation != auth_generation.to_string()
+            || !manager.runtime_refresh_is_current(&snapshot)
+            || !state.platform_auth.remote_generation_valid(auth_generation)
+        {
+            return Err("设备连接或平台登录已变化，请重新打开模板".to_string());
+        }
+        Ok(())
+    };
+    check_current()?;
+    if selection.points.is_empty() && selection.blocks.is_empty() {
+        return Err("请选择需要添加的单点或数据块".into());
+    }
+    let config = expected.link.config.as_ref().ok_or("连接配置不存在")?.to_proto();
+    let conn_name = &config.conn_name;
+    let conn_id = expected.link.conn_id;
+    if config.protocol_variant != 2 || conn_id == 0 || expected.table.conn_name != *conn_name {
+        return Err("应用目标与预览中的 PCD 连接不一致".into());
+    }
+
+    let client = Dlt645Client::new(&snapshot.connection);
+    let expected_table = PointTable {
+        conn_name: conn_name.clone(),
+        points: expected.table.points.iter().map(Dlt645PointDto::to_proto).collect(),
+        blocks: expected.table.blocks.iter().map(Dlt645BlockDto::to_proto).collect(),
+    };
+    let verify_link = |link: &LinkInfo| {
+        if link.conn_id != conn_id || link.config.as_ref() != Some(&config) {
+            return Err("PCD 连接配置已变化，请重新预览".to_string());
+        }
+        Ok(())
+    };
+    let (initial, table) = tokio::try_join!(
+        client.get_link(conn_name.clone()),
+        client.get_point_table(conn_name.clone()),
+    )
+    .map_err(|error| error.to_string())?;
+    check_current()?;
+    verify_link(&initial)?;
+    if table != expected_table || initial.state != expected.link.state {
+        return Err("设备点表或连接状态已变化，请重新预览".into());
+    }
+    if !matches!(initial.state, 1 | 2) {
+        return Err("当前连接状态不能应用模板".into());
+    }
+
+    let was_running = initial.state == 2;
+    let operation: Result<(), String> = async {
+        if was_running {
+            client.stop_link(conn_name.clone()).await.map_err(|error| {
+                format!("停止抄读失败：{error}")
+            })?;
+        }
+        check_current()?;
+        client
+            .append_point_table(AppendPointTableRequest {
+                conn_name: conn_name.clone(),
+                expected_conn_id: conn_id,
+                expected_link_config: Some(config.clone()),
+                points: selection.points.iter().map(Dlt645PointDto::to_proto).collect(),
+                blocks: selection.blocks.iter().map(Dlt645BlockDto::to_proto).collect(),
+            })
+            .await
+            .map_err(|error| {
+                match error.downcast_ref::<tonic::Status>().map(tonic::Status::code) {
+                    Some(tonic::Code::Unimplemented) => "当前下位机不支持 PCD 点表严格追加，请更新下位机".into(),
+                    _ => format!("追加点表失败，请重新读取点表：{error}"),
+                }
+            })
+    }
+    .await;
+    let restart_error = if was_running {
+        let recovery: Result<(), String> = async {
+            let link = client.get_link(conn_name.clone()).await.map_err(|error| error.to_string())?;
+            verify_link(&link)?;
+            match link.state {
+                1 => client.start_link(conn_name.clone()).await.map_err(|error| error.to_string()),
+                2 => Ok(()),
+                _ => Err("原 PCD 连接的当前状态无法恢复抄读".into()),
+            }
+        }
+        .await;
+        recovery.err().map(|error| format!("恢复抄读失败：{error}"))
+    } else {
+        None
+    };
+    if let Err(error) = operation {
+        return Err(match restart_error {
+            Some(restart_error) => format!("{error}。{restart_error}"),
+            None => error,
+        });
+    }
+    Ok(PcdTemplateApplyResult {
+        restart_error,
+        target_changed: !manager.runtime_refresh_is_current(&snapshot),
+    })
 }

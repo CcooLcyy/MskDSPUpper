@@ -18,6 +18,7 @@ import {
   DeleteOutlined,
   EditOutlined,
   FilterOutlined,
+  FolderOpenOutlined,
   PlusOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
@@ -70,6 +71,7 @@ interface Props {
   pointsLoading?: boolean;
   actionsDisabled?: boolean;
   onAddPoint: () => void;
+  onApplyTemplate?: () => void;
   onEditPoint: (index: number) => void;
   onCopyPoint: (index: number) => void;
   onDeletePoint: (index: number) => void;
@@ -89,6 +91,7 @@ const PointTable: React.FC<Props> = ({
   pointsLoading = false,
   actionsDisabled = false,
   onAddPoint,
+  onApplyTemplate,
   onEditPoint,
   onCopyPoint,
   onDeletePoint,
@@ -611,6 +614,11 @@ const PointTable: React.FC<Props> = ({
             </Button>
           </Space>
           <Space className="dlt645-point-primary-actions dlt645-point-toolbar__group" size={8} wrap>
+            {onApplyTemplate && tableView === 'config' && (
+              <Button size="small" icon={<FolderOpenOutlined />} onClick={onApplyTemplate} disabled={actionsDisabled}>
+                应用模板
+              </Button>
+            )}
             <Button
               type="primary"
               size="small"

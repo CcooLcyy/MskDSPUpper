@@ -15,6 +15,8 @@ import { formatErrorText, runWithRuntimeRestart } from '../../utils/runtime-rest
 import ConnectionConfig from './components/ConnectionConfig';
 import PointTable from './components/PointTable';
 import MqttConfigPanel from './components/MqttConfigPanel';
+import PcdTemplateModal from './components/PcdTemplateModal';
+import { useAppMode } from '../../offline/app-mode-context';
 import { useProtocolRealtime } from '../../components/protocol/protocol-realtime';
 import {
   findDlt645PointConflict,
@@ -121,6 +123,7 @@ const DLT645: React.FC = () => {
   const [pointModalOpen, setPointModalOpen] = useState(false);
   const [editingPointIndex, setEditingPointIndex] = useState<number | null>(null);
   const [blockModalOpen, setBlockModalOpen] = useState(false);
+  const [templateConnection, setTemplateConnection] = useState<string | null>(null);
   const [editingBlockIndex, setEditingBlockIndex] = useState<number | null>(null);
   const [messageApi, contextHolder] = message.useMessage();
   const [linkForm] = Form.useForm();
@@ -134,9 +137,13 @@ const DLT645: React.FC = () => {
   const pointEditorTag = useRef<string | null>(null);
   const [searchParams] = useSearchParams();
   const pointLoadRequestRef = useRef(0);
+  const { can, desktopRuntime } = useAppMode();
 
   const selectedLink = links.find((l) => l.config?.conn_name === selectedConn) ?? null;
-  const modalOpen = linkModalOpen || pointModalOpen || blockModalOpen;
+  const templateAvailable = desktopRuntime && can('runtime.control')
+    && selectedLink?.config?.protocol_variant === 2 && (selectedLink.state === 1 || selectedLink.state === 2);
+  const templateOpen = templateConnection !== null && templateConnection === selectedConn && templateAvailable;
+  const modalOpen = linkModalOpen || pointModalOpen || blockModalOpen || templateOpen;
   const actionsDisabled = pointsLoading
     || linkSubmitting
     || pointSubmitting
@@ -1509,6 +1516,7 @@ const DLT645: React.FC = () => {
             pointsLoading={pointsLoading}
             actionsDisabled={actionsDisabled}
             onAddPoint={openCreatePoint}
+            onApplyTemplate={templateAvailable ? () => setTemplateConnection(selectedConn) : undefined}
             onEditPoint={(index) => openEditPoint(index)}
             onCopyPoint={(index) => openCopyPoint(index)}
             onDeletePoint={(index) => void handleDeletePoint(index)}
@@ -1536,6 +1544,23 @@ const DLT645: React.FC = () => {
       {renderLinkModal()}
       {renderPointModal()}
       {renderBlockModal()}
+      {templateOpen && (
+        <PcdTemplateModal
+          key={templateConnection}
+          connectionName={templateConnection}
+          onClose={() => setTemplateConnection(null)}
+          onSaved={({ restart_error, target_changed }) => {
+            setTemplateConnection(null);
+            messageApi.success(target_changed ? '点表已添加到原设备' : 'PCD 模板点表已添加');
+            if (restart_error) messageApi.warning(restart_error);
+            if (target_changed) messageApi.warning('设备连接已切换，请核对当前设备');
+            else {
+              void loadPointTable(templateConnection);
+              void refreshLinks({ silent: true });
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

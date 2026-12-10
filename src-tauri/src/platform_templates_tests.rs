@@ -60,6 +60,20 @@ impl TemplateCatalog for Catalog {
         }
         Ok(Response::new(self.record.clone()))
     }
+
+    async fn list_pcd_templates(
+        &self,
+        request: Request<protocol::ListTemplatesRequest>,
+    ) -> Result<Response<protocol::ListTemplatesResponse>, Status> {
+        self.list_templates(request).await
+    }
+
+    async fn get_pcd_template(
+        &self,
+        request: Request<protocol::GetTemplateRequest>,
+    ) -> Result<Response<protocol::TemplateRecord>, Status> {
+        self.get_template(request).await
+    }
 }
 
 async fn server(
@@ -107,12 +121,13 @@ fn record() -> protocol::TemplateRecord {
 #[tokio::test]
 async fn authenticated_catalog_and_exact_history_revision() {
     let (auth, catalog, task) = server(record(), None).await;
-    let list = list(&auth).await.unwrap();
+    let list = list(&auth, CatalogProtocol::Modbus).await.unwrap();
     assert_eq!(list[0].revision, "9007199254740993");
     let details = get(
         &auth,
         "platform-record".into(),
         Some("9007199254740993".into()),
+        CatalogProtocol::Modbus,
     )
     .await
     .unwrap();
@@ -139,7 +154,8 @@ async fn rejects_mismatched_or_invalid_records() {
             get(
                 &auth,
                 "platform-record".into(),
-                Some("9007199254740993".into())
+                Some("9007199254740993".into()),
+                CatalogProtocol::Modbus,
             )
             .await
             .is_err(),
@@ -155,12 +171,43 @@ async fn discards_inflight_response_after_logout() {
     let release = Arc::new(tokio::sync::Notify::new());
     let (auth, catalog, task) = server(record(), Some(release.clone())).await;
     let request_auth = auth.clone();
-    let pending =
-        tokio::spawn(async move { get(&request_auth, "platform-record".into(), None).await });
+    let pending = tokio::spawn(async move {
+        get(&request_auth, "platform-record".into(), None, CatalogProtocol::Modbus).await
+    });
     catalog.entered.notified().await;
     auth.logout().await.unwrap();
     release.notify_one();
     assert!(pending.await.unwrap().unwrap_err().contains("登录"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn pcd_catalog_accepts_only_pcd_template_records() {
+    let mut value = record();
+    value.template_json = serde_json::json!({
+        "schema_version": 1, "protocol": "DLT645", "protocol_variant": "PCD",
+        "points": [], "blocks": []
+    })
+    .to_string();
+    let (auth, _, task) = server(value, None).await;
+    let catalog = list(&auth, CatalogProtocol::Pcd).await.unwrap();
+    let selected = &catalog[0];
+    assert!(get(
+        &auth,
+        selected.id.clone(),
+        Some(selected.revision.clone()),
+        CatalogProtocol::Pcd,
+    )
+        .await
+        .is_ok());
+    assert!(get(
+        &auth,
+        selected.id.clone(),
+        Some(selected.revision.clone()),
+        CatalogProtocol::Modbus,
+    )
+        .await
+        .is_err());
     task.abort();
 }
 

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { findDlt645PointConflict } from '../../src/pages/DLT645/dlt645-form-rules.ts';
+import { buildPcdPreview, parsePcdTemplate } from '../../src/pages/DLT645/pcd-template.ts';
 import {
   createDlt645EngineeringFields,
   normalizeDlt645Block,
@@ -132,4 +133,38 @@ test('DLT645 数据块复制保留所有子项的十进制文本', () => {
 
   assert.equal(block.items[0].scale_decimal, '0.00000000000000000001');
   assert.equal(block.items[0].offset_decimal, '0.00000000000000000000');
+});
+
+test('PCD 模板识别已有单点和原有数据块，拒绝子项冲突或块列表改序', () => {
+  const source = {
+    schema_version: 1, protocol: 'DLT645', protocol_variant: 'PCD',
+    points: [{ tag: '有功功率', di: '02030000', data_len: 4, data_type: 'BCD', access: 'read', scale_decimal: '0.001' }],
+    blocks: [{
+      name: '三相电压', block_di: '0201FF00', block_data_len: 9,
+      items: ['A相', 'B相', 'C相'].map((phase) => ({
+        tag: `${phase}电压`, data_len: 3, data_type: 'BCD', access: 'read', scale_decimal: '0.01',
+      })),
+    }],
+  };
+  const template = parsePcdTemplate(JSON.stringify(source));
+  const point = { ...template.points[0].point, scale_decimal: '0.00100' };
+  const block = template.blocks[0].block;
+  assert.deepEqual(
+    buildPcdPreview(template, { conn_name: 'PCD', points: [point], blocks: [block] }).map((row) => row.status),
+    ['existing', 'existing'],
+  );
+  const swapped = { ...block, block_di: block.block_di.toLowerCase(), items: [...block.items].reverse() };
+  assert.deepEqual(
+    buildPcdPreview(template, { conn_name: 'PCD', points: [point], blocks: [swapped] }).map((row) => row.status),
+    ['existing', 'conflict'],
+  );
+  assert.deepEqual(
+    buildPcdPreview(template, {
+      conn_name: 'PCD', points: [{ ...point, tag: 'A相电压', di: '02010100' }], blocks: [],
+    }).map((row) => row.status),
+    ['add', 'conflict'],
+  );
+  assert.throws(() => parsePcdTemplate(JSON.stringify({
+    ...source, blocks: [{ ...source.blocks[0], block_data_len: 8 }],
+  })), /子项长度之和/);
 });
