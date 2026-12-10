@@ -166,12 +166,6 @@ const DEFAULT_SERVER_LOCAL_IP = '0.0.0.0';
 const DEFAULT_IEC104_PORT = 2404;
 const IP_ADDRESS_ERROR_MESSAGE = '请输入合法的 IPv4 地址';
 
-const STATION_ROLE_LABELS: Record<number, string> = {
-  0: 'UNSPECIFIED (按 role 默认)',
-  1: 'MASTER (控制站)',
-  2: 'SLAVE (被控站)',
-};
-
 const STATE_MAP: Record<number, { label: string; color: string }> = {
   0: { label: '未知', color: 'default' },
   1: { label: '已停止', color: 'default' },
