@@ -268,23 +268,6 @@ pub async fn check_vertical_security_access(
     check_access(&state.security_login, request).await
 }
 
-pub(super) fn validate_remote_device(device: &RemoteDevice) -> Result<(), &'static str> {
-    if !device.online {
-        return Err("所选DSP当前离线");
-    }
-    if !device.allow_ssh {
-        return Err("所选DSP未授权SSH维护访问");
-    }
-    if !device
-        .services
-        .iter()
-        .any(|service| service == "vertical-security")
-    {
-        return Err("所选DSP未提供纵密管理服务，请检查下位机版本和平台维护能力配置");
-    }
-    Ok(())
-}
-
 fn remote_result(device_id: Option<String>) -> AccessResult {
     AccessResult {
         mode: AccessMode::Remote,
@@ -404,7 +387,7 @@ async fn resolve_remote_vertical_security(
         .into_iter()
         .find(|device| device.device_id == id)
         .ok_or("所选 DSP 不可访问或已撤权")?;
-    validate_remote_device(&device)?;
+    device.validate_vertical_security()?;
     prepare_remote_connection(auth.clone(), &endpoint, generation, device)
 }
 
@@ -580,15 +563,15 @@ mod tests {
             services: vec!["vertical-security".into()],
             agent_version: "test".into(),
         };
-        assert!(validate_remote_device(&device).is_ok());
+        assert!(device.validate_vertical_security().is_ok());
         device.allow_ssh = false;
-        assert!(validate_remote_device(&device).is_err());
+        assert!(device.validate_vertical_security().is_err());
         device.allow_ssh = true;
         device.services = vec!["ssh".into()];
-        assert!(validate_remote_device(&device).is_err());
+        assert!(device.validate_vertical_security().is_err());
         device.services.push("vertical-security".into());
         device.online = false;
-        assert!(validate_remote_device(&device).is_err());
+        assert!(device.validate_vertical_security().is_err());
     }
 
     // TLS失败只有在远端实际TCP已就绪时才可报告远程通道与端口通过。

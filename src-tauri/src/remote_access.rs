@@ -21,6 +21,10 @@ pub mod protocol {
 }
 use protocol::{remote_access_service_client::RemoteAccessServiceClient, tunnel_frame::Payload, *};
 
+#[path = "remote_access_nss3000.rs"]
+mod nss3000;
+pub(crate) use nss3000::Nss3000ForwardStatus;
+
 pub const FRAME_LIMIT: usize = 65536;
 pub(crate) const UPDATE_TUNNEL_INTERRUPTED: &str = "LOWER_UPDATE_TUNNEL_INTERRUPTED:";
 
@@ -132,6 +136,25 @@ pub struct RemoteDevice {
     pub agent_version: String,
 }
 
+impl RemoteDevice {
+    pub(crate) fn validate_vertical_security(&self) -> Result<(), &'static str> {
+        if !self.online {
+            return Err("所选DSP当前离线");
+        }
+        if !self.allow_ssh {
+            return Err("所选DSP未授权SSH维护访问");
+        }
+        if !self
+            .services
+            .iter()
+            .any(|service| service == "vertical-security")
+        {
+            return Err("所选DSP未提供纵密管理服务，请检查下位机版本和平台维护能力配置");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[path = "remote_access_tests.rs"]
 mod tests;
@@ -202,6 +225,7 @@ pub struct RemoteConnection {
     cancel: watch::Sender<bool>,
     adapters: Mutex<HashMap<String, String>>,
     slots: Arc<Semaphore>,
+    nss3000_status: watch::Sender<Nss3000ForwardStatus>,
 }
 impl Drop for RemoteConnection {
     fn drop(&mut self) {
@@ -257,6 +281,7 @@ impl RemoteConnection {
             cancel,
             adapters: Mutex::new(HashMap::new()),
             slots: Arc::new(Semaphore::new(16)),
+            nss3000_status: watch::Sender::new(Nss3000ForwardStatus::pending()),
         }))
     }
     pub fn cancel(&self) {

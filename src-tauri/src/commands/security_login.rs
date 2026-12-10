@@ -1303,7 +1303,7 @@ async fn validate_login_remote(state: &AppState, remote: &RemoteConnection) -> R
     }
     let device = devices.into_iter().find(|device| device.device_id == remote.device.device_id)
         .ok_or("模块运维选中的 DSP 不可访问或已撤权")?;
-    super::security_access::validate_remote_device(&device)?;
+    device.validate_vertical_security()?;
     Ok(device.display_name)
 }
 #[tauri::command]

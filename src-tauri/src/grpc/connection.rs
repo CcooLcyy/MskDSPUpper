@@ -4,7 +4,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tonic::transport::Channel;
 
 /// 模块运行时地址信息
@@ -26,6 +26,7 @@ pub struct ConnectionManager {
     /// 运行时缓存代次，用于拒绝重连前发起的过期请求回写
     runtime_generation: AtomicU64,
     remote: RwLock<Option<Arc<RemoteConnection>>>,
+    nss3000_listener_owner: Arc<Semaphore>,
     target_revision: watch::Sender<u64>,
     remote_channels: tokio::sync::Mutex<HashMap<(u64, String), Channel>>,
 }
@@ -59,6 +60,7 @@ impl ConnectionManager {
             channels: RwLock::new(HashMap::new()),
             runtime_generation: AtomicU64::new(0),
             remote: RwLock::new(None),
+            nss3000_listener_owner: Arc::new(Semaphore::new(1)),
             target_revision: watch::Sender::new(0),
             remote_channels: tokio::sync::Mutex::new(HashMap::new()),
         }
@@ -340,9 +342,10 @@ impl ConnectionManager {
                 );
                 return Err(anyhow!("设备连接已切换或平台登录已失效，请重新选择设备"));
             }
-            if let Some(old) = current.replace(remote) {
+            if let Some(old) = current.replace(remote.clone()) {
                 old.cancel();
             }
+            remote.start_nss3000_forward(self.nss3000_listener_owner.clone());
             self.target_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
             self.clear_runtime_cache();
         }

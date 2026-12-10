@@ -1,5 +1,6 @@
 use super::*;
 use protocol::remote_access_service_server::{RemoteAccessService, RemoteAccessServiceServer};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::Notify;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -9,6 +10,8 @@ use tonic::{Response, Status};
 struct Platform {
     mode: Arc<AtomicU8>,
     revoke: Arc<Notify>,
+    devices: Vec<Device>,
+    opens: Arc<parking_lot::Mutex<Vec<TunnelOpen>>>,
 }
 #[tonic::async_trait]
 impl RemoteAccessService for Platform {
@@ -16,7 +19,9 @@ impl RemoteAccessService for Platform {
         &self,
         _: Request<ListDevicesRequest>,
     ) -> std::result::Result<Response<ListDevicesResponse>, Status> {
-        Ok(Response::new(ListDevicesResponse { devices: vec![] }))
+        Ok(Response::new(ListDevicesResponse {
+            devices: self.devices.clone(),
+        }))
     }
     type OpenTunnelStream = ReceiverStream<std::result::Result<TunnelFrame, Status>>;
     async fn open_tunnel(
@@ -31,11 +36,12 @@ impl RemoteAccessService for Platform {
         let (tx, rx) = mpsc::channel(8);
         let mode = self.mode.load(Ordering::SeqCst);
         let revoke = self.revoke.clone();
+        let opens = self.opens.clone();
         tokio::spawn(async move {
-            assert!(matches!(
-                input.message().await.unwrap().unwrap().payload,
-                Some(Payload::Open(_))
-            ));
+            let Some(Payload::Open(open)) = input.message().await.unwrap().unwrap().payload else {
+                panic!("隧道首帧必须为 Open");
+            };
+            opens.lock().push(open);
             if mode == 4 {
                 tx.send(Ok(frame(Payload::Data(vec![1])))).await.unwrap();
                 return;
@@ -106,7 +112,17 @@ impl RemoteAccessService for Platform {
 }
 
 async fn platform(mode: u8) -> (String, Platform, JoinHandleAbort) {
-    let service = Platform::default();
+    platform_with_devices(mode, Vec::new()).await
+}
+
+async fn platform_with_devices(
+    mode: u8,
+    devices: Vec<Device>,
+) -> (String, Platform, JoinHandleAbort) {
+    let service = Platform {
+        devices,
+        ..Platform::default()
+    };
     service.mode.store(mode, Ordering::SeqCst);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -140,6 +156,151 @@ fn device() -> RemoteDevice {
         services: vec!["ModuleManager".into(), "ssh".into()],
         agent_version: "test".into(),
     }
+}
+
+fn vertical_device(id: &str) -> Device {
+    Device {
+        device_id: id.into(),
+        display_name: id.into(),
+        online: true,
+        allow_grpc: true,
+        allow_ssh: true,
+        services: vec!["ModuleManager".into(), "vertical-security".into()],
+        agent_version: "test".into(),
+    }
+}
+
+async fn wait_for_nss3000_status(remote: &RemoteConnection, state: &str) -> serde_json::Value {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let status = serde_json::to_value(remote.nss3000_forward_status()).unwrap();
+            if status["state"].as_str() == Some(state) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let status = serde_json::to_value(remote.nss3000_forward_status()).unwrap();
+        panic!("等待转发状态 {state} 超时，实际为 {status}");
+    })
+}
+
+async fn assert_tunnel_echo(socket: &mut TcpStream, bytes: &[u8]) {
+    socket.write_all(bytes).await.unwrap();
+    let mut actual = vec![0; bytes.len()];
+    timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual.as_slice(), bytes);
+}
+
+// 外部和内置纵密连接相互独立，切换 DSP 及注销会关闭原外部连接。
+#[tokio::test]
+async fn nss3000_forward_switches_device_and_closes_old_local_socket() {
+    let (endpoint, platform, _server) =
+        platform_with_devices(0, vec![vertical_device("first"), vertical_device("second")]).await;
+    let auth = Arc::new(PlatformAuthManager::test_session(endpoint));
+    let devices = list_devices(&auth).await.unwrap();
+    let first = RemoteConnection::new(devices[0].clone(), auth.clone()).unwrap();
+    let second = RemoteConnection::new(devices[1].clone(), auth.clone()).unwrap();
+    let owner = Arc::new(Semaphore::new(1));
+    first.start_nss3000_forward_on(owner.clone(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let first_status = wait_for_nss3000_status(&first, "listening").await;
+    let address: SocketAddrV4 = first_status["local_addr"].as_str().unwrap().parse().unwrap();
+    assert_eq!(*address.ip(), Ipv4Addr::LOCALHOST);
+    let mut old_external = TcpStream::connect(address).await.unwrap();
+    assert_tunnel_echo(&mut old_external, b"first binary \0\xff").await;
+
+    let (mut built_in, built_in_tunnel) = first.vertical_security_socket().await.unwrap();
+    assert_tunnel_echo(&mut built_in, b"built-in session").await;
+    drop(built_in_tunnel);
+    drop(built_in);
+    assert_tunnel_echo(&mut old_external, b"external session still open").await;
+
+    second.start_nss3000_forward_on(owner.clone(), address);
+    wait_for_nss3000_status(&second, "pending").await;
+    assert_tunnel_echo(&mut old_external, b"first target until switch").await;
+    first.cancel();
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(3), old_external.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    drop(old_external);
+
+    let second_status = wait_for_nss3000_status(&second, "listening").await;
+    assert_eq!(second_status["local_addr"], first_status["local_addr"]);
+    let mut new_external = TcpStream::connect(address).await.unwrap();
+    assert_tunnel_echo(&mut new_external, b"second target").await;
+    let opens = platform.opens.lock().clone();
+    assert_eq!(
+        opens
+            .iter()
+            .map(|open| (open.device_id.as_str(), open.service.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("first", "vertical-security"),
+            ("first", "vertical-security"),
+            ("second", "vertical-security"),
+        ]
+    );
+
+    auth.logout().await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), new_external.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let _permit = timeout(Duration::from_secs(3), owner.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(TcpStream::connect(address).await.is_err());
+    assert!(!second.active());
+}
+
+// 本机转发端口占用只影响 NSS3000，DSP 运维和内置纵密仍可收发。
+#[tokio::test]
+async fn nss3000_forward_port_conflict_preserves_dsp_and_built_in_access() {
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let std::net::SocketAddr::V4(address) = occupied.local_addr().unwrap() else {
+        panic!("测试要求 IPv4 环回地址");
+    };
+    let (endpoint, platform, _server) =
+        platform_with_devices(0, vec![vertical_device("field")]).await;
+    let auth = Arc::new(PlatformAuthManager::test_session(endpoint));
+    let mut devices = list_devices(&auth).await.unwrap();
+    let remote = RemoteConnection::new(devices.pop().unwrap(), auth).unwrap();
+    remote.start_nss3000_forward_on(Arc::new(Semaphore::new(1)), address);
+    let status = wait_for_nss3000_status(&remote, "port_in_use").await;
+    assert!(status["message"]
+        .as_str()
+        .is_some_and(|message| !message.is_empty()));
+    assert_eq!(
+        occupied.local_addr().unwrap(),
+        std::net::SocketAddr::V4(address)
+    );
+    assert!(remote.active());
+
+    let mut dsp = TcpStream::connect(remote.adapter("ModuleManager").await.unwrap())
+        .await
+        .unwrap();
+    assert_tunnel_echo(&mut dsp, b"DSP unaffected").await;
+    let (mut built_in, _tunnel) = remote.vertical_security_socket().await.unwrap();
+    assert_tunnel_echo(&mut built_in, b"built-in unaffected").await;
+    let opens = platform.opens.lock().clone();
+    assert_eq!(
+        opens.iter().map(|open| open.service.as_str()).collect::<Vec<_>>(),
+        vec!["ModuleManager", "vertical-security"]
+    );
 }
 
 // 固定纵密探测必须等平台Ready，非法首帧不能被环回连接误报为成功。

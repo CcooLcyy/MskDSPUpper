@@ -11,18 +11,33 @@ import AccessPathConfig from './AccessPathConfig';
 import { getAccessCheckRevision, subscribeAccessCheckInvalidation } from './access-state';
 
 interface PlatformDevice { device_id: string; display_name: string; online: boolean; allow_ssh: boolean; services: string[] }
+interface Nss3000ForwardStatus {
+  state: 'pending' | 'listening' | 'unavailable' | 'port_in_use';
+  local_addr: string;
+  message: string | null;
+}
 interface ConnectionStatus {
   remote: boolean;
   device_id: string | null;
   active: boolean;
   manager_addr?: string;
   endpoint?: string | null;
+  nss3000_forward?: Nss3000ForwardStatus | null;
 }
 interface AccessConnection extends ConnectionStatus { device?: PlatformDevice }
 
 const TARGET_IP = '11.22.33.44';
 const DIRECT_STEPS = ['电脑网络', '纵密访问路径', 'ICMP 往返响应', 'TCP 管理端口', 'TLS 安全连接'];
 const DIRECT_CONNECTION: AccessConnection = { remote: false, device_id: null, active: false };
+const NSS3000_LOCAL_ADDR = '127.0.0.1:8888';
+const NSS3000_FORWARD_PRESENTATION = {
+  loading: { status: 'processing', text: '读取中' },
+  pending: { status: 'processing', text: '等待转发就绪' },
+  listening: { status: 'success', text: '本机端口监听中' },
+  unavailable: { status: 'warning', text: '转发不可用' },
+  port_in_use: { status: 'error', text: '本机端口被占用' },
+  unknown: { status: 'default', text: '状态未知' },
+} as const;
 
 function sameConnection(previous: ConnectionStatus | null, next: ConnectionStatus): boolean {
   if (!previous || previous.remote !== next.remote) return false;
@@ -60,6 +75,9 @@ export default function SecurityAccess() {
     ? JSON.stringify(['remote', connection.endpoint, deviceId, connection.active])
     : JSON.stringify(['direct', connection?.manager_addr]);
   const connectionReady = Boolean(connection && !loadingConnection && !connectionError);
+  const forward = connectionReady && deviceId ? connection?.nss3000_forward : undefined;
+  const forwardState = loadingConnection ? 'loading' : forward?.state ?? 'unknown';
+  const forwardPresentation = NSS3000_FORWARD_PRESENTATION[forwardState];
   const remoteConfigAvailable = Boolean(connection?.active && hasService(selectedDevice, 'ssh'));
   const remoteCheckAvailable = Boolean(connection?.active && capabilities?.remote_ip_available && hasService(selectedDevice, 'vertical-security'));
   const connected = result?.state === 'ready' && Boolean(result.session_id);
@@ -214,7 +232,7 @@ export default function SecurityAccess() {
       {desktop && <Button type="text" aria-label="刷新连接状态" icon={<ReloadOutlined />} loading={loadingConnection} onClick={() => void loadConnection(true)} />}
     </div>
     <div className="security-access-columns">
-      <Card title="访问路径" className="security-access-path"><ol>{path.map(([name, detail]) => <li key={name}><strong>{name}</strong><span>{detail}</span></li>)}</ol><dl><div><dt>访问范围</dt><dd>{mode === 'direct' ? '仅目标 IP，端口不限' : '上位机内部管理通路 · TCP 8888'}</dd></div><div><dt>回程</dt><dd>{mode === 'direct' ? '经 DSP 返回 101 口电脑' : '沿本次平台远程通道返回'}</dd></div><div><dt>接入网络</dt><dd>{mode === 'direct' ? '电脑网线接入 DSP 101 口' : '由 DSP 当前网络路由决定'}</dd></div></dl></Card>
+      <Card title="访问路径" className="security-access-path"><ol>{path.map(([name, detail]) => <li key={name}><strong>{name}</strong><span>{detail}</span></li>)}</ol><dl><div><dt>访问范围</dt><dd>{mode === 'direct' ? '仅目标 IP，端口不限' : '纵密管理端口 · TCP 8888'}</dd></div><div><dt>回程</dt><dd>{mode === 'direct' ? '经 DSP 返回 101 口电脑' : '沿本次平台远程通道返回'}</dd></div><div><dt>接入网络</dt><dd>{mode === 'direct' ? '电脑网线接入 DSP 101 口' : '由 DSP 当前网络路由决定'}</dd></div></dl></Card>
       <Card className="security-access-connect" title={<h2 className="security-workbench-card-title">管理连接检查</h2>} extra={<Badge status={busy ? 'processing' : result?.state === 'ready' ? 'success' : result?.state === 'failed' ? 'error' : 'default'} text={status} />}>
         <div className="security-access-check-layout">
         <div className="security-access-check-controls">
@@ -260,6 +278,15 @@ export default function SecurityAccess() {
         </div>
         </div>
       </Card>
+      {mode === 'remote' && <Card className="security-access-forward" title={<h2 className="security-workbench-card-title">NSS3000 本地转发</h2>}>
+        <dl>
+          {connectionReady && deviceId && <div><dt>目标 DSP</dt><dd>{selectedDevice?.display_name || deviceId}</dd></div>}
+          <div><dt>本机地址</dt><dd><code>{forward?.local_addr ?? NSS3000_LOCAL_ADDR}</code></dd></div>
+          <div><dt>状态</dt><dd role="status"><Badge status={forwardPresentation.status} text={forwardPresentation.text} /></dd></div>
+        </dl>
+        {forward?.message && <Typography.Text type="secondary">{forward.message}</Typography.Text>}
+        <p>在本机 NSS3000 的 <code>config.properties</code> 中设置 <code>ServerIP=127.0.0.1</code> 后重启 NSS3000。</p>
+      </Card>}
     </div>
     </div>
   </div>;

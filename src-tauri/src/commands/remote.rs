@@ -3,7 +3,7 @@ use super::lower_update::module_ops_maintenance::{
 };
 use crate::{
     platform_auth::PlatformAuthManager,
-    remote_access::{self, RemoteConnection, RemoteDevice},
+    remote_access::{self, Nss3000ForwardStatus, RemoteConnection, RemoteDevice},
     state::AppState,
 };
 use parking_lot::Mutex;
@@ -46,6 +46,7 @@ pub struct ConnectionStatus {
     endpoint: Option<String>,
     active: bool,
     manager_addr: String,
+    nss3000_forward: Option<Nss3000ForwardStatus>,
 }
 #[tauri::command]
 pub async fn remote_list_devices(state: State<'_, AppState>) -> Result<Vec<RemoteDevice>, String> {
@@ -62,6 +63,7 @@ pub fn remote_connection_status(state: State<'_, AppState>) -> ConnectionStatus 
         endpoint: remote.as_ref().map(|r| r.endpoint.clone()),
         active: remote.as_ref().is_some_and(|r| r.active()),
         manager_addr: state.conn_manager.manager_addr(),
+        nss3000_forward: remote.as_ref().map(|r| r.nss3000_forward_status()),
     }
 }
 #[tauri::command]
