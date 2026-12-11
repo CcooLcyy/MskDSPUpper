@@ -69,6 +69,8 @@ pub struct LinkConfigDto {
     pub point_with_time: bool,
     #[serde(default)]
     pub require_peer_online: bool,
+    #[serde(default)]
+    pub soe_replay_enabled: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -104,6 +106,8 @@ pub struct PointDto {
     pub fixed_value_enabled: bool,
     #[serde(default)]
     pub fixed_value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soe_enabled: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -152,6 +156,7 @@ impl From<LinkConfig> for LinkConfigDto {
             station_role: config.station_role,
             point_with_time: config.point_with_time,
             require_peer_online: config.require_peer_online,
+            soe_replay_enabled: config.soe_replay_enabled,
         }
     }
 }
@@ -185,6 +190,7 @@ impl From<Point> for PointDto {
             deadband_decimal: point.deadband_decimal,
             fixed_value_enabled: point.fixed_value_enabled,
             fixed_value: point.fixed_value,
+            soe_enabled: point.soe_enabled,
         }
     }
 }
@@ -238,6 +244,7 @@ impl LinkConfigDto {
             station_role: self.station_role,
             point_with_time: self.point_with_time,
             require_peer_online: self.require_peer_online,
+            soe_replay_enabled: self.soe_replay_enabled,
         }
     }
 }
@@ -259,6 +266,7 @@ impl PointDto {
             deadband_decimal: self.deadband_decimal.clone(),
             fixed_value_enabled: self.fixed_value_enabled,
             fixed_value: self.fixed_value,
+            soe_enabled: self.soe_enabled,
         }
     }
 }
@@ -777,6 +785,22 @@ mod link_config_tests {
         let restored: LinkConfigDto = serde_json::from_value(old_backup).unwrap();
         assert!(!restored.to_proto().require_peer_online);
     }
+
+    #[test]
+    fn soe_replay_survives_round_trip_and_defaults_off_for_old_backups() {
+        let config = LinkConfig {
+            soe_replay_enabled: true,
+            ..Default::default()
+        };
+        let dto = LinkConfigDto::from(config);
+        assert!(dto.to_proto().soe_replay_enabled);
+
+        let mut old_backup = serde_json::to_value(dto).unwrap();
+        assert_eq!(old_backup["soe_replay_enabled"], serde_json::json!(true));
+        old_backup.as_object_mut().unwrap().remove("soe_replay_enabled");
+        let restored: LinkConfigDto = serde_json::from_value(old_backup).unwrap();
+        assert!(!restored.to_proto().soe_replay_enabled);
+    }
 }
 
 #[cfg(test)]
@@ -944,6 +968,24 @@ mod fixed_value_tests {
             assert_eq!(output["scale"], serde_json::json!(2.5));
             assert_eq!(output["offset"], serde_json::json!(-3.0));
             assert_eq!(output["scale_decimal"], "2.5");
+        }
+    }
+
+    #[test]
+    fn soe_point_round_trip_preserves_legacy_absence_and_explicit_values() {
+        for enabled in [None, Some(false), Some(true)] {
+            let mut json = legacy_point_json();
+            json["ioa"] = serde_json::json!(1);
+            json["point_type"] = serde_json::json!(2);
+            json["business_type"] = serde_json::json!(1);
+            if let Some(enabled) = enabled {
+                json["soe_enabled"] = serde_json::json!(enabled);
+            }
+            let dto: PointDto = serde_json::from_value(json).unwrap();
+            let proto = dto.to_proto();
+            assert_eq!(proto.soe_enabled, enabled);
+            let output = serde_json::to_value(PointDto::from(proto)).unwrap();
+            assert_eq!(output.get("soe_enabled").and_then(serde_json::Value::as_bool), enabled);
         }
     }
 }

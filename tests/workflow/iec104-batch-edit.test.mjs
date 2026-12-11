@@ -84,3 +84,32 @@ test('混选时工程参数只改最终 FLOAT，固定值校验与开关分开�
     deadband: 0, deadband_decimal: '0', fixed_value: 25,
   });
 });
+
+test('批量开关 SOE 只修改选中的从站单点遥信，未设置 SOE 的批量操作保留原字段', () => {
+  const inputs = [
+    point('旧遥信', 0x0001, { point_type: 2, business_type: 0 }),
+    point('新遥信', 0x0002, { point_type: 2, business_type: 1, soe_enabled: false }),
+    point('遥控', 0x0003, { point_type: 2, business_type: 4 }),
+    point('浮点遥信', 0x0004, { point_type: 1, business_type: 1 }),
+    point('未选中遥信', 0x0005, { point_type: 2, business_type: 1, soe_enabled: true }),
+  ];
+  const selected = new Set(inputs.slice(0, 4).map(({ tag }) => tag));
+  const opened = planIec104BatchEdit(inputs, selected, { soeEnabled: true }, true);
+  assert.deepEqual(opened.issues, []);
+  assert.equal(opened.soePointCount, 2);
+  assert.deepEqual(opened.newPoints, [
+    { ...inputs[0], soe_enabled: true }, { ...inputs[1], soe_enabled: true }, ...inputs.slice(2),
+  ]);
+
+  const closed = planIec104BatchEdit(opened.newPoints, selected, { soeEnabled: false }, true);
+  assert.deepEqual(closed.issues, []);
+  assert.deepEqual(closed.newPoints, [{ ...inputs[0], soe_enabled: false }, ...inputs.slice(1)]);
+
+  const ordinary = planIec104BatchEdit(inputs, selected, { businessType: 1 }, true);
+  assert.equal(Object.hasOwn(ordinary.newPoints[0], 'soe_enabled'), false);
+  assert.equal(ordinary.newPoints[1].soe_enabled, false);
+
+  const master = planIec104BatchEdit(inputs, selected, { soeEnabled: true }, false);
+  assert.match(master.issues[0], /没有可设置 SOE 的从站单点遥信/);
+  assert.deepEqual(master.newPoints, inputs);
+});

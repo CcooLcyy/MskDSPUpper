@@ -1402,7 +1402,7 @@ export const browserApi: typeof tauriApi = {
 
   iec104UpsertLink: async (config: Iec104LinkConfig, createOnly: boolean) =>
     upsertByName(iec104Links, config.conn_name, createOnly, (connId, previous) => ({
-      config: clone(config),
+      config: { ...clone(config), soe_replay_enabled: config.soe_replay_enabled ?? false },
       conn_id: connId,
       state: previous?.state ?? IEC104_LINK_STATE.STOPPED,
       connection_state: previous?.connection_state ?? 1,

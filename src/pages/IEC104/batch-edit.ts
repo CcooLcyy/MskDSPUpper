@@ -10,6 +10,7 @@ import { canUseIec104FixedValue, getIec104FixedValueError } from './fixed-value.
 import {
   getIoaCategoryRange,
   getPointBusinessTypeByIoa,
+  POINT_BUSINESS_TYPE_TELEINDICATION,
   type IoaBusinessCategoryKey,
 } from './ioa-category.ts';
 import { DEFAULT_REMOTE_CONTROL_FIELDS, isRemoteControlBusinessType, normalizeRemoteControlFields } from './remote-control.ts';
@@ -21,6 +22,15 @@ export const POINT_TYPE_LABELS: Record<number, string> = {
   [POINT_TYPE_SINGLE]: 'SINGLE (单点值)',
 };
 
+export function canUseIec104Soe(
+  point: Pick<Partial<Iec104Point>, 'ioa' | 'point_type' | 'business_type'>,
+  slaveStation: boolean,
+): boolean {
+  const businessType = point.business_type || getPointBusinessTypeByIoa(point.ioa);
+  return slaveStation && point.point_type === POINT_TYPE_SINGLE
+    && businessType === POINT_BUSINESS_TYPE_TELEINDICATION;
+}
+
 export type Iec104BatchEdit = Partial<Record<Iec104EngineeringField, string>> & {
   ioaCategory?: IoaBusinessCategoryKey;
   businessType?: number;
@@ -29,6 +39,7 @@ export type Iec104BatchEdit = Partial<Record<Iec104EngineeringField, string>> & 
   commandExecutionMode?: number;
   fixedValueEnabled?: boolean;
   fixedValue?: string;
+  soeEnabled?: boolean;
 };
 
 export const BATCH_ENGINEERING_FIELDS = [
@@ -98,6 +109,7 @@ export function planIec104BatchEdit(
   let fixedValueCount = 0;
   let singleFixedValueCount = 0;
   let releasedFixedValueCount = 0;
+  let soePointCount = 0;
   let businessTypeChangedCount = 0;
   const fixedValueErrors = new Map<string, { firstTag: string; count: number }>();
   const newPoints = points.map((point) => {
@@ -153,6 +165,11 @@ export function planIec104BatchEdit(
       releasedFixedValueCount += 1;
     }
 
+    if (canUseIec104Soe(next, slaveStation)) {
+      soePointCount += 1;
+      if (patch.soeEnabled !== undefined) next.soe_enabled = patch.soeEnabled;
+    }
+
     if (JSON.stringify(next) === JSON.stringify(point)) return point;
     changedCount += 1;
     return next;
@@ -167,12 +184,15 @@ export function planIec104BatchEdit(
   if (!fixedValueCount && (patch.fixedValueEnabled !== undefined || patch.fixedValue !== undefined)) {
     issues.push('没有可设置固定值的从站遥测或遥信点，请清空固定值配置');
   }
+  if (!soePointCount && patch.soeEnabled !== undefined) {
+    issues.push('没有可设置 SOE 的从站单点遥信，请清空 SOE 操作或调整点位类型');
+  }
   if (!remoteControlCount && (patch.remoteControlType !== undefined || patch.commandExecutionMode !== undefined)) {
     issues.push('没有适用的遥控点位，请清空遥控配置或调整业务类型');
   }
 
   return {
     newPoints, issues, ioaChanges, changedCount, floatCount, remoteControlCount,
-    fixedValueCount, singleFixedValueCount, releasedFixedValueCount, businessTypeChangedCount,
+    fixedValueCount, singleFixedValueCount, releasedFixedValueCount, soePointCount, businessTypeChangedCount,
   };
 }

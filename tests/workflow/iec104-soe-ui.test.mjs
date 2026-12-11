@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parseWorkspace, serializeWorkspace } from '../../src/offline/workspace/serialize.ts';
+import { createEmptyWorkspace } from '../../src/offline/workspace/types.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/pages/IEC104/index.tsx');
@@ -9,6 +11,7 @@ const views = read('../../src/components/protocol/protocol-view.ts');
 const switcher = read('../../src/components/protocol/ProtocolHeaderViewSwitcher.tsx');
 const adapter = read('../../src/adapters/tauri.ts');
 const mock = read('../../src/adapters/browser.ts');
+const batch = read('../../src/pages/IEC104/BatchEditFields.tsx');
 
 test('IEC104 页面在连接配置和报文日志之间提供 SOE 历史视图', () => {
   assert.match(views, /value: 'soe'/);
@@ -40,4 +43,25 @@ test('IEC104 SOE 查询在 Tauri 和浏览器适配器中均可用', () => {
   assert.match(adapter, /iec104_query_soe/);
   assert.match(mock, /iec104QuerySoe: async/);
   assert.match(mock, /before_event_sequence/);
+});
+
+test('点位和连接编辑提供各自的 SOE 开关，批量操作仅列出开启和关闭', () => {
+  assert.match(page, /pointSoeAvailable \? \([\s\S]*?name="soe_enabled"/);
+  assert.match(page, /isLinkFormSlaveStation \? \([\s\S]*?name="soe_replay_enabled"/);
+  assert.match(page, /重连后仅补传本次开启期间生成且未被主站确认的 SOE/);
+  assert.match(batch, /toggleOptions = \[\{ label: '开启', value: 'on' \}, \{ label: '关闭', value: 'off' \}\]/);
+  assert.match(batch, /aria-label="批量设置 SOE"[^\n]*placeholder="选择开启或关闭"\s*options=\{toggleOptions\}/);
+});
+
+test('离线工作区保存和导入保留 SOE 开关以及旧点缺席字段', () => {
+  const point = { tag: '遥信', ioa: 1, point_type: 2, business_type: 1 };
+  const config = { conn_name: 'slave', role: 1, station_role: 2, soe_replay_enabled: true };
+  const task = {
+    link: { config },
+    point_table: { conn_name: config.conn_name, points: [point, { ...point, tag: '新遥信', ioa: 2, soe_enabled: false }], replace: true },
+  };
+  const workspace = createEmptyWorkspace('SOE 配置测试', '2026-12-11T00:00:00Z');
+  workspace.config.iec104.links = [task];
+  const restored = parseWorkspace(serializeWorkspace(workspace));
+  assert.deepEqual(restored.config.iec104.links, [task]);
 });

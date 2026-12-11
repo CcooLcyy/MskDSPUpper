@@ -114,7 +114,7 @@ import {
   generateBatchPoints,
   type BatchPointDraft,
 } from './batch-point';
-import { POINT_TYPE_FLOAT, POINT_TYPE_LABELS, POINT_TYPE_SINGLE, planIec104BatchEdit, type Iec104BatchEdit } from './batch-edit';
+import { POINT_TYPE_FLOAT, POINT_TYPE_LABELS, POINT_TYPE_SINGLE, canUseIec104Soe, planIec104BatchEdit, type Iec104BatchEdit } from './batch-edit';
 import {
   buildIec104SimulationUpdates,
   resolveIec104RuntimeDisplay,
@@ -461,6 +461,7 @@ const getCreatePointInitialValues = (points: Iec104Point[]) => {
     ...DEFAULT_POINT_FORM_VALUES,
     ...DEFAULT_REMOTE_CONTROL_FIELDS,
     ...DEFAULT_IEC104_FIXED_VALUE_FIELDS,
+    soe_enabled: false,
     ioa_category: 'custom' as IoaCategoryKey,
     ioa,
     point_type: points[points.length - 1]?.point_type ?? 1,
@@ -583,7 +584,7 @@ const isMasterStationConfig = (config: Iec104LinkConfig | null | undefined): boo
     ),
   );
 
-const isSlaveStationConfig = (config: Iec104LinkConfig | null | undefined): boolean =>
+const isSlaveStationConfig = (config: Pick<Iec104LinkConfig, 'role' | 'station_role'> | null | undefined): boolean =>
   Boolean(
     config && (
       config.station_role === STATION_ROLE_SLAVE
@@ -737,6 +738,8 @@ const IEC104: React.FC = () => {
   const linkFormDraft = useFormDraft('/protocol/iec104', linkForm);
   const pointFormDraft = useFormDraft('/protocol/iec104', pointForm);
   const linkRole = Form.useWatch('role', linkForm);
+  const linkStationRole = Form.useWatch('station_role', linkForm);
+  const isLinkFormSlaveStation = isSlaveStationConfig({ role: linkRole, station_role: linkStationRole });
   const linkUsesStandardLimit = Form.useWatch('point_use_standard_limit', linkForm) ?? true;
   const pointIoaCategory = Form.useWatch('ioa_category', pointForm) as IoaCategoryKey | undefined;
   const pointType = Form.useWatch('point_type', pointForm);
@@ -755,6 +758,9 @@ const IEC104: React.FC = () => {
   const pointTableError = activePointTableRead?.error;
   const selectedSlaveStation = isSlaveStationConfig(selectedLink?.config);
   const pointFixedValueAvailable = canUseIec104FixedValue({
+    ioa: pointIoa, point_type: pointType, business_type: pointBusinessType,
+  }, selectedSlaveStation);
+  const pointSoeAvailable = canUseIec104Soe({
     ioa: pointIoa, point_type: pointType, business_type: pointBusinessType,
   }, selectedSlaveStation);
   const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY), true);
@@ -1346,6 +1352,7 @@ const IEC104: React.FC = () => {
       point_use_standard_limit: true,
       point_dedupe: null,
       point_with_time: false,
+      soe_replay_enabled: false,
       time_sync_tag: 'sys_time',
     });
     setLinkModalOpen(true);
@@ -1377,6 +1384,7 @@ const IEC104: React.FC = () => {
       point_use_standard_limit: c.point_use_standard_limit,
       point_dedupe: c.point_dedupe,
       point_with_time: c.point_with_time,
+      soe_replay_enabled: c.soe_replay_enabled ?? false,
       time_sync_tag: c.time_sync_tag,
     });
     setConnectionDetailsOpen(false);
@@ -1495,6 +1503,7 @@ const IEC104: React.FC = () => {
         point_use_standard_limit: values.point_use_standard_limit ?? true,
         point_dedupe: values.point_dedupe ?? null,
         point_with_time: values.point_with_time ?? false,
+        soe_replay_enabled: isSlaveStationConfig(values) && values.soe_replay_enabled === true,
         time_sync_tag: values.time_sync_tag ?? 'sys_time',
       };
       const createOnly = !editingLink;
@@ -1778,6 +1787,7 @@ const IEC104: React.FC = () => {
       scale_decimal: draft.scale_decimal,
       offset_decimal: draft.offset_decimal,
       deadband_decimal: draft.deadband_decimal,
+      soe_enabled: false,
     }));
     const newPoints = [...points, ...normalizedPoints];
 
@@ -1843,6 +1853,7 @@ const IEC104: React.FC = () => {
         command_execution_mode: p.command_execution_mode || DEFAULT_REMOTE_CONTROL_FIELDS.command_execution_mode,
         fixed_value_enabled: selectedSlaveStation && (p.fixed_value_enabled ?? false),
         fixed_value: p.fixed_value ?? 0,
+        soe_enabled: p.soe_enabled,
         scale: resolveIec104PointDecimalText(p, 'scale'),
         offset: resolveIec104PointDecimalText(p, 'offset'),
         deadband: resolveIec104PointDecimalText(p, 'deadband'),
@@ -2192,6 +2203,7 @@ const IEC104: React.FC = () => {
         command_execution_mode: values.command_execution_mode,
         fixed_value_enabled: pointFixedValueAvailable && values.fixed_value_enabled === true,
         fixed_value: values.fixed_value ?? 0,
+        soe_enabled: values.soe_enabled ?? (editingPointIndex === null ? false : undefined),
         ...engineeringFields,
       });
       const fixedValueError = getIec104FixedValueError(newPoint);
@@ -2262,6 +2274,7 @@ const IEC104: React.FC = () => {
       command_execution_mode: source.command_execution_mode || DEFAULT_REMOTE_CONTROL_FIELDS.command_execution_mode,
       fixed_value_enabled: source.fixed_value_enabled === true && selectedSlaveStation,
       fixed_value: source.fixed_value ?? 0,
+      soe_enabled: false,
       scale: resolveIec104PointDecimalText(source, 'scale'),
       offset: resolveIec104PointDecimalText(source, 'offset'),
       deadband: resolveIec104PointDecimalText(source, 'deadband'),
@@ -2661,6 +2674,7 @@ const IEC104: React.FC = () => {
         command_execution_mode: draft.command_execution_mode || DEFAULT_REMOTE_CONTROL_FIELDS.command_execution_mode,
         fixed_value_enabled: fixedValueFields.fixed_value_enabled,
         fixed_value: fixedValueFields.fixed_value,
+        soe_enabled: false,
         ...engineeringFields,
       });
       draftTags.add(tag);
@@ -2947,6 +2961,15 @@ const IEC104: React.FC = () => {
         ? <Tooltip title="报文直接发送此固定值，倍率、偏移及临时模拟值不生效；源值时间和品质不代表固定报文。"><Tag color="magenta">固定：{record.fixed_value ?? 0}</Tag></Tooltip>
         : <Text type="secondary">{canUseIec104FixedValue(record, selectedSlaveStation) ? '关闭' : '不适用'}</Text>,
     };
+    const soeColumn = {
+      title: 'SOE',
+      key: 'soe_enabled',
+      width: 75,
+      render: (_value: unknown, record: Iec104Point) => {
+        if (!canUseIec104Soe(record, selectedSlaveStation)) return <Text type="secondary">不适用</Text>;
+        return record.soe_enabled === false ? <Text type="secondary">关闭</Text> : <Tag color="blue">开启</Tag>;
+      },
+    };
     const actionColumn = {
       title: '操作',
       key: 'action',
@@ -3005,7 +3028,7 @@ const IEC104: React.FC = () => {
       typeColumn,
       businessTypeColumn,
       remoteControlColumn,
-      ...(selectedSlaveStation ? [fixedValueColumn] : []),
+      ...(selectedSlaveStation ? [fixedValueColumn, soeColumn] : []),
       {
         title: 'Scale',
         dataIndex: 'scale_decimal',
@@ -3832,6 +3855,13 @@ const IEC104: React.FC = () => {
             </Col>
           </Row>
 
+          {isLinkFormSlaveStation ? (
+            <Form.Item name="soe_replay_enabled" label="重连补传未确认 SOE" valuePropName="checked"
+              extra="重连后仅补传本次开启期间生成且未被主站确认的 SOE。">
+              <Switch />
+            </Form.Item>
+          ) : null}
+
           {/* 收起时保留表单字段注册，提交时仍读取高级参数。 */}
           <details ref={linkAdvancedSettingsRef} className="iec104-link-advanced">
             <summary>高级设置</summary>
@@ -4125,6 +4155,14 @@ const IEC104: React.FC = () => {
                   </Form.Item>
                 </Col>
               </>
+            ) : null}
+            {pointSoeAvailable ? (
+              <Col xs={24} sm={12}>
+                <Form.Item name="soe_enabled" label="SOE" getValueProps={(value) => ({ checked: value ?? true })}
+                  valuePropName="checked" extra="开启后，遥信变位时生成 SOE。">
+                  <Switch />
+                </Form.Item>
+              </Col>
             ) : null}
             {pointFixedValueAvailable ? (
               <>

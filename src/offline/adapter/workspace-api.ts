@@ -447,7 +447,9 @@ function workspaceOverrides(): OverriddenApi {
       mutateWorkspace((workspace) => {
         const entry = upsertLink(workspace, MODULE_IEC104, workspace.config.iec104.links, config.conn_name, createOnly);
 
-        entry.link.config = { ...clone(entry.link.config), ...clone(config) } as typeof config;
+        entry.link.config = {
+          ...clone(entry.link.config), ...clone(config), soe_replay_enabled: config.soe_replay_enabled ?? false,
+        };
         syncConnTags(workspace, MODULE_IEC104, config.conn_name, {
           module: 'IEC104',
           points: entry.point_table.points,

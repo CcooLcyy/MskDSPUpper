@@ -580,6 +580,8 @@ export interface Iec104LinkConfig {
   station_role: number;
   point_with_time: boolean;
   require_peer_online?: boolean;
+  /** 从站重连补传开关，缺省关闭。 */
+  soe_replay_enabled?: boolean;
 }
 
 export interface Iec104LinkInfo {
@@ -608,6 +610,8 @@ export interface Iec104Point {
   fixed_value_enabled?: boolean;
   /** 直接发送的报文值，不经过倍率和偏移；关闭时保留。 */
   fixed_value?: number;
+  /** 从站单点遥信 SOE 开关；旧点表缺省为开启。 */
+  soe_enabled?: boolean;
 }
 
 export interface Iec104PointTable {

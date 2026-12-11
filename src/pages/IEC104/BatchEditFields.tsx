@@ -12,7 +12,7 @@ import { COMMAND_EXECUTION_MODE_OPTIONS, REMOTE_CONTROL_TYPE_OPTIONS } from './r
 
 const businessTypeOptions = POINT_BUSINESS_TYPE_OPTIONS.map((option) =>
   option.value === 0 ? { ...option, label: '按 IOA 推导' } : option);
-const fixedValueOptions = [{ label: '开启', value: 'on' }, { label: '关闭', value: 'off' }];
+const toggleOptions = [{ label: '开启', value: 'on' }, { label: '关闭', value: 'off' }];
 const singleValueOptions = [{ label: '0 (分)', value: '0' }, { label: '1 (合)', value: '1' }];
 const pointTypeOptions = [POINT_TYPE_FLOAT, POINT_TYPE_SINGLE].map((value) => ({ value, label: POINT_TYPE_LABELS[value] }));
 
@@ -29,6 +29,7 @@ type Props = {
 export default function BatchEditFields({ patch, plan, selectedCount, slaveStation, disabled, formatIoa, onChange }: Props) {
   const setField = <K extends keyof Iec104BatchEdit>(key: K, value: Iec104BatchEdit[K]) => onChange({ ...patch, [key]: value });
   const fixedMode = patch.fixedValueEnabled === undefined ? undefined : patch.fixedValueEnabled ? 'on' : 'off';
+  const soeMode = patch.soeEnabled === undefined ? undefined : patch.soeEnabled ? 'on' : 'off';
   const showFixed = slaveStation || fixedMode !== undefined || patch.fixedValue !== undefined;
   const showRemote = plan.remoteControlCount > 0 || patch.remoteControlType !== undefined || patch.commandExecutionMode !== undefined;
 
@@ -60,7 +61,7 @@ export default function BatchEditFields({ patch, plan, selectedCount, slaveStati
             <Col xs={24} sm={12}>
               <Form.Item label="固定上报值" extra={`适用于修改后的 ${plan.fixedValueCount} 个从站遥测或遥信点`}>
                 <Select<'on' | 'off'> aria-label="固定上报值" allowClear placeholder="保留原值"
-                  options={fixedValueOptions} value={fixedMode}
+                  options={toggleOptions} value={fixedMode}
                   disabled={disabled || (!plan.fixedValueCount && fixedMode === undefined)}
                   onChange={(value) => setField('fixedValueEnabled', value === undefined ? undefined : value === 'on')} />
               </Form.Item>
@@ -78,6 +79,16 @@ export default function BatchEditFields({ patch, plan, selectedCount, slaveStati
               </Form.Item>
             </Col>
           </> : null}
+          {slaveStation ? (
+            <Col xs={24} sm={12}>
+              <Form.Item label="SOE" extra={`适用于修改后的 ${plan.soePointCount} 个从站单点遥信点`}>
+                <Select<'on' | 'off'> aria-label="批量设置 SOE" allowClear placeholder="选择开启或关闭"
+                  options={toggleOptions} value={soeMode}
+                  disabled={disabled || (!plan.soePointCount && soeMode === undefined)}
+                  onChange={(value) => setField('soeEnabled', value === undefined ? undefined : value === 'on')} />
+              </Form.Item>
+            </Col>
+          ) : null}
           {BATCH_ENGINEERING_FIELDS.map(({ key, label }) => (
             <Col key={key} xs={24} sm={8}>
               <Form.Item label={label} tooltip={`适用于修改后的 ${plan.floatCount} 个 FLOAT 点位；固定上报期间仅保存这些参数。`}>
@@ -122,7 +133,7 @@ export default function BatchEditFields({ patch, plan, selectedCount, slaveStati
         <Alert type="warning" showIcon message={`${plan.ioaChanges.length} 个点位将迁移 IOA`}
           description={(
             <>
-              <Typography.Paragraph>保存前请核对新地址并同步对端点表，未确认的 SOE 仍可能按原地址回放。</Typography.Paragraph>
+              <Typography.Paragraph>保存前请核对新地址并同步对端点表。开启重连补传期间生成且未确认的 SOE 仍可能按原地址补传。</Typography.Paragraph>
               <ul aria-label="IOA 变更预览" style={{ maxHeight: 160, overflowY: 'auto', margin: 0, paddingInlineStart: 20 }}>
                 {plan.ioaChanges.map(({ tag, before, after }) => <li key={tag}>{tag}：{formatIoa(before)} → {formatIoa(after)}</li>)}
               </ul>
