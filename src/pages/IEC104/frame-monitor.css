@@ -1,0 +1,30 @@
+.iec104-frame-panel > .ant-card-body {
+  gap: 8px;
+  overflow: auto;
+}
+
+.iec104-frame-toolbar {
+  flex: 0 0 auto;
+}
+
+.iec104-frame-table {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 120px;
+  overflow: hidden;
+}
+
+.iec104-frame-hex,
+.iec104-frame-details-hex {
+  font-family: Consolas, monospace;
+}
+
+.iec104-frame-details {
+  display: flex;
+}
+
+.iec104-frame-details-hex {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

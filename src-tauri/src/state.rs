@@ -11,6 +11,7 @@ pub struct AppState {
     pub platform_auth: Arc<crate::platform_auth::PlatformAuthManager>,
     pub remote_ssh: Arc<crate::commands::remote::RemoteSshManager>,
     pub security_login: Arc<crate::commands::security_login::SecurityLoginManager>,
+    pub(crate) iec104_frames: Arc<crate::commands::iec104_frames::FrameMonitors>,
 }
 
 impl AppState {
@@ -21,6 +22,7 @@ impl AppState {
         ));
         Self {
             security_login: Arc::default(),
+            iec104_frames: Arc::default(),
             remote_ssh: Arc::new(crate::commands::remote::RemoteSshManager::new(
                 runtime_paths.data_dir().join("remote-ssh-hosts.json"),
             )),

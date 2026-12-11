@@ -138,6 +138,8 @@ pub fn run() {
                 commands::iec104::iec104_rename_link,
                 commands::iec104::iec104_get_link,
                 commands::iec104::iec104_list_links,
+                commands::iec104_frames::iec104_start_frame_monitor,
+                commands::iec104_frames::iec104_stop_frame_monitor,
                 commands::iec104::iec104_delete_link,
                 commands::iec104::iec104_start_link,
                 commands::iec104::iec104_stop_link,

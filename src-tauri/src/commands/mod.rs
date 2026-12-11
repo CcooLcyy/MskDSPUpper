@@ -10,6 +10,7 @@ pub mod data_center;
 pub mod dlt645;
 pub mod export_config;
 pub mod iec104;
+pub mod iec104_frames;
 pub mod iec61850;
 pub mod lower_update;
 mod lower_update_architecture;

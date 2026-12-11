@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   Alert,
   Button,
-  Card,
   Checkbox,
   Segmented,
   Col,
@@ -139,6 +138,7 @@ import {
   toDecimalInputText,
 } from './decimal-input';
 import SoeHistoryPanel from './SoeHistoryPanel';
+import FrameMonitorPanel from './FrameMonitorPanel';
 import {
   DEFAULT_IEC104_FIXED_VALUE_FIELDS,
   canUseIec104FixedValue,
@@ -3577,20 +3577,13 @@ const IEC104: React.FC = () => {
           <SoeHistoryPanel connName={selectedConn} points={points} />
         </ResizableSplit>
       ) : (
-        <Card title="报文日志" size="small" bordered className="protocol-log-card">
-          <div className="protocol-log-scroll">
-            <div className="protocol-log-console">
-              <div>
-                <span style={{ color: '#007acc' }}>[TX]</span>
-                {' '}
-                --:--:--.--- - 报文日志 — 接入实时数据后渲染
-              </div>
-              <div className="protocol-log-line--hint">
-                等待链路启动后显示 APDU 报文收发记录...
-              </div>
-            </div>
-          </div>
-        </Card>
+        <FrameMonitorPanel
+          links={links}
+          connName={selectedConn}
+          loading={loading}
+          linkStatus={selectedLink ? getConnectionStateLabel(selectedLink) : undefined}
+          onSelect={handleSelectConnection}
+        />
       )}
 
       <Modal

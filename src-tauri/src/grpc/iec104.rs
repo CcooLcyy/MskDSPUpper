@@ -8,6 +8,7 @@ use crate::proto::iec104_proto::{
     SimulationPeriodicStatus, SimulationPoint, SimulationRequest, SimulationSnapshot, StartLinkRequest, StopLinkRequest, UpsertLinkRequest,
     UpsertPointTableRequest, QuerySoeRequest, QuerySoeResponse,
 };
+use crate::proto::iec104_proto::{FrameEvent, SubscribeFramesRequest};
 
 pub struct Iec104Client<'a> {
     conn: &'a ConnectionManager,
@@ -16,6 +17,16 @@ pub struct Iec104Client<'a> {
 impl<'a> Iec104Client<'a> {
     pub fn new(conn: &'a ConnectionManager) -> Self {
         Self { conn }
+    }
+
+    pub async fn subscribe_frames(&self, conn_name: String) -> Result<tonic::Streaming<FrameEvent>> {
+        let channel = self.conn.module_channel("IEC104").await?;
+        let mut client = Iec104ServiceClient::new(channel);
+        // 只由调用方限制订阅建立时间，给流设置 gRPC 请求期限会中断空闲链路的监看。
+        let response = client
+            .subscribe_frames(SubscribeFramesRequest { conn_name })
+            .await?;
+        Ok(response.into_inner())
     }
 
     pub async fn upsert_link(&self, config: LinkConfig, create_only: bool) -> Result<LinkInfo> {
