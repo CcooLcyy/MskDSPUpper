@@ -51,8 +51,8 @@ pub struct ModuleOpsMaintenanceSummary {
     suggested_ssh_account: Option<String>,
 }
 
-struct DefaultSshPassword {
-    password: Zeroizing<String>,
+pub(super) struct DefaultSshPassword {
+    pub(super) password: Zeroizing<String>,
     packaged: bool,
 }
 
@@ -136,7 +136,7 @@ fn load_profile(target: &ModuleOpsMaintenanceTarget) -> Result<Option<StoredProf
         .transpose()
 }
 
-pub(super) fn load_platform_ssh_default(endpoint: &str) -> Result<Option<Zeroizing<String>>, String> {
+fn load_platform_ssh_default(endpoint: &str) -> Result<Option<Zeroizing<String>>, String> {
     let entry = keyring::Entry::new_with_target(
         &format!("{PLATFORM_SSH_DEFAULT_SERVICE}:{endpoint}"),
         PLATFORM_SSH_DEFAULT_SERVICE,
@@ -180,39 +180,38 @@ fn load_system_default_password_for_target(
 
 fn select_default_ssh_password(
     target: &ModuleOpsMaintenanceTarget,
-    system_password: Option<Zeroizing<String>>,
     load_packaged_password: impl FnOnce() -> Result<Option<String>, String>,
+    load_system_password: impl FnOnce() -> Result<Option<Zeroizing<String>>, String>,
 ) -> Result<Option<DefaultSshPassword>, String> {
-    if let Some(password) = system_password {
-        return Ok(Some(DefaultSshPassword { password, packaged: false }));
-    }
     let use_packaged_default = match target {
         ModuleOpsMaintenanceTarget::Direct { .. } => {
             suggested_direct_ssh_account(target)?.as_deref() == Some(DEFAULT_DIRECT_SSH_ACCOUNT)
         }
         ModuleOpsMaintenanceTarget::Remote { endpoint, .. } => endpoint == DEFAULT_ENDPOINT,
     };
-    if !use_packaged_default {
-        return Ok(None);
+    if use_packaged_default {
+        if let Some(password) = load_packaged_password()? {
+            return Ok(Some(DefaultSshPassword { password: Zeroizing::new(password), packaged: true }));
+        }
     }
-    Ok(load_packaged_password()?.map(|password| DefaultSshPassword {
-        password: Zeroizing::new(password),
-        packaged: true,
-    }))
+    Ok(load_system_password()?.map(|password| DefaultSshPassword { password, packaged: false }))
 }
 
-fn load_default_ssh_password(
+pub(super) fn load_default_ssh_password(
     state: &AppState,
     target: &ModuleOpsMaintenanceTarget,
 ) -> Result<Option<DefaultSshPassword>, String> {
-    let system_password = load_system_default_password_for_target(
+    select_default_ssh_password(
         target,
-        || Ok(state.platform_auth.settings()?.grpc_endpoint),
-        load_platform_ssh_default,
-    )?;
-    select_default_ssh_password(target, system_password, || {
-        read_packaged_ssh_default(state.runtime_paths.executable_dir())
-    })
+        || read_packaged_ssh_default(state.runtime_paths.executable_dir()),
+        || {
+            load_system_default_password_for_target(
+                target,
+                || Ok(state.platform_auth.settings()?.grpc_endpoint),
+                load_platform_ssh_default,
+            )
+        },
+    )
 }
 
 impl StoredProfile {
@@ -483,7 +482,7 @@ mod tests {
         assert_eq!(password, "fixture-ssh");
     }
 
-    // 平台远程使用所选设备的平台密码，专用凭据优先。
+    // 专用凭据优先，随包密码缺失时使用所选平台的 Windows 凭据。
     #[test]
     fn platform_default_ssh_is_used_only_without_a_device_profile() {
         let remote = || ModuleOpsMaintenanceTarget::Remote {
@@ -494,15 +493,18 @@ mod tests {
             panic!("平台远程应使用目标的平台地址");
         };
         let login = ssh_login(remote(), None, |target| {
-            let system_password = load_system_default_password_for_target(
+            let default = select_default_ssh_password(
                 target,
-                unused_direct_endpoint,
-                |endpoint| {
-                    assert_eq!(endpoint, DEFAULT_ENDPOINT);
-                    Ok(Some(Zeroizing::new("fixture-default".into())))
+                || Ok(None),
+                || {
+                    load_system_default_password_for_target(target, unused_direct_endpoint, |endpoint| {
+                        assert_eq!(endpoint, DEFAULT_ENDPOINT);
+                        Ok(Some(Zeroizing::new("fixture-default".into())))
+                    })
                 },
-            )?;
-            select_default_ssh_password(target, system_password, || panic!("已有平台预置密码"))
+            )?.unwrap();
+            assert!(!default.packaged);
+            Ok(Some(default))
         })
         .unwrap();
         assert_eq!(
@@ -538,15 +540,16 @@ mod tests {
             Some("megsky@dsp-a:10022")
         );
         let login = ssh_login(direct(), None, |target| {
-            let system_password = load_system_default_password_for_target(
+            select_default_ssh_password(
                 target,
-                configured_endpoint,
-                |endpoint| {
-                    assert_eq!(endpoint, "http://platform-b");
-                    Ok(Some(Zeroizing::new("fixture-default".into())))
+                || panic!("非默认直连账号不可读取随包密码"),
+                || {
+                    load_system_default_password_for_target(target, configured_endpoint, |endpoint| {
+                        assert_eq!(endpoint, "http://platform-b");
+                        Ok(Some(Zeroizing::new("fixture-default".into())))
+                    })
                 },
-            )?;
-            select_default_ssh_password(target, system_password, || panic!("已有平台预置密码"))
+            )
         })
         .unwrap();
         assert_eq!(
@@ -597,7 +600,9 @@ mod tests {
             ),
         ] {
             let login = ssh_login(target, None, |target| {
-                let default = select_default_ssh_password(target, None, load_packaged_password)?.unwrap();
+                let default = select_default_ssh_password(target, load_packaged_password, || {
+                    panic!("有随包默认凭据时无需读取 Windows 凭据库")
+                })?.unwrap();
                 assert!(default.packaged);
                 Ok(Some(default))
             })
@@ -611,7 +616,11 @@ mod tests {
         for target in [remote("http://platform-b"), direct("dsp-b:17000")] {
             assert_eq!(
                 ssh_login(target, None, |target| {
-                    select_default_ssh_password(target, None, || panic!("非默认目标不可读取随包密码"))
+                    select_default_ssh_password(
+                        target,
+                        || panic!("非默认目标不可读取随包密码"),
+                        || Ok(None),
+                    )
                 })
                 .unwrap_err(),
                 PROFILE_MISSING
@@ -619,7 +628,7 @@ mod tests {
         }
         assert_eq!(
             ssh_login(remote(DEFAULT_ENDPOINT), None, |target| {
-                select_default_ssh_password(target, None, || Ok(None))
+                select_default_ssh_password(target, || Ok(None), || Ok(None))
             })
             .unwrap_err(),
             PROFILE_MISSING

@@ -1901,18 +1901,14 @@ pub fn get_remote_lower_update_credentials(
     if ssh_user.trim() != module_ops_maintenance::PLATFORM_SSH_DEFAULT_USER {
         return Ok(None);
     }
-    let endpoint = crate::platform_software::validate_endpoint(remote.endpoint.trim())?;
-    let password = match module_ops_maintenance::load_platform_ssh_default(&endpoint)? {
-        Some(password) => Some(password.to_string()),
-        None if endpoint == crate::platform_software::DEFAULT_ENDPOINT => {
-            read_packaged_ssh_default(state.runtime_paths.executable_dir())?
-        }
-        None => None,
+    let target = module_ops_maintenance::ModuleOpsMaintenanceTarget::Remote {
+        endpoint: crate::platform_software::validate_endpoint(remote.endpoint.trim())?,
+        device_id: remote.device_id,
     };
-    Ok(password.map(|password| {
+    Ok(module_ops_maintenance::load_default_ssh_password(&state, &target)?.map(|default| {
         RemoteLowerUpdateCredentialResponse {
             credentials: RemoteLowerUpdateCredentialsDto {
-                ssh_password: password,
+                ssh_password: default.password.to_string(),
                 sudo_password: String::new(),
                 reuse_ssh_password_for_sudo: true,
             },
