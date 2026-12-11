@@ -164,6 +164,7 @@ const STATION_ROLE_SLAVE = 2;
 const IEC104_MODULE_NAME = 'IEC104';
 const DEFAULT_SERVER_LOCAL_IP = '0.0.0.0';
 const DEFAULT_IEC104_PORT = 2404;
+const IEC104_STANDARD_ASDU_BYTES = 249;
 const IP_ADDRESS_ERROR_MESSAGE = '请输入合法的 IPv4 地址';
 
 const STATE_MAP: Record<number, { label: string; color: string }> = {
@@ -729,12 +730,14 @@ const IEC104: React.FC = () => {
   const pointLoadRequestRef = useRef(0);
   const simulationOperationRef = useRef(false);
   const refreshPromiseRef = useRef<Promise<void> | null>(null);
+  const linkAdvancedSettingsRef = useRef<HTMLDetailsElement>(null);
 
   const [linkForm] = Form.useForm();
   const [pointForm] = Form.useForm();
   const linkFormDraft = useFormDraft('/protocol/iec104', linkForm);
   const pointFormDraft = useFormDraft('/protocol/iec104', pointForm);
   const linkRole = Form.useWatch('role', linkForm);
+  const linkUsesStandardLimit = Form.useWatch('point_use_standard_limit', linkForm) ?? true;
   const pointIoaCategory = Form.useWatch('ioa_category', pointForm) as IoaCategoryKey | undefined;
   const pointType = Form.useWatch('point_type', pointForm);
   const pointBusinessType = Form.useWatch('business_type', pointForm);
@@ -758,8 +761,8 @@ const IEC104: React.FC = () => {
   const showLocalEndpointFields = linkRole !== ROLE_CLIENT;
   const showRemotePortField = linkRole !== ROLE_SERVER;
   const localEndpointIpSpan = 9;
-  const localEndpointPortSpan = linkRole === ROLE_SERVER ? 6 : 3;
-  const remoteEndpointIpSpan = linkRole === ROLE_CLIENT ? 18 : 9;
+  const localEndpointPortSpan = linkRole === ROLE_SERVER ? 5 : 3;
+  const remoteEndpointIpSpan = linkRole === ROLE_SERVER ? 10 : linkRole === ROLE_CLIENT ? 18 : 9;
   const remoteEndpointPortSpan = linkRole === ROLE_CLIENT ? 6 : 3;
   const realtimeTags = useMemo(
     () => pointTableReady ? points.map((point) => point.tag) : [],
@@ -1321,6 +1324,7 @@ const IEC104: React.FC = () => {
   // ── Link Handlers ──
 
   const openCreateLink = useCallback(() => {
+    if (linkAdvancedSettingsRef.current) linkAdvancedSettingsRef.current.open = false;
     setEditingLink(null);
     linkFormDraft.begin(getIec104DraftKey('新增连接', null), null, {
       role: ROLE_SERVER,
@@ -1338,7 +1342,7 @@ const IEC104: React.FC = () => {
       t2: 10,
       t3: 20,
       point_batch_window_ms: 3000,
-      point_max_asdu_bytes: 249,
+      point_max_asdu_bytes: IEC104_STANDARD_ASDU_BYTES,
       point_use_standard_limit: true,
       point_dedupe: null,
       point_with_time: false,
@@ -1349,6 +1353,7 @@ const IEC104: React.FC = () => {
 
   const openEditLink = useCallback(() => {
     if (!selectedLink?.config) return;
+    if (linkAdvancedSettingsRef.current) linkAdvancedSettingsRef.current.open = false;
     const c = selectedLink.config;
     setEditingLink(c);
     linkFormDraft.begin(getIec104DraftKey('编辑连接', c.conn_name), c, {
@@ -1440,7 +1445,21 @@ const IEC104: React.FC = () => {
     const finishDraft = linkFormDraft.beginSubmit();
     let renameCompleted = false;
     try {
-      const values = await linkForm.validateFields();
+      const values = await linkForm.validateFields().catch((error: unknown) => {
+        const fields = (error as { errorFields?: Array<{ name: Array<string | number> }> })?.errorFields;
+        if (!fields?.length) throw error;
+
+        const advancedSettings = linkAdvancedSettingsRef.current;
+        const advancedError = advancedSettings && fields.find(({ name }) =>
+          advancedSettings.contains(linkForm.getFieldInstance(name)?.nativeElement ?? null),
+        );
+        if (advancedSettings && advancedError) advancedSettings.open = true;
+
+        const field = advancedError ?? fields[0];
+        requestAnimationFrame(() => linkForm.scrollToField(field.name, { block: 'nearest', focus: true }));
+        return null;
+      });
+      if (!values) return;
       const isServerRole = values.role === ROLE_SERVER;
       const isClientRole = values.role === ROLE_CLIENT;
       const localIp = typeof values.local_ip === 'string' ? values.local_ip.trim() : '';
@@ -1472,7 +1491,7 @@ const IEC104: React.FC = () => {
           t3: values.t3 ?? 20,
         },
         point_batch_window_ms: values.point_batch_window_ms ?? 0,
-        point_max_asdu_bytes: values.point_max_asdu_bytes ?? 249,
+        point_max_asdu_bytes: values.point_max_asdu_bytes ?? IEC104_STANDARD_ASDU_BYTES,
         point_use_standard_limit: values.point_use_standard_limit ?? true,
         point_dedupe: values.point_dedupe ?? null,
         point_with_time: values.point_with_time ?? false,
@@ -3729,7 +3748,7 @@ const IEC104: React.FC = () => {
           }}
         >
           <Row gutter={16}>
-            <Col xs={24} sm={12} lg={8}>
+            <Col xs={12} sm={8}>
               <Form.Item
                 name="conn_name"
                 label="连接名称"
@@ -3738,7 +3757,7 @@ const IEC104: React.FC = () => {
                 <Input placeholder="例如：升压站上送" autoComplete="off" />
               </Form.Item>
             </Col>
-            <Col xs={24} sm={12} lg={8}>
+            <Col xs={12} sm={6}>
               <Form.Item name="role" label="传输角色" tooltip={PARAMETER_HELP.iec104.transportRole}>
                 <Select
                   options={[
@@ -3749,7 +3768,7 @@ const IEC104: React.FC = () => {
                 />
               </Form.Item>
             </Col>
-            <Col xs={24} sm={12} lg={8}>
+            <Col xs={12} sm={6}>
               <Form.Item name="station_role" label="站点角色" tooltip={PARAMETER_HELP.iec104.stationRole}>
                 <Select
                   options={[
@@ -3760,29 +3779,16 @@ const IEC104: React.FC = () => {
                 />
               </Form.Item>
             </Col>
-          </Row>
-
-          <Row gutter={16}>
-            <Col span={6}>
+            <Col xs={12} sm={4}>
               <Form.Item name="ca" label="公共地址" tooltip={PARAMETER_HELP.iec104.commonAddress}>
                 <InputNumber min={0} max={65534} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col span={6}>
-              <Form.Item name="oa" label="源地址" tooltip={PARAMETER_HELP.iec104.originatorAddress}>
-                <InputNumber min={0} max={255} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="time_sync_tag" label="对时标签" tooltip={PARAMETER_HELP.iec104.timeSyncTag}>
-                <Input placeholder="sys_time" />
               </Form.Item>
             </Col>
           </Row>
 
           <Text type="secondary" style={{ display: 'block', margin: '8px 0 4px' }}>端点配置</Text>
           <Row gutter={16}>
-            <Col span={localEndpointIpSpan} style={{ display: showLocalEndpointFields ? undefined : 'none' }}>
+            <Col xs={14} sm={localEndpointIpSpan} style={{ display: showLocalEndpointFields ? undefined : 'none' }}>
               <Form.Item
                 name="local_ip"
                 label="本地 IP"
@@ -3793,12 +3799,12 @@ const IEC104: React.FC = () => {
                 <Input placeholder="0.0.0.0" />
               </Form.Item>
             </Col>
-            <Col span={localEndpointPortSpan} style={{ display: showLocalEndpointFields ? undefined : 'none' }}>
-              <Form.Item name="local_port" label="端口" tooltip={PARAMETER_HELP.iec104.port}>
+            <Col xs={10} sm={localEndpointPortSpan} style={{ display: showLocalEndpointFields ? undefined : 'none' }}>
+              <Form.Item name="local_port" label="监听端口" tooltip={PARAMETER_HELP.iec104.port}>
                 <InputNumber min={1} max={65535} style={{ width: '100%' }} placeholder="2404" />
               </Form.Item>
             </Col>
-            <Col span={remoteEndpointIpSpan}>
+            <Col xs={linkRole === ROLE_SERVER ? 24 : 14} sm={remoteEndpointIpSpan}>
               <Form.Item
                 name="remote_ip"
                 label={linkRole === ROLE_SERVER ? '允许的主站 IP' : '远程 IP'}
@@ -3811,13 +3817,13 @@ const IEC104: React.FC = () => {
                   { validator: validateOptionalIpv4 },
                 ]}
               >
-                <Input placeholder="192.168.1.100" />
+                <Input placeholder={linkRole === ROLE_SERVER ? '留空时允许任意来源' : '192.168.1.100'} />
               </Form.Item>
             </Col>
-            <Col span={remoteEndpointPortSpan} style={{ display: showRemotePortField ? undefined : 'none' }}>
+            <Col xs={10} sm={remoteEndpointPortSpan} style={{ display: showRemotePortField ? undefined : 'none' }}>
               <Form.Item
                 name="remote_port"
-                label="端口"
+                label="远程端口"
                 tooltip={PARAMETER_HELP.iec104.port}
                 rules={linkRole === ROLE_CLIENT ? [{ required: true, message: '请输入远程端口' }] : []}
               >
@@ -3826,75 +3832,120 @@ const IEC104: React.FC = () => {
             </Col>
           </Row>
 
-          <Text type="secondary" style={{ display: 'block', margin: '8px 0 4px' }}>传输控制参数</Text>
-          <Row gutter={16}>
-            <Col xs={12} sm={8}>
-              <Form.Item name="k" label="发送窗口（k）" tooltip={PARAMETER_HELP.iec104.apciK}>
-                <InputNumber min={1} max={32767} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} sm={8}>
-              <Form.Item name="w" label="确认阈值（w）" tooltip={PARAMETER_HELP.iec104.apciW}>
-                <InputNumber min={1} max={32767} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} sm={8}>
-              <Form.Item name="t0" label="连接超时（t0）" tooltip={PARAMETER_HELP.iec104.apciT0}>
-                <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} sm={8}>
-              <Form.Item name="t1" label="确认超时（t1）" tooltip={PARAMETER_HELP.iec104.apciT1}>
-                <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} sm={8}>
-              <Form.Item name="t2" label="确认延时（t2）" tooltip={PARAMETER_HELP.iec104.apciT2}>
-                <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} sm={8}>
-              <Form.Item name="t3" label="空闲检测（t3）" tooltip={PARAMETER_HELP.iec104.apciT3}>
-                <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Text type="secondary" style={{ display: 'block', margin: '8px 0 4px' }}>点位设置</Text>
-          <Row gutter={16}>
-            <Col xs={12} md={6}>
-              <Form.Item name="point_batch_window_ms" label="批量窗口" tooltip={PARAMETER_HELP.iec104.batchWindow}>
-                <InputNumber min={0} suffix="毫秒" style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6}>
-              <Form.Item name="point_max_asdu_bytes" label="数据单元上限" tooltip={PARAMETER_HELP.iec104.maxAsduBytes}>
-                <InputNumber min={1} max={65535} suffix="字节" style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={8} md={4}>
-              <Form.Item name="point_use_standard_limit" label="标准限值" tooltip={PARAMETER_HELP.iec104.standardLimit} valuePropName="checked">
-                <Switch />
-              </Form.Item>
-            </Col>
-            <Col xs={8} md={4}>
-              <Form.Item name="point_with_time" label="带时标" tooltip={PARAMETER_HELP.iec104.withTimestamp} valuePropName="checked">
-                <Switch />
-              </Form.Item>
-            </Col>
-            <Col xs={8} md={4}>
-              <Form.Item name="point_dedupe" label="去重" tooltip={PARAMETER_HELP.iec104.deduplicate}>
-                <Select
-                  allowClear
-                  placeholder="默认"
-                  options={[
-                    { value: true, label: '是' },
-                    { value: false, label: '否' },
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
+          {/* 收起时保留表单字段注册，提交时仍读取高级参数。 */}
+          <details ref={linkAdvancedSettingsRef} className="iec104-link-advanced">
+            <summary>高级设置</summary>
+            <div className="iec104-link-advanced-body">
+              <section>
+                <Text type="secondary" className="iec104-link-advanced-title">协议与对时</Text>
+                <Row gutter={16}>
+                  <Col xs={12} sm={8}>
+                    <Form.Item
+                      name="oa"
+                      label="源地址（OA）"
+                      tooltip={PARAMETER_HELP.iec104.originatorAddress}
+                      rules={[{ type: 'integer', min: 0, max: 255, message: '请输入 0～255 的整数源地址' }]}
+                    >
+                      <InputNumber min={0} max={255} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={12} sm={16}>
+                    <Form.Item name="time_sync_tag" label="对时标签" tooltip={PARAMETER_HELP.iec104.timeSyncTag}>
+                      <Input placeholder="sys_time" />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </section>
+              <section>
+                <Text type="secondary" className="iec104-link-advanced-title">链路控制</Text>
+                <Row gutter={16}>
+                  <Col xs={12} sm={8}>
+                    <Form.Item name="k" label="发送窗口（k）" tooltip={PARAMETER_HELP.iec104.apciK}>
+                      <InputNumber min={1} max={32767} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={12} sm={8}>
+                    <Form.Item name="w" label="确认阈值（w）" tooltip={PARAMETER_HELP.iec104.apciW}>
+                      <InputNumber min={1} max={32767} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={12} sm={8}>
+                    <Form.Item name="t0" label="连接超时（t0）" tooltip={PARAMETER_HELP.iec104.apciT0}>
+                      <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={12} sm={8}>
+                    <Form.Item name="t1" label="确认超时（t1）" tooltip={PARAMETER_HELP.iec104.apciT1}>
+                      <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={12} sm={8}>
+                    <Form.Item name="t2" label="确认延时（t2）" tooltip={PARAMETER_HELP.iec104.apciT2}>
+                      <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={12} sm={8}>
+                    <Form.Item name="t3" label="空闲检测（t3）" tooltip={PARAMETER_HELP.iec104.apciT3}>
+                      <InputNumber min={1} max={255} suffix="秒" style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </section>
+              <section>
+                <Text type="secondary" className="iec104-link-advanced-title">点值上送</Text>
+                <Row gutter={16}>
+                  <Col span={12}>
+                    <Form.Item name="point_batch_window_ms" label="批量窗口" tooltip={PARAMETER_HELP.iec104.batchWindow}>
+                      <InputNumber min={0} suffix="毫秒" style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col span={12}>
+                    <Form.Item name="point_dedupe" label="去重" tooltip={PARAMETER_HELP.iec104.deduplicate}>
+                      <Select
+                        allowClear
+                        placeholder="默认"
+                        options={[
+                          { value: true, label: '是' },
+                          { value: false, label: '否' },
+                        ]}
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+                <Row gutter={16}>
+                  <Col span={12}>
+                    <Form.Item
+                      name="point_use_standard_limit"
+                      label="标准限值"
+                      tooltip={PARAMETER_HELP.iec104.standardLimit}
+                      extra={linkUsesStandardLimit ? `上限 ${IEC104_STANDARD_ASDU_BYTES} 字节` : undefined}
+                      getValueProps={(value) => ({ checked: value ?? true })}
+                      valuePropName="checked"
+                    >
+                      <Switch />
+                    </Form.Item>
+                  </Col>
+                  <Col span={12}>
+                    <Form.Item name="point_with_time" label="带时标" tooltip={PARAMETER_HELP.iec104.withTimestamp} valuePropName="checked">
+                      <Switch />
+                    </Form.Item>
+                  </Col>
+                </Row>
+                <Row gutter={16}>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name="point_max_asdu_bytes"
+                      label="数据单元上限"
+                      tooltip={PARAMETER_HELP.iec104.maxAsduBytes}
+                      hidden={linkUsesStandardLimit}
+                    >
+                      <InputNumber min={1} max={65535} suffix="字节" style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </section>
+            </div>
+          </details>
         </Form>
       </Modal>
 

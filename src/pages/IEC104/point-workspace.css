@@ -112,3 +112,28 @@
 .iec104-connection-actions {
   justify-content: flex-end;
 }
+
+.iec104-link-advanced {
+  border: 1px solid var(--ant-color-border-secondary, rgba(128, 128, 128, 0.24));
+  border-radius: 6px;
+}
+
+.iec104-link-advanced > summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.iec104-link-advanced-body {
+  padding-inline: 12px;
+}
+
+.iec104-link-advanced-body > section {
+  padding-top: 8px;
+  border-top: 1px solid var(--ant-color-border-secondary, rgba(128, 128, 128, 0.24));
+}
+
+.iec104-link-advanced-title {
+  display: block;
+  margin-bottom: 4px;
+}
