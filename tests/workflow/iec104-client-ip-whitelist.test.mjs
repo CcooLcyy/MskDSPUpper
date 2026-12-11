@@ -100,12 +100,16 @@ test('IEC104 对时设时开关已从上位机配置中移除', () => {
   assert.doesNotMatch(rustCommandSource, /\bset_system_time_on_sync\b/);
 });
 
-test('IEC104 要求主站在线仅用于服务端，新建和旧配置默认关闭', () => {
+test('IEC104 链路界面移除要求主站在线开关，保存时兼容旧版配置', () => {
+  assert.doesNotMatch(pageSource, /要求主站在线|name="require_peer_online"/);
+  assert.doesNotMatch(pageSource.slice(0, submitStart), /\brequire_peer_online\b/);
+  assert.doesNotMatch(submitSource, /values\.require_peer_online/);
+  assert.match(
+    submitSource,
+    /require_peer_online:\s*editingLink\s*\?\s*isServerRole\s*&&\s*editingLink\.require_peer_online\s*:\s*undefined/,
+  );
   assert.match(protoSource, /bool require_peer_online = 16;/);
-  assert.match(linkFormSource, /linkRole === ROLE_SERVER\s*&&[\s\S]*name="require_peer_online"/);
-  assert.match(pageSource, /require_peer_online:\s*false/);
-  assert.match(pageSource, /require_peer_online:\s*c\.require_peer_online\s*\?\?\s*false/);
-  assert.match(submitSource, /require_peer_online:\s*isServerRole\s*&&\s*values\.require_peer_online\s*===\s*true/);
   assert.match(rustCommandSource, /#\[serde\(default\)\]\s+pub require_peer_online: bool/);
+  assert.match(rustCommandSource, /require_peer_online:\s*config\.require_peer_online/);
   assert.match(rustCommandSource, /require_peer_online:\s*self\.require_peer_online/);
 });

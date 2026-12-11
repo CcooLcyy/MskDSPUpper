@@ -1331,7 +1331,6 @@ const IEC104: React.FC = () => {
       local_port: DEFAULT_IEC104_PORT,
       remote_ip: '',
       remote_port: undefined,
-      require_peer_online: false,
       k: 12,
       w: 8,
       t0: 30,
@@ -1362,7 +1361,6 @@ const IEC104: React.FC = () => {
       local_port: c.local?.port,
       remote_ip: c.remote?.ip ?? '',
       remote_port: c.role === ROLE_SERVER ? undefined : c.remote?.port ?? DEFAULT_IEC104_PORT,
-      require_peer_online: c.require_peer_online ?? false,
       k: c.apci?.k ?? 12,
       w: c.apci?.w ?? 8,
       t0: c.apci?.t0 ?? 30,
@@ -1463,7 +1461,8 @@ const IEC104: React.FC = () => {
           : remoteIp
             ? { ip: remoteIp, port: values.remote_port ?? DEFAULT_IEC104_PORT }
             : null,
-        require_peer_online: isServerRole && values.require_peer_online === true,
+        // 编辑服务端连接时保留旧版下位机仍会读取的配置值。
+        require_peer_online: editingLink ? isServerRole && editingLink.require_peer_online : undefined,
         apci: {
           k: values.k ?? 12,
           w: values.w ?? 8,
@@ -3327,7 +3326,6 @@ const IEC104: React.FC = () => {
                       <Descriptions size="small" column={1} colon={false}>
                         <Descriptions.Item label="源地址 (OA)">{selectedLink.config.oa}</Descriptions.Item>
                         {selectedLink.config.role === ROLE_SERVER ? <Descriptions.Item label="允许的主站 IP">{formatAllowedClientIp(selectedLink.config.remote)}</Descriptions.Item> : null}
-                        {selectedLink.config.role === ROLE_SERVER ? <Descriptions.Item label="要求主站在线">{selectedLink.config.require_peer_online ? '启用' : '关闭'}</Descriptions.Item> : null}
                         <Descriptions.Item label="传输控制参数">{formatApci(selectedLink.config.apci)}</Descriptions.Item>
                         <Descriptions.Item label="对时标签">{selectedLink.config.time_sync_tag || '-'}</Descriptions.Item>
                       </Descriptions>
@@ -3827,13 +3825,6 @@ const IEC104: React.FC = () => {
               </Form.Item>
             </Col>
           </Row>
-
-          {linkRole === ROLE_SERVER && (
-            <Form.Item name="require_peer_online" label="要求主站在线" valuePropName="checked"
-              tooltip="启用后，链路启动 30 秒内未与主站完成启动数据传输（STARTDT）握手时，记录建链超时告警。">
-              <Switch />
-            </Form.Item>
-          )}
 
           <Text type="secondary" style={{ display: 'block', margin: '8px 0 4px' }}>传输控制参数</Text>
           <Row gutter={16}>
