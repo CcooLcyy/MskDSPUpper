@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createLowerUpdateDeploymentController } from '../../src/utils/lower-update-deployment.ts';
+import { createLowerUpdateDeploymentController, getLowerUpdateTransferSummary } from '../../src/utils/lower-update-deployment.ts';
 import { createLowerUpdateCredentialCoordinator, persistSuccessfulLowerUpdateConnection } from '../../src/utils/lower-update-connection.ts';
 
 const expected = `sha256:${'a'.repeat(64)}`;
@@ -313,6 +313,10 @@ test('成功后跨页显示一次结果，详情与结果窗口互斥', async ()
   const { controller, calls } = fixture();
   await controller.start(input());
   assert.equal(controller.getSnapshot().task.stage, 'succeeded');
+  // 旧版进度和结果均不含传输方式，仍按全量展示。
+  assert.deepEqual(getLowerUpdateTransferSummary(controller.getSnapshot().task), {
+    mode: '全量', percent: 100, savedBytes: 0, savedPercent: 0,
+  });
   assert.deepEqual(calls.filter(([name]) => ['query', 'upload', 'install', 'cleanup'].includes(name)).map(([name]) => name), ['query', 'upload', 'install', 'query', 'cleanup']);
   assert.equal(controller.getSnapshot().detailOpen, false);
   assert.equal(controller.getSnapshot().resultOpen, true);
@@ -333,7 +337,132 @@ test('预检失败及目标已是最新停止后续操作', async () => {
     const { controller, calls } = fixture({ queryRuntime });
     await controller.start(input());
     assert.equal(calls.some(([name]) => ['upload', 'install', 'cleanup'].includes(name)), false);
+    assert.equal(getLowerUpdateTransferSummary(controller.getSnapshot().task), null);
     assert.equal(controller.getSnapshot().resultOpen, true);
+  }
+});
+
+// 增量流包含指令，上传百分比与整体部署进度分别按 100% 和 60% 计算。
+for (const channel of ['ci', 'stable']) {
+  test(`${channel} 按本轮流大小显示增量进度，重新确认镜像保留上传统计`, async () => {
+    const data = input();
+    data.manifest.channel = channel;
+    data.manifest.platform = 'linux-arm64';
+    const transfer = { package_name: 'package', remote_path: '/home/user/package', transfer_mode: 'delta', transfer_reason: '复用已有数据块 ssh-secret' };
+    let uploading;
+    const { controller, calls } = fixture({
+      queryArchitecture: async () => ({ os: 'Linux', architecture: 'aarch64', platform: 'linux-arm64' }),
+      upload: async (request, progress) => {
+        calls.push(['upload', request]);
+        progress({ ...transfer, uploaded_bytes: 2, total_bytes: 4, percent: 50, stage: 'uploading' });
+        uploading = controller.getSnapshot().task;
+        return { ...transfer, uploaded_bytes: 4 };
+      },
+    });
+    await controller.start(data);
+    assert.equal(uploading.progress, 30);
+    assert.equal(uploading.packageBytes, 10);
+    assert.equal(uploading.uploadedBytes, 2);
+    assert.equal(uploading.totalBytes, 4);
+    assert.equal(uploading.transferReason, '复用已有数据块 [已隐藏]');
+    assert.deepEqual(getLowerUpdateTransferSummary(uploading), {
+      mode: '增量', percent: 50, savedBytes: 6, savedPercent: 60,
+    });
+    await controller.retry('reverify');
+    const task = controller.getSnapshot().task;
+    assert.equal(task.stage, 'succeeded');
+    assert.equal(task.uploadedBytes, 4);
+    assert.equal(task.totalBytes, 4);
+    assert.equal(task.uploadResult.transfer_mode, 'delta');
+    assert.equal(task.uploadResult.transfer_reason, uploading.transferReason);
+    assert.equal(getLowerUpdateTransferSummary(task).percent, 100);
+    assert.equal(calls.filter(([name]) => name === 'upload').length, 1);
+    assert.equal(JSON.stringify([task, calls.filter(([name]) => name === 'log')]).includes('ssh-secret'), false);
+  });
+}
+
+test('同一上传流的回执缺少方式和原因时保留已收到的传输信息', async () => {
+  const result = { package_name: 'package', remote_path: '/home/user/package', uploaded_bytes: 4 };
+  const { controller } = fixture({ upload: async (_, progress) => {
+    progress({ ...result, transfer_mode: 'delta', transfer_reason: '复用已有数据块', total_bytes: 4, percent: 100, stage: 'finished' });
+    return result;
+  } });
+  await controller.start(input());
+  const task = controller.getSnapshot().task;
+  assert.equal(task.stage, 'succeeded');
+  assert.equal(task.transferReason, '复用已有数据块');
+  assert.equal(getLowerUpdateTransferSummary(task).mode, '增量');
+});
+
+test('重建失败回退全量时重置进度，缺少后续进度事件仍以最终结果为准', async () => {
+  const base = { package_name: 'package', remote_path: '/home/user/package' };
+  const full = { ...base, transfer_mode: 'full', transfer_reason: '重建失败，已回退全量上传' };
+  for (const emitFallback of [true, false]) {
+    let fallback;
+    const { controller } = fixture({ upload: async (_, progress) => {
+      progress({ ...base, transfer_mode: 'delta', transfer_reason: '复用已有数据块', uploaded_bytes: 4, total_bytes: 4, percent: 100, stage: 'uploading' });
+      if (emitFallback) {
+        progress({ ...full, uploaded_bytes: 0, total_bytes: 10, percent: 0, stage: 'started' });
+        fallback = controller.getSnapshot().task;
+      }
+      return { ...full, uploaded_bytes: 10 };
+    } });
+    await controller.start(input());
+    if (emitFallback) {
+      assert.equal(fallback.progress, 0);
+      assert.equal(fallback.uploadedBytes, 0);
+      assert.equal(fallback.totalBytes, 10);
+      assert.equal(fallback.transferReason, full.transfer_reason);
+      assert.deepEqual(getLowerUpdateTransferSummary(fallback), {
+        mode: '全量', percent: 0, savedBytes: 0, savedPercent: 0,
+      });
+    }
+    const task = controller.getSnapshot().task;
+    assert.equal(task.stage, 'succeeded');
+    assert.equal(task.uploadedBytes, 10);
+    assert.equal(task.totalBytes, 10);
+    assert.equal(task.transferReason, full.transfer_reason);
+    assert.deepEqual(getLowerUpdateTransferSummary(task), {
+      mode: '全量', percent: 100, savedBytes: 0, savedPercent: 0,
+    });
+  }
+});
+
+test('重试上传清空上轮进度和原因，未收到进度事件时使用增量结果', async () => {
+  const delta = { package_name: 'package', remote_path: '/home/user/package', transfer_mode: 'delta', transfer_reason: '复用已有数据块' };
+  let attempts = 0;
+  const { controller } = fixture({
+    queryRuntime: async () => ({ exists: true, running: true, image_id: attempts < 2 ? previous : expected }),
+    upload: async (_, progress) => {
+      if (++attempts === 1) {
+        progress({ ...delta, uploaded_bytes: 2, total_bytes: 4, percent: 50, stage: 'uploading' });
+        throw Error('连接中断');
+      }
+      return { ...delta, uploaded_bytes: 4 };
+    },
+  });
+  await controller.start(input());
+  assert.equal(controller.getSnapshot().task.stage, 'upload_failed');
+  for (const mode of ['retry', 'reupload']) {
+    const pending = controller.retry(mode);
+    const reset = controller.getSnapshot().task;
+    assert.equal(reset.packageBytes, 10);
+    assert.equal(reset.uploadedBytes, 0);
+    assert.equal(reset.totalBytes, 0);
+    assert.equal(reset.transferReason, undefined);
+    assert.equal(getLowerUpdateTransferSummary(reset), null);
+    await pending;
+    const task = controller.getSnapshot().task;
+    assert.equal(task.stage, 'succeeded');
+    if (mode === 'retry') {
+      assert.equal(task.uploadedBytes, 4);
+      assert.equal(task.totalBytes, 4);
+      assert.equal(task.transferReason, delta.transfer_reason);
+      assert.equal(getLowerUpdateTransferSummary(task).mode, '增量');
+    } else {
+      assert.equal(task.alreadyCurrent, true);
+      assert.equal(getLowerUpdateTransferSummary(task), null);
+    }
   }
 });
 

@@ -8,6 +8,8 @@ use std::{
 };
 
 use super::lower_update_runtime;
+#[path = "lower_update_delta.rs"]
+mod delta;
 #[path = "lower_update_vertical_security_network.rs"]
 pub(crate) mod vertical_security_network;
 pub use vertical_security_network::{VerticalSecurityNetworkRequestDto, VerticalSecurityNetworkResultDto};
@@ -398,6 +400,8 @@ pub struct LowerUpdateUploadRequestDto {
 pub struct LowerUpdateUploadProgressDto {
     pub package_name: String,
     pub remote_path: String,
+    pub transfer_mode: String,
+    pub transfer_reason: String,
     pub uploaded_bytes: u64,
     pub total_bytes: u64,
     pub percent: u8,
@@ -408,6 +412,8 @@ pub struct LowerUpdateUploadProgressDto {
 pub struct LowerUpdateUploadResultDto {
     pub package_name: String,
     pub remote_path: String,
+    pub transfer_mode: String,
+    pub transfer_reason: String,
     pub uploaded_bytes: u64,
 }
 
@@ -738,22 +744,25 @@ async fn connect_password_ssh_with_socket(
     Ok(session)
 }
 
+struct UploadAttempt<'a> {
+    app: &'a AppHandle,
+    package_name: &'a str,
+    remote_path: &'a str,
+    plan: &'a delta::Plan,
+}
+
+enum UploadOutcome {
+    Complete(u64),
+    RetryFull,
+}
+
 async fn upload_with_password_ssh(
-    app_handle: &AppHandle,
+    attempt: &UploadAttempt<'_>,
     target: &LowerUpdateUploadTarget,
     password: &str,
-    package_name: &str,
-    package_path: &Path,
-    remote_path: &str,
+    mut stream: delta::UploadStream<'_>,
     remote_command: &str,
-) -> Result<u64, String> {
-    let metadata = fs::metadata(package_path)
-        .await
-        .map_err(|e| format!("读取上位机更新包失败: {e}"))?;
-    let total_bytes = metadata.len();
-    let mut file = fs::File::open(package_path)
-        .await
-        .map_err(|e| format!("打开上位机更新包失败: {e}"))?;
+) -> Result<UploadOutcome, String> {
     let session = connect_password_ssh(target, password).await?;
     let channel = session
         .channel_open_session()
@@ -766,14 +775,7 @@ async fn upload_with_password_ssh(
 
     let (mut reader, writer) = channel.split();
     let transfer_result = async {
-        emit_upload_progress(
-            app_handle,
-            package_name,
-            remote_path,
-            0,
-            total_bytes,
-            "started",
-        );
+        attempt.progress(0, "started");
         let mut buffer = vec![0_u8; 1024 * 1024];
         let mut uploaded_bytes = 0_u64;
         let mut stdout = Vec::new();
@@ -781,7 +783,7 @@ async fn upload_with_password_ssh(
         let mut exit_code = None;
 
         loop {
-            let read_bytes = file
+            let read_bytes = stream
                 .read(&mut buffer)
                 .await
                 .map_err(|e| format!("读取上位机更新包失败: {e}"))?;
@@ -805,6 +807,9 @@ async fn upload_with_password_ssh(
                             Some(russh::ChannelMsg::ExtendedData { data, ext }) if ext == 1 => stderr.extend_from_slice(&data),
                             Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
                                 exit_code = Some(exit_status);
+                                if attempt.plan.should_retry_full(exit_code) {
+                                    return Ok(UploadOutcome::RetryFull);
+                                }
                                 return Err(format_upload_remote_error(exit_code, &stdout, &stderr, uploaded_bytes));
                             }
                             Some(russh::ChannelMsg::Close) | None => {
@@ -820,16 +825,12 @@ async fn upload_with_password_ssh(
             }
 
             uploaded_bytes = uploaded_bytes.saturating_add(read_bytes as u64);
-            emit_upload_progress(
-                app_handle,
-                package_name,
-                remote_path,
-                uploaded_bytes,
-                total_bytes,
-                "uploading",
-            );
+            attempt.progress(uploaded_bytes, "uploading");
         }
 
+        if uploaded_bytes != attempt.plan.bytes {
+            return Err(format!("上传流长度不一致，实际发送 {uploaded_bytes} 字节"));
+        }
         tokio::time::timeout(LOWER_UPDATE_UPLOAD_STALL_TIMEOUT, writer.eof())
             .await
             .map_err(|_| "结束 SSH 上传输入流超时".to_string())?
@@ -850,18 +851,13 @@ async fn upload_with_password_ssh(
                 Some(_) => {}
             }
         }
+        if attempt.plan.should_retry_full(exit_code) {
+            return Ok(UploadOutcome::RetryFull);
+        }
         if exit_code != Some(0) {
             return Err(format_upload_remote_error(exit_code, &stdout, &stderr, uploaded_bytes));
         }
-        emit_upload_progress(
-            app_handle,
-            package_name,
-            remote_path,
-            uploaded_bytes,
-            total_bytes,
-            "finished",
-        );
-        Ok(uploaded_bytes)
+        Ok(UploadOutcome::Complete(uploaded_bytes))
     }
     .await;
     let _ = session
@@ -3360,25 +3356,22 @@ fn emit_download_progress(
     }
 }
 
-fn emit_upload_progress(
-    app_handle: &AppHandle,
-    package_name: &str,
-    remote_path: &str,
-    uploaded_bytes: u64,
-    total_bytes: u64,
-    stage: &str,
-) {
-    let payload = LowerUpdateUploadProgressDto {
-        package_name: package_name.to_string(),
-        remote_path: remote_path.to_string(),
-        uploaded_bytes,
-        total_bytes,
-        percent: progress_percent(uploaded_bytes, total_bytes),
-        stage: stage.to_string(),
-    };
-
-    if let Err(error) = app_handle.emit(LOWER_UPDATE_UPLOAD_PROGRESS_EVENT, payload) {
-        log_progress_emit_error("upload", stage, &error.to_string());
+impl UploadAttempt<'_> {
+    fn progress(&self, uploaded_bytes: u64, stage: &str) {
+        let total_bytes = self.plan.bytes;
+        let payload = LowerUpdateUploadProgressDto {
+            package_name: self.package_name.to_string(),
+            remote_path: self.remote_path.to_string(),
+            transfer_mode: self.plan.mode().into(),
+            transfer_reason: self.plan.reason.into(),
+            uploaded_bytes,
+            total_bytes,
+            percent: progress_percent(uploaded_bytes, total_bytes),
+            stage: stage.to_string(),
+        };
+        if let Err(error) = self.app.emit(LOWER_UPDATE_UPLOAD_PROGRESS_EVENT, payload) {
+            log_progress_emit_error("upload", stage, &error.to_string());
+        }
     }
 }
 
@@ -3830,26 +3823,57 @@ async fn upload_lower_update_package_inner(
         "下位机更新上传预检完成"
     );
 
-    let remote_command = build_user_upload_command(&install_dir, &request.package_name);
-
-    if let LowerUpdateSshAuthDto::Password { password } = &request.auth {
-        let uploaded_bytes = upload_with_password_ssh(
-            &app_handle,
-            &target,
-            password,
-            &request.package_name,
-            &package_path,
-            &remote_path,
-            &remote_command,
-        )
-        .await?;
-        return Ok(LowerUpdateUploadResultDto {
-            package_name: request.package_name,
-            remote_path,
-            uploaded_bytes,
-        });
+    let mut plan = delta::select(&mut file, total_bytes, &install_dir, &target, &request).await?;
+    loop {
+        let remote_command = plan.command(&install_dir, &request, total_bytes);
+        let attempt = UploadAttempt {
+            app: &app_handle,
+            package_name: &request.package_name,
+            remote_path: &remote_path,
+            plan: &plan,
+        };
+        tracing::info!(
+            transfer_mode = plan.mode(), reason = plan.reason,
+            package_bytes = total_bytes, transfer_bytes = plan.bytes,
+            "已选择下位机更新传输方式"
+        );
+        let stream = plan.stream(&mut file).await
+            .map_err(|error| format!("准备下位机更新上传流失败: {error}"))?;
+        let outcome = match &request.auth {
+            LowerUpdateSshAuthDto::Password { password } => {
+                upload_with_password_ssh(&attempt, &target, password, stream, &remote_command).await?
+            }
+            LowerUpdateSshAuthDto::Certificate => {
+                upload_with_certificate_ssh(&attempt, &target, stream, &remote_command).await?
+            }
+        };
+        match outcome {
+            UploadOutcome::Complete(uploaded_bytes) => {
+                attempt.progress(uploaded_bytes, "finished");
+                return Ok(LowerUpdateUploadResultDto {
+                    package_name: request.package_name,
+                    remote_path,
+                    transfer_mode: plan.mode().into(),
+                    transfer_reason: plan.reason.into(),
+                    uploaded_bytes,
+                });
+            }
+            UploadOutcome::RetryFull => {
+                // 仅增量助手可请求回退。全量传输没有重试分支。
+                tracing::warn!("设备未能重建完整更新包，自动回退全量上传");
+                plan = delta::Plan::full(total_bytes, "设备增量重建失败，已自动回退全量上传");
+            }
+        }
     }
+}
 
+async fn upload_with_certificate_ssh(
+    attempt: &UploadAttempt<'_>,
+    target: &LowerUpdateUploadTarget,
+    mut stream: delta::UploadStream<'_>,
+    remote_command: &str,
+) -> Result<UploadOutcome, String> {
+    let total_bytes = attempt.plan.bytes;
     let remote_target = format!("{}@{}", target.user, target.host);
 
     let mut child = Command::new("ssh")
@@ -3864,6 +3888,7 @@ async fn upload_lower_update_package_inner(
         .arg("StrictHostKeyChecking=accept-new")
         .arg(remote_target)
         .arg(remote_command)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3877,17 +3902,10 @@ async fn upload_lower_update_package_inner(
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut uploaded_bytes = 0_u64;
 
-    emit_upload_progress(
-        &app_handle,
-        &request.package_name,
-        &remote_path,
-        0,
-        total_bytes,
-        "started",
-    );
+    attempt.progress(0, "started");
 
     loop {
-        let read_bytes = match file.read(&mut buffer).await {
+        let read_bytes = match stream.read(&mut buffer).await {
             Ok(value) => value,
             Err(error) => {
                 let _ = child.kill().await;
@@ -3912,14 +3930,7 @@ async fn upload_lower_update_package_inner(
         }
 
         uploaded_bytes = uploaded_bytes.saturating_add(read_bytes as u64);
-        emit_upload_progress(
-            &app_handle,
-            &request.package_name,
-            &remote_path,
-            uploaded_bytes,
-            total_bytes,
-            "uploading",
-        );
+        attempt.progress(uploaded_bytes, "uploading");
     }
 
     if uploaded_bytes != total_bytes {
@@ -3940,6 +3951,9 @@ async fn upload_lower_update_package_inner(
         .wait_with_output()
         .await
         .map_err(|e| format!("等待 SSH 上传结果失败: {e}"))?;
+    if attempt.plan.should_retry_full(output.status.code().map(|code| code as u32)) {
+        return Ok(UploadOutcome::RetryFull);
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3955,19 +3969,7 @@ async fn upload_lower_update_package_inner(
         return Err(format!("上传下位机更新包失败: {message}"));
     }
 
-    emit_upload_progress(
-        &app_handle,
-        &request.package_name,
-        &remote_path,
-        uploaded_bytes,
-        total_bytes,
-        "finished",
-    );
-    Ok(LowerUpdateUploadResultDto {
-        package_name: request.package_name,
-        remote_path,
-        uploaded_bytes,
-    })
+    Ok(UploadOutcome::Complete(uploaded_bytes))
 }
 
 async fn install_lower_update_package_inner(
@@ -4100,6 +4102,8 @@ pub async fn upload_lower_update_package(
                 package = %result.package_name,
                 remote_path = %result.remote_path,
                 uploaded_bytes = result.uploaded_bytes,
+                transfer_mode = %result.transfer_mode,
+                transfer_reason = %result.transfer_reason,
                 elapsed_ms = started_at.elapsed().as_millis() as u64,
                 "下位机更新包上传完成"
             );

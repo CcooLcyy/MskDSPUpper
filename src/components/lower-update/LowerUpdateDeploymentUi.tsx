@@ -11,6 +11,7 @@ import {
   WarningOutlined,
 } from '@ant-design/icons';
 import { useLowerUpdateDeployment } from './lower-update-deployment-context';
+import { getLowerUpdateTransferSummary } from '../../utils/lower-update-deployment';
 import { normalizeLowerUpdateRecoveryOptions } from '../../utils/lower-update-recovery';
 import type { LowerUpdateRecoveryOptions } from '../../adapters/types';
 
@@ -41,14 +42,14 @@ const STAGE_LABELS: Record<DeploymentTask['stage'], string> = {
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '-';
-  const units = ['B', 'KB', 'MB', 'GB'];
+  const units = ['B', 'KiB', 'MiB', 'GiB'];
   let value = bytes;
   let index = 0;
   while (value >= 1024 && index < units.length - 1) {
     value /= 1024;
     index += 1;
   }
-  return `${value.toFixed(index === 0 || value >= 10 ? 0 : 1)} ${units[index]}`;
+  return `${value.toFixed(index === 0 ? 0 : 2)} ${units[index]}`;
 }
 
 function getResultTitle(task: DeploymentTask): string {
@@ -128,11 +129,12 @@ function LowerUpdateDeploymentTaskUi() {
       void message.error(error instanceof Error ? error.message : String(error));
     }
   };
+  const transfer = getLowerUpdateTransferSummary(task);
   const uploadStatus = task.stage === 'uploading'
     ? '上传中'
     : task.stage === 'upload_failed'
       ? '上传失败'
-      : task.uploadResult ? '上传完成' : task.alreadyCurrent ? '已跳过' : '未执行';
+      : task.uploadResult ? '上传完成' : task.operationId ? '上传完成，恢复记录未保存传输统计' : task.alreadyCurrent ? '已跳过' : '未执行';
   const installStatus = task.stage === 'installing'
     ? '执行中'
     : task.stage === 'install_failed'
@@ -181,7 +183,20 @@ function LowerUpdateDeploymentTaskUi() {
             <Descriptions.Item label="安装包">{task.packageName}</Descriptions.Item>
             <Descriptions.Item label="本地路径">{task.packagePath}</Descriptions.Item>
             <Descriptions.Item label="远端路径">{task.remotePath || '-'}</Descriptions.Item>
-            <Descriptions.Item label="已上传">{formatBytes(task.uploadedBytes)} / {formatBytes(task.totalBytes)}</Descriptions.Item>
+            {task.packageBytes !== undefined ? <Descriptions.Item label="整包大小">{formatBytes(task.packageBytes)}</Descriptions.Item> : null}
+            {transfer ? <Descriptions.Item label="传输方式">
+              {transfer.mode}{task.transferReason ? `（${task.transferReason}）` : ''}
+            </Descriptions.Item> : null}
+            {transfer ? <Descriptions.Item label="本轮上传">
+              <span title={`${task.uploadedBytes} / ${task.totalBytes} 字节`}>
+                {formatBytes(task.uploadedBytes)} / {formatBytes(task.totalBytes)}（{transfer.percent.toFixed(1)}%）
+              </span>
+            </Descriptions.Item> : null}
+            {transfer && (task.uploadResult || task.stage === 'uploading') ? (
+              <Descriptions.Item label={task.uploadResult ? '本轮节省' : '预计节省'}>
+                {formatBytes(transfer.savedBytes)}（{transfer.savedPercent.toFixed(1)}%）
+              </Descriptions.Item>
+            ) : null}
             {task.operationId ? <Descriptions.Item label="宿主机任务编号">{task.operationId}</Descriptions.Item> : null}
             <Descriptions.Item label="任务阶段"><Tag color={statusColor}>{stageLabel}</Tag></Descriptions.Item>
             <Descriptions.Item label="上传状态">{uploadStatus}</Descriptions.Item>

@@ -66,6 +66,9 @@ export interface LowerUpdateDeploymentTask {
   stage: LowerUpdateDeploymentStage;
   status: string;
   progress: number;
+  packageBytes?: number;
+  transferMode?: LowerUpdateUploadResult['transfer_mode'];
+  transferReason?: string;
   uploadedBytes: number;
   totalBytes: number;
   remotePath: string;
@@ -81,6 +84,19 @@ export interface LowerUpdateDeploymentTask {
   connectionWarning: string | null;
   runtimeRefreshMessage: string;
   runtimeRefreshError: string | null;
+}
+
+/** 按本轮完整数据流计算节省量，避免把尚未上传的字节算成节省。 */
+export function getLowerUpdateTransferSummary(task: LowerUpdateDeploymentTask) {
+  if (!task.transferMode || !task.packageBytes || task.totalBytes <= 0) return null;
+  const delta = task.transferMode === 'delta';
+  const savedBytes = delta ? Math.max(0, task.packageBytes - task.totalBytes) : 0;
+  return {
+    mode: delta ? '增量' : '全量',
+    percent: Math.min(100, Math.max(0, task.uploadedBytes * 100 / task.totalBytes)),
+    savedBytes,
+    savedPercent: savedBytes * 100 / task.packageBytes,
+  };
 }
 
 export interface LowerUpdateDeploymentSnapshot {
@@ -455,19 +471,37 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
         update({ stage: 'uploading', status: '上传中', progress: 0 });
         const packageResult = privateInput!.packageResult;
         const expectedRemotePath = `${privateInput!.connection.install_dir.replace(/\/+$/, '')}/${packageResult.package_name}`;
+        const reportUpload = (value: LowerUpdateUploadProgress | LowerUpdateUploadResult) => {
+          // 回退时全量流独立计数。完成回执即使没有对应的进度事件，也能确定最后一轮的长度。
+          const inProgress = 'stage' in value;
+          const totalBytes = inProgress ? value.total_bytes || packageResult.downloaded_bytes : value.uploaded_bytes;
+          const previous = snapshot.task?.totalBytes === totalBytes ? snapshot.task : null;
+          const transferMode = value.transfer_mode ?? previous?.transferMode ?? 'full';
+          const transferReason = value.transfer_reason ? redact(value.transfer_reason)
+            : previous?.transferMode === transferMode ? previous.transferReason : undefined;
+          const remotePath = redact(value.remote_path || '-');
+          const uploadResult = inProgress ? null : {
+            package_name: redact(value.package_name), remote_path: remotePath, uploaded_bytes: value.uploaded_bytes,
+            transfer_mode: transferMode, transfer_reason: transferReason,
+          };
+          update({
+            uploadResult, remotePath, transferMode, transferReason, totalBytes, uploadedBytes: value.uploaded_bytes,
+            progress: inProgress ? Math.max(0, Math.min(60, value.percent * 0.6)) : 60,
+          });
+        };
         let acceptProgress = true;
         let result: LowerUpdateUploadResult;
         try {
           result = await operations.upload({ ...connection(), platform: privateInput!.manifest.platform as LowerUpdateArchitecture['platform'], package_name: packageResult.package_name, package_path: packageResult.package_path, package_size: packageResult.downloaded_bytes, package_sha256: packageResult.sha256 }, (progress) => {
             if (!acceptProgress || progress.package_name !== packageResult.package_name
               || (progress.remote_path && progress.remote_path !== expectedRemotePath)) return;
-            update({ progress: Math.max(0, Math.min(60, progress.percent * 0.6)), uploadedBytes: progress.uploaded_bytes, totalBytes: progress.total_bytes || packageResult.downloaded_bytes, remotePath: redact(progress.remote_path || '-') });
+            reportUpload(progress);
           });
         } finally {
           // 已结束上传的迟到事件不得覆盖安装阶段或下一次任务状态。
           acceptProgress = false;
         }
-        update({ uploadResult: { package_name: redact(result.package_name), remote_path: redact(result.remote_path), uploaded_bytes: result.uploaded_bytes }, remotePath: redact(result.remote_path), uploadedBytes: result.uploaded_bytes, progress: 60 });
+        reportUpload(result);
         await persistConnection();
       }
       if (privateInput!.connection.remote_target) {
@@ -544,7 +578,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
         id: `lower-update-${Date.now()}-${++sequence}`, version: redact(input.manifest.version),
         packageName: redact(input.packageResult.package_name), packagePath: redact(input.packageResult.package_path),
         uploadAccount: redact(privateInput.connection.upload_account), installDir: redact(privateInput.connection.install_dir), authMethod: input.connection.auth.method,
-        stage: 'checking', status: '下发前预检中', progress: 0, uploadedBytes: 0, totalBytes: input.packageResult.downloaded_bytes,
+        stage: 'checking', status: '下发前预检中', progress: 0, uploadedBytes: 0, totalBytes: 0, packageBytes: input.packageResult.downloaded_bytes,
         remotePath: '-', uploadResult: null, installResult: null, expectedImageId: redact(input.manifest.image_id?.trim() || '-'), actualImageId: '-',
         verificationMessage: '下发前查询目标机运行镜像', cleanupMessage: '未执行', error: null, cleanupError: null, alreadyCurrent: false, connectionWarning: null, runtimeRefreshMessage: '未执行', runtimeRefreshError: null,
       };
@@ -633,7 +667,8 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
       if (mode === 'reverify' && !snapshot.task.installResult?.success) throw new Error('请先完成安装命令');
       const uploadResult = mode === 'reupload' ? null : snapshot.task.uploadResult;
       update({ stage: mode === 'reverify' ? 'verifying' : 'checking', status: mode === 'reverify' ? '镜像确认中' : '下发前预检中',
-        uploadResult,
+        uploadResult, transferMode: uploadResult?.transfer_mode, transferReason: uploadResult?.transfer_reason,
+        totalBytes: uploadResult?.uploaded_bytes ?? 0,
         uploadedBytes: uploadResult?.uploaded_bytes ?? 0, remotePath: uploadResult?.remote_path ?? '-', progress: uploadResult ? 60 : 0,
         error: null, cleanupError: null, alreadyCurrent: mode === 'reverify' && snapshot.task.alreadyCurrent, cleanupMessage: '未执行', verificationMessage: '下发前查询目标机运行镜像',
       });

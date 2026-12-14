@@ -172,19 +172,20 @@ export interface LowerUpdateUploadRequest {
   sudo_password: string;
 }
 
-export interface LowerUpdateUploadProgress {
-  package_name: string;
-  remote_path: string;
-  uploaded_bytes: number;
-  total_bytes: number;
-  percent: number;
-  stage: LowerUpdateUploadStage;
-}
-
 export interface LowerUpdateUploadResult {
   package_name: string;
   remote_path: string;
+  /** 本轮实际上传的字节数，增量传输包含重建指令。 */
   uploaded_bytes: number;
+  transfer_mode?: 'delta' | 'full';
+  transfer_reason?: string;
+}
+
+export interface LowerUpdateUploadProgress extends LowerUpdateUploadResult {
+  /** 当前上传流的总长度，回退全量时重新计数。 */
+  total_bytes: number;
+  percent: number;
+  stage: LowerUpdateUploadStage;
 }
 
 export interface LowerUpdateInstallRequest {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createLowerUpdateDeploymentController } from '../../src/utils/lower-update-deployment.ts';
+import { createLowerUpdateDeploymentController, getLowerUpdateTransferSummary } from '../../src/utils/lower-update-deployment.ts';
 import { createLowerUpdateCredentialCoordinator, remoteLowerUpdateCredentialKey } from '../../src/utils/lower-update-connection.ts';
 import { readLowerUpdatePendingTask } from '../../src/utils/lower-update-pending.ts';
 
@@ -134,9 +134,38 @@ test('未知结果持久恢复不允许重新安装', async () => {
   await assert.rejects(f.controller.retry('reinstall'), /原任务|重新安装/);
   const recovered = fixture({ loadPending: () => record });
   assert.equal(recovered.controller.getSnapshot().task.stage, 'remote_unknown');
+  assert.equal(getLowerUpdateTransferSummary(recovered.controller.getSnapshot().task), null);
   await recovered.controller.resumeRemote({ method: 'password', password: 'new-password' }, 'new-sudo');
   assert.equal(recovered.controller.getSnapshot().task.stage, 'succeeded');
+  assert.equal(getLowerUpdateTransferSummary(recovered.controller.getSnapshot().task), null);
   assert.equal(recovered.calls.find(call => call[0] === 'query')[1].operation_id, record.operation_id);
+});
+
+test('平台远程增量上传后恢复查询保留本轮统计，恢复记录只存原任务身份', async () => {
+  let offline = true;
+  const f = fixture({
+    upload: async request => {
+      f.calls.push(['upload', request]);
+      return { package_name: 'pkg', remote_path: '/home/user/pkg', uploaded_bytes: 4, transfer_mode: 'delta', transfer_reason: '复用已有数据块' };
+    },
+    queryTask: async request => {
+      if (offline) throw Error('离线');
+      return status(request);
+    },
+  });
+  await f.controller.start(input());
+  assert.equal(f.controller.getSnapshot().task.stage, 'remote_unknown');
+  assert.deepEqual(f.saved(), readLowerUpdatePendingTask(f.saved()));
+  assert.doesNotMatch(JSON.stringify(f.saved()), /transfer|复用已有数据块/);
+  offline = false;
+  await f.controller.resumeRemote({ method: 'password', password: 'new-password' }, 'new-sudo');
+  const task = f.controller.getSnapshot().task;
+  assert.equal(task.stage, 'succeeded');
+  assert.equal(task.transferReason, '复用已有数据块');
+  assert.deepEqual(getLowerUpdateTransferSummary(task), {
+    mode: '增量', percent: 100, savedBytes: 6, savedPercent: 60,
+  });
+  assert.equal(f.calls.filter(([name]) => name === 'upload').length, 1);
 });
 
 // 验证回退终态各自展示且不当成成功，不调用旧清理流程。
