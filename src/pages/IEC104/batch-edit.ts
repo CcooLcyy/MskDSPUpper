@@ -31,6 +31,11 @@ export function canUseIec104Soe(
     && businessType === POINT_BUSINESS_TYPE_TELEINDICATION;
 }
 
+// 关闭补传后，单点编辑沿用已保存的值，批量编辑不提交 SOE 字段。
+export function resolveIec104SoeEdit(replayEnabled: boolean, draft: boolean | undefined, saved?: boolean) {
+  return replayEnabled ? draft ?? saved : saved;
+}
+
 export type Iec104BatchEdit = Partial<Record<Iec104EngineeringField, string>> & {
   ioaCategory?: IoaBusinessCategoryKey;
   businessType?: number;

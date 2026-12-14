@@ -113,7 +113,10 @@ import {
   generateBatchPoints,
   type BatchPointDraft,
 } from './batch-point';
-import { POINT_TYPE_FLOAT, POINT_TYPE_LABELS, POINT_TYPE_SINGLE, canUseIec104Soe, planIec104BatchEdit, type Iec104BatchEdit } from './batch-edit';
+import {
+  POINT_TYPE_FLOAT, POINT_TYPE_LABELS, POINT_TYPE_SINGLE, canUseIec104Soe,
+  planIec104BatchEdit, resolveIec104SoeEdit, type Iec104BatchEdit,
+} from './batch-edit';
 import {
   buildIec104SimulationUpdates,
   resolveIec104RuntimeDisplay,
@@ -622,7 +625,7 @@ const IEC104: React.FC = () => {
   const [pointDeleteConfirmMode, setPointDeleteConfirmMode] = useState<PointDeleteMode | null>(null);
   const [ioaAdjustModalOpen, setIoaAdjustModalOpen] = useState(false);
   const [batchEditModalOpen, setBatchEditModalOpen] = useState(false);
-  const [batchEditPatch, setBatchEditPatch] = useState<Iec104BatchEdit>({});
+  const [batchEditValues, setBatchEditValues] = useState<Iec104BatchEdit>({});
   const [batchPointModalOpen, setBatchPointModalOpen] = useState(false);
   const [batchPointText, setBatchPointText] = useState('');
   const [batchPointCategory, setBatchPointCategory] = useState<IoaCategoryKey>('custom');
@@ -653,7 +656,7 @@ const IEC104: React.FC = () => {
   const batchPointConfigDraft = batchPointDraft.read(batchPointDraftKey);
   const ioaConfigDraft = ioaDraft.read(ioaDraftKey);
   const batchEditConfigDraft = batchEditDraft.read(batchEditDraftKey);
-  const batchEditHasChanges = Object.values(batchEditPatch).some((value) => value !== undefined);
+  const batchEditHasDraft = Object.values(batchEditValues).some((value) => value !== undefined);
   const batchPointSnapshot: BatchPointConfigDraft = {
     text: batchPointText,
     category: batchPointCategory,
@@ -688,11 +691,11 @@ const IEC104: React.FC = () => {
       if (!ioaHasChanges) ioaDraft.clear(ioaDraftKey);
     }
     if (batchEditModalOpen && batchEditDraftSession?.key === batchEditDraftKey) {
-      if (batchEditHasChanges) {
+      if (batchEditHasDraft) {
         const next: BatchEditConfigDraft = {
           targets: batchEditDraftSession.targets,
           slaveStation: batchEditDraftSession.slaveStation,
-          ...batchEditPatch,
+          ...batchEditValues,
         };
         if (JSON.stringify(batchEditDraft.read(batchEditDraftKey)) !== JSON.stringify(next)) batchEditDraft.write(batchEditDraftKey, next);
       } else batchEditDraft.clear(batchEditDraftKey);
@@ -757,6 +760,10 @@ const IEC104: React.FC = () => {
   const pointTableReady = activePointTableRead !== null && activePointTableRead.error === null;
   const pointTableError = activePointTableRead?.error;
   const selectedSlaveStation = isSlaveStationConfig(selectedLink?.config);
+  const soeReplayEnabled = selectedLink?.config?.soe_replay_enabled === true;
+  const soeEditDisabledReason = soeReplayEnabled ? undefined
+    : '如需编辑，请在连接的「高级设置」中开启「重连补传未确认 SOE」。已开启 SOE 的点仍会实时上报变位。';
+  const savedPointSoeEnabled = editingPointIndex === null ? false : points[editingPointIndex]?.soe_enabled;
   const pointFixedValueAvailable = canUseIec104FixedValue({
     ioa: pointIoa, point_type: pointType, business_type: pointBusinessType,
   }, selectedSlaveStation);
@@ -1954,7 +1961,7 @@ const IEC104: React.FC = () => {
     if (restored) {
       const { targets, slaveStation, ...patch } = restored;
       setBatchEditDraftSession({ key: batchEditDraftKey, targets, slaveStation });
-      setBatchEditPatch(patch);
+      setBatchEditValues(patch);
       setBatchEditModalOpen(true);
       return;
     }
@@ -1968,7 +1975,7 @@ const IEC104: React.FC = () => {
       setSelectedPointTags([]);
       return;
     }
-    setBatchEditPatch({});
+    setBatchEditValues({});
     setBatchEditDraftSession({ key: batchEditDraftKey, targets: selected, slaveStation: selectedSlaveStation });
     setBatchEditModalOpen(true);
   }, [batchEditDraft, batchEditDraftKey, messageApi, points, selectedPointTags, selectedSlaveStation]);
@@ -1980,6 +1987,12 @@ const IEC104: React.FC = () => {
       || batchEditDraftSession.slaveStation !== selectedSlaveStation
       || batchEditDraftSession.targets.some((target) => JSON.stringify(pointsByTag.get(target.tag)) !== JSON.stringify(target));
   }, [batchEditDraftKey, batchEditDraftSession, batchEditModalOpen, points, selectedSlaveStation]);
+  // 草稿可能在关闭补传前已填写 SOE。保留草稿，但不把锁定的字段纳入预览和提交。
+  const batchEditPatch = useMemo(() => ({
+    ...batchEditValues,
+    soeEnabled: resolveIec104SoeEdit(soeReplayEnabled, batchEditValues.soeEnabled),
+  }), [batchEditValues, soeReplayEnabled]);
+  const batchEditHasChanges = Object.values(batchEditPatch).some((value) => value !== undefined);
   const batchEditPlan = useMemo(() => {
     if (!batchEditModalOpen || !batchEditDraftSession || batchEditConflict) return null;
     return planIec104BatchEdit(points, new Set(batchEditDraftSession.targets.map((point) => point.tag)), batchEditPatch, selectedSlaveStation);
@@ -2203,7 +2216,7 @@ const IEC104: React.FC = () => {
         command_execution_mode: values.command_execution_mode,
         fixed_value_enabled: pointFixedValueAvailable && values.fixed_value_enabled === true,
         fixed_value: values.fixed_value ?? 0,
-        soe_enabled: values.soe_enabled ?? (editingPointIndex === null ? false : undefined),
+        soe_enabled: resolveIec104SoeEdit(soeReplayEnabled, values.soe_enabled, savedPointSoeEnabled),
         ...engineeringFields,
       });
       const fixedValueError = getIec104FixedValueError(newPoint);
@@ -2246,7 +2259,8 @@ const IEC104: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [selectedConn, pointForm, pointFormDraft, pointFixedValueAvailable, editingPointIndex, points, messageApi, pointSubmitting, runSelectedLinkStopped]);
+  }, [selectedConn, pointForm, pointFormDraft, pointFixedValueAvailable, soeReplayEnabled, savedPointSoeEnabled,
+    editingPointIndex, points, messageApi, pointSubmitting, runSelectedLinkStopped]);
 
   const openCopyPoint = useCallback((index: number) => {
     if (!selectedConn || pointSubmitting) return;
@@ -4154,9 +4168,11 @@ const IEC104: React.FC = () => {
             ) : null}
             {pointSoeAvailable ? (
               <Col xs={24} sm={12}>
-                <Form.Item name="soe_enabled" label="SOE" getValueProps={(value) => ({ checked: value ?? true })}
-                  valuePropName="checked" extra="开启后，遥信变位时生成 SOE。">
-                  <Switch />
+                <Form.Item name="soe_enabled" label="SOE" valuePropName="checked"
+                  getValueProps={(value) => ({ checked: resolveIec104SoeEdit(soeReplayEnabled, value, savedPointSoeEnabled) ?? true })}
+                  extra={soeEditDisabledReason ?? '开启后，遥信变位时生成 SOE。'}>
+                  <Switch disabled={pointSubmitting || !soeReplayEnabled}
+                    style={soeReplayEnabled ? undefined : { filter: 'grayscale(1)' }} />
                 </Form.Item>
               </Col>
             ) : null}
@@ -4234,7 +4250,7 @@ const IEC104: React.FC = () => {
 
       {/* Point Batch Edit Modal */}
       <Modal
-        title={<Space wrap>批量编辑点位{batchEditHasChanges ? <>
+        title={<Space wrap>批量编辑点位{batchEditHasDraft ? <>
           <Text type="warning">未保存 · 草稿已暂存</Text>
           <Button size="small" disabled={pointSubmitting} onClick={() => {
             setBatchEditDraftSession(null);
@@ -4252,7 +4268,7 @@ const IEC104: React.FC = () => {
         width={820}
         className="iec104-config-modal"
         okText="保存批量修改"
-        cancelText={batchEditHasChanges ? '关闭并保留草稿' : '取消'}
+        cancelText={batchEditHasDraft ? '关闭并保留草稿' : '取消'}
         confirmLoading={pointSubmitting}
         okButtonProps={{
           disabled: pointSubmitting || batchEditConflict || !batchEditHasChanges || !batchEditPlan || batchEditPlan.issues.length > 0,
@@ -4266,13 +4282,14 @@ const IEC104: React.FC = () => {
           <Alert type="error" showIcon message="点表已变化，请核对草稿后放弃并重新选择点位。" />
         ) : batchEditPlan && batchEditDraftSession ? (
           <BatchEditFields
-            patch={batchEditPatch}
+            patch={batchEditValues}
             plan={batchEditPlan}
             selectedCount={batchEditDraftSession.targets.length}
             slaveStation={selectedSlaveStation}
+            soeEditDisabledReason={soeEditDisabledReason}
             disabled={pointSubmitting}
             formatIoa={formatIoaDual}
-            onChange={setBatchEditPatch}
+            onChange={setBatchEditValues}
           />
         ) : null}
       </Modal>

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parseWorkspace, serializeWorkspace } from '../../src/offline/workspace/serialize.ts';
 import { createEmptyWorkspace } from '../../src/offline/workspace/types.ts';
+import { resolveIec104SoeEdit } from '../../src/pages/IEC104/batch-edit.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/pages/IEC104/index.tsx');
@@ -52,6 +53,26 @@ test('点位和连接编辑提供各自的 SOE 开关，批量操作仅列出开
   assert.match(page, /重连后仅补传本次开启期间生成且未被主站确认的 SOE/);
   assert.match(batch, /toggleOptions = \[\{ label: '开启', value: 'on' \}, \{ label: '关闭', value: 'off' \}\]/);
   assert.match(batch, /aria-label="批量设置 SOE"[^\n]*placeholder="选择开启或关闭"\s*options=\{toggleOptions\}/);
+});
+
+test('连接关闭重连补传时，单点和批量 SOE 控件置灰', () => {
+  assert.match(page, /soeReplayEnabled = selectedLink\?\.config\?\.soe_replay_enabled === true/);
+  const field = page.match(/name="soe_enabled"[\s\S]*?<\/Form\.Item>/)?.[0] ?? '';
+  assert.match(field, /<Switch disabled=\{pointSubmitting \|\| !soeReplayEnabled\}/);
+  assert.match(page, /soeEditDisabledReason = soeReplayEnabled \? undefined/);
+  assert.match(page, /<BatchEditFields[\s\S]*?soeEditDisabledReason=\{soeEditDisabledReason\}/);
+  assert.match(batch, /soeLocked = soeEditDisabledReason !== undefined/);
+  assert.match(batch, /aria-label="批量设置 SOE"[\s\S]*?disabled=\{disabled \|\| soeLocked/);
+});
+
+test('关闭补传时忽略 SOE 草稿并保留旧点缺省值，开启后可显式开关', () => {
+  for (const saved of [true, false, undefined]) {
+    assert.equal(resolveIec104SoeEdit(true, undefined, saved), saved);
+    for (const draft of [true, false]) {
+      assert.equal(resolveIec104SoeEdit(false, draft, saved), saved);
+      assert.equal(resolveIec104SoeEdit(true, draft, saved), draft);
+    }
+  }
 });
 
 test('离线工作区保存和导入保留 SOE 开关以及旧点缺席字段', () => {
