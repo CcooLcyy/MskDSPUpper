@@ -1,6 +1,6 @@
 """验证上位机平台发布的冻结身份和边界条件。"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from enum import Enum
 import io
@@ -238,13 +238,15 @@ class SafeDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("Authorization", output.getvalue())
 
 
-class GrpcDownloadTests(unittest.TestCase):
+class GrpcTestCase(unittest.TestCase):
     StatusCode = Enum("StatusCode", "DEADLINE_EXCEEDED UNAVAILABLE CANCELLED PERMISSION_DENIED")
 
     class RpcError(Exception):
         def code(self):
             return self.args[0]
 
+
+class GrpcDownloadTests(GrpcTestCase):
     def setUp(self):
         import platform_client
         self.client = platform_client
@@ -325,15 +327,94 @@ class GrpcDownloadTests(unittest.TestCase):
                     self.assert_attempts(0)
 
 
-class UploadTransportTests(unittest.TestCase):
-    def test_invalid_grpc_download_timeout_stops_cli_before_upload(self):
+class GrpcUploadTests(GrpcTestCase):
+    def setUp(self):
         import platform_client
-        for value in ("0", "1801"):
-            output = io.StringIO()
-            with self.subTest(value=value), redirect_stderr(output), patch.object(platform_client, "load_metadata") as load:
-                self.assertEqual(platform_client.main(["--metadata", "unused", "--grpc-download-timeout", value]), 1)
-                self.assertIn("gRPC 下载超时", output.getvalue())
-                load.assert_not_called()
+        self.client = platform_client
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.archive = Path(temporary.name) / "upper.exe"
+        self.archive.write_bytes(b"installer")
+        self.identity = dict(channel="ci", platform="windows-x86_64-nsis", size=9)
+        self.upload = SimpleNamespace(id="upload", metadata=self.identity, received_bytes=0, state="uploading")
+        self.publisher, self.catalog, self.messages = MagicMock(), MagicMock(), MagicMock()
+        self.messages.PackageMetadata.side_effect = dict
+        self.messages.UploadPackageRequest.side_effect = SimpleNamespace
+        self.publisher.CreateUpload.return_value.upload = self.upload
+        self.publisher.GetUpload.side_effect = lambda *args, **kwargs: SimpleNamespace(
+            upload=SimpleNamespace(**vars(self.upload)))
+        self.log = io.StringIO()
+
+    def transfer(self, **options):
+        grpc = SimpleNamespace(RpcError=self.RpcError, StatusCode=self.StatusCode)
+        with patch.dict(sys.modules, {"grpc": grpc}), patch.object(self.client.time, "sleep"), \
+                redirect_stdout(self.log), redirect_stderr(self.log):
+            return self.client.transfer(self.publisher, self.catalog, self.messages, self.archive, self.identity,
+                                        "fixture-token", before_publish=MagicMock(), chunk_size=3, timeout=15, **options)
+
+    def test_upload_deadline_resumes_at_confirmed_offset_and_keeps_control_timeout(self):
+        package = SimpleNamespace(id="package", metadata=self.identity, channels=["ci"], ever_published=True)
+        self.publisher.PublishRelease.return_value.package = package
+        self.catalog.GetPackage.return_value.package = package
+        self.catalog.ListPackages.return_value.packages = [package]
+
+        def stream(chunks, *, metadata, timeout):
+            self.assertEqual(timeout, 300)
+            if self.publisher.UploadPackage.call_count == 1:
+                # 客户端已发送两块，平台只确认第一块。
+                with closing(chunks):
+                    self.assertEqual([next(chunks).data, next(chunks).data], [b"ins", b"tal"])
+                self.upload.received_bytes = 3
+                raise self.RpcError(self.StatusCode.DEADLINE_EXCEEDED, "private details")
+            self.assertEqual([(c.offset, c.data) for c in chunks], [(3, b"tal"), (6, b"ler")])
+            self.upload.received_bytes = 9
+
+        def complete(*args, **kwargs):
+            self.upload.state, self.upload.package_id = "completed", package.id
+            return SimpleNamespace(package=package)
+
+        self.publisher.UploadPackage.side_effect = stream
+        self.publisher.CompleteUpload.side_effect = complete
+        self.assertEqual(self.transfer(upload_timeout=300)["state"], "published")
+        self.assertEqual(self.publisher.UploadPackage.call_count, 2)
+        self.publisher.CreateUpload.assert_called_once()
+        self.publisher.CompleteUpload.assert_called_once()
+        self.publisher.PublishRelease.assert_called_once()
+        for rpc in (self.publisher.CreateUpload, self.publisher.GetUpload, self.publisher.CompleteUpload,
+                    self.publisher.PublishRelease, self.catalog.GetPackage, self.catalog.ListPackages):
+            self.assertTrue(rpc.called)
+            self.assertTrue(all(c.kwargs["timeout"] == 15 for c in rpc.call_args_list))
+        self.assertIn("UploadPackage", self.log.getvalue())
+        self.assertIn("3/9", self.log.getvalue())
+        self.assertNotIn("fixture-token", self.log.getvalue())
+        self.assertNotIn("private details", self.log.getvalue())
+
+    def test_repeated_upload_deadlines_stop_before_publish_and_identify_stage(self):
+        for stage, received in (("UploadPackage", 0), ("CompleteUpload", 9)):
+            with self.subTest(stage=stage):
+                self.upload.received_bytes = received
+                rpc = getattr(self.publisher, stage)
+                rpc.side_effect = self.RpcError(self.StatusCode.DEADLINE_EXCEEDED)
+                with self.assertRaisesRegex(self.client.ClientError, stage + ".*DEADLINE_EXCEEDED"):
+                    self.transfer()
+                self.assertEqual(rpc.call_count, 4)
+                self.assertTrue(all(c.kwargs["timeout"] == 15 for c in rpc.call_args_list))
+                self.publisher.PublishRelease.assert_not_called()
+                self.publisher.reset_mock()
+                rpc.side_effect = None
+
+
+class UploadTransportTests(unittest.TestCase):
+    def test_invalid_stream_timeout_stops_cli_before_upload(self):
+        import platform_client
+        for flag, label in (("--upload-timeout", "上传"), ("--grpc-download-timeout", "下载")):
+            for value in ("0", "1801", "nan"):
+                output = io.StringIO()
+                with self.subTest(flag=flag, value=value), redirect_stderr(output), \
+                        patch.object(platform_client, "load_metadata") as load:
+                    self.assertEqual(platform_client.main(["--metadata", "unused", flag, value]), 1)
+                    self.assertIn(f"gRPC {label}超时", output.getvalue())
+                    load.assert_not_called()
 
     def test_plaintext_bypasses_proxy_while_tls_keeps_default_transport(self):
         import platform_client
@@ -343,6 +424,8 @@ class UploadTransportTests(unittest.TestCase):
                 (True, public, public, {}),
                 (True, public, public, dict(timeout=15)),
                 (True, public, public, dict(grpc_download_timeout=180)),
+                (True, public, public, dict(upload_timeout=300, grpc_download_timeout=180)),
+                (False, "platform.example.com:443", "", dict(upload_timeout=300)),
                 (False, "platform.example.com:443", "", dict(grpc_download_timeout=180))):
             with self.subTest(endpoint=endpoint, options=options):
                 grpc = MagicMock()
@@ -365,6 +448,7 @@ class UploadTransportTests(unittest.TestCase):
                     self.assertEqual(platform_client.upload("unused.json", **options), result)
                     timeout = options.get("timeout", 60)
                     self.assertEqual(transfer.call_args.kwargs["timeout"], timeout)
+                    self.assertEqual(transfer.call_args.kwargs["upload_timeout"], options.get("upload_timeout", timeout))
                     if allowed:
                         download_timeout = options.get("grpc_download_timeout", timeout)
                         confirm.assert_called_once_with(transfer.call_args.args[1], transfer.call_args.args[2],

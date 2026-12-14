@@ -245,12 +245,16 @@ def confirm_grpc_download(catalog, messages, package_id, metadata, *, timeout):
 
 
 def transfer(publisher, catalog, messages, archive, metadata, token, *, before_publish,
-             attempts=4, retry_delay=1, timeout=60, chunk_size=1024 * 1024, after_publish=None):
+             attempts=4, retry_delay=1, timeout=60, upload_timeout=None,
+             chunk_size=1024 * 1024, after_publish=None):
     import grpc
     channel = metadata["channel"]
     if channel not in ("ci", "stable"):
         raise ClientError("不支持的上位机发布通道")
-    if (not 1 <= attempts <= 10 or not 0 < timeout <= 1800 or not 1 <= chunk_size <= 1024 * 1024
+    if upload_timeout is None:
+        upload_timeout = timeout
+    if (not 1 <= attempts <= 10 or not 0 < timeout <= 1800 or not 0 < upload_timeout <= 1800
+            or not 1 <= chunk_size <= 1024 * 1024
             or not token or not token.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in token)):
         raise ClientError("上传配置或发布令牌不合法")
     authorization = (("authorization", "Bearer " + token),)
@@ -292,12 +296,17 @@ def transfer(publisher, catalog, messages, archive, metadata, token, *, before_p
         if current.state == "completed":
             package_id = current.package_id
             break
+        operation = "UploadPackage"
         try:
             if current.received_bytes < metadata["size"]:
-                publisher.UploadPackage(chunks(current.received_bytes), metadata=authorization, timeout=timeout)
-            current = state()
+                print(f"平台流式上传第 {attempt + 1}/{attempts} 次，"
+                      f"起始偏移 {current.received_bytes}/{metadata['size']} 字节，限时 {upload_timeout:g} 秒",
+                      flush=True)
+                publisher.UploadPackage(chunks(current.received_bytes), metadata=authorization, timeout=upload_timeout)
+                current = state()
             if current.received_bytes != metadata["size"]:
                 raise ClientError("上传结束后实际长度仍不完整")
+            operation = "CompleteUpload"
             package = publisher.CompleteUpload(messages.CompleteUploadRequest(upload_id=upload_id),
                                                metadata=authorization, timeout=timeout).package
             current = state()
@@ -307,12 +316,15 @@ def transfer(publisher, catalog, messages, archive, metadata, token, *, before_p
             package_id = package.id
             break
         except grpc.RpcError as error:
+            code = error.code()
             current = state()
+            print(f"平台 {operation} 第 {attempt + 1}/{attempts} 次返回 {code.name}，"
+                  f"平台已接收 {current.received_bytes}/{metadata['size']} 字节", file=sys.stderr, flush=True)
             if current.state == "completed":
                 package_id = current.package_id
                 break
-            if error.code() not in retryable or attempt == attempts - 1:
-                raise ClientError("平台上传失败：" + error.code().name) from None
+            if code not in retryable or attempt == attempts - 1:
+                raise ClientError(f"平台 {operation} 失败：{code.name}") from None
             time.sleep(retry_delay)
     if not package_id:
         raise ClientError("平台未确认完成入库")
@@ -353,7 +365,12 @@ def transfer(publisher, catalog, messages, archive, metadata, token, *, before_p
     raise ClientError("平台通道发布未完成")
 
 
-def upload(metadata, proto_root=Path(".ci/platform-proto"), timeout=60, grpc_download_timeout=None):
+def upload(metadata, proto_root=Path(".ci/platform-proto"), timeout=60, grpc_download_timeout=None,
+           upload_timeout=None):
+    if upload_timeout is None:
+        upload_timeout = timeout
+    if not 0 < upload_timeout <= 1800:
+        raise ClientError("平台 gRPC 上传超时必须大于 0 秒且不超过 1800 秒")
     if grpc_download_timeout is None:
         grpc_download_timeout = timeout
     if not 0 < grpc_download_timeout <= 1800:
@@ -388,6 +405,7 @@ def upload(metadata, proto_root=Path(".ci/platform-proto"), timeout=60, grpc_dow
                 result = transfer(services.SoftwarePublishServiceStub(channel), catalog,
                                   messages, archive, identity, os.environ.get("PLATFORM_UPLOAD_TOKEN", ""),
                                   before_publish=lambda: check_current_head(identity), timeout=timeout,
+                                  upload_timeout=upload_timeout,
                                   after_publish=(lambda: confirm_manifest(public_base, identity, timeout=timeout)) if public_base else None)
                 if not public_base:
                     confirm_grpc_download(catalog, messages, result["package_id"], identity, timeout=grpc_download_timeout)
@@ -404,6 +422,7 @@ def main(argv=None):
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--proto-root", type=Path, default=Path(".ci/platform-proto"))
     parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument("--upload-timeout", type=float, help="单次 gRPC 流式上传限时（秒），默认沿用 --timeout")
     parser.add_argument("--grpc-download-timeout", type=float, help="单次 gRPC 回读限时（秒），默认沿用 --timeout")
     args = parser.parse_args(argv)
     try:

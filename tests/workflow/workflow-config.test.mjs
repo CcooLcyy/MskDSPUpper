@@ -171,7 +171,8 @@ test('发布仅接受常规主干或标签运行，并行打包产物须先验�
   assert.match(download, /path: package\/platform\//);
   assertOrder(publish, 'actions/download-artifact@', 'init_platform_proto.py');
   assertOrder(publish, 'init_platform_proto.py', 'platform_client.py');
-  assert.match(publish, /platform_client\.py --metadata package\/platform\/upload-metadata\.json --grpc-download-timeout 180$/m);
+  assert.match(publish, /^    timeout-minutes: 40$/m);
+  assert.match(publish, /platform_client\.py --metadata package\/platform\/upload-metadata\.json --upload-timeout 300 --grpc-download-timeout 180$/m);
 });
 
 test('并行打包独立验证安装包的 SHA256 和更新签名', () => {
