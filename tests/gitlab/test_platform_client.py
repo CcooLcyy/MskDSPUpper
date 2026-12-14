@@ -1,6 +1,8 @@
 """验证上位机平台发布的冻结身份和边界条件。"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, replace
+from enum import Enum
 import io
 import hashlib
 import json
@@ -12,7 +14,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/gitlab"))
@@ -237,9 +239,15 @@ class SafeDiagnosticsTests(unittest.TestCase):
 
 
 class GrpcDownloadTests(unittest.TestCase):
-    def test_public_download_requires_contiguous_bytes_with_expected_digest_and_eof(self):
+    StatusCode = Enum("StatusCode", "DEADLINE_EXCEEDED UNAVAILABLE CANCELLED PERMISSION_DENIED")
+
+    class RpcError(Exception):
+        def code(self):
+            return self.args[0]
+
+    def setUp(self):
         import platform_client
-        from dataclasses import dataclass, replace
+        self.client = platform_client
 
         @dataclass
         class Chunk:
@@ -249,34 +257,94 @@ class GrpcDownloadTests(unittest.TestCase):
             sha256: str
             eof: bool
 
-        class RpcError(Exception):
-            pass
-
         payload = b"installer"
         sha256 = hashlib.sha256(payload).hexdigest()
-        identity = dict(size=len(payload), sha256=sha256)
-        first = Chunk(0, payload[:3], len(payload), sha256, False)
-        last = Chunk(3, payload[3:], len(payload), sha256, True)
-        catalog, messages = MagicMock(), MagicMock()
-        catalog.DownloadPackage.return_value = iter((first, last))
-        with patch.dict(sys.modules, {"grpc": SimpleNamespace(RpcError=RpcError)}):
-            platform_client.confirm_grpc_download(catalog, messages, "package", identity, timeout=10)
-            messages.DownloadPackageRequest.assert_called_once_with(package_id="package", offset=0)
-            catalog.DownloadPackage.assert_called_once_with(messages.DownloadPackageRequest.return_value, timeout=10)
-            for chunks in ((first,), (first, replace(last, offset=2)),
-                           (first, replace(last, data=b"broken")), (first, last, last)):
-                with self.subTest(chunks=chunks), self.assertRaises(platform_client.ClientError):
-                    catalog.DownloadPackage.return_value = iter(chunks)
-                    platform_client.confirm_grpc_download(catalog, messages, "package", identity, timeout=10)
+        self.identity = dict(size=len(payload), sha256=sha256)
+        self.first = Chunk(0, payload[:3], len(payload), sha256, False)
+        self.last = Chunk(3, payload[3:], len(payload), sha256, True)
+        self.empty_eof = Chunk(len(payload), b"", len(payload), sha256, True)
+
+    def interrupted(self, status, *chunks):
+        yield from chunks
+        raise self.RpcError(status)
+
+    def confirm(self, *streams):
+        grpc = SimpleNamespace(RpcError=self.RpcError, StatusCode=self.StatusCode)
+        self.catalog, self.messages = MagicMock(), MagicMock()
+        self.messages.DownloadPackageRequest.side_effect = SimpleNamespace
+        self.catalog.DownloadPackage.side_effect = streams
+        with patch.dict(sys.modules, {"grpc": grpc}), patch.object(self.client.time, "sleep") as self.sleep, \
+                redirect_stdout(io.StringIO()):
+            self.client.confirm_grpc_download(self.catalog, self.messages, "package", self.identity, timeout=10)
+
+    def assert_attempts(self, *offsets):
+        requests = [dict(package_id="package", offset=offset) for offset in offsets]
+        self.assertEqual(self.messages.DownloadPackageRequest.call_args_list, [call(**args) for args in requests])
+        self.assertEqual(self.catalog.DownloadPackage.call_args_list,
+                         [call(SimpleNamespace(**args), timeout=10) for args in requests])
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2)][:len(offsets) - 1])
+
+    def test_public_download_requires_contiguous_bytes_with_expected_digest_and_eof(self):
+        first, last = self.first, self.last
+        self.confirm((first, last))
+        self.assert_attempts(0)
+        for chunks in ((first,), (first, replace(last, offset=2)),
+                       (first, replace(last, data=b"broken")), (first, last, last)):
+            with self.subTest(chunks=chunks):
+                with self.assertRaises(self.client.ClientError):
+                    self.confirm(chunks)
+                self.assert_attempts(0)
+
+    def test_download_resumes_after_partial_data_and_lost_final_status(self):
+        self.confirm(self.interrupted(self.StatusCode.DEADLINE_EXCEEDED, self.first),
+                     self.interrupted(self.StatusCode.UNAVAILABLE, self.last), (self.empty_eof,))
+        self.assert_attempts(0, 3, 9)
+
+    def test_premature_eof_fails_before_retrying_a_lost_final_status(self):
+        with self.assertRaises(self.client.ClientError):
+            self.confirm(self.interrupted(self.StatusCode.UNAVAILABLE, replace(self.first, eof=True)))
+        self.assert_attempts(0)
+
+    def test_resume_rejects_overlap_corruption_and_missing_final_eof_without_retry(self):
+        for prefix, suffix in (((self.first,), (self.first, self.last)),
+                               ((self.first,), (replace(self.last, data=b"broken"),)),
+                               ((self.first, self.last), ())):
+            with self.subTest(suffix=suffix):
+                with self.assertRaises(self.client.ClientError):
+                    self.confirm(self.interrupted(self.StatusCode.UNAVAILABLE, *prefix), suffix)
+                self.assert_attempts(0, sum(len(chunk.data) for chunk in prefix))
+
+    def test_download_retries_only_transient_errors_at_most_three_times(self):
+        for status in self.StatusCode:
+            with self.subTest(status=status):
+                with self.assertRaisesRegex(self.client.ClientError, status.name):
+                    self.confirm(*(self.RpcError(status) for _ in range(3)))
+                if status in (self.StatusCode.DEADLINE_EXCEEDED, self.StatusCode.UNAVAILABLE):
+                    self.assert_attempts(0, 0, 0)
+                else:
+                    self.assert_attempts(0)
 
 
 class UploadTransportTests(unittest.TestCase):
+    def test_invalid_grpc_download_timeout_stops_cli_before_upload(self):
+        import platform_client
+        for value in ("0", "1801"):
+            output = io.StringIO()
+            with self.subTest(value=value), redirect_stderr(output), patch.object(platform_client, "load_metadata") as load:
+                self.assertEqual(platform_client.main(["--metadata", "unused", "--grpc-download-timeout", value]), 1)
+                self.assertIn("gRPC 下载超时", output.getvalue())
+                load.assert_not_called()
+
     def test_plaintext_bypasses_proxy_while_tls_keeps_default_transport(self):
         import platform_client
-        for plaintext, endpoint, allowed in ((True, "192.168.10.198:50000", ""),
-                                             (True, "8.8.8.8:50000", "8.8.8.8:50000"),
-                                             (False, "platform.example.com:443", "")):
-            with self.subTest(endpoint=endpoint):
+        public = "8.8.8.8:50000"
+        for plaintext, endpoint, allowed, options in (
+                (True, "192.168.10.198:50000", "", {}),
+                (True, public, public, {}),
+                (True, public, public, dict(timeout=15)),
+                (True, public, public, dict(grpc_download_timeout=180)),
+                (False, "platform.example.com:443", "", dict(grpc_download_timeout=180))):
+            with self.subTest(endpoint=endpoint, options=options):
                 grpc = MagicMock()
                 bindings = MagicMock()
                 bindings.__enter__.return_value = (MagicMock(), MagicMock())
@@ -292,15 +360,22 @@ class UploadTransportTests(unittest.TestCase):
                         patch.object(platform_client, "check_current_head"), patch.object(platform_client, "generate_bindings"), \
                         patch.object(platform_client, "load_bindings", return_value=bindings), \
                         patch.object(platform_client, "confirm_grpc_download") as confirm, \
+                        patch.object(platform_client, "confirm_manifest") as manifest, \
                         patch.object(platform_client, "transfer", return_value=result) as transfer:
-                    self.assertEqual(platform_client.upload("unused.json"), result)
+                    self.assertEqual(platform_client.upload("unused.json", **options), result)
+                    timeout = options.get("timeout", 60)
+                    self.assertEqual(transfer.call_args.kwargs["timeout"], timeout)
                     if allowed:
+                        download_timeout = options.get("grpc_download_timeout", timeout)
                         confirm.assert_called_once_with(transfer.call_args.args[1], transfer.call_args.args[2],
-                                                        "package", identity, timeout=60)
+                                                        "package", identity, timeout=download_timeout)
                         self.assertIsNone(transfer.call_args.kwargs["after_publish"])
+                        manifest.assert_not_called()
                     else:
                         confirm.assert_not_called()
                         self.assertTrue(callable(transfer.call_args.kwargs["after_publish"]))
+                        transfer.call_args.kwargs["after_publish"]()
+                        manifest.assert_called_once_with(environment["PLATFORM_PUBLIC_BASE_URL"], identity, timeout=timeout)
                     if plaintext:
                         grpc.insecure_channel.assert_called_once_with(endpoint, options=(("grpc.enable_http_proxy", 0),))
                         grpc.secure_channel.assert_not_called()

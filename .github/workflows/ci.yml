@@ -466,4 +466,4 @@ jobs:
           PLATFORM_PUBLIC_BASE_URL: ${{ vars.PLATFORM_PUBLIC_BASE_URL }}
           PLATFORM_GRPC_CA_FILE: ${{ vars.PLATFORM_GRPC_CA_FILE }}
           PLATFORM_UPLOAD_TOKEN: ${{ secrets.PLATFORM_UPLOAD_TOKEN }}
-        run: python -B scripts/gitlab/platform_client.py --metadata package/platform/upload-metadata.json
+        run: python -B scripts/gitlab/platform_client.py --metadata package/platform/upload-metadata.json --grpc-download-timeout 180
