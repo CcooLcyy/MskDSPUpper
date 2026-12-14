@@ -47,7 +47,8 @@ test('IEC104 SOE 查询在 Tauri 和浏览器适配器中均可用', () => {
 
 test('点位和连接编辑提供各自的 SOE 开关，批量操作仅列出开启和关闭', () => {
   assert.match(page, /pointSoeAvailable \? \([\s\S]*?name="soe_enabled"/);
-  assert.match(page, /isLinkFormSlaveStation \? \([\s\S]*?name="soe_replay_enabled"/);
+  const advanced = page.match(/<summary>高级设置<\/summary>[\s\S]*?<\/details>/)?.[0] ?? '';
+  assert.match(advanced, /点值上送[\s\S]*?isLinkFormSlaveStation \? \([\s\S]*?name="soe_replay_enabled"/);
   assert.match(page, /重连后仅补传本次开启期间生成且未被主站确认的 SOE/);
   assert.match(batch, /toggleOptions = \[\{ label: '开启', value: 'on' \}, \{ label: '关闭', value: 'off' \}\]/);
   assert.match(batch, /aria-label="批量设置 SOE"[^\n]*placeholder="选择开启或关闭"\s*options=\{toggleOptions\}/);

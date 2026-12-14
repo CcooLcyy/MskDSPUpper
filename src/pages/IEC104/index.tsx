@@ -3848,13 +3848,6 @@ const IEC104: React.FC = () => {
             </Col>
           </Row>
 
-          {isLinkFormSlaveStation ? (
-            <Form.Item name="soe_replay_enabled" label="重连补传未确认 SOE" valuePropName="checked"
-              extra="重连后仅补传本次开启期间生成且未被主站确认的 SOE。">
-              <Switch />
-            </Form.Item>
-          ) : null}
-
           {/* 收起时保留表单字段注册，提交时仍读取高级参数。 */}
           <details ref={linkAdvancedSettingsRef} className="iec104-link-advanced">
             <summary>高级设置</summary>
@@ -3966,6 +3959,16 @@ const IEC104: React.FC = () => {
                     </Form.Item>
                   </Col>
                 </Row>
+                {isLinkFormSlaveStation ? (
+                  <Form.Item
+                    name="soe_replay_enabled"
+                    label="重连补传未确认 SOE"
+                    valuePropName="checked"
+                    extra="重连后仅补传本次开启期间生成且未被主站确认的 SOE。"
+                  >
+                    <Switch />
+                  </Form.Item>
+                ) : null}
               </section>
             </div>
           </details>
