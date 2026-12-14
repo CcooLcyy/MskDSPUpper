@@ -74,12 +74,9 @@ impl<'a> ModbusTcpClient<'a> {
         Ok(response.into_inner())
     }
 
-    pub async fn list_links(&self) -> Result<Vec<LinkInfo>> {
-        let channel = self.conn.module_channel("ModbusTCP").await?;
-        let mut client = ModbusTcpServiceClient::new(channel);
-        let response = client.list_links(Empty {}).await?;
-        Ok(response.into_inner().links)
-    }
+    super::read::protocol_reads!(
+        "ModbusTCP", modbus_tcp_proto, ModbusTcpServiceClient, 64 * 1024 * 1024
+    );
 
     pub async fn delete_link(&self, conn_name: String) -> Result<()> {
         let channel = self.conn.module_channel("ModbusTCP").await?;
@@ -130,23 +127,17 @@ impl<'a> ModbusTcpClient<'a> {
         template_bindings_json: Option<String>,
         expected_link_config: Option<LinkConfig>,
     ) -> Result<()> {
-        let channel = self.conn.module_channel("ModbusTCP").await?;
-        let mut client = ModbusTcpServiceClient::new(channel)
-            .max_decoding_message_size(64 * 1024 * 1024)
-            .max_encoding_message_size(64 * 1024 * 1024);
+        let read = super::read::ReadSession::open(self.conn, "ModbusTCP").await?;
         if template_bindings_json.is_some() {
-            let actual = client
-                .get_point_table(GetPointTableRequest {
-                    conn_name: conn_name.clone(),
-                })
-                .await?
-                .into_inner();
+            let actual = Self::read_point_table(&read, conn_name.clone()).await?;
             crate::grpc::modbus_rtu::check_template_table_revision(
                 actual.revision,
                 expected_revision,
             )?;
         }
-        client
+        ModbusTcpServiceClient::new(read.checked_channel()?)
+            .max_decoding_message_size(64 * 1024 * 1024)
+            .max_encoding_message_size(64 * 1024 * 1024)
             .upsert_point_table(UpsertPointTableRequest {
                 conn_name,
                 points,
@@ -158,15 +149,5 @@ impl<'a> ModbusTcpClient<'a> {
             .await
             .map_err(crate::grpc::modbus_rtu::point_table_error)?;
         Ok(())
-    }
-
-    pub async fn get_point_table(&self, conn_name: String) -> Result<PointTable> {
-        let channel = self.conn.module_channel("ModbusTCP").await?;
-        let mut client =
-            ModbusTcpServiceClient::new(channel).max_decoding_message_size(64 * 1024 * 1024);
-        let response = client
-            .get_point_table(GetPointTableRequest { conn_name })
-            .await?;
-        Ok(response.into_inner())
     }
 }

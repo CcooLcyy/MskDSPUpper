@@ -86,6 +86,7 @@ interface ReadPlanValidation {
 interface Props {
   points: ModbusPoint[];
   selectedConn: string | null;
+  observeTag?: React.RefCallback<HTMLSpanElement>;
   realtimeByTag: Record<string, DcSourcePointUpdate>;
   realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
   realtimeLoading: boolean;
@@ -164,6 +165,7 @@ function validateReadPlanBlocks(readPlanBlocks: ModbusReadPlan['blocks'], addres
 const PointTable: React.FC<Props> = ({
   points,
   selectedConn,
+  observeTag,
   realtimeByTag,
   realtimeRevisionByTag,
   realtimeLoading,
@@ -346,7 +348,9 @@ const PointTable: React.FC<Props> = ({
       key: 'tag',
       width: 140,
       fixed: 'left' as const,
-      render: (value: string) => <Text strong>{value}</Text>,
+      render: (value: string) => tableView === 'runtime'
+        ? <span key={value} ref={observeTag} data-realtime-tag={value}><Text strong>{value}</Text></span>
+        : <Text strong>{value}</Text>,
     };
     const functionColumn = {
       title: '功能码',
@@ -517,6 +521,7 @@ const PointTable: React.FC<Props> = ({
     ];
   }, [
     actionsDisabled,
+    observeTag,
     points,
     realtimeByTag,
     realtimeRevisionByTag,

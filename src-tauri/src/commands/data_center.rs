@@ -437,6 +437,46 @@ pub async fn dc_get_source_latest(
 }
 
 #[tauri::command]
+pub async fn dc_read_visible_points(
+    state: State<'_, AppState>,
+    conn_id: u32,
+    tags: Vec<String>,
+    destination: bool,
+    cursor: String,
+) -> Result<VisiblePointsDto, String> {
+    let changes = DataCenterClient::new(&state.conn_manager)
+        .read_visible_points(conn_id, tags, destination, cursor)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(VisiblePointsDto {
+        cursor: changes.cursor,
+        full: changes.full,
+        updates: changes.updates.into_iter().map(Into::into).collect(),
+        removed: changes.removed,
+        times: changes
+            .times
+            .into_iter()
+            .map(|(tag, ts_ms)| VisibleTimeDto { tag, ts_ms })
+            .collect(),
+    })
+}
+
+#[derive(Serialize)]
+pub struct VisiblePointsDto {
+    cursor: String,
+    full: bool,
+    updates: Vec<SourcePointUpdateDto>,
+    removed: Vec<String>,
+    times: Vec<VisibleTimeDto>,
+}
+
+#[derive(Serialize)]
+struct VisibleTimeDto {
+    tag: String,
+    ts_ms: i64,
+}
+
+#[tauri::command]
 pub async fn dc_get_throughput_snapshot(
     state: State<'_, AppState>,
 ) -> Result<ThroughputSnapshotDto, String> {

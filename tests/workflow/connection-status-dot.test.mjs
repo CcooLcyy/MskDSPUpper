@@ -9,6 +9,7 @@ const iec61850Source = readFileSync(new URL('../../src/pages/IEC61850/index.tsx'
 const modbusSource = readFileSync(new URL('../../src/pages/ModbusRTU/index.tsx', import.meta.url), 'utf8');
 const dlt645Source = readFileSync(new URL('../../src/pages/DLT645/index.tsx', import.meta.url), 'utf8');
 const typesSource = readFileSync(new URL('../../src/adapters/types.ts', import.meta.url), 'utf8');
+const refreshSource = readFileSync(new URL('../../src/components/protocol/use-protocol-links.ts', import.meta.url), 'utf8');
 
 // 验证公共连接列表支持独立于功能运行状态的通信状态点和悬浮提示。
 test('协议连接列表使用独立通信状态颜色', () => {
@@ -31,11 +32,12 @@ test('IEC104 页面按 TCP 状态显示连接点并自动刷新', () => {
   assert.match(iec104Source, /getConnectionStateColor=\{\(item\) => CONNECTION_STATE_COLOR_MAP\[item\.connection_state\]/);
   assert.match(iec104Source, /getConnectionStateLabel=\{\(item\) => CONNECTION_STATE_LABEL_MAP\[item\.connection_state\]/);
   assert.match(iec104Source, /getStateLabel=\{\(item\) => STATE_MAP\[item\.state\]\?\.label/);
-  assert.match(iec104Source, /refreshPromiseRef/);
-  assert.match(iec104Source, /window\.setInterval\([\s\S]*?3000\)/);
-  assert.match(iec104Source, /window\.addEventListener\('focus', refreshWhenActive\)/);
-  assert.match(iec104Source, /document\.addEventListener\('visibilitychange', refreshWhenVisible\)/);
-  assert.match(iec104Source, /setLinks\(\(current\) => current\.map\(\(link\) => \(\{ \.\.\.link, connection_state: 0 \}\)\)\)/);
+  assert.match(iec104Source, /useProtocolLinks\(\s*readLinkChanges, 3000, setSelectedConn, writing, true/);
+  assert.match(refreshSource, /createLinkReader\(/);
+  assert.match(refreshSource, /window\.setTimeout\(refreshWhenActive, refreshDelay\(intervalMs, failures\)\)/);
+  assert.match(refreshSource, /window\.addEventListener\('focus', refreshWhenActive\)/);
+  assert.match(refreshSource, /document\.addEventListener\('visibilitychange', refreshWhenVisible\)/);
+  assert.match(refreshSource, /setLinks\(\(current\) => current\.map\(\(link\) => \(\{ \.\.\.link, connection_state: 0 \}\)\)\)/);
   assert.match(iec104Source, /连接功能已启动/);
 });
 
@@ -77,7 +79,7 @@ test('ModbusRTU 与 DLT645 使用通信健康状态点并每三秒刷新', () =>
     assert.match(source, /communication_state/);
     assert.match(source, /getConnectionStateColor=\{\(item\) => item\.state === 2/);
     assert.match(source, /getConnectionStateLabel=\{\(item\) => item\.state === 2/);
-    assert.match(source, /window\.setInterval\([\s\S]*?3000\)/);
+    assert.match(source, /useProtocolLinks\(\s*readLinkChanges, 3000, setSelectedConn, writing/);
   }
   assert.match(modbusSource, /0: '等待首轮抄读'/);
   assert.match(modbusSource, /2: '本轮无有效数据'/);

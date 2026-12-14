@@ -44,7 +44,7 @@ function createEnvironment(operation, state = 2, mutation = null) {
     setSelectedConn: (value) => calls.push(['selection', value]),
     readPlanDraftKey,
     clearReadPlanDraft: (key) => calls.push(['clearReadPlanDraft', key]),
-    refreshLinks: async () => calls.push(['refresh']),
+    refreshLinks: async (options) => calls.push(['refresh', options]),
     messageApi: Object.fromEntries(['success', 'warning', 'error'].map((kind) => [kind, (text) => calls.push([kind, text])])),
     api: { [operation]: async (name) => calls.push(['delete', name]) },
   };
@@ -73,9 +73,24 @@ for (const [protocol, operation] of protocols) {
       }
       assert.ok(calls.some(([kind, value]) => kind === 'selection' && value === null));
       assert.ok(calls.some(([kind]) => kind === 'success'));
-      assert.ok(calls.some(([kind]) => kind === 'refresh'));
+      assert.deepEqual(calls.filter(([kind]) => kind === 'refresh'), [
+        ['refresh', { silent: true, deleted: '连接一' }],
+      ]);
       assert.deepEqual(calls.at(-1), ['mutation', null]);
     }
+  });
+
+  // 删除成功后立即解除操作锁，列表核对不占用下次操作的等待时间。
+  test(`${protocol} 删除成功不等待后台列表刷新`, async () => {
+    const { environment, calls } = createEnvironment(operation);
+    let complete;
+    environment.refreshLinks = () => new Promise((resolve) => { complete = resolve; });
+    const operationDone = compileCallback(callbacks.handler, environment)('连接一');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof complete, 'function');
+    assert.deepEqual(calls.at(-1), ['mutation', null]);
+    complete();
+    await operationDone;
   });
 
   // 验证下位机清理失败后刷新实际状态、保留选择，不显示删除成功也不自动重试。

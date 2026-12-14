@@ -1,9 +1,10 @@
 import type { ModbusTemplateContext, ModbusPointTableSaveOptions } from '../../adapters/types';
 import type { TemplateCommit } from '../../features/modbus-templates/bindings';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Col, Form, Input, InputNumber, message, Modal, Row, Select, Space, Tag, Typography } from 'antd';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
+import { useProtocolLinks } from '../../components/protocol/use-protocol-links';
 import { useFormDraft } from '../../drafts/use-form-draft';
 import type { ModbusPoint, ModbusTcpLinkConfig, ModbusTcpLinkInfo } from '../../adapters';
 import ResizableSplit from '../../components/layout/ResizableSplit';
@@ -11,6 +12,8 @@ import ProtocolConnectionList from '../../components/protocol/ProtocolConnection
 import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import { normalizeProtocolView, PROTOCOL_VIEW_QUERY_KEY } from '../../components/protocol/protocol-view';
 import { useProtocolRealtime } from '../../components/protocol/protocol-realtime';
+import { usePointTableOwner, usePointTableState } from '../../components/protocol/point-table-owner';
+import { useVisiblePointRows } from '../../components/protocol/visible-point-rows';
 import { buildDuplicateConnectionName, isNotFoundError } from '../../utils/connection-copy';
 import {
   getDecimalTextError,
@@ -110,26 +113,23 @@ interface LinkFormValues {
   address_base: number;
 }
 
+const readLinkChanges = (cursor: string) => api.modbusTcpListLinkChanges(cursor);
+
 const ModbusTCP: React.FC = () => {
-  const [links, setLinks] = useState<ModbusTcpLinkInfo[]>([]);
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
-  const [points, setPoints] = useState<ModbusPoint[]>([]);
-  const [loading, setLoading] = useState(false);
   const [pointsLoading, setPointsLoading] = useState(false);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [editingLink, setEditingLink] = useState<ModbusTcpLinkConfig | null>(null);
   const [linkSubmitting, setLinkSubmitting] = useState(false);
   const [pointModalOpen, setPointModalOpen] = useState(false);
-  const [templateModalOpen, setTemplateModalOpen] = useState(false);
-  const [templateContext, setTemplateContext] = useState<ModbusTemplateContext<ModbusTcpLinkInfo> | null>(null);
-  const templateSelectedConn = useRef(selectedConn);
-  templateSelectedConn.current = selectedConn;
   const [editingPointIndex, setEditingPointIndex] = useState<number | null>(null);
   const [pointSubmitting, setPointSubmitting] = useState(false);
   const [runtimeAction, setRuntimeAction] = useState<'start' | 'stop' | null>(null);
   const [linkMutation, setLinkMutation] = useState<'copy' | 'delete' | null>(null);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
-  const [lastRefreshAt, setLastRefreshAt] = useState<number | null>(null);
+  const writing = linkSubmitting || pointSubmitting || runtimeAction !== null || linkMutation !== null;
+  const { links, loading, refreshLinks, refreshError, lastRefreshAt, linkGeneration, markPointTableFailure } = useProtocolLinks(
+    readLinkChanges, 5000, setSelectedConn, writing,
+  );
   const [messageApi, contextHolder] = message.useMessage();
   const [linkForm] = Form.useForm<LinkFormValues>();
   const [pointForm] = Form.useForm<ModbusPointFormValues & { address_base: number }>();
@@ -143,14 +143,20 @@ const ModbusTCP: React.FC = () => {
   const pointLoadRequestRef = useRef(0);
 
   const selectedLink = links.find((link) => link.config?.conn_name === selectedConn) ?? null;
+  const pointTableOwner = usePointTableOwner(selectedConn, selectedLink?.conn_id, linkGeneration, pointLoadRequestRef);
+  const [points, setPoints] = usePointTableState<ModbusPoint[]>(pointTableOwner, []);
+  const [templateModalOpen, setTemplateModalOpen] = usePointTableState(pointTableOwner, false);
+  const [templateContext, setTemplateContext] = usePointTableState<ModbusTemplateContext<ModbusTcpLinkInfo> | null>(pointTableOwner, null);
   const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY));
-  const realtimeTags = useMemo(() => points.map((point) => point.tag), [points]);
+  const { observeTag, realtimeTags, realtimeSession } = useVisiblePointRows(
+    currentView === 'config' && !writing && !pointsLoading ? pointTableOwner : null,
+  );
   const {
     realtimeByTag,
     realtimeRevisionByTag,
     loading: realtimeLoading,
     error: realtimeError,
-  } = useProtocolRealtime(selectedLink?.conn_id ?? null, realtimeTags);
+  } = useProtocolRealtime(selectedLink?.conn_id ?? null, realtimeTags, 'source', realtimeSession);
 
   const pointFunction = Form.useWatch('function', pointForm);
   const pointTag = Form.useWatch('tag', pointForm);
@@ -182,34 +188,9 @@ const ModbusTCP: React.FC = () => {
     || pointModalOpen
     || templateModalOpen;
 
-  const refreshLinks = useCallback(async (options?: { silent?: boolean }) => {
-    if (!options?.silent) {
-      setLoading(true);
-    }
-    try {
-      const list = (await api.modbusTcpListLinks()).sort((left, right) => {
-        const leftName = left.config?.conn_name ?? `conn_${left.conn_id}`;
-        const rightName = right.config?.conn_name ?? `conn_${right.conn_id}`;
-        return leftName.localeCompare(rightName, 'zh-CN');
-      });
-      setLinks(list);
-      setRefreshError(null);
-      setLastRefreshAt(Date.now());
-      if (selectedConn && !list.some((item) => item.config?.conn_name === selectedConn)) {
-        setSelectedConn(null);
-      } else if (!selectedConn && list.length === 1 && list[0].config?.conn_name) {
-        setSelectedConn(list[0].config.conn_name);
-      }
-    } catch (error) {
-      setRefreshError(formatErrorText(error));
-    } finally {
-      if (!options?.silent) {
-        setLoading(false);
-      }
-    }
-  }, [selectedConn]);
-
   const loadPoints = useCallback(async (connName: string) => {
+    if (!pointTableOwner?.isCurrent() || pointTableOwner.connName !== connName) return;
+    markPointTableFailure(null);
     const requestId = pointLoadRequestRef.current + 1;
     pointLoadRequestRef.current = requestId;
     setPoints([]);
@@ -222,6 +203,7 @@ const ModbusTCP: React.FC = () => {
     } catch (error) {
       if (requestId === pointLoadRequestRef.current) {
         setPoints([]);
+        markPointTableFailure(pointTableOwner);
         messageApi.error(`加载 ModbusTCP 点表失败: ${error}`);
       }
     } finally {
@@ -229,7 +211,7 @@ const ModbusTCP: React.FC = () => {
         setPointsLoading(false);
       }
     }
-  }, [messageApi]);
+  }, [pointTableOwner, markPointTableFailure, setPoints, messageApi]);
 
   const getLinkState = useCallback(async (connName: string): Promise<number | null> => {
     const link = await api.modbusTcpGetLink(connName);
@@ -433,11 +415,11 @@ const ModbusTCP: React.FC = () => {
       if (selectedConn === connName) {
         setSelectedConn(null);
       }
-      await refreshLinks();
+      void refreshLinks({ silent: true, deleted: connName });
       messageApi.success(`连接 ${connName} 已删除`);
     } catch (error) {
       messageApi.error(`删除连接失败: ${error}`);
-      await refreshLinks({ silent: true });
+      void refreshLinks({ silent: true });
     } finally {
       setLinkMutation(null);
     }
@@ -686,7 +668,8 @@ const ModbusTCP: React.FC = () => {
       clearSubmittedDraft();
       if (metadata && renameContext) {
         const current = await api.getModbusTcpTemplateContext(selectedConn).catch(() => null);
-        if (current?.runtime_generation !== renameContext.runtime_generation || templateSelectedConn.current !== selectedConn) {
+        if (!current || current.runtime_generation !== renameContext.runtime_generation || !pointTableOwner?.isCurrent()
+          || current.link.conn_id !== pointTableOwner.connId) {
           messageApi.success('原下位机点位及模板来源已保存，当前设备页面未刷新');
           setPointModalOpen(false);
           return;
@@ -704,7 +687,7 @@ const ModbusTCP: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [editingPointIndex, messageApi, pointDraft.stale, pointForm, points, refreshLinks, savePointTablePreservingRuntime, selectedConn, submitPointDraft]);
+  }, [setPoints, pointTableOwner, editingPointIndex, messageApi, pointDraft.stale, pointForm, points, refreshLinks, savePointTablePreservingRuntime, selectedConn, submitPointDraft]);
 
   const handleDeletePoint = useCallback(async (index: number) => {
     if (!selectedConn || pointSubmitting) {
@@ -722,14 +705,14 @@ const ModbusTCP: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [messageApi, pointSubmitting, points, refreshLinks, savePointTablePreservingRuntime, selectedConn]);
+  }, [setPoints, messageApi, pointSubmitting, points, refreshLinks, savePointTablePreservingRuntime, selectedConn]);
 
   const openTemplateModal = async () => {
     if (!selectedConn || pointSubmitting) return;
     setPointSubmitting(true);
     try {
       const context = await api.getModbusTcpTemplateContext(selectedConn);
-      if (templateSelectedConn.current !== selectedConn) return;
+      if (!pointTableOwner?.isCurrent() || context.link.conn_id !== pointTableOwner.connId) return;
       if (!context.link.config) throw Error('连接配置不存在');
       setTemplateContext(context);
       setPoints(context.table.points);
@@ -747,7 +730,8 @@ const ModbusTCP: React.FC = () => {
       const saved = await saveBoundTemplatePoints({ ...commit,
         read: async () => {
           const actual = await api.getModbusTcpTemplateContext(selectedConn);
-          if (actual.runtime_generation !== context.runtime_generation) throw Error('下位机连接已切换，请关闭窗口重新读取');
+          if (actual.runtime_generation !== context.runtime_generation || !pointTableOwner?.isCurrent()
+            || actual.link.conn_id !== pointTableOwner.connId) throw Error('下位机连接已切换，请关闭窗口重新读取');
           return actual.table;
         },
         save: (nextPoints, metadata) => api.applyModbusTcpTemplate(selectedConn, nextPoints, metadata, expectedConfig, context.runtime_generation),
@@ -755,7 +739,8 @@ const ModbusTCP: React.FC = () => {
       let currentTarget = false;
       try {
         const current = await api.getModbusTcpTemplateContext(selectedConn);
-        currentTarget = current.runtime_generation === context.runtime_generation && templateSelectedConn.current === selectedConn;
+        currentTarget = current.runtime_generation === context.runtime_generation && !!pointTableOwner?.isCurrent()
+          && current.link.conn_id === pointTableOwner.connId;
       } catch { /* 目标已断开或切换时保留新页面。 */ }
       if (currentTarget) {
         setPoints(saved.points);
@@ -784,23 +769,15 @@ const ModbusTCP: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [messageApi, pointSubmitting, refreshLinks, savePointTablePreservingRuntime, selectedConn]);
+  }, [setPoints, messageApi, pointSubmitting, refreshLinks, savePointTablePreservingRuntime, selectedConn]);
 
   useEffect(() => {
-    void refreshLinks();
-    const timer = window.setInterval(() => void refreshLinks({ silent: true }), 5000);
-    return () => window.clearInterval(timer);
-  }, [refreshLinks]);
-
-  useEffect(() => {
-    if (selectedConn) {
+    if (selectedConn && pointTableOwner) {
       void loadPoints(selectedConn);
     } else {
-      pointLoadRequestRef.current += 1;
-      setPoints([]);
       setPointsLoading(false);
     }
-  }, [loadPoints, selectedConn]);
+  }, [selectedConn, pointTableOwner, loadPoints]);
 
   const renderLinkModal = () => (
     <Modal
@@ -1219,7 +1196,7 @@ const ModbusTCP: React.FC = () => {
               onSelect={setSelectedConn}
               onCreate={openCreateLink}
               onCopy={(connName) => void handleCopyLink(connName)}
-              onDelete={(connName) => void handleDeleteLink(connName)}
+              onDelete={handleDeleteLink}
               onRefresh={() => void refreshLinks()}
               getStateColor={(item) => LIST_STATE_COLOR_MAP[item.state] ?? '#8c8c8c'}
               getDescription={(item) => {
@@ -1247,11 +1224,12 @@ const ModbusTCP: React.FC = () => {
             key={selectedConn ?? 'no-connection'}
             points={points}
             selectedConn={selectedConn}
+            observeTag={observeTag}
             realtimeByTag={realtimeByTag}
             realtimeRevisionByTag={realtimeRevisionByTag}
             realtimeLoading={realtimeLoading}
             pointsLoading={pointsLoading}
-            actionsDisabled={actionsDisabled}
+            actionsDisabled={actionsDisabled || !pointTableOwner}
             readPlan={{ mode: 1, blocks: [] }}
             addressBase={selectedLink?.config?.address_base ?? MODBUS_ADDRESS_BASE.ZERO}
             readPlanSaving={false}

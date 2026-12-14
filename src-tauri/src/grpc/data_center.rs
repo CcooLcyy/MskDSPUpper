@@ -1,12 +1,15 @@
 use anyhow::Result;
-use tonic::GrpcMethod;
+use std::collections::HashSet;
+use tonic::{codec::CompressionEncoding, GrpcMethod};
 
+use super::read::ReadSession;
 use crate::grpc::connection::ConnectionManager;
 use crate::proto::data_center_proto::{
     data_center_service_client::DataCenterServiceClient, ConnTags, ConnectionInfo, ConnectionKey,
     DeleteConnectionRequest, Empty, GetConnTagsRequest, GetLatestRequest, GetLatestResponse,
     GetOrCreateConnectionRequest, GetSourceLatestRequest, GetSourceLatestResponse,
-    ListConnectionsResponse, ListRoutesRequest, PointUpdate, SubscribeRequest, ThroughputSnapshot,
+    ListConnectionsResponse, ListRoutesRequest, PointUpdate, ReadVisiblePointsRequest,
+    ReadVisiblePointsResponse, SourcePointUpdate, SubscribeRequest, ThroughputSnapshot,
     UpsertConnTagsRequest,
 };
 
@@ -51,9 +54,61 @@ pub struct StableListRoutesResponse {
 }
 
 const DATA_CENTER_SERVICE: &str = "DataCenterProto.DataCenterService";
+const MAX_VISIBLE_TAGS: usize = 512;
 
 pub struct DataCenterClient<'a> {
     conn: &'a ConnectionManager,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct VisiblePoints {
+    pub cursor: String,
+    pub full: bool,
+    pub updates: Vec<SourcePointUpdate>,
+    pub removed: Vec<String>,
+    pub times: Vec<(String, i64)>,
+}
+
+impl VisiblePoints {
+    fn decode(
+        response: ReadVisiblePointsResponse,
+        conn_id: u32,
+        tags: Vec<String>,
+        full: bool,
+    ) -> Result<Self> {
+        let mut result = Self {
+            cursor: response.cursor,
+            full,
+            ..Default::default()
+        };
+        // 标签只可消费一次，避免有冲突的删除、更新或时间变化覆盖同一个点。
+        let mut tags = tags.into_iter().map(Some).collect::<Vec<_>>();
+        let mut take_tag = |index: u32| {
+            tags.get_mut(index as usize)
+                .and_then(Option::take)
+                .ok_or_else(|| anyhow::anyhow!("下位机返回的可见点位索引越界或重复"))
+        };
+        for change in response.changes {
+            let tag = take_tag(change.index)?;
+            if change.removed {
+                result.removed.push(tag);
+            } else {
+                result.updates.push(SourcePointUpdate {
+                    conn_id,
+                    tag,
+                    value: change.value,
+                    ts_ms: change.ts_ms,
+                    quality: change.quality,
+                    quality_flags: change.quality_flags,
+                    sequence: change.sequence,
+                });
+            }
+        }
+        for time in response.times {
+            result.times.push((take_tag(time.index)?, time.ts_ms));
+        }
+        Ok(result)
+    }
 }
 
 impl<'a> DataCenterClient<'a> {
@@ -180,20 +235,128 @@ impl<'a> DataCenterClient<'a> {
     }
 
     pub async fn get_latest(&self, request: GetLatestRequest) -> Result<GetLatestResponse> {
-        let channel = self.conn.module_channel("DataCenter").await?;
-        let mut client = DataCenterServiceClient::new(channel);
-        let resp = client.get_latest(request).await?;
-        Ok(resp.into_inner())
+        let read = ReadSession::open(self.conn, "DataCenter").await?;
+        Self::read_latest(&read, request).await
+    }
+
+    async fn read_latest(
+        read: &ReadSession<'_>,
+        request: GetLatestRequest,
+    ) -> Result<GetLatestResponse> {
+        read.unary("GetLatest", request, |channel, request| async move {
+            DataCenterServiceClient::new(channel)
+                .accept_compressed(CompressionEncoding::Gzip)
+                .get_latest(request)
+                .await
+        })
+        .await
     }
 
     pub async fn get_source_latest(
         &self,
         request: GetSourceLatestRequest,
     ) -> Result<GetSourceLatestResponse> {
-        let channel = self.conn.module_channel("DataCenter").await?;
-        let mut client = DataCenterServiceClient::new(channel);
-        let resp = client.get_source_latest(request).await?;
-        Ok(resp.into_inner())
+        let read = ReadSession::open(self.conn, "DataCenter").await?;
+        Self::read_source_latest(&read, request).await
+    }
+
+    async fn read_source_latest(
+        read: &ReadSession<'_>,
+        request: GetSourceLatestRequest,
+    ) -> Result<GetSourceLatestResponse> {
+        read.unary("GetSourceLatest", request, |channel, request| async move {
+            DataCenterServiceClient::new(channel)
+                .accept_compressed(CompressionEncoding::Gzip)
+                .get_source_latest(request)
+                .await
+        })
+        .await
+    }
+
+    pub(crate) async fn read_visible_points(
+        &self,
+        conn_id: u32,
+        tags: Vec<String>,
+        destination: bool,
+        cursor: String,
+    ) -> Result<VisiblePoints> {
+        if tags.is_empty() {
+            return Ok(VisiblePoints { full: true, ..Default::default() });
+        }
+        {
+            let mut unique = HashSet::with_capacity(tags.len());
+            anyhow::ensure!(
+                tags.iter().all(|tag| !tag.is_empty() && unique.insert(tag)),
+                "可见点名不能为空或重复"
+            );
+        }
+        ReadSession::poll(self.conn, "DataCenter", "读取可见点位", |read| {
+            Self::read_visible_points_inner(read, conn_id, tags, destination, cursor)
+        })
+        .await
+    }
+
+    async fn read_visible_points_inner(
+        read: ReadSession<'_>,
+        conn_id: u32,
+        tags: Vec<String>,
+        destination: bool,
+        mut cursor: String,
+    ) -> Result<VisiblePoints> {
+        if tags.len() <= MAX_VISIBLE_TAGS {
+            for attempt in 0..2 {
+                let full = cursor.is_empty();
+                // 已知旧设备不会执行此 future，避免为回退路径克隆一遍标签。
+                let changes = async {
+                    let request = ReadVisiblePointsRequest {
+                        conn_id,
+                        destination,
+                        tags: if full { tags.clone() } else { Vec::new() },
+                        cursor: std::mem::take(&mut cursor),
+                    };
+                    read.unary("ReadVisiblePoints", request, |channel, request| async move {
+                        DataCenterServiceClient::new(channel)
+                            .accept_compressed(CompressionEncoding::Gzip)
+                            .read_visible_points(request)
+                            .await
+                    })
+                    .await
+                };
+                let Some(response) = read.incremental("ReadVisiblePoints", changes).await? else {
+                    break;
+                };
+                if !response.reset_required {
+                    return VisiblePoints::decode(response, conn_id, tags, full);
+                }
+                anyhow::ensure!(attempt == 0, "下位机重复要求重置可见点位游标");
+                tracing::debug!(conn_id, destination, "可见点位游标已失效，重新读取当前视图");
+            }
+        }
+        let updates = if destination {
+            Self::read_latest(&read, GetLatestRequest { conn_id, tags })
+                .await?
+                .updates
+                .into_iter()
+                .map(|update| SourcePointUpdate {
+                    conn_id: update.dst_conn_id,
+                    tag: update.dst_tag,
+                    value: update.value,
+                    ts_ms: update.ts_ms,
+                    quality: update.quality,
+                    quality_flags: update.quality_flags,
+                    sequence: 0,
+                })
+                .collect()
+        } else {
+            Self::read_source_latest(&read, GetSourceLatestRequest { conn_id, tags })
+                .await?
+                .updates
+        };
+        Ok(VisiblePoints {
+            full: true,
+            updates,
+            ..Default::default()
+        })
     }
 
     pub async fn get_throughput_snapshot(&self) -> Result<ThroughputSnapshot> {

@@ -28,7 +28,8 @@ tauri-plugin-dialog = "2.7.0"
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2.3.1"
 tauri-plugin-updater = { version = "=2.10.1", path = "vendor/tauri-plugin-updater" }
-tonic = { version = "0.13", features = ["tls-ring", "tls-native-roots"] }
+tonic = { version = "0.13", features = ["tls-ring", "tls-native-roots", "gzip"] }
+http-body-util = "0.1"
 prost = "0.13"
 prost-types = "0.13"
 tokio = { version = "1", features = ["full"] }

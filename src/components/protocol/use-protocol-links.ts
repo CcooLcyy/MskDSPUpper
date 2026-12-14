@@ -1,0 +1,136 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
+import type { LinkChanges } from '../../adapters/types';
+import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-events';
+import { formatErrorText } from '../../utils/runtime-restart';
+import { createLinkReader, nextSelection, refreshDelay } from './link-sync';
+import type { ProtocolLink } from './link-sync';
+import type { PointTableOwner } from './point-table-owner';
+
+interface RefreshOptions {
+  silent?: boolean;
+  deleted?: string;
+}
+
+export function useProtocolLinks<T extends ProtocolLink>(
+  read: (cursor: string) => Promise<LinkChanges<T>>,
+  intervalMs: number,
+  setSelectedConn: Dispatch<SetStateAction<string | null>>,
+  writing: boolean,
+  iec104 = false,
+) {
+  const [links, setLinks] = useState<T[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [linkGeneration, setLinkGeneration] = useState(0);
+  const failedPointTable = useRef<PointTableOwner | null>(null);
+  const markPointTableFailure = useCallback((owner: PointTableOwner | null) => {
+    failedPointTable.current = owner;
+  }, []);
+  const [failure, setFailure] = useState<{ message: string; lastRefreshAt: number | null } | null>(null);
+  const control = useRef<{
+    refresh: (options?: RefreshOptions) => Promise<void>;
+    invalidate: () => void;
+  } | null>(null);
+  const paused = useRef(writing);
+
+  useLayoutEffect(() => {
+    paused.current = writing;
+    if (writing) control.current?.invalidate();
+  }, [writing]);
+
+  const refreshLinks = useCallback((options?: RefreshOptions) =>
+    control.current?.refresh(options) ?? Promise.resolve(), []);
+
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    let failures = 0;
+    let lastSuccess: number | null = null;
+    let reconnecting = false;
+    let manualRetry = false;
+
+    const reader = createLinkReader(read, (list) => {
+      // 仅在点表也曾读取失败时随网络恢复补读，正常编辑不因一次列表超时而丢失。
+      const retryTable = (failures > 0 || manualRetry) && failedPointTable.current?.isCurrent();
+      manualRetry = false;
+      failures = 0;
+      lastSuccess = Date.now();
+      setFailure(null);
+      setLinks(list);
+      if (reconnecting || retryTable) {
+        reconnecting = false;
+        failedPointTable.current = null;
+        setLinkGeneration((value) => value + 1);
+      }
+      setSelectedConn((current) => nextSelection(current, list, iec104));
+    }, (error) => {
+      failures++;
+      if (iec104) setLinks((current) => current.map((link) => ({ ...link, connection_state: 0 })));
+      setFailure({ message: formatErrorText(error), lastRefreshAt: lastSuccess });
+    });
+
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (active && document.visibilityState !== 'hidden') {
+        timer = window.setTimeout(refreshWhenActive, refreshDelay(intervalMs, failures));
+      }
+    };
+
+    const refresh = async (options?: RefreshOptions, automatic = false) => {
+      if (!active) return;
+      window.clearTimeout(timer);
+      if (options?.deleted) {
+        // 业务删除已明确成功，后台核对无需阻塞下一次操作。
+        setLinks((current) => current.filter((link) => link.config?.conn_name !== options.deleted));
+      }
+      if (!options?.silent) {
+        setLoading(true);
+        if (!automatic && !paused.current) manualRetry = true;
+      }
+      await reader.refresh(!automatic && (paused.current || Boolean(options?.deleted)));
+      if (!active) return;
+      if (!options?.silent) setLoading(false);
+      schedule();
+    };
+
+    function refreshWhenActive() {
+      if (!active || document.visibilityState === 'hidden') return;
+      if (paused.current) schedule();
+      else void refresh({ silent: true }, true);
+    }
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'hidden') window.clearTimeout(timer);
+      else refreshWhenActive();
+    };
+    control.current = { refresh, invalidate: reader.invalidate };
+    const unsubscribe = subscribeManagerRuntimeRefreshed(() => {
+      reader.invalidate(true);
+      reconnecting = true;
+      lastSuccess = null;
+      failures = 0;
+      setLinks([]);
+      setFailure(null);
+      refreshWhenActive();
+    });
+    window.addEventListener('focus', refreshWhenActive);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    queueMicrotask(() => {
+      if (active && document.visibilityState !== 'hidden') void refresh(undefined, true);
+    });
+    return () => {
+      active = false;
+      control.current = null;
+      reader.invalidate(true);
+      unsubscribe();
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', refreshWhenActive);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, [read, intervalMs, setSelectedConn, iec104]);
+
+  return {
+    links, loading, refreshLinks, linkGeneration, markPointTableFailure,
+    refreshError: failure?.message ?? null,
+    lastRefreshAt: failure?.lastRefreshAt ?? null,
+  };
+}

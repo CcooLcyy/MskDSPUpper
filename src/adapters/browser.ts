@@ -1,4 +1,5 @@
 import type { ModbusPointTableSaveOptions } from './types';
+import { fullLinkSnapshot } from './display-snapshot.ts';
 import { validateAvcLocalVoltagePolicy } from '../utils/avc-local-voltage-policy.ts';
 import { calcUsesOperandList } from '../utils/calc-operands.ts';
 import type { api as tauriApi } from './tauri';
@@ -1434,6 +1435,7 @@ export const browserApi: typeof tauriApi = {
   },
 
   iec104ListLinks: async () => clone([...iec104Links.values()]),
+  iec104ListLinkChanges: async () => fullLinkSnapshot(await browserApi.iec104ListLinks()),
   iec104DeleteLink: async (connName: string) => {
     deleteByName(iec104Links, connName);
     iec104Periodic.remove(connName);
@@ -1700,6 +1702,7 @@ export const browserApi: typeof tauriApi = {
     return clone(value);
   },
   modbusRtuListLinks: async () => clone([...modbusLinks.values()]),
+  modbusRtuListLinkChanges: async () => fullLinkSnapshot(await browserApi.modbusRtuListLinks()),
   modbusRtuDeleteLink: async (connName: string) => deleteByName(modbusLinks, connName),
   modbusRtuStartLink: async (connName: string) => setLinkState(modbusLinks, connName, 2),
   modbusRtuStopLink: async (connName: string) => setLinkState(modbusLinks, connName, 1),
@@ -1756,6 +1759,7 @@ export const browserApi: typeof tauriApi = {
     return clone(value);
   },
   modbusTcpListLinks: async () => clone([...modbusTcpLinks.values()]),
+  modbusTcpListLinkChanges: async () => fullLinkSnapshot(await browserApi.modbusTcpListLinks()),
   modbusTcpDeleteLink: async (connName: string) => {
     modbusTcpTables.delete(connName);
     return deleteByName(modbusTcpLinks, connName);
@@ -1824,6 +1828,7 @@ export const browserApi: typeof tauriApi = {
     return clone(value);
   },
   dlt645ListLinks: async () => clone([...dlt645Links.values()]),
+  dlt645ListLinkChanges: async () => fullLinkSnapshot(await browserApi.dlt645ListLinks()),
   dlt645DeleteLink: async (connName: string) => deleteByName(dlt645Links, connName),
   dlt645StartLink: async (connName: string) => setLinkState(dlt645Links, connName, 2),
   dlt645StopLink: async (connName: string) => setLinkState(dlt645Links, connName, 1),
@@ -1887,6 +1892,15 @@ export const browserApi: typeof tauriApi = {
   },
   dcGetLatest: getLatestUpdates,
   dcGetSourceLatest: getSourceLatestUpdates,
+  dcReadVisiblePoints: async (connId, tags, destination) => {
+    const updates = tags.length === 0 ? [] : destination
+      ? (await getLatestUpdates(connId, tags)).map((point) => ({
+        conn_id: point.dst_conn_id, tag: point.dst_tag, value: point.value,
+        quality: point.quality, quality_flags: point.quality_flags, ts_ms: point.ts_ms, sequence: 0,
+      }))
+      : await getSourceLatestUpdates(connId, tags);
+    return { full: true, cursor: '', updates, removed: [], times: [] };
+  },
   getDataBusThroughputSnapshot: getBrowserThroughputSnapshot,
 
   calcUpsertGroup: async (config: CalcGroupConfig, createOnly: boolean) => {

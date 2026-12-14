@@ -461,6 +461,18 @@ pub async fn dlt645_list_links(
 }
 
 #[tauri::command]
+pub async fn dlt645_list_link_changes(
+    state: State<'_, AppState>,
+    cursor: String,
+) -> Result<crate::grpc::read::LinkChanges<Dlt645LinkInfoDto>, String> {
+    Dlt645Client::new(&state.conn_manager)
+        .list_link_changes(cursor)
+        .await
+        .map(|changes| changes.into_dto())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn dlt645_delete_link(
     state: State<'_, AppState>,
     conn_name: String,

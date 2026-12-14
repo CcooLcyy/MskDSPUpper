@@ -585,6 +585,13 @@ export interface Iec104LinkConfig {
   soe_replay_enabled?: boolean;
 }
 
+export interface LinkChanges<T> {
+  cursor: string;
+  full: boolean;
+  links: T[];
+  removed_conn_ids: number[];
+}
+
 export interface Iec104LinkInfo {
   config: Iec104LinkConfig | null;
   conn_id: number;
@@ -1156,6 +1163,14 @@ export interface DcSourcePointUpdate {
   ts_ms: number;
   quality: number;
   sequence: number;
+}
+
+export interface VisiblePointsResult {
+  cursor: string;
+  full: boolean;
+  updates: DcSourcePointUpdate[];
+  removed: string[];
+  times: { tag: string; ts_ms: number }[];
 }
 
 export type DataBusThroughputSource = 'backend' | 'browser-demo' | 'unavailable';

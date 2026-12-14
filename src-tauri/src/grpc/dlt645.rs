@@ -3,7 +3,7 @@ use anyhow::Result;
 use crate::grpc::connection::ConnectionManager;
 use crate::proto::dlt645_proto::{
     dlt645_service_client::Dlt645ServiceClient, AppendPointTableRequest, Block, DeleteLinkRequest, Empty, GetLinkRequest,
-    GetConfigResponse, GetPointTableRequest, LinkConfig, LinkInfo, ListLinksResponse, MqttConfig,
+    GetConfigResponse, GetPointTableRequest, LinkConfig, LinkInfo, MqttConfig,
     Point, PointTable, RenameLinkRequest, StartLinkRequest, StopLinkRequest, UpdateConfigRequest,
     UpdateConfigResponse, UpsertLinkRequest, UpsertPointTableRequest,
 };
@@ -68,12 +68,9 @@ impl<'a> Dlt645Client<'a> {
         Ok(resp.into_inner())
     }
 
-    pub async fn list_links(&self) -> Result<Vec<LinkInfo>> {
-        let channel = self.conn.module_channel("DLT645").await?;
-        let mut client = Dlt645ServiceClient::new(channel);
-        let resp: tonic::Response<ListLinksResponse> = client.list_links(Empty {}).await?;
-        Ok(resp.into_inner().links)
-    }
+    super::read::protocol_reads!(
+        "DLT645", dlt645_proto, Dlt645ServiceClient, 4 * 1024 * 1024
+    );
 
     pub async fn delete_link(&self, conn_name: String) -> Result<()> {
         let channel = self.conn.module_channel("DLT645").await?;
@@ -114,15 +111,6 @@ impl<'a> Dlt645Client<'a> {
             })
             .await?;
         Ok(())
-    }
-
-    pub async fn get_point_table(&self, conn_name: String) -> Result<PointTable> {
-        let channel = self.conn.module_channel("DLT645").await?;
-        let mut client = Dlt645ServiceClient::new(channel);
-        let resp = client
-            .get_point_table(GetPointTableRequest { conn_name })
-            .await?;
-        Ok(resp.into_inner())
     }
 
     pub async fn append_point_table(&self, request: AppendPointTableRequest) -> Result<()> {

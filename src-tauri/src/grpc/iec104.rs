@@ -64,12 +64,9 @@ impl<'a> Iec104Client<'a> {
         Ok(resp.into_inner())
     }
 
-    pub async fn list_links(&self) -> Result<Vec<LinkInfo>> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        let resp = client.list_links(Empty {}).await?;
-        Ok(resp.into_inner().links)
-    }
+    super::read::protocol_reads!(
+        "IEC104", iec104_proto, Iec104ServiceClient, 4 * 1024 * 1024
+    );
 
     pub async fn delete_link(&self, conn_name: String) -> Result<()> {
         let channel = self.conn.module_channel("IEC104").await?;
@@ -108,15 +105,6 @@ impl<'a> Iec104Client<'a> {
             })
             .await?;
         Ok(())
-    }
-
-    pub async fn get_point_table(&self, conn_name: String) -> Result<PointTable> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        let resp = client
-            .get_point_table(GetPointTableRequest { conn_name })
-            .await?;
-        Ok(resp.into_inner())
     }
 
     pub async fn send_time_sync(&self, conn_name: String, ts_ms: i64) -> Result<()> {

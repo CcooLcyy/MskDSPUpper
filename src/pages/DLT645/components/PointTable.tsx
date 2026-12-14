@@ -65,6 +65,7 @@ interface Props {
   points: Dlt645Point[];
   blocks: Dlt645Block[];
   selectedConn: string | null;
+  observeTag?: React.RefCallback<HTMLSpanElement>;
   realtimeByTag: Record<string, DcSourcePointUpdate>;
   realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
   realtimeLoading: boolean;
@@ -85,6 +86,7 @@ const PointTable: React.FC<Props> = ({
   points,
   blocks,
   selectedConn,
+  observeTag,
   realtimeByTag,
   realtimeRevisionByTag,
   realtimeLoading,
@@ -151,6 +153,9 @@ const PointTable: React.FC<Props> = ({
     setAccessFilter(undefined);
   };
 
+  const renderTag = (value: string) => tableView === 'runtime'
+    ? <span key={value} ref={observeTag} data-realtime-tag={value}><Text strong>{value}</Text></span>
+    : <Text strong>{value}</Text>;
   const renderRealtimeValue = (tag: string): React.ReactNode => {
     const update = realtimeByTag[tag];
     return renderProtocolRealtimeValueCell(update, realtimeRevisionByTag[tag]?.value);
@@ -171,7 +176,7 @@ const PointTable: React.FC<Props> = ({
       key: 'tag',
       width: 140,
       fixed: 'left' as const,
-      render: (value: string) => <Text strong>{value}</Text>,
+      render: renderTag,
     };
     const diColumn = { title: 'DI', dataIndex: 'di', key: 'di', width: 120, fixed: 'left' as const };
     const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80 };
@@ -314,7 +319,7 @@ const PointTable: React.FC<Props> = ({
       key: 'tag',
       width: 140,
       fixed: 'left' as const,
-      render: (value: string) => <Text strong>{value}</Text>,
+      render: renderTag,
     };
     const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80 };
     const bitPositionColumn = {

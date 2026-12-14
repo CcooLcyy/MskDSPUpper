@@ -342,6 +342,18 @@ pub async fn iec104_list_links(state: State<'_, AppState>) -> Result<Vec<LinkInf
 }
 
 #[tauri::command]
+pub async fn iec104_list_link_changes(
+    state: State<'_, AppState>,
+    cursor: String,
+) -> Result<crate::grpc::read::LinkChanges<LinkInfoDto>, String> {
+    Iec104Client::new(&state.conn_manager)
+        .list_link_changes(cursor)
+        .await
+        .map(|changes| changes.into_dto())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn iec104_delete_link(
     state: State<'_, AppState>,
     conn_name: String,

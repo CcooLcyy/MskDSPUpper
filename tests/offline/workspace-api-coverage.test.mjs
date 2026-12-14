@@ -109,6 +109,11 @@ test('runtime control and unsupported methods are overridden', () => {
   }
   const required = [
     'reconnectLowerUpdateRuntime',
+    'iec104ListLinkChanges',
+    'modbusRtuListLinkChanges',
+    'modbusTcpListLinkChanges',
+    'dlt645ListLinkChanges',
+    'dcReadVisiblePoints',
     'startModule',
     'stopModule',
     'iec104StartLink',

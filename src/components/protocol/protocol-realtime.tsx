@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Tag, Typography } from 'antd';
 import { api } from '../../adapters';
 import type { DcPointUpdate, DcPointValue, DcSourcePointUpdate } from '../../adapters';
+import type { VisiblePointsResult } from '../../adapters/types';
+import type { VisiblePointSession } from './visible-point-rows';
 import { useCapability } from '../../offline/use-capability.ts';
 import { formatAutoRealtimeNumber, formatDecimalDisplay } from '../../utils/realtime-value';
 
@@ -15,6 +17,7 @@ const QUALITY_META: Record<number, { label: string; color: string }> = {
 };
 
 const PROTOCOL_SOURCE_LATEST_REFRESH_MS = 500;
+const MAX_RETRY_MS = 8000;
 
 export type ProtocolRealtimeCellRevision = {
   value: number;
@@ -38,10 +41,11 @@ function createEmptyRealtimeCellRevision(): ProtocolRealtimeCellRevision {
 }
 
 // 未启用查询时复用空映射，避免配置页面的输入使点表列缓存失效。
-const EMPTY_REALTIME_STATE: ProtocolRealtimeState = {
-  realtimeByTag: {},
-  realtimeRevisionByTag: {},
-};
+function emptyRealtime(): ProtocolRealtimeState {
+  return { realtimeByTag: Object.create(null), realtimeRevisionByTag: Object.create(null) };
+}
+
+const EMPTY_REALTIME_STATE = emptyRealtime();
 
 function normalizeTags(tags: string[]): string[] {
   // Tags are DataCenter keys; preserve whitespace because it is part of the exact tag identity.
@@ -55,18 +59,9 @@ function normalizeDestinationUpdate(update: DcPointUpdate): DcSourcePointUpdate 
     value: update.value,
     ts_ms: update.ts_ms,
     quality: update.quality,
+    quality_flags: update.quality_flags,
     sequence: 0,
   };
-}
-
-function buildUpdateMap(updates: DcSourcePointUpdate[], sourceConnId: number): Record<string, DcSourcePointUpdate> {
-  const next: Record<string, DcSourcePointUpdate> = {};
-  for (const update of updates) {
-    if (update.conn_id === sourceConnId) {
-      next[update.tag] = update;
-    }
-  }
-  return next;
 }
 
 function arePointValuesEqual(
@@ -101,6 +96,7 @@ function arePointUpdatesEqual(left: DcSourcePointUpdate | undefined, right: DcSo
     && left.tag === right.tag
     && left.ts_ms === right.ts_ms
     && left.quality === right.quality
+    && left.quality_flags === right.quality_flags
     && left.sequence === right.sequence
     && arePointValuesEqual(left.value, right.value);
 }
@@ -126,49 +122,99 @@ function getNextRealtimeCellRevision(
     nextRevision.timestamp += 1;
   }
 
-  if (previousUpdate.quality !== nextUpdate.quality) {
+  if (previousUpdate.quality !== nextUpdate.quality || previousUpdate.quality_flags !== nextUpdate.quality_flags) {
     nextRevision.quality += 1;
   }
 
   return nextRevision;
 }
 
+interface RealtimeQuery {
+  connId: number;
+  mode: ProtocolRealtimeQueryMode;
+  tags: string[];
+  session?: VisiblePointSession;
+}
+
+interface RealtimeResult {
+  query: RealtimeQuery;
+  realtime: ProtocolRealtimeState;
+  error: string | null;
+}
+
+// 同一运行视图滚动时保留仍在视口中的点。切换连接、方向、视图后不继承。
+function visibleState(query: RealtimeQuery, previous: RealtimeResult | null) {
+  if (previous?.query === query) return previous.realtime;
+  if (!previous || !query.session || query.session !== previous.query.session
+    || query.connId !== previous.query.connId || query.mode !== previous.query.mode) return EMPTY_REALTIME_STATE;
+  const kept = emptyRealtime();
+  for (const tag of query.tags) {
+    const update = previous.realtime.realtimeByTag[tag];
+    if (!update) continue;
+    kept.realtimeByTag[tag] = update;
+    kept.realtimeRevisionByTag[tag] = previous.realtime.realtimeRevisionByTag[tag];
+  }
+  return Object.keys(kept.realtimeByTag).length ? kept : EMPTY_REALTIME_STATE;
+}
+
 function mergeRealtimeUpdates(
   previous: ProtocolRealtimeState,
-  updatesByTag: Record<string, DcSourcePointUpdate>,
+  response: VisiblePointsResult,
+  connId: number,
+  tags: Set<string>,
 ): ProtocolRealtimeState {
-  let changed = false;
-  const nextRealtimeByTag = { ...previous.realtimeByTag };
-  const nextRealtimeRevisionByTag = { ...previous.realtimeRevisionByTag };
-
-  for (const [tag, update] of Object.entries(updatesByTag)) {
-    const previousUpdate = previous.realtimeByTag[tag];
-
-    if (arePointUpdatesEqual(previousUpdate, update)) {
-      continue;
+  let next = previous;
+  const writable = () => {
+    if (next === previous) {
+      next = emptyRealtime();
+      Object.assign(next.realtimeByTag, previous.realtimeByTag);
+      Object.assign(next.realtimeRevisionByTag, previous.realtimeRevisionByTag);
     }
+    return next;
+  };
+  const remove = (tag: string) => {
+    if (!next.realtimeByTag[tag]) return;
+    delete writable().realtimeByTag[tag];
+    delete next.realtimeRevisionByTag[tag];
+  };
+  const apply = (update: DcSourcePointUpdate) => {
+    const tag = update.tag;
+    const old = previous.realtimeByTag[tag];
+    if (arePointUpdatesEqual(old, update)) return;
+    writable().realtimeByTag[tag] = update;
+    next.realtimeRevisionByTag[tag] = getNextRealtimeCellRevision(old, update, previous.realtimeRevisionByTag[tag]);
+  };
 
-    changed = true;
-    nextRealtimeByTag[tag] = update;
-    nextRealtimeRevisionByTag[tag] = getNextRealtimeCellRevision(
-      previousUpdate,
-      update,
-      nextRealtimeRevisionByTag[tag],
-    );
+  const missing = response.full ? new Set(Object.keys(previous.realtimeByTag)) : null;
+  for (const update of response.updates) {
+    if (update.conn_id !== connId || !tags.has(update.tag)) continue;
+    missing?.delete(update.tag);
+    apply(update);
   }
+  missing?.forEach(remove);
+  response.removed.forEach(remove);
+  for (const { tag, ts_ms } of response.times) {
+    const old = next.realtimeByTag[tag];
+    if (old) apply({ ...old, ts_ms });
+  }
+  return next;
+}
 
-  return changed
-    ? {
-        realtimeByTag: nextRealtimeByTag,
-        realtimeRevisionByTag: nextRealtimeRevisionByTag,
-      }
-    : previous;
+async function readVisiblePoints({ connId, tags, mode }: RealtimeQuery, cursor: string): Promise<VisiblePointsResult> {
+  if (typeof api.dcReadVisiblePoints === 'function') {
+    return api.dcReadVisiblePoints(connId, tags, mode === 'destination', cursor);
+  }
+  const updates = mode === 'destination'
+    ? (await api.dcGetLatest(connId, tags)).map(normalizeDestinationUpdate)
+    : await api.dcGetSourceLatest(connId, tags);
+  return { cursor: '', full: true, updates, removed: [], times: [] };
 }
 
 export function useProtocolRealtime(
   sourceConnId: number | null | undefined,
   tags: string[],
   mode: ProtocolRealtimeQueryMode = 'source',
+  session?: VisiblePointSession,
 ): {
   realtimeByTag: Record<string, DcSourcePointUpdate>;
   realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
@@ -180,54 +226,46 @@ export function useProtocolRealtime(
   const realtimeEnabled = useCapability('realtime');
   const query = useMemo(() => (
     realtimeEnabled && sourceConnId && normalizedTags.length > 0
-      ? { connId: sourceConnId, tags: normalizedTags, mode }
+      ? { connId: sourceConnId, tags: normalizedTags, mode, session }
       : null
-  ), [realtimeEnabled, sourceConnId, normalizedTags, mode]);
+  ), [realtimeEnabled, sourceConnId, normalizedTags, mode, session]);
   const requestInFlight = useRef<Promise<boolean> | null>(null);
-  const [result, setResult] = useState<{
-    query: NonNullable<typeof query>;
-    realtime: ProtocolRealtimeState;
-    error: string | null;
-  } | null>(null);
+  const published = useRef<RealtimeResult | null>(null);
+  const [result, setResult] = useState<RealtimeResult | null>(null);
 
   useEffect(() => {
     if (!query) return undefined;
 
-    const { connId, tags: queryTags, mode } = query;
+    const { connId, tags: queryTags } = query;
     const activeTags = new Set(queryTags);
     let cancelled = false;
     let timer: number | undefined;
+    let cursor = '';
+    let failures = 0;
+    let realtime = visibleState(query, published.current);
 
-    console.info('协议实时值查询模式已启用', { connId, mode, tagCount: queryTags.length });
-
-    const publishResult = (updates: Record<string, DcSourcePointUpdate> | null, error: string | null) => {
+    const publishResult = (error: string | null) => {
       if (cancelled) return;
-
-      setResult((previous) => {
-        const last = previous?.query === query ? previous : null;
-        const realtime = last?.realtime ?? EMPTY_REALTIME_STATE;
-        const next = updates ? mergeRealtimeUpdates(realtime, updates) : realtime;
-        return last && last.realtime === next && last.error === error
-          ? last
-          : { query, realtime: next, error };
-      });
+      const last = published.current;
+      if (last?.query === query && last.realtime === realtime && last.error === error) return;
+      published.current = { query, realtime, error };
+      setResult(published.current);
     };
 
     const readSnapshot = async () => {
       try {
-        const updates = mode === 'destination'
-          ? (await api.dcGetLatest(connId, queryTags)).map(normalizeDestinationUpdate)
-          : await api.dcGetSourceLatest(connId, queryTags);
+        const response = await readVisiblePoints(query, cursor);
         if (cancelled) return false;
-
-        const updatesByTag = buildUpdateMap(updates, connId);
-        const currentUpdates = Object.fromEntries(
-          Object.entries(updatesByTag).filter(([tag]) => activeTags.has(tag)),
-        );
-        publishResult(currentUpdates, null);
+        if (!cursor && !response.full) throw new Error('实时查询缺少初始快照');
+        realtime = mergeRealtimeUpdates(realtime, response, connId, activeTags);
+        cursor = response.cursor;
+        failures = 0;
+        publishResult(null);
         return true;
       } catch (reason) {
-        publishResult(null, String(reason));
+        cursor = '';
+        failures++;
+        publishResult(String(reason));
         return false;
       }
     };
@@ -238,6 +276,11 @@ export function useProtocolRealtime(
         await requestInFlight.current;
       }
       if (cancelled) return;
+      // 视口仍在滚动时暂停旧标签查询。若最终标签未变，同一游标可继续使用。
+      if (query.session && !query.session.canRead()) {
+        timer = window.setTimeout(() => { void refresh(); }, 100);
+        return;
+      }
 
       const startedAt = performance.now();
       const request = readSnapshot();
@@ -246,10 +289,10 @@ export function useProtocolRealtime(
       requestInFlight.current = null;
       if (cancelled) return;
 
-      // 成功后按请求起点计间隔，失败后等待一个完整周期再重试。
+      // 成功按起点计时，失败从完成时刻起退避。游标只在本轮查询内有效。
       const delayMs = succeeded
         ? Math.max(0, Math.ceil(startedAt + PROTOCOL_SOURCE_LATEST_REFRESH_MS - performance.now()))
-        : PROTOCOL_SOURCE_LATEST_REFRESH_MS;
+        : Math.min(MAX_RETRY_MS, PROTOCOL_SOURCE_LATEST_REFRESH_MS * 2 ** (failures - 1));
       timer = window.setTimeout(() => { void refresh(); }, delayMs);
     };
 
@@ -261,11 +304,11 @@ export function useProtocolRealtime(
     };
   }, [query]);
 
-  // 切换或重新启用查询时，首个响应到达前只显示空映射和加载状态。
   const current = query && result?.query === query ? result : null;
+  const visible = useMemo(() => query ? visibleState(query, result) : EMPTY_REALTIME_STATE, [query, result]);
   return {
-    ...(current?.realtime ?? EMPTY_REALTIME_STATE),
-    loading: query !== null && current === null,
+    ...visible,
+    loading: query !== null && current === null && visible === EMPTY_REALTIME_STATE,
     error: current?.error ?? null,
   };
 }

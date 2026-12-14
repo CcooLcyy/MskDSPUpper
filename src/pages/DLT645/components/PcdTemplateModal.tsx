@@ -26,11 +26,13 @@ function describePoint(point: Dlt645Point | Dlt645BlockItem, dataType: string, u
 
 interface Props {
   connectionName: string;
+  applying: boolean;
+  setApplying: (value: boolean) => void;
   onClose: () => void;
   onSaved: (result: { restart_error: string | null; target_changed: boolean }) => void;
 }
 
-export default function PcdTemplateModal({ connectionName, onClose, onSaved }: Props) {
+export default function PcdTemplateModal({ connectionName, applying, setApplying, onClose, onSaved }: Props) {
   const [summaries, setSummaries] = useState<PlatformTemplateSummary[]>([]);
   const [context, setContext] = useState<PcdTemplateContext | null>(null);
   const [selection, setSelection] = useState<PlatformTemplateSummary | null>(null);
@@ -42,14 +44,16 @@ export default function PcdTemplateModal({ connectionName, onClose, onSaved }: P
   const [loadRevision, setLoadRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadingTemplate, setLoadingTemplate] = useState(false);
-  const [applying, setApplying] = useState(false);
   const submitting = useRef(false);
   const mounted = useRef(false);
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+    return () => {
+      mounted.current = false;
+      if (submitting.current) setApplying(false);
+    };
+  }, [setApplying]);
 
   useEffect(() => {
     let active = true;

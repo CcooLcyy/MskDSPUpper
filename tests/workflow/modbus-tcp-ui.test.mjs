@@ -19,7 +19,7 @@ const configExportSource = read('../../src/utils/config-export.ts');
 test('ModbusTCP has an independent protocol page', () => {
   assert.match(routerSource, /path: 'protocol\/modbus-tcp'/);
   assert.match(layoutSource, /\/protocol\/modbus-tcp[\s\S]*Modbus TCP/);
-  assert.match(pageSource, /api\.modbusTcpListLinks\(\)/);
+  assert.match(pageSource, /api\.modbusTcpListLinkChanges\(cursor\)/);
   assert.match(pageSource, /moduleName:\s*'ModbusTCP'/);
 });
 
@@ -30,6 +30,7 @@ test('ModbusTCP adapter exposes link and point-table operations', () => {
     ['RenameLink', 'modbusTcpRenameLink', 'modbus_tcp_rename_link'],
     ['GetLink', 'modbusTcpGetLink', 'modbus_tcp_get_link'],
     ['ListLinks', 'modbusTcpListLinks', 'modbus_tcp_list_links'],
+    ['ListLinkChanges', 'modbusTcpListLinkChanges', 'modbus_tcp_list_link_changes'],
     ['DeleteLink', 'modbusTcpDeleteLink', 'modbus_tcp_delete_link'],
     ['StartLink', 'modbusTcpStartLink', 'modbus_tcp_start_link'],
     ['StopLink', 'modbusTcpStopLink', 'modbus_tcp_stop_link'],

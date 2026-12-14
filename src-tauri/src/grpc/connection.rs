@@ -29,6 +29,7 @@ pub struct ConnectionManager {
     nss3000_listener_owner: Arc<Semaphore>,
     target_revision: watch::Sender<u64>,
     remote_channels: tokio::sync::Mutex<HashMap<(u64, String), Channel>>,
+    pub(super) read_state: super::read::ReadState,
 }
 
 pub(crate) struct ConnectionTarget {
@@ -63,6 +64,7 @@ impl ConnectionManager {
             nss3000_listener_owner: Arc::new(Semaphore::new(1)),
             target_revision: watch::Sender::new(0),
             remote_channels: tokio::sync::Mutex::new(HashMap::new()),
+            read_state: Default::default(),
         }
     }
 

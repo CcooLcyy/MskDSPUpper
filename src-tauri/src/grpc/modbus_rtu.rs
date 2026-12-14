@@ -90,12 +90,9 @@ impl<'a> ModbusRtuClient<'a> {
         Ok(resp.into_inner())
     }
 
-    pub async fn list_links(&self) -> Result<Vec<LinkInfo>> {
-        let channel = self.conn.module_channel("ModbusRTU").await?;
-        let mut client = ModbusRtuServiceClient::new(channel);
-        let resp = client.list_links(Empty {}).await?;
-        Ok(resp.into_inner().links)
-    }
+    super::read::protocol_reads!(
+        "ModbusRTU", modbus_rtu_proto, ModbusRtuServiceClient, 64 * 1024 * 1024
+    );
 
     pub async fn delete_link(&self, conn_name: String) -> Result<()> {
         let channel = self.conn.module_channel("ModbusRTU").await?;
@@ -146,20 +143,14 @@ impl<'a> ModbusRtuClient<'a> {
         template_bindings_json: Option<String>,
         expected_link_config: Option<LinkConfig>,
     ) -> Result<()> {
-        let channel = self.conn.module_channel("ModbusRTU").await?;
-        let mut client = ModbusRtuServiceClient::new(channel)
-            .max_decoding_message_size(64 * 1024 * 1024)
-            .max_encoding_message_size(64 * 1024 * 1024);
+        let read = super::read::ReadSession::open(self.conn, "ModbusRTU").await?;
         if template_bindings_json.is_some() {
-            let actual = client
-                .get_point_table(GetPointTableRequest {
-                    conn_name: conn_name.clone(),
-                })
-                .await?
-                .into_inner();
+            let actual = Self::read_point_table(&read, conn_name.clone()).await?;
             check_template_table_revision(actual.revision, expected_revision)?;
         }
-        client
+        ModbusRtuServiceClient::new(read.checked_channel()?)
+            .max_decoding_message_size(64 * 1024 * 1024)
+            .max_encoding_message_size(64 * 1024 * 1024)
             .upsert_point_table(UpsertPointTableRequest {
                 conn_name,
                 points,
@@ -171,16 +162,6 @@ impl<'a> ModbusRtuClient<'a> {
             .await
             .map_err(point_table_error)?;
         Ok(())
-    }
-
-    pub async fn get_point_table(&self, conn_name: String) -> Result<PointTable> {
-        let channel = self.conn.module_channel("ModbusRTU").await?;
-        let mut client =
-            ModbusRtuServiceClient::new(channel).max_decoding_message_size(64 * 1024 * 1024);
-        let resp = client
-            .get_point_table(GetPointTableRequest { conn_name })
-            .await?;
-        Ok(resp.into_inner())
     }
 }
 

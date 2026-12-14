@@ -16,6 +16,7 @@
  */
 
 import { api as tauriApi } from '../../adapters/tauri.ts';
+import { fullLinkSnapshot } from '../../adapters/display-snapshot.ts';
 import { calcUsesOperandList } from '../../utils/calc-operands.ts';
 import type {
   AgcControlProfile,
@@ -112,6 +113,7 @@ export const WORKSPACE_OVERRIDE_METHODS = [
   'iec104RenameLink',
   'iec104GetLink',
   'iec104ListLinks',
+  'iec104ListLinkChanges',
   'iec104DeleteLink',
   'iec104StartLink',
   'iec104StopLink',
@@ -132,6 +134,7 @@ export const WORKSPACE_OVERRIDE_METHODS = [
   'modbusRtuRenameLink',
   'modbusRtuGetLink',
   'modbusRtuListLinks',
+  'modbusRtuListLinkChanges',
   'modbusRtuDeleteLink',
   'modbusRtuStartLink',
   'modbusRtuStopLink',
@@ -141,6 +144,7 @@ export const WORKSPACE_OVERRIDE_METHODS = [
   'modbusTcpRenameLink',
   'modbusTcpGetLink',
   'modbusTcpListLinks',
+  'modbusTcpListLinkChanges',
   'modbusTcpDeleteLink',
   'modbusTcpStartLink',
   'modbusTcpStopLink',
@@ -152,6 +156,7 @@ export const WORKSPACE_OVERRIDE_METHODS = [
   'dlt645RenameLink',
   'dlt645GetLink',
   'dlt645ListLinks',
+  'dlt645ListLinkChanges',
   'dlt645DeleteLink',
   'dlt645StartLink',
   'dlt645StopLink',
@@ -166,6 +171,7 @@ export const WORKSPACE_OVERRIDE_METHODS = [
   'dcDeleteRoutes',
   'dcGetLatest',
   'dcGetSourceLatest',
+  'dcReadVisiblePoints',
   'getDataBusThroughputSnapshot',
   'calcUpsertGroup',
   'calcRenameGroup',
@@ -427,7 +433,7 @@ function unsupportedApi(): Pick<typeof tauriApi, UnsupportedMethodName> {
 }
 
 function workspaceOverrides(): OverriddenApi {
-  return {
+  const handlers: OverriddenApi = {
     getModbusRtuTemplateContext: async () => unsupported('getModbusRtuTemplateContext')(),
     getModbusTcpTemplateContext: async () => unsupported('getModbusTcpTemplateContext')(),
     applyModbusRtuTemplate: async () => unsupported('applyModbusRtuTemplate')(),
@@ -471,6 +477,7 @@ function workspaceOverrides(): OverriddenApi {
 
       return iec104LinkInfo(link, requireConnId(link, MODULE_IEC104, connName));
     },
+    iec104ListLinkChanges: async () => fullLinkSnapshot(await handlers.iec104ListLinks()),
     iec104ListLinks: async (): Promise<Iec104LinkInfo[]> =>
       workspaceIec104Links().map((link) =>
         iec104LinkInfo(link, requireConnId(link, MODULE_IEC104, link.link.config.conn_name))),
@@ -537,6 +544,7 @@ function workspaceOverrides(): OverriddenApi {
 
       return modbusRtuLinkInfo(link, requireConnId(link, MODULE_MODBUS_RTU, connName));
     },
+    modbusRtuListLinkChanges: async () => fullLinkSnapshot(await handlers.modbusRtuListLinks()),
     modbusRtuListLinks: async (): Promise<ModbusLinkInfo[]> =>
       workspaceModbusRtuLinks().map((link) =>
         modbusRtuLinkInfo(link, requireConnId(link, MODULE_MODBUS_RTU, link.link.config.conn_name))),
@@ -582,6 +590,7 @@ function workspaceOverrides(): OverriddenApi {
 
       return modbusTcpLinkInfo(link, requireConnId(link, MODULE_MODBUS_TCP, connName));
     },
+    modbusTcpListLinkChanges: async () => fullLinkSnapshot(await handlers.modbusTcpListLinks()),
     modbusTcpListLinks: async (): Promise<ModbusTcpLinkInfo[]> =>
       workspaceModbusTcpLinks().map((link) =>
         modbusTcpLinkInfo(link, requireConnId(link, MODULE_MODBUS_TCP, link.link.config.conn_name))),
@@ -631,6 +640,7 @@ function workspaceOverrides(): OverriddenApi {
 
       return dlt645LinkInfo(link, requireConnId(link, MODULE_DLT645, connName));
     },
+    dlt645ListLinkChanges: async () => fullLinkSnapshot(await handlers.dlt645ListLinks()),
     dlt645ListLinks: async (): Promise<Dlt645LinkInfo[]> =>
       workspaceDlt645Links().map((link) =>
         dlt645LinkInfo(link, requireConnId(link, MODULE_DLT645, link.link.config.conn_name))),
@@ -686,6 +696,7 @@ function workspaceOverrides(): OverriddenApi {
     },
     dcGetLatest: async (): Promise<DcPointUpdate[]> => [],
     dcGetSourceLatest: async (): Promise<DcSourcePointUpdate[]> => [],
+    dcReadVisiblePoints: async () => ({ full: true, cursor: '', updates: [], removed: [], times: [] }),
     getDataBusThroughputSnapshot: async (): Promise<DataBusThroughputSnapshot> => ({
       source: 'unavailable',
       process_start_time_ms: null,
@@ -825,6 +836,7 @@ function workspaceOverrides(): OverriddenApi {
     controlOrchestratorDeleteSequence: async () => unsupported('controlOrchestratorDeleteSequence')(),
     controlOrchestratorExecuteSequence: async () => unsupported('controlOrchestratorExecuteSequence')(),
   };
+  return handlers;
 }
 
 /* ------------------------------------------------------------------ *

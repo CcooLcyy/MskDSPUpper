@@ -146,6 +146,8 @@ export type {
   DcEndpoint,
   DcPointUpdate,
   DcSourcePointUpdate,
+  LinkChanges,
+  VisiblePointsResult,
   DcPointValue,
   DcRoute,
   DataBusThroughputSample,

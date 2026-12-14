@@ -25,7 +25,7 @@ interface ProtocolConnectionListProps<T extends ProtocolConnectionListItemBase> 
   onSelect: (connName: string) => void;
   onCreate: () => void;
   onCopy?: (connName: string) => void;
-  onDelete: (connName: string) => void;
+  onDelete: (connName: string) => void | Promise<void>;
   onRefresh: () => void;
   getStateColor: (item: T) => string;
   /** 可选的真实通信状态颜色；未提供时沿用功能运行状态颜色。 */

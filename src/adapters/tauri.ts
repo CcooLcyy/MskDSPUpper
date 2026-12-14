@@ -24,6 +24,8 @@ import type {
   DcConnectionInfo,
   DcPointUpdate,
   DcSourcePointUpdate,
+  LinkChanges,
+  VisiblePointsResult,
   DcRoute,
   DataBusThroughputSnapshot,
   Dlt645Block,
@@ -376,6 +378,8 @@ export const api = {
   iec104GetLink: (connName: string) =>
     invoke<Iec104LinkInfo>('iec104_get_link', { connName }),
   iec104ListLinks: () => invoke<Iec104LinkInfo[]>('iec104_list_links'),
+  iec104ListLinkChanges: (cursor: string) =>
+    invoke<LinkChanges<Iec104LinkInfo>>('iec104_list_link_changes', { cursor }),
   iec104DeleteLink: (connName: string) =>
     invoke<void>('iec104_delete_link', { connName }),
   iec104StartLink: (connName: string) =>
@@ -449,6 +453,8 @@ export const api = {
   modbusRtuGetLink: (connName: string) =>
     invoke<ModbusLinkInfo>('modbus_rtu_get_link', { connName }),
   modbusRtuListLinks: () => invoke<ModbusLinkInfo[]>('modbus_rtu_list_links'),
+  modbusRtuListLinkChanges: (cursor: string) =>
+    invoke<LinkChanges<ModbusLinkInfo>>('modbus_rtu_list_link_changes', { cursor }),
   modbusRtuDeleteLink: (connName: string) =>
     invoke<void>('modbus_rtu_delete_link', { connName }),
   modbusRtuStartLink: (connName: string) =>
@@ -471,6 +477,8 @@ export const api = {
   modbusTcpGetLink: (connName: string) =>
     invoke<ModbusTcpLinkInfo>('modbus_tcp_get_link', { connName }),
   modbusTcpListLinks: () => invoke<ModbusTcpLinkInfo[]>('modbus_tcp_list_links'),
+  modbusTcpListLinkChanges: (cursor: string) =>
+    invoke<LinkChanges<ModbusTcpLinkInfo>>('modbus_tcp_list_link_changes', { cursor }),
   modbusTcpDeleteLink: (connName: string) =>
     invoke<void>('modbus_tcp_delete_link', { connName }),
   modbusTcpStartLink: (connName: string) =>
@@ -497,6 +505,8 @@ export const api = {
   dlt645GetLink: (connName: string) =>
     invoke<Dlt645LinkInfo>('dlt645_get_link', { connName }),
   dlt645ListLinks: () => invoke<Dlt645LinkInfo[]>('dlt645_list_links'),
+  dlt645ListLinkChanges: (cursor: string) =>
+    invoke<LinkChanges<Dlt645LinkInfo>>('dlt645_list_link_changes', { cursor }),
   dlt645DeleteLink: (connName: string) =>
     invoke<void>('dlt645_delete_link', { connName }),
   dlt645StartLink: (connName: string) =>
@@ -529,6 +539,8 @@ export const api = {
     invoke<DcPointUpdate[]>('dc_get_latest', { connId, tags }),
   dcGetSourceLatest: (connId: number, tags: string[]) =>
     invoke<DcSourcePointUpdate[]>('dc_get_source_latest', { connId, tags }),
+  dcReadVisiblePoints: (connId: number, tags: string[], destination: boolean, cursor: string) =>
+    invoke<VisiblePointsResult>('dc_read_visible_points', { connId, tags, destination, cursor }),
   getDataBusThroughputSnapshot: async (): Promise<DataBusThroughputSnapshot> => {
     const snapshot = await invoke<Omit<DataBusThroughputSnapshot, 'source'>>(
       'dc_get_throughput_snapshot',

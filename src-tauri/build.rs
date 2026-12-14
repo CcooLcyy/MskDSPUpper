@@ -77,6 +77,17 @@ fn main() {
         )
         .expect("生成管理器测试服务端协议失败");
 
+    // 增量读取测试只实现所需的只读方法，其余方法由测试桩返回 UNIMPLEMENTED。
+    tonic_build::configure()
+        .build_server(true)
+        .build_client(false)
+        .generate_default_stubs(true)
+        .compile_protos(
+            &[proto_dir.join("DataCenter.proto"), proto_dir.join("ModbusRTU.proto")],
+            &[&proto_dir],
+        )
+        .expect("生成增量读取测试服务端协议失败");
+
     // 平台软件协议独立生成到 OUT_DIR，不与设备协议命名或输出目录混用。
     let platform_root = PathBuf::from("../proto-platform");
     let platform_protocol = platform_root.join("platform/v1/software.proto");
