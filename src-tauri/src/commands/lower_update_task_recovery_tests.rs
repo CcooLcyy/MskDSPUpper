@@ -128,36 +128,173 @@ namespace['Backend'].schedule=forbidden
     assert!(errors.contains("/data/mskdsp/conf/link"), "{errors}");
 }
 
-// bootstrap 的权限拒绝发生在首次目录写入前，且明确拒绝标记不能覆盖后续 helper 执行。
-#[test]
-fn bootstrap_permission_rejection_is_explicit_and_before_directory_creation() {
-    let command = helper_command(&["submit", "--operation-id", ID]).unwrap();
-    let quoted = command
-        .strip_prefix("set -e; python3 -c ")
-        .unwrap()
-        .split_once("; exec python3 ")
-        .unwrap()
-        .0;
-    let source = unquote(quoted);
-    let script = format!(
-        r#"import os,stat
-from unittest.mock import patch
+// 运行完整生成命令中的 Python 源码。只隔离系统依赖，保留助手的预检、目录复核和引导写入逻辑。
+fn run_helper_permissions(scenario: &str) -> std::process::Output {
+    let source = if scenario == "preflight" {
+        let command = readonly_command("preflight", None).unwrap();
+        unquote(command.strip_prefix("exec python3 -B -c ").unwrap())
+    } else {
+        let command = helper_command(&[
+            "submit",
+            "--operation-id",
+            ID,
+            "--package-path",
+            "/home/megsky/mskdsp-0.5.0-ci-p250-b122418711840534324181612-j122418711840534324181632-cc034ff-linux-arm64",
+            "--package-sha256",
+            &"a".repeat(64),
+            "--expected-image-id",
+            &format!("sha256:{}", "b".repeat(64)),
+        ])
+        .unwrap();
+        assert!(command.len() <= 60 * 1024, "完整提交命令超出传输上限");
+        let (bootstrap, execute) = command
+            .strip_prefix("set -e; python3 -c ")
+            .unwrap()
+            .split_once("; exec python3 ")
+            .unwrap();
+        assert!(!execute.contains("LOWER_UPDATE_TASK_REJECTED:"));
+        unquote(bootstrap)
+    };
+    let fixture = r#"import hashlib, os, pathlib, stat, tempfile
 from types import SimpleNamespace
-info=SimpleNamespace(st_uid=0,st_mode=stat.S_IFDIR|0o775)
-with patch('os.lstat',return_value=info),patch('os.mkdir',side_effect=AssertionError('拒绝前不应创建目录')):
-    try: exec({})
-    except SystemExit as status: assert status.code == 1
-    else: raise AssertionError('权限异常应被明确拒绝')
-"#,
+from unittest.mock import MagicMock, Mock, patch
+
+ancestors = {'/usr', '/usr/local', '/usr/local/libexec'}
+root = '/usr/local/libexec/mskdsp-update'
+directories = {'/', *ancestors, '/var', '/var/lib', '/var/lib/mskdsp-update'}
+if scenario == 'script':
+    directories.add(root)
+created, checks, acls = [], [], set()
+
+def forbidden(*args, **kwargs):
+    raise AssertionError('不应访问设备文件或调度任务')
+
+class DevicePath(pathlib.PurePosixPath):
+    def absolute(self):
+        assert self.is_absolute()
+        return self
+    def lstat(self):
+        path = str(self)
+        if path not in directories:
+            assert path == root
+            raise FileNotFoundError(path)
+        mode = 0o775 if path in ancestors or (scenario == 'root' and path == '/') else 0o755
+        return SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFDIR | mode)
+    def mkdir(self, mode=0o777, parents=False, exist_ok=False):
+        assert scenario != 'preflight'
+        if str(self) in directories:
+            if not exist_ok:
+                raise FileExistsError(str(self))
+            return
+        assert str(self) == root and mode == 0o700
+        created.append(str(self))
+        directories.add(str(self))
+
+def acl(path, *, follow_symlinks):
+    assert not follow_symlinks
+    acls.add(str(path))
+    return []
+
+def verify_group():
+    checks.append('group')
+    if scenario == 'changed' and 'business' in checks:
+        raise ValueError('模拟安装前 root 组已不可信')
+
+def load_helper(code, namespace):
+    # 在载入时替换，确保 Windows 上的模块级路径常量也按 POSIX 语义创建。
+    with patch.object(pathlib, 'Path', DevicePath):
+        exec(code, namespace)
+    namespace['verify_root_group'] = verify_group
+    namespace['Backend'].environment_preflight = lambda self: None
+    namespace['Backend'].schedule = forbidden
+    namespace['scan_business_sources'] = lambda: checks.append('business') or []
+    os.geteuid = lambda: 0
+    os.listxattr = acl
+    os.mkdir = os.open = os.chmod = os.unlink = forbidden
+    os.path.lexists = lambda path: scenario == 'script'
+    os.lstat = script_info
+    tempfile.mkstemp = create_file
+    os.fdopen = lambda fd, mode: stream
+    os.fsync = Mock()
+    os.fchmod = chmod
+    os.replace = publish
+
+def script_info(path):
+    assert scenario == 'script' and path == helper_path()
+    checks.append('script')
+    return SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFREG | 0o520)
+
+def helper_path():
+    return root + '/lower_update_task-' + hashlib.sha256(context['data']).hexdigest() + '.py'
+
+temporary = root + '/.helper-tmp'
+create_file = Mock(return_value=(42, temporary))
+stream = MagicMock()
+output = stream.__enter__.return_value
+output.fileno.return_value = 42
+chmod, publish = Mock(), Mock()
+context = {'exec': load_helper, 'open': forbidden}
+status = 0
+try:
+    exec(source, context)
+except SystemExit as result:
+    status = result.code
+
+if scenario == 'install':
+    assert status == 0 and created == [root], (status, checks, created)
+    create_file.assert_called_once_with(prefix='.helper-', dir=root)
+    output.write.assert_called_once_with(context['data'])
+    chmod.assert_called_once_with(42, 0o500)
+    publish.assert_called_once_with(temporary, helper_path())
+else:
+    assert status == (0 if scenario == 'preflight' else 1), (status, checks)
+    assert not created
+    create_file.assert_not_called()
+    chmod.assert_not_called()
+    publish.assert_not_called()
+if scenario == 'root':
+    assert 'group' not in checks
+else:
+    assert ancestors <= acls, acls
+    assert checks[:2] == ['group', 'business'], checks
+    if scenario != 'preflight':
+        assert checks[2:] == (['group', 'script'] if scenario == 'script' else ['group']), checks
+"#;
+    let output = run_python(&format!(
+        "scenario = {scenario:?}\nsource = {}\n{fixture}",
         serde_json::to_string(&source).unwrap()
-    );
-    let output = run_python(&script);
+    ));
     assert!(
         output.status.success(),
-        "{}",
+        "{scenario}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("LOWER_UPDATE_TASK_REJECTED:"));
+    output
+}
+
+// 三个受信系统祖先均为 0775 时，预检只读并明确报告例外，安装时重验后按摘要发布助手。
+#[test]
+fn trusted_system_ancestors_allow_readonly_preflight_and_helper_installation() {
+    let output = run_helper_permissions("preflight");
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["trusted_root_group"], true);
+    run_helper_permissions("install");
+}
+
+// 根目录组写、安装前身份变化、助手脚本组写均须在首次写入前明确拒绝，不能执行持久助手。
+#[test]
+fn bootstrap_permission_rejection_is_explicit_and_before_directory_creation() {
+    for (scenario, reason) in [
+        ("root", "更新助手目录属主、类型或写权限不安全: /，权限 0775"),
+        ("changed", "/usr"),
+        ("script", "更新助手文件"),
+    ] {
+        let output = run_helper_permissions(scenario);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("LOWER_UPDATE_TASK_REJECTED:"), "{error}");
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 // 平台解析本身不返回时，也必须被整个查询的总时限约束。

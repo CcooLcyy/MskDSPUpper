@@ -5,7 +5,7 @@ use super::lower_update::{
     execute_root_ssh_command_observed, is_safe_file_name, normalize_image_id,
     normalize_install_dir, remote_package_path, resolve_recovery_target, resolve_update_target,
     shell_quote, LowerUpdateRemoteTargetDto, LowerUpdateRuntimeInfoRequestDto,
-    LowerUpdateSshAuthDto, UpdateSshObserver,
+    LowerUpdateSshAuthDto, RemoteCommandOutput, UpdateSshObserver,
 };
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
@@ -150,15 +150,12 @@ if sys.version_info < (3,9): raise RuntimeError('独立更新任务需要 Python
 data=zlib.decompress(bytes.fromhex('{payload}'))
 namespace={{'__name__':'mskdsp_bootstrap','__file__':'<可信嵌入助手>'}}
 exec(compile(data,'<可信嵌入助手>','exec'),namespace)
-namespace['preflight_environment']()
-root='/usr/local/libexec/mskdsp-update'
-for parent in ['/','/usr','/usr/local','/usr/local/libexec',root]:
-    try: os.mkdir(parent,0o700)
-    except FileExistsError: pass
-    info=os.lstat(parent)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-        raise RuntimeError('更新助手目录不属于 root 独占目录: '+parent)
+root=str(namespace['HELPER_ROOT'])
 path='{path}'
+if path.rsplit('/',1)[0] != root:
+    raise RuntimeError('更新助手安装目录与预检目录不一致')
+namespace['preflight_environment']()
+namespace['ensure_helper_directories'](create=True)
 if os.path.lexists(path):
     info=os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
@@ -368,6 +365,29 @@ async fn invoke_helper(
     .await
 }
 
+/// 返回本轮是否使用了受信 root 组写例外。只有明确的成功回执才能继续上传。
+fn check_preflight_response(
+    observer: &UpdateSshObserver,
+    output: &RemoteCommandOutput,
+) -> Result<bool, String> {
+    if output.exit_code != Some(0) {
+        observer.stage("设备环境检查");
+        let detail = observer
+            .redact(&output.stderr)
+            .chars()
+            .take(MAX_LOG_BYTES)
+            .collect::<String>();
+        return Err(format!("更新环境预检失败，未上传安装包：{detail}"));
+    }
+    observer.stage("响应解析");
+    let response: serde_json::Value =
+        serde_json::from_str(output.stdout.trim()).map_err(|_| "更新环境预检未返回有效确认")?;
+    if response.get("ok").and_then(|value| value.as_bool()) != Some(true) {
+        return Err("宿主机未确认更新环境预检通过".into());
+    }
+    Ok(response["trusted_root_group"].as_bool().unwrap_or(false))
+}
+
 #[tauri::command]
 pub async fn preflight_lower_update_task(
     state: State<'_, AppState>,
@@ -406,21 +426,11 @@ pub async fn preflight_lower_update_task(
             &observer,
         )
         .await?;
-        observer.stage("响应解析");
-        if output.exit_code != Some(0) {
-            let detail = observer
-                .redact(&output.stderr)
-                .chars()
-                .take(MAX_LOG_BYTES)
-                .collect::<String>();
-            return Err(format!("更新环境预检失败，未上传安装包：{detail}"));
-        }
-        let response: serde_json::Value =
-            serde_json::from_str(output.stdout.trim()).map_err(|_| "更新环境预检未返回有效确认")?;
-        if response.get("ok").and_then(|value| value.as_bool()) != Some(true) {
-            return Err("宿主机未确认更新环境预检通过".into());
-        }
-        tracing::info!("下位机上传前预检通过，已检查可信执行路径及模块、配置备份来源");
+        let trusted_root_group = check_preflight_response(&observer, &output)?;
+        tracing::info!(
+            trusted_root_group,
+            "下位机上传前预检通过，已检查可信执行路径及模块、配置备份来源"
+        );
         observer.stage("观测完成");
         Ok(())
     })
@@ -627,9 +637,37 @@ mod tests {
     fn helper_is_content_addressed_and_never_executed_from_upload_directory() {
         let command = helper_command(&["query", "--operation-id", ID]).unwrap();
         assert!(command.contains("/usr/local/libexec/mskdsp-update/lower_update_task-"));
-        assert!(command.contains("os.lstat(parent)"));
+        assert!(command.contains("ensure_helper_directories"));
+        assert!(command.contains("os.lstat(path)"));
         assert!(command.contains("info.st_mode & 0o022"));
         assert!(command.contains("os.fchmod(output.fileno(),0o500)"));
+    }
+
+    // 设备明确拒绝时报告环境检查阶段，只有成功退出却返回无效 JSON 才报告解析阶段。
+    #[test]
+    fn preflight_distinguishes_permission_denial_from_invalid_confirmation() {
+        let observer = UpdateSshObserver::new("", "更新环境预检", "设备", &["敏感信息"]);
+        let mut output = RemoteCommandOutput {
+            exit_code: Some(1),
+            stderr: "无法确认 root 组仅包含特权账号: /usr 敏感信息".into(),
+            stdout: String::new(),
+        };
+        let error = check_preflight_response(&observer, &output).unwrap_err();
+        let detail = observer.failure(&error);
+        assert!(detail.contains("设备环境检查"));
+        assert!(detail.contains("未上传安装包"));
+        assert!(detail.contains("/usr"));
+        assert!(!detail.contains("敏感信息"));
+
+        output.exit_code = Some(0);
+        let error = check_preflight_response(&observer, &output).unwrap_err();
+        assert!(observer.failure(&error).contains("响应解析"));
+        output.stdout = r#"{"ok":false,"trusted_root_group":true}"#.into();
+        assert!(check_preflight_response(&observer, &output).is_err());
+        output.stdout = r#"{"ok":true,"trusted_root_group":true}"#.into();
+        assert!(check_preflight_response(&observer, &output).unwrap());
+        output.stdout = r#"{"ok":true}"#.into();
+        assert!(!check_preflight_response(&observer, &output).unwrap());
     }
 }
 
