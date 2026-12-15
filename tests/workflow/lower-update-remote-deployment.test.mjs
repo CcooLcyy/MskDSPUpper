@@ -455,29 +455,32 @@ async function flush() { for (let index = 0; index < 25; index++) await Promise.
 const recoveryAuth = { method: 'password', password: 'recovery-secret' };
 
 // 只有明确的临时隧道中断才等待新连接，并始终复查同一个已提交任务。
-test('临时隧道中断恢复后自动确认原任务且仅提交一次', async () => {
-  const requests = [];
-  const states = [];
-  const logs = [];
-  const f = fixture({ queryTask: async request => {
-    requests.push(structuredClone(request));
-    if (requests.length === 1) throw Error('查询未完成（阶段 sudo输入）：LOWER_UPDATE_TUNNEL_INTERRUPTED: 隧道已断开 ssh-secret');
-    return status(request);
-  }, sleep: async ms => { assert.equal(ms, 3000); states.push(f.controller.getSnapshot()); }, log: message => logs.push(message) });
-  await f.controller.start(input());
-  assert.equal(requests.length, 2);
-  assert.deepEqual(requests[0], requests[1]);
-  assert.equal(states[0].task.stage, 'waiting_reconnect');
-  assert.equal(states[0].task.status, '等待连接恢复，安装结果待确认');
-  assert.equal(states[0].task.error, null);
-  assert.equal(states[0].canStopWaiting, true);
-  assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
-  assert.equal(f.calls.filter(([name]) => name === 'submit').length, 1);
-  assert.equal(f.calls.filter(([name]) => name === 'upload').length, 1);
-  assert.equal(f.saved(), null);
-  assert.equal(JSON.stringify([states, logs]).includes('LOWER_UPDATE_TUNNEL_INTERRUPTED:'), false);
-  assert.equal(JSON.stringify([states, logs]).includes('ssh-secret'), false);
-});
+for (const phase of ['sudo输入', 'SSH密码认证']) {
+  test(`${phase}期间临时隧道中断恢复后自动确认原任务且仅提交一次`, async () => {
+    const requests = [];
+    const states = [];
+    const logs = [];
+    const f = fixture({ queryTask: async request => {
+      requests.push(structuredClone(request));
+      if (requests.length === 1) throw Error(`更新任务查询未完成（阶段：${phase}）：LOWER_UPDATE_TUNNEL_INTERRUPTED: 平台 SSH 隧道暂时中断，等待连接恢复 ssh-secret`);
+      return status(request);
+    }, sleep: async ms => { assert.equal(ms, 3000); states.push(f.controller.getSnapshot()); }, log: message => logs.push(message) });
+    await f.controller.start(input());
+    assert.equal(requests.length, 2);
+    assert.equal(states.length, 1);
+    assert.deepEqual(requests[0], requests[1]);
+    assert.equal(states[0].task.stage, 'waiting_reconnect');
+    assert.equal(states[0].task.status, '等待连接恢复，安装结果待确认');
+    assert.equal(states[0].task.error, null);
+    assert.equal(states[0].canStopWaiting, true);
+    assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+    assert.equal(f.calls.filter(([name]) => name === 'submit').length, 1);
+    assert.equal(f.calls.filter(([name]) => name === 'upload').length, 1);
+    assert.equal(f.saved(), null);
+    assert.equal(JSON.stringify([states, logs]).includes('LOWER_UPDATE_TUNNEL_INTERRUPTED:'), false);
+    assert.equal(JSON.stringify([states, logs]).includes('ssh-secret'), false);
+  });
+}
 
 // 重试次数有上限，耗尽后只保留原任务，不重复上传或提交。
 test('临时隧道连续中断最多重试12次并保留原任务', async () => {
@@ -539,7 +542,11 @@ test('手工查询临时隧道中断也不自动重试且隐藏标记', async ()
 
 // 认证、指纹、权限及协议错误不能被自动恢复策略掩盖。
 test('自动观测的认证指纹权限和协议错误立即停止不重试', async () => {
-  for (const detail of ['SSH认证失败 ssh-secret', '主机指纹不匹配', '平台授权已撤销', '隧道帧顺序或大小无效']) {
+  for (const detail of [
+    'SSH认证失败 ssh-secret', '主机指纹不匹配', '平台授权已撤销', '隧道帧顺序或大小无效',
+    '更新任务查询未完成（阶段：SSH密码认证）：SSH 用户名或密码错误，或下位机未启用密码认证',
+    '更新任务查询未完成（阶段：SSH密码认证）：SSH 认证期间连接中断，未确认认证结果',
+  ]) {
     let queries = 0;
     let sleeps = 0;
     const f = fixture({ queryTask: async () => { queries++; throw Error(detail); }, sleep: async () => { sleeps++; } });

@@ -10,9 +10,11 @@ fn original() -> LowerUpdateRemoteTargetDto {
 }
 
 fn verifier() -> (Arc<RemoteSshManager>, std::path::PathBuf) {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
-        "upper-recovery-pin-{}-{}.json",
+        "upper-recovery-pin-{}-{}-{}.json",
         std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -112,7 +114,11 @@ fn runtime_recovery_account_is_optional() {
     );
 }
 
-struct AuthenticationCounter(Arc<AtomicUsize>);
+struct AuthenticationCounter {
+    count: Arc<AtomicUsize>,
+    reply: Option<Result<russh::server::Auth, russh::Error>>,
+}
+
 impl russh::server::Handler for AuthenticationCounter {
     type Error = russh::Error;
     async fn auth_password(
@@ -120,9 +126,43 @@ impl russh::server::Handler for AuthenticationCounter {
         _user: &str,
         _password: &str,
     ) -> Result<russh::server::Auth, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(russh::server::Auth::Accept)
+        self.count.fetch_add(1, Ordering::SeqCst);
+        self.reply.take().expect("单个会话不得重复提交密码")
     }
+}
+
+fn pin_original_key(path: &Path, key: &PrivateKey) -> Vec<u8> {
+    let identity = format!(
+        "{:x}",
+        Sha256::digest(format!("{}\0{}", original().endpoint, original().device_id).as_bytes())
+    );
+    let fingerprint = key.public_key().fingerprint(russh::keys::ssh_key::HashAlg::Sha256);
+    let pins = std::collections::HashMap::from([(identity, fingerprint.to_string())]);
+    let bytes = serde_json::to_vec(&pins).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+async fn password_server(
+    key: PrivateKey,
+    reply: Result<russh::server::Auth, russh::Error>,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let handler = AuthenticationCounter { count: count.clone(), reply: Some(reply) };
+    let config = Arc::new(russh::server::Config {
+        keys: vec![key],
+        auth_rejection_time: Duration::ZERO,
+        ..Default::default()
+    });
+    let server = tokio::spawn(async move {
+        let socket = listener.accept().await.unwrap().0;
+        if let Ok(session) = russh::server::run_stream(config, socket, handler).await {
+            let _ = session.await;
+        }
+    });
+    (address, count, server)
 }
 
 // 真实环回 SSH 握手证明：无原信任或错误指纹时绝不发送密码认证；匹配才放行。
@@ -138,40 +178,9 @@ async fn direct_recovery_uses_original_pin_before_password_authentication() {
             } else {
                 PrivateKey::from(Ed25519Keypair::from_seed(&[68; 32]))
             };
-            let identity = format!(
-                "{:x}",
-                Sha256::digest(
-                    format!("{}\0{}", original().endpoint, original().device_id).as_bytes()
-                )
-            );
-            let pins = std::collections::HashMap::from([(
-                identity,
-                trusted
-                    .public_key()
-                    .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
-                    .to_string(),
-            )]);
-            let bytes = serde_json::to_vec(&pins).unwrap();
-            std::fs::write(&path, &bytes).unwrap();
-            previous = Some(bytes);
+            previous = Some(pin_original_key(&path, &trusted));
         }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        let server_count = count.clone();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::ZERO,
-            ..Default::default()
-        });
-        let server = tokio::spawn(async move {
-            let socket = listener.accept().await.unwrap().0;
-            if let Ok(session) =
-                russh::server::run_stream(config, socket, AuthenticationCounter(server_count)).await
-            {
-                let _ = session.await;
-            }
-        });
+        let (address, count, server) = password_server(key, Ok(russh::server::Auth::Accept)).await;
         let target = recovery_direct_target(
             "megsky@remote:22",
             Some(&original()),
@@ -207,5 +216,55 @@ async fn direct_recovery_uses_original_pin_before_password_authentication() {
         );
         server.abort();
         let _ = std::fs::remove_file(path);
+    }
+}
+
+// 用环回 SSH 服务区分回包前断开、普通拒绝及不再提供其他认证方式的拒绝。
+// 使用已固定的主机指纹和预连接 socket，检查传给平台隧道守卫的永久拒绝原因。
+#[tokio::test]
+async fn password_auth_transport_loss_does_not_mask_an_explicit_denial() {
+    use russh::server::Auth;
+    let denied = "SSH 用户名或密码错误，或下位机未启用密码认证";
+    let no_methods = Auth::Reject {
+        proceed_with_methods: Some(russh::MethodSet::empty()),
+        partial_success: false,
+    };
+    for (reply, interrupted) in [
+        (Err(russh::Error::Disconnect), true),
+        (Ok(Auth::reject()), false),
+        (Ok(no_methods), false),
+    ] {
+        let (verifier, path) = verifier();
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[67; 32]));
+        let previous = pin_original_key(&path, &key);
+        let (address, count, server) = password_server(key, reply).await;
+        let target = recovery_direct_target(
+            "megsky@remote:22",
+            Some(&original()),
+            &LowerUpdateSshAuthDto::Password { password: "test-password".into() },
+            &format!("megsky@{address}"),
+            verifier,
+        ).unwrap();
+        let rejection = Arc::new(parking_lot::Mutex::new(None));
+        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let observer = ssh_observer(&target, &["test-password"]);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_password_ssh_with_socket(
+                &target, "test-password", &observer, Some(socket), rejection.clone(),
+            ),
+        ).await.unwrap().err().expect("认证未完成时不能建立会话");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        server.abort();
+        let _ = std::fs::remove_file(path);
+        assert!(!error.contains(remote_access::UPDATE_TUNNEL_INTERRUPTED));
+        if interrupted {
+            assert_eq!(error, "SSH 认证期间连接中断，未确认认证结果");
+            assert!(rejection.lock().is_none(), "应交由平台隧道判断能否恢复");
+        } else {
+            assert_eq!(error, denied);
+            assert_eq!(rejection.lock().as_deref(), Some(denied));
+        }
     }
 }

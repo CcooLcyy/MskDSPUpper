@@ -38,7 +38,7 @@ use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Mutex,
+    sync::{oneshot, Mutex},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -554,27 +554,42 @@ struct RemoteUpdateIdentity {
     verifier: Arc<RemoteSshManager>,
 }
 
+const SSH_PASSWORD_REJECTED: &str = "SSH 用户名或密码错误，或下位机未启用密码认证";
+
 struct PasswordSshHandler {
     host: String,
     port: u16,
     remote: Option<RemoteUpdateIdentity>,
     recovery_trust: Option<RecoverySshIdentity>,
     trust_error: Arc<parking_lot::Mutex<Option<String>>>,
+    auth_transport_lost: Option<oneshot::Sender<()>>,
 }
 
 impl russh::client::Handler for PasswordSshHandler {
     type Error = russh::Error;
 
     async fn disconnected(&mut self, reason: russh::client::DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        // 只在本会话确认传输中断时发信号。其余情况先保存明确拒绝，再释放发送端。
+        let lost = self.auth_transport_lost.take();
         match reason {
             russh::client::DisconnectReason::Error(error) => {
-                if !ssh_transport_error(&error) {
+                if ssh_transport_error(&error) {
+                    if let Some(lost) = lost {
+                        let _ = lost.send(());
+                    }
+                } else if matches!(error, russh::Error::NoAuthMethod) {
+                    *self.trust_error.lock() = Some(SSH_PASSWORD_REJECTED.into());
+                } else {
                     *self.trust_error.lock() = Some(format!("SSH 响应协议失败: {error}"));
                 }
                 Err(error)
             }
             russh::client::DisconnectReason::ReceivedDisconnect(info) => {
-                if !matches!(info.reason_code, russh::Disconnect::ConnectionLost | russh::Disconnect::ByApplication) {
+                if matches!(info.reason_code, russh::Disconnect::ConnectionLost) {
+                    if let Some(lost) = lost {
+                        let _ = lost.send(());
+                    }
+                } else if !matches!(info.reason_code, russh::Disconnect::ByApplication) {
                     *self.trust_error.lock() = Some(format!("SSH 服务拒绝连接: {:?}", info.reason_code));
                 }
                 Ok(())
@@ -684,6 +699,29 @@ fn ssh_transport_error(error: &russh::Error) -> bool {
     }
 }
 
+async fn check_password_reply(
+    auth: russh::client::AuthResult,
+    transport_lost: oneshot::Receiver<()>,
+    rejection: &parking_lot::Mutex<Option<String>>,
+) -> Result<(), String> {
+    let russh::client::AuthResult::Failure { remaining_methods, partial_success } = auth else {
+        return Ok(());
+    };
+    let fallback = if remaining_methods.is_empty() && !partial_success {
+        // russh 0.62 的回复通道关闭也会返回空方法的 Failure。真正的空方法拒绝会
+        // 紧接着报告 NoAuthMethod。只等本会话的回调，且不超过隧道守卫的排空窗口。
+        if matches!(tokio::time::timeout(Duration::from_millis(50), transport_lost).await, Ok(Ok(()))) {
+            // SSH 层不直接产生重试标记，仍须由同一条平台隧道确认可恢复中断。
+            return Err("SSH 认证期间连接中断，未确认认证结果".into());
+        }
+        "未确认 SSH 认证结果，请检查连接后重试"
+    } else {
+        SSH_PASSWORD_REJECTED
+    };
+    let mut reason = rejection.lock();
+    Err(reason.get_or_insert_with(|| fallback.into()).clone())
+}
+
 async fn connect_password_ssh_with_socket(
     target: &LowerUpdateUploadTarget,
     password: &str,
@@ -709,9 +747,11 @@ async fn connect_password_ssh_with_socket(
         inactivity_timeout: Some(LOWER_UPDATE_SSH_INACTIVITY_TIMEOUT),
         ..Default::default()
     };
+    let (lost_tx, lost_rx) = oneshot::channel();
     let handler = PasswordSshHandler {
         host: target.host.clone(), port: target.port, remote: target.remote.clone(),
         recovery_trust: target.recovery_trust.clone(), trust_error: trust_error.clone(),
+        auth_transport_lost: Some(lost_tx),
     };
     let mut session = tokio::time::timeout(
         Duration::from_secs(15),
@@ -736,11 +776,7 @@ async fn connect_password_ssh_with_socket(
         .authenticate_password(target.user.clone(), password.to_string())
         .await
         .map_err(|e| observed_ssh_error(e, "SSH 密码认证失败", &trust_error))?;
-    if !auth.success() {
-        let message = "SSH 用户名或密码错误，或下位机未启用密码认证".to_string();
-        *trust_error.lock() = Some(message.clone());
-        return Err(message);
-    }
+    check_password_reply(auth, lost_rx, &trust_error).await?;
     Ok(session)
 }
 

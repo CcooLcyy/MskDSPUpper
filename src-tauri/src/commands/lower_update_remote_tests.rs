@@ -186,13 +186,80 @@ async fn invalid_ssh_version_returns_without_identity_cache_deadlock() {
     server.await.unwrap();
 }
 
+fn password_handler() -> (PasswordSshHandler, oneshot::Receiver<()>) {
+    let (sender, receiver) = oneshot::channel();
+    let handler = PasswordSshHandler {
+        host: "127.0.0.1".into(), port: 22, remote: None, recovery_trust: None,
+        trust_error: Arc::new(parking_lot::Mutex::new(None)), auth_transport_lost: Some(sender),
+    };
+    (handler, receiver)
+}
+
 // 响应阶段后台 SSH 协议错误也必须保留为永久拒绝，不能退化为 EOF 重试。
 #[tokio::test]
 async fn background_ssh_protocol_failure_keeps_permanent_reason() {
     use russh::client::Handler;
-    let rejection = Arc::new(parking_lot::Mutex::new(None));
-    let mut handler = PasswordSshHandler { host:"127.0.0.1".into(), port:22, remote:None, recovery_trust:None, trust_error:rejection.clone() };
+    let (mut handler, mut lost) = password_handler();
     assert!(handler.disconnected(russh::client::DisconnectReason::Error(russh::Error::PacketAuth)).await.is_err());
-    assert!(rejection.lock().as_ref().unwrap().contains("协议"));
+    assert!(handler.trust_error.lock().as_ref().unwrap().contains("协议"));
+    assert!(matches!(lost.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
     assert!(!ssh_transport_error(&russh::Error::IO(io::Error::new(io::ErrorKind::InvalidData, "非法帧"))));
+}
+
+// russh 可以先交付空方法的拒绝，再通知会话结束。先轮询认证结果，避免只覆盖回调先到的情况。
+#[tokio::test]
+async fn empty_password_reply_waits_for_explicit_no_auth_method() {
+    use russh::client::{AuthResult, DisconnectReason, Handler};
+    let (mut handler, lost) = password_handler();
+    let rejection = handler.trust_error.clone();
+    let auth = AuthResult::Failure { remaining_methods: russh::MethodSet::empty(), partial_success: false };
+    let (result, _) = tokio::join!(
+        biased;
+        check_password_reply(auth, lost, &rejection),
+        handler.disconnected(DisconnectReason::Error(russh::Error::NoAuthMethod)),
+    );
+    assert_eq!(result.unwrap_err(), SSH_PASSWORD_REJECTED);
+    assert_eq!(rejection.lock().as_deref(), Some(SSH_PASSWORD_REJECTED));
+}
+
+// 即使回包后立即断线，非空方法或部分成功仍证明收到了认证答复，不能自动重试。
+#[tokio::test]
+async fn password_auth_reply_takes_precedence_over_simultaneous_transport_loss() {
+    use russh::client::{AuthResult, DisconnectReason, Handler};
+    for (remaining_methods, partial_success) in [
+        (russh::MethodSet::all(), false),
+        (russh::MethodSet::empty(), true),
+    ] {
+        let (mut handler, lost) = password_handler();
+        let _ = handler.disconnected(DisconnectReason::Error(russh::Error::Disconnect)).await;
+        let auth = AuthResult::Failure { remaining_methods, partial_success };
+        let error = check_password_reply(auth, lost, &handler.trust_error).await.unwrap_err();
+        assert_eq!(error, SSH_PASSWORD_REJECTED);
+        assert_eq!(handler.trust_error.lock().as_deref(), Some(error.as_str()));
+    }
+}
+
+// 服务端声明连接丢失才交由隧道判定。主动关闭、回调缺失都不能推断为密码错误或自动重试。
+#[tokio::test]
+async fn ambiguous_password_failure_needs_positive_transport_evidence() {
+    use russh::client::{AuthResult, DisconnectReason, Handler, RemoteDisconnectInfo};
+    for reason in [Some(russh::Disconnect::ConnectionLost), Some(russh::Disconnect::ByApplication), None] {
+        let (mut handler, lost) = password_handler();
+        let rejection = handler.trust_error.clone();
+        let interrupted = matches!(reason, Some(russh::Disconnect::ConnectionLost));
+        if let Some(reason_code) = reason {
+            let info = RemoteDisconnectInfo { reason_code, message: String::new(), lang_tag: String::new() };
+            handler.disconnected(DisconnectReason::ReceivedDisconnect(info)).await.unwrap();
+        }
+        drop(handler);
+        let auth = AuthResult::Failure { remaining_methods: russh::MethodSet::empty(), partial_success: false };
+        let error = check_password_reply(auth, lost, &rejection).await.unwrap_err();
+        assert!(!error.contains(remote_access::UPDATE_TUNNEL_INTERRUPTED));
+        assert_ne!(error, SSH_PASSWORD_REJECTED);
+        if interrupted {
+            assert!(rejection.lock().is_none());
+        } else {
+            assert_eq!(rejection.lock().as_deref(), Some(error.as_str()));
+        }
+    }
 }
