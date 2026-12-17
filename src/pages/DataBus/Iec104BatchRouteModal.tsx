@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { ArrowDownOutlined, ArrowUpOutlined } from '@ant-design/icons';
 import { Alert, Button, Checkbox, Flex, InputNumber, Modal, Select, Space, Table, Tabs, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -21,6 +22,7 @@ type Props = {
   connections: readonly DcConnectionInfo[];
   points: readonly Pick<Iec104Point, 'tag' | 'ioa'>[];
   existingRoutes: readonly DcRoute[];
+  routeReadState: ReactNode;
   allConnTags: ReadonlyMap<number, readonly string[]>;
   failedTagIds: ReadonlySet<number>;
   loadTags: (ids: readonly number[]) => Promise<void>;
@@ -56,7 +58,7 @@ const validIoa = (value: number | null): value is number =>
   value !== null && Number.isInteger(value) && value >= 1 && value <= MAX_IOA;
 
 export function Iec104BatchRouteModal({
-  source, sourceTags, destination, connections, points, existingRoutes, allConnTags, failedTagIds, loadTags, onCancel, onCreate,
+  source, sourceTags, destination, connections, points, existingRoutes, routeReadState, allConnTags, failedTagIds, loadTags, onCancel, onCreate,
 }: Props) {
   const [otherIds, setOtherIds] = useState<number[]>([]);
   const [firstIoa, setFirstIoa] = useState<number | null>(null);
@@ -117,7 +119,7 @@ export function Iec104BatchRouteModal({
     return { rows: planned, totals, countsByDevice };
   }, [destination, devices, existingRoutes, firstIoa, firstIoaAvailable, points, sourceTags, stride, tagsReady]);
   const missingCount = totals['missing-source'] + totals['missing-target'];
-  const canSubmit = rows.length > 0 && totals.ready > 0 && totals.conflict === 0 && (missingCount === 0 || skipMissing);
+  const canSubmit = !routeReadState && rows.length > 0 && totals.ready > 0 && totals.conflict === 0 && (missingCount === 0 || skipMissing);
 
   const resetPreviewDecision = () => {
     setSkipMissing(false);
@@ -254,6 +256,7 @@ export function Iec104BatchRouteModal({
     mask={{ closable: false }}
   >
     <Flex vertical gap={12}>
+      {routeReadState}
       <Space wrap split={<Text type="secondary">→</Text>}>
         <Text><Text type="secondary">样板源连接 </Text>{connectionLabel(source)}（{sourceTags.length} 个点）</Text>
         <Text><Text type="secondary">目标连接 </Text>{connectionLabel(destination)}</Text>

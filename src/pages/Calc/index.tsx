@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { UNSAFE_DataRouterContext } from 'react-router-dom';
 import { App, Alert, Button, Card, Dropdown, Form, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, message } from 'antd';
 import { DeleteOutlined, EditOutlined, MoreOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -7,6 +7,9 @@ import { api } from '../../adapters';
 import type { CalcGroupConfig, CalcGroupInfo, CalcItemConfig, DcEndpoint, DcRoute } from '../../adapters';
 import { buildCalcRoutePlan, calcInputTags, CalcSaveError, retryCalcRoutes, saveCalcWithRoutes } from '../../utils/calc-routing';
 import { formatErrorText } from '../../utils/runtime-restart';
+import RemoteReadState from '../../components/RemoteReadState';
+import { readDataCenterConnections } from '../../utils/data-center-reads';
+import { createReadConfirmations } from '../../utils/read-confirmations';
 import { changeOperandSource, defaultItem, defaultOperand, draftExpressionError, draftExpressionText, draftFromItem, endpointKey, endpointLabel, formula, isLogic, isMultiInput, itemToConfig, operators, removeDraftInput, replaceDraftInputs, validateDraft } from './editor-model';
 import type { ItemDraft, OperandDraft } from './editor-model';
 import { inputAlias } from './logic-expression';
@@ -28,22 +31,26 @@ type CalcDraft = { editor: Editor } | { group: GroupDraft; initial: string; base
 const draftKey = 'calculation';
 
 /** 点目录部分加载失败时，已有映射仍独立完整回显。 */
-async function loadPointOptions(): Promise<{ options: PointOption[]; warning: string | null }> {
-  const connections = await api.dcListConnections();
-  const results = await Promise.allSettled(connections.map(async (connection) => {
-    const { tags } = await api.dcGetConnTags(connection.conn_id);
+async function loadPointOptions(isCurrent: () => boolean) {
+  const connections = await api.dcListConnections(true);
+  const results = await readDataCenterConnections(connections, async (connection) => {
+    if (connection.tag_count === 0) return [];
+    const { conn_id, tags } = await api.dcGetConnTags(connection.conn_id);
+    if (conn_id !== connection.conn_id) throw new Error('点位目录响应连接编号不一致');
     return tags.map((tag) => {
       const point = { module_name: connection.module_name, conn_name: connection.conn_name, tag };
       return { value: endpointKey(point), label: endpointLabel(point), point };
     });
-  }));
+  }, isCurrent);
+  if (!results) return null;
   const failed = results.filter((result) => result.status === 'rejected').length;
   return { options: results.flatMap((result) => result.status === 'fulfilled' ? result.value : []).sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')),
     warning: failed ? `${failed} 个连接的点位目录加载失败，已有绑定仍保留，可刷新重试。` : null };
 }
 
 const CalcPage: React.FC = () => {
-  const { modal } = App.useApp();
+  const { modal: appModal } = App.useApp();
+  const modal = useMemo(() => createReadConfirmations(appModal), [appModal]);
   const dataRouter = useContext(UNSAFE_DataRouterContext);
   const [messageApi, contextHolder] = message.useMessage();
   const { read, write, clear } = useConfigDraft<CalcDraft>('/calc');
@@ -56,7 +63,7 @@ const CalcPage: React.FC = () => {
   const [points, setPoints] = useState<PointOption[]>([]);
   const [catalogWarning, setCatalogWarning] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [editor, setEditor] = useState<Editor | null>(retainedEditor);
@@ -73,6 +80,9 @@ const CalcPage: React.FC = () => {
   const dirty = Boolean(editor && JSON.stringify(editor.draft) !== editor.initial);
   const groupDirty = Boolean(groupDraft && JSON.stringify(groupDraft) !== groupInitial.current);
   const locked = busy || Boolean(pending);
+  const readReady = !loading && !loadError;
+  const actionsLocked = locked || !readReady;
+  useLayoutEffect(() => modal.invalidate, [modal, groups, groupName, routes, readReady]);
   const originalItemName = editor && editor.index !== null ? editor.config.items[editor.index].item_name : null;
   const detachedEditor = Boolean(editor && (editor.config.group_name !== config?.group_name
     || (originalItemName && !config?.items.some((item) => item.item_name === originalItemName))));
@@ -81,24 +91,43 @@ const CalcPage: React.FC = () => {
   const expressionText = expressionDraft ? draftExpressionText(expressionDraft, expressionInputNames) : '';
   const expressionError = expressionDraft ? draftExpressionError(expressionDraft, expressionInputNames) : null;
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (withCatalog = false) => {
     const request = ++requestRef.current;
+    const current = () => request === requestRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const nextGroups = await api.calcListGroups();
-      if (request !== requestRef.current) return;
+      if (!current()) return;
+      // 同一轮的分组与关联一起发布。只有恢复或刷新编辑器时才需逐连接读点名。
+      const [nextRoutes, catalog] = await Promise.all([
+        nextGroups.length ? api.dcListRoutes(0, '', 0, '') : [],
+        withCatalog ? loadPointOptions(current) : null,
+      ]);
+      if (!current()) return;
       setGroups(nextGroups);
       setGroupName((current) => nextGroups.some((item) => item.config?.group_name === current) ? current : nextGroups[0]?.config?.group_name ?? null);
-      // 路由接口失败必须保持错误状态，不能伪装成空映射。
-      const [nextRoutes, catalog] = await Promise.all([api.dcListRoutes(0, '', 0, ''), loadPointOptions()]);
-      if (request !== requestRef.current) return;
-      setRoutes(nextRoutes); setPoints(catalog.options); setCatalogWarning(catalog.warning); setLoadError(null);
+      setRoutes(nextRoutes);
+      if (catalog) setPoints(catalog.options);
+      setCatalogWarning(catalog?.warning ?? null);
     } catch (error) {
-      if (request === requestRef.current) setLoadError(`加载计算配置或路由失败：${formatErrorText(error)}`);
+      if (!current()) return;
+      setLoadError(formatErrorText(error) || '未能读取计算配置或路由');
       console.error('加载计算清单失败', error);
-    } finally { if (request === requestRef.current) setLoading(false); }
+    } finally {
+      if (current()) {
+        // 任一路先失败后，尚未开始的点名查询也要停止。
+        requestRef.current++;
+        setLoading(false);
+      }
+    }
   }, []);
-  useEffect(() => { void refresh(); return () => { requestRef.current += 1; }; }, [refresh]);
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => { if (active) void refresh(!!retainedEditor); });
+    return () => { active = false; requestRef.current += 1; };
+  }, [refresh, retainedEditor]);
+  const refreshCurrent = () => { if (!busyRef.current && !loading) void refresh(!!editor); };
   useLayoutEffect(() => {
     if (!pending && editor && dirty) write(draftKey, { editor });
     else if (!pending && groupDraft && groupDirty) write(draftKey, { group: groupDraft, initial: groupInitial.current, baseline: groupBaseline.current });
@@ -117,12 +146,15 @@ const CalcPage: React.FC = () => {
     if (dirty || groupDirty) modal.confirm({ title: '放弃未保存修改？', content: '当前计算草稿尚未保存。', okText: '放弃修改', cancelText: '继续编辑', onOk: () => { setGroupDraft(null); action(); } });
     else action();
   };
-  const begin = () => { if (busyRef.current) return false; busyRef.current = true; setBusy(true); return true; };
+  const begin = () => { if (!readReady || busyRef.current) return false; busyRef.current = true; setBusy(true); return true; };
   const end = () => { busyRef.current = false; setBusy(false); };
   const openEditor = async (index: number | null) => {
     if (!groupName || !begin()) return;
+    const request = ++requestRef.current;
+    const current = () => request === requestRef.current;
     try {
-      const [latest, baselineRoutes, catalog] = await Promise.all([api.calcGetGroup(groupName), api.dcListRoutes(0, '', 0, ''), loadPointOptions()]);
+      const [latest, baselineRoutes, catalog] = await Promise.all([api.calcGetGroup(groupName), api.dcListRoutes(0, '', 0, ''), loadPointOptions(current)]);
+      if (!current() || !catalog) return;
       if (!latest.config) throw new Error('计算分组配置不存在');
       const chosenName = index === null ? null : config?.items[index]?.item_name;
       const actualIndex = index === null ? null : latest.config.items.findIndex((value) => value.item_name === chosenName);
@@ -134,8 +166,8 @@ const CalcPage: React.FC = () => {
       setSaveFailed(false);
       setEditor({ index: actualIndex, draft, initial: JSON.stringify(draft), config: latest.config, routes: baselineRoutes });
       console.info('打开计算清单内编辑', { 分组: groupName, 计算项: draft.itemName, 新增: index === null });
-    } catch (error) { setLoadError(`加载计算项及关联失败：${formatErrorText(error)}`); }
-    finally { end(); }
+    } catch (error) { if (current()) setLoadError(`加载计算项及关联失败：${formatErrorText(error)}`); }
+    finally { if (current()) { requestRef.current++; end(); } }
   };
   const editDraft = (change: (draft: ItemDraft) => ItemDraft) => setEditor((current) => current ? { ...current, draft: change(current.draft) } : current);
   const updateInput = (index: number, patch: Partial<OperandDraft>) => editDraft((draft) =>
@@ -189,7 +221,7 @@ const CalcPage: React.FC = () => {
       setSavedGroup(editor.config.group_name);
       setEditor(null); setPending(null); await refresh(); messageApi.success('计算与关联已保存');
       console.info('计算与关联已保存', { 分组: editor.config.group_name, 计算项: item.item_name });
-    } catch (error) { handleSaveError(error); await refresh(); } finally { end(); }
+    } catch (error) { handleSaveError(error); await refresh(true); } finally { end(); }
   };
   const retry = async () => {
     if (!pending || !begin()) return;
@@ -216,6 +248,7 @@ const CalcPage: React.FC = () => {
     } catch (error) { handleSaveError(error); await refresh(); } finally { end(); }
   };
   const openGroup = (create: boolean) => guard(() => {
+    if (!readReady) return;
     setEditor(null);
     const draft = { originalName: create ? null : config?.group_name ?? null, name: create ? `计算组${groups.length + 1}` : config?.group_name ?? '', trigger: create ? 1 : config?.trigger_mode === 2 ? 2 : 1, period: create ? 1000 : config?.period_ms || 1000 };
     groupInitial.current = JSON.stringify(draft);
@@ -256,14 +289,27 @@ const CalcPage: React.FC = () => {
     } catch (error) { if (error instanceof CalcSaveError && error.configSaved) { setGroupModalOpen(false); setGroupDraft(null); } handleSaveError(error); } finally { end(); }
   };
   const toggleGroup = async () => {
-    if (!groupName || !begin()) return;
-    try { const latest = await api.calcGetGroup(groupName); if (latest.state === 2) await api.calcStopGroup(groupName); else await api.calcStartGroup(groupName); await refresh(); }
-    catch (error) { messageApi.error(`操作分组功能失败：${formatErrorText(error)}`); } finally { end(); }
+    if (!groupName || !group || !begin()) return;
+    const request = requestRef.current;
+    const stop = group.state === 2;
+    try {
+      const latest = await api.calcGetGroup(groupName);
+      if (request !== requestRef.current) return;
+      if (latest.config?.group_name !== groupName || (latest.state === 2) !== stop) {
+        messageApi.warning('分组状态已变化，已取消本次操作，请核对后再操作');
+      } else if (stop) await api.calcStopGroup(groupName);
+      else await api.calcStartGroup(groupName);
+    } catch (error) {
+      if (request === requestRef.current) messageApi.error(`分组操作结果未确认，正在重新读取。\n${formatErrorText(error)}`);
+    } finally {
+      if (request === requestRef.current) await refresh();
+      end();
+    }
   };
   const deleteGroup = async () => {
     if (!groupName || !begin()) return;
     try { await api.calcDeleteGroup(groupName); setEditor(null); await refresh(); messageApi.success('计算分组已删除'); }
-    catch (error) { messageApi.error(`删除分组失败：${formatErrorText(error)}`); } finally { end(); }
+    catch (error) { messageApi.error(`删除分组结果未确认，正在重新读取。\n${formatErrorText(error)}`); await refresh(); } finally { end(); }
   };
   const pointOptions = (current: DcEndpoint[]) => {
     const options = new Map(points.filter((option) => option.point.module_name !== 'Calc' || option.point.conn_name !== groupName).map((option) => [option.value, option]));
@@ -299,7 +345,7 @@ const CalcPage: React.FC = () => {
   </div>;
   const renderEditor = () => editor ? <div className="calc-inline-editor">
     <div className="calc-editor-head"><Text strong>{editor.index === null ? '新增计算' : '编辑计算'}</Text>{!pending && dirty ? <Tag color={saveFailed ? 'error' : 'warning'}>{saveFailed ? '保存失败 · 草稿已暂存' : '未保存 · 草稿已暂存'}</Tag> : null}</div>
-    <Form layout="vertical" disabled={locked}>
+    <Form layout="vertical" disabled={actionsLocked}>
       <Form.Item label="配置模式"><Select aria-label="计算配置模式" value={editor.draft.operatorKind === 11 ? 'expression' : 'simple'} options={[{ value: 'simple', label: '简单运算' }, { value: 'expression', label: '逻辑表达式（混合与、或、非）' }]} onChange={(mode) => changeOperator(mode === 'expression' ? 11 : 6)} /></Form.Item>
       <div className="calc-item-basics"><Form.Item label="计算项名称" required><Input aria-label="计算项名称" value={editor.draft.itemName} onChange={(event) => editDraft((draft) => ({ ...draft, itemName: event.target.value }))} /></Form.Item>{editor.draft.operatorKind !== 11 ? <Form.Item label="运算方式" required><Select aria-label="运算方式" value={editor.draft.operatorKind} options={operators.filter((operator) => operator.value !== 11)} onChange={changeOperator} /></Form.Item> : null}</div>
       <div className="calc-input-section"><div className="calc-section-heading"><Text strong>输入数据</Text><Text type="secondary">{editor.draft.inputs.length} 项输入</Text>{isMultiInput(editor.draft.operatorKind) ? <Button size="small" type="text" disabled={isLogic(editor.draft.operatorKind) && editor.draft.inputs.length >= 256} icon={<PlusOutlined />} onClick={() => editDraft((draft) => replaceDraftInputs(draft, [...draft.inputs, defaultOperand()]))}>添加输入</Button> : null}</div>{editor.draft.inputs.map(renderInput)}</div>
@@ -337,26 +383,36 @@ const CalcPage: React.FC = () => {
     { title: '运算摘要', key: 'formula', render: (_, item) => <div className="calc-item-summary"><Text>{operators.find((operator) => operator.value === item.operator_kind)?.label ?? '未知运算'}</Text><Text type="secondary" ellipsis={{ tooltip: formula(draftFromItem(groupName ?? '', item, routes)) }}>{formula(draftFromItem(groupName ?? '', item, routes))}</Text></div> },
     { title: '结果去向', key: 'output', width: '20%', responsive: ['lg'], render: (_, item) => { const outputs = draftFromItem(groupName ?? '', item, routes).outputs; return <Text type="secondary" ellipsis={{ tooltip: outputs.map(endpointLabel).join('；') }}>{outputs.length ? outputs.length === 1 ? endpointLabel(outputs[0]) : `${outputs.length} 个关联目标` : '仅生成结果点'}</Text>; } },
     { title: '状态', key: 'state', width: 100, render: (_, item) => itemStatus(item) },
-    { title: '操作', key: 'actions', width: 120, render: (_, item, index) => <Space size={4}><Button size="small" disabled={locked || loading} onClick={() => guard(() => { if (originalItemName === item.item_name) setEditor(null); else void openEditor(index); })}>{originalItemName === item.item_name ? '收起' : '编辑'}</Button><Button size="small" danger aria-label={`删除${item.item_name}`} disabled={locked || loading} icon={<DeleteOutlined />} onClick={() => guard(() => modal.confirm({ title: '删除计算项及相关路由？', content: item.item_name, okText: '删除', cancelText: '取消', okButtonProps: { danger: true }, onOk: () => deleteItem(item) }))} /></Space> },
+    { title: '操作', key: 'actions', width: 120, render: (_, item, index) => <Space size={4}><Button size="small" disabled={actionsLocked} onClick={() => guard(() => { if (originalItemName === item.item_name) setEditor(null); else void openEditor(index); })}>{originalItemName === item.item_name ? '收起' : '编辑'}</Button><Button size="small" danger aria-label={`删除${item.item_name}`} disabled={actionsLocked} icon={<DeleteOutlined />} onClick={() => guard(() => modal.confirm({ title: '删除计算项及相关路由？', content: item.item_name, okText: '删除', cancelText: '取消', okButtonProps: { danger: true }, onOk: () => deleteItem(item) }))} /></Space> },
   ];
   const state = groupStates[group?.state ?? 0] ?? groupStates[0];
   return <div className="calc-page">
     {contextHolder}
     {dataRouter ? <CalcNavigationGuard blocked={locked} /> : null}
-    <div className="calc-page-header"><div><Typography.Title level={4}>数值计算</Typography.Title><Text type="secondary">选择输入点，配置运算，并关联结果去向。</Text></div><Space wrap>{groupDirty && !groupModalOpen ? <Button onClick={() => setGroupModalOpen(true)}>继续编辑分组草稿</Button> : null}{!dirty && !groupDirty && !pending && savedGroup && savedGroup === groupName ? <Tag color="success">已保存</Tag> : null}<Button disabled={locked} loading={loading} icon={<ReloadOutlined />} onClick={() => guard(() => { setEditor(null); void refresh(); })}>刷新</Button><Button disabled={locked} icon={<PlusOutlined />} onClick={() => openGroup(true)}>新建分组</Button></Space></div>
-    {loadError ? <Alert type="error" showIcon title={loadError} action={<Button size="small" disabled={locked} onClick={() => void refresh()}>重新加载</Button>} /> : null}
-    {catalogWarning ? <Alert type="warning" showIcon title={catalogWarning} /> : null}
-    {detachedEditor && !loading && !pending ? <Alert type="warning" showIcon title="草稿对应的计算分组或计算项已不存在，草稿已保留。" /> : null}
-    {pending ? <Alert type="warning" showIcon title={pending.phase === 'restart' ? '计算与关联已保存，恢复分组运行失败' : '计算已保存，路由同步失败'} description={formatErrorText(pending)} action={<Space wrap><Button disabled={busy} onClick={reloadPending}>重新加载当前配置</Button><Button loading={busy} onClick={() => void retry()}>{pending.phase === 'restart' ? '重试恢复运行' : '重试路由同步'}</Button></Space>} /> : null}
-    <div className="calc-group-toolbar"><Space wrap><Select aria-label="计算分组" placeholder="请选择计算分组" className="calc-group-select" value={groupName} disabled={locked || loading} options={groups.map((value) => ({ value: value.config?.group_name, label: value.config?.group_name }))} onChange={(name: string) => guard(() => { setEditor(null); setGroupName(name); })} />{config ? <><Tag color={state.color}>{state.label}</Tag><Text type="secondary">{config.trigger_mode === 2 ? `每 ${config.period_ms} ms 计算` : '输入变化时计算'} · {config.items.length} 项</Text></> : null}</Space>
-      {config ? <Space wrap><Button type="primary" disabled={locked || loading} icon={<PlusOutlined />} onClick={() => guard(() => { void openEditor(null); })}>新增计算项</Button><Button disabled={locked} icon={group?.state === 2 ? <PauseCircleOutlined /> : <PlayCircleOutlined />} onClick={() => guard(() => { setEditor(null); void toggleGroup(); })}>{group?.state === 2 ? '停止分组' : '启动分组'}</Button><Dropdown disabled={locked} trigger={['click']} menu={{ items: [{ key: 'edit', label: '编辑分组', icon: <EditOutlined /> }, { key: 'delete', label: '删除分组', danger: true, icon: <DeleteOutlined /> }], onClick: ({ key }) => key === 'edit' ? openGroup(false) : guard(() => modal.confirm({ title: '删除计算分组？', content: groupName, okText: '删除', cancelText: '取消', okButtonProps: { danger: true }, onOk: deleteGroup })) }}><Button disabled={locked} icon={<MoreOutlined />} aria-label="更多分组操作" /></Dropdown></Space> : null}
+    <div className="calc-page-header">
+      <div><Typography.Title level={4}>数值计算</Typography.Title><Text type="secondary">选择输入点，配置运算，并关联结果去向。</Text></div>
+      <Space wrap>
+        {groupDirty && !groupModalOpen && <Button disabled={actionsLocked} onClick={() => setGroupModalOpen(true)}>继续编辑分组草稿</Button>}
+        {readReady && !dirty && !groupDirty && !pending && savedGroup && savedGroup === groupName && <Tag color="success">已保存</Tag>}
+        <Button disabled={busy || loading} loading={loading} icon={<ReloadOutlined />} onClick={refreshCurrent}>刷新</Button>
+        <Button disabled={actionsLocked} icon={<PlusOutlined />} onClick={() => openGroup(true)}>新建分组</Button>
+      </Space>
     </div>
-    <Card className="calc-list-card" size="small">{detachedEditor && !pending ? renderEditor() : null}{config ? <>
+    <RemoteReadState label="计算配置及路由" loading={loading} error={loadError}
+      compact={!!config} stale={!!config} onRetry={busy ? undefined : refreshCurrent} />
+    {readReady && editor && catalogWarning && <Alert type="warning" showIcon title={catalogWarning}
+      action={<Button size="small" disabled={busy} onClick={refreshCurrent}>刷新点位</Button>} />}
+    {detachedEditor && readReady && !pending ? <Alert type="warning" showIcon title="草稿对应的计算分组或计算项已不存在，草稿已保留。" /> : null}
+    {pending ? <Alert type="warning" showIcon title={pending.phase === 'restart' ? '计算与关联已保存，恢复分组运行失败' : '计算已保存，路由同步失败'} description={formatErrorText(pending)} action={<Space wrap><Button disabled={busy || loading} onClick={reloadPending}>重新加载当前配置</Button><Button disabled={!readReady} loading={busy} onClick={() => void retry()}>{pending.phase === 'restart' ? '重试恢复运行' : '重试路由同步'}</Button></Space>} /> : null}
+    <div className="calc-group-toolbar"><Space wrap><Select aria-label="计算分组" placeholder="请选择计算分组" className="calc-group-select" value={groupName} disabled={actionsLocked} options={groups.map((value) => ({ value: value.config?.group_name, label: value.config?.group_name }))} onChange={(name: string) => guard(() => { setEditor(null); setGroupName(name); })} />{config ? <><Tag color={state.color}>{state.label}</Tag><Text type="secondary">{config.trigger_mode === 2 ? `每 ${config.period_ms} ms 计算` : '输入变化时计算'} · {config.items.length} 项</Text></> : null}</Space>
+      {config ? <Space wrap><Button type="primary" disabled={actionsLocked} icon={<PlusOutlined />} onClick={() => guard(() => { void openEditor(null); })}>新增计算项</Button><Button disabled={actionsLocked} icon={group?.state === 2 ? <PauseCircleOutlined /> : <PlayCircleOutlined />} onClick={() => guard(() => { setEditor(null); void toggleGroup(); })}>{group?.state === 2 ? '停止分组' : '启动分组'}</Button><Dropdown disabled={actionsLocked} trigger={['click']} menu={{ items: [{ key: 'edit', label: '编辑分组', icon: <EditOutlined /> }, { key: 'delete', label: '删除分组', danger: true, icon: <DeleteOutlined /> }], onClick: ({ key }) => key === 'edit' ? openGroup(false) : guard(() => modal.confirm({ title: '删除计算分组？', content: groupName, okText: '删除', cancelText: '取消', okButtonProps: { danger: true }, onOk: deleteGroup })) }}><Button disabled={actionsLocked} icon={<MoreOutlined />} aria-label="更多分组操作" /></Dropdown></Space> : null}
+    </div>
+    {(config || readReady || (detachedEditor && !pending)) && <Card className="calc-list-card" size="small">{detachedEditor && !pending ? renderEditor() : null}{config ? <>
       {group?.last_error ? <details className="calc-group-diagnostic"><summary>分组诊断</summary><Text type="warning">{group.last_error}</Text></details> : null}
       {editor?.index === null && !detachedEditor ? <div className="calc-new-editor">{renderEditor()}</div> : null}
       <Table<CalcItemConfig> className="calc-items-table" rowKey="item_name" size="middle" tableLayout="fixed" columns={columns} dataSource={config.items} loading={loading} pagination={false} expandable={{ expandedRowKeys: editor && originalItemName ? [pending?.configSaved ? editor.draft.itemName.trim() : originalItemName] : [], expandedRowRender: renderEditor, showExpandColumn: false }} />
-    </> : <div className="calc-empty"><Text type="secondary">暂无计算分组，请先新建。</Text><Button icon={<PlusOutlined />} onClick={() => openGroup(true)}>新建分组</Button></div>}</Card>
-    <Modal title={groupDraft?.originalName ? '编辑计算分组' : '新建计算分组'} open={groupModalOpen} onOk={() => void saveGroup()} confirmLoading={busy} okText="保存分组" cancelText="取消" onCancel={closeGroup} mask={{ closable: false }}
+    </> : readReady && <div className="calc-empty"><Text type="secondary">暂无计算分组，请先新建。</Text><Button disabled={actionsLocked} icon={<PlusOutlined />} onClick={() => openGroup(true)}>新建分组</Button></div>}</Card>}
+    <Modal title={groupDraft?.originalName ? '编辑计算分组' : '新建计算分组'} open={groupModalOpen} onOk={() => void saveGroup()} confirmLoading={busy} okButtonProps={{ disabled: actionsLocked }} okText="保存分组" cancelText="取消" onCancel={closeGroup} mask={{ closable: false }}
       footer={(_, { OkBtn, CancelBtn }) => <Space>{groupDirty && <Button disabled={busy} onClick={() => setGroupModalOpen(false)}>暂存并收起</Button>}<CancelBtn /><OkBtn /></Space>}>
       {groupDirty ? <Tag color="warning">未保存 · 草稿已暂存</Tag> : null}
       {groupDraft ? <Form layout="vertical" disabled={busy}><Form.Item label="分组名称" required><Input aria-label="分组名称" value={groupDraft.name} onChange={(event) => setGroupDraft({ ...groupDraft, name: event.target.value })} /></Form.Item><Form.Item label="触发方式"><Select value={groupDraft.trigger} options={[{ value: 1, label: '变化触发' }, { value: 2, label: '周期定时' }]} onChange={(trigger) => setGroupDraft({ ...groupDraft, trigger })} /></Form.Item>{groupDraft.trigger === 2 ? <Form.Item label="计算周期（毫秒）"><InputNumber min={1} precision={0} value={groupDraft.period} onChange={(period) => setGroupDraft({ ...groupDraft, period: period ?? 0 })} /></Form.Item> : null}</Form> : null}

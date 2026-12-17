@@ -1,6 +1,7 @@
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { UNSAFE_DataRouterContext, useBlocker, useSearchParams } from 'react-router-dom';
 import {
+  Alert,
   App as AntApp,
   Button,
   Card,
@@ -36,6 +37,10 @@ import type { ColumnsType } from 'antd/es/table';
 import { api } from '../../adapters';
 import type { DcConnectionInfo, DcPointUpdate, DcRoute, Iec104Point } from '../../adapters';
 import { formatAutoRealtimeNumber, formatDecimalDisplay } from '../../utils/realtime-value';
+import { formatErrorText } from '../../utils/runtime-restart';
+import { readDataCenterConnections } from '../../utils/data-center-reads';
+import { createReadConfirmations } from '../../utils/read-confirmations';
+import RemoteReadState from '../../components/RemoteReadState';
 import { DATA_BUS_VIEW_QUERY_KEY, normalizeDataBusView } from '../../components/data-bus/data-bus-view';
 import ResizableSplit from '../../components/layout/ResizableSplit';
 import { usePointerReorder } from '../../components/interaction/use-pointer-reorder';
@@ -56,6 +61,14 @@ import './index.css';
 
 const { Text } = Typography;
 const EMPTY_TAGS: string[] = [];
+const EMPTY_UPDATES: DcPointUpdate[] = [];
+
+type RealtimeResult = {
+  updates: DcPointUpdate[];
+  receivedAt: number;
+  error: string;
+  stale: boolean;
+};
 
 const QUALITY_MAP: Record<number, { label: string; color: string }> = {
   0: { label: '未指定', color: 'default' },
@@ -160,7 +173,8 @@ function useTagCandidates(tags: string[], search: string) {
 }
 
 const DataBus: React.FC = () => {
-  const { modal } = AntApp.useApp();
+  const { modal: appModal } = AntApp.useApp();
+  const modal = useMemo(() => createReadConfirmations(appModal), [appModal]);
   const dataRouter = useContext(UNSAFE_DataRouterContext);
   const [searchParams, setSearchParams] = useSearchParams();
   const { can, workspace } = useAppMode();
@@ -170,24 +184,35 @@ const DataBus: React.FC = () => {
   const [connectionSearch, setConnectionSearch] = useState('');
   const [catalogTagSearch, setCatalogTagSearch] = useState('');
   const [connections, setConnections] = useState<DcConnectionInfo[]>([]);
-  const [connectionsReady, setConnectionsReady] = useState(false);
+  const [connectionError, setConnectionError] = useState('');
   const [selectedConnId, setSelectedConnId] = useState<number | null>(null);
   const tagDirectory = useMemo(() => createTagDirectory(connections, (id) => api.dcGetConnTags(id)), [connections]);
+  useEffect(() => () => tagDirectory.cancelPending(), [tagDirectory]);
   const tagSnapshot = useSyncExternalStore(tagDirectory.subscribe, tagDirectory.getSnapshot, tagDirectory.getSnapshot);
   const allConnTags = tagSnapshot.tags;
   const connectionRequest = useRef(0);
   const routeRequest = useRef(0);
+  const initialRouteRead = useRef(false);
   const [routes, setRoutes] = useState<DcRoute[]>([]);
-  const [realtimeUpdates, setRealtimeUpdates] = useState<DcPointUpdate[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [routesLoading, setRoutesLoading] = useState(true);
+  const [routeError, setRouteError] = useState('');
+  const [batchReadError, setBatchReadError] = useState('');
+  const connectionsReady = !loading && !connectionError;
+  const routesReady = !routesLoading && !routeError;
+  const [realtime, setRealtime] = useState<RealtimeResult | null>(null);
+  const realtimeUpdates = realtime?.updates ?? EMPTY_UPDATES;
+  const lastRealtimeAt = realtime?.receivedAt ?? 0;
+  const realtimeReader = useRef<{ refresh: () => void; setAuto: (enabled: boolean) => void } | null>(null);
+  const realtimeInFlight = useRef<Promise<unknown> | null>(null);
   const [realtimeLoading, setRealtimeLoading] = useState(false);
   const [routeModalOpen, setRouteModalOpen] = useState(false);
   const [iec104Batch, setIec104Batch] = useState<Iec104BatchDraft | null>(null);
-  const view = normalizeDataBusView(searchParams.get(DATA_BUS_VIEW_QUERY_KEY));
+  const view = can('realtime') ? normalizeDataBusView(searchParams.get(DATA_BUS_VIEW_QUERY_KEY)) : 'config';
   const [monitorConnId, setMonitorConnId] = useState<number | 'all'>('all');
   const [monitorSearch, setMonitorSearch] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [lastRealtimeAt, setLastRealtimeAt] = useState(0);
+  const monitoring = view === 'monitor' && connectionsReady && connections.length > 0;
   const [messageApi, contextHolder] = message.useMessage();
   const [routeDirections, setRouteDirections] = useState<RouteDirectionDraft[]>([]);
   const [activeRouteDirectionId, setActiveRouteDirectionId] = useState<number | null>(null);
@@ -206,6 +231,11 @@ const DataBus: React.FC = () => {
   const [destinationTagSearch, setDestinationTagSearch] = useState('');
   const [selectedRouteKeys, setSelectedRouteKeys] = useState<string[]>([]);
   const [routeDeleting, setRouteDeleting] = useState(false);
+  const deletingRef = useRef(false);
+  const routeReadOnly = !connectionsReady || !routesReady || routeSubmitting || routeDeleting;
+  useLayoutEffect(() => modal.invalidate, [
+    modal, view, connections, routes, routeReadOnly, routeModalOpen, routeDirections, selectedRouteKeys,
+  ]);
   const [routeSourceFilter, setRouteSourceFilter] = useState<number | 'all'>('all');
   const [routeDestinationFilter, setRouteDestinationFilter] = useState<number | 'all'>('all');
   const [routeSearch, setRouteSearch] = useState('');
@@ -217,63 +247,129 @@ const DataBus: React.FC = () => {
   const refreshConnections = useCallback(async () => {
     const request = ++connectionRequest.current;
     setLoading(true);
+    setConnectionError('');
     try {
       const conns = await api.dcListConnections(true);
       if (request !== connectionRequest.current) return;
       setConnections(conns);
-      setConnectionsReady(true);
+      // 重新获取的目录可能复用了连接编号，不能将旧快照挂到新连接上。
+      setRealtime(null);
+      setRealtimeLoading(false);
       setSelectedConnId((current) => conns.some((connection) => connection.conn_id === current) ? current : conns[0]?.conn_id ?? null);
     } catch (e) {
       if (request !== connectionRequest.current) return;
-      setConnectionsReady(false);
-      messageApi.error(`刷新连接列表失败: ${e}`);
+      setConnectionError(formatErrorText(e) || '未能读取连接列表');
+      console.error('数据总线读取连接目录失败', e);
     } finally {
       if (request === connectionRequest.current) setLoading(false);
     }
-  }, [messageApi]);
+  }, []);
 
   const refreshRoutes = useCallback(async (expectedRoutes?: DcRoute[]) => {
     const request = ++routeRequest.current;
+    setRoutesLoading(true);
+    setRouteError('');
     try {
       const nextRoutes = await api.dcListRoutes(0, '', 0, '', expectedRoutes);
       if (request !== routeRequest.current) return;
       setRoutes(nextRoutes);
+      setSelectedRouteKeys([]);
       console.info('DataBus 路由列表已刷新，控制编排自动路由仅保留在内部', {
         routeCount: nextRoutes.length,
         hiddenRouteCount: nextRoutes.filter(isControlOrchestratorRoute).length,
       });
     } catch (e) {
       if (request !== routeRequest.current) return;
-      messageApi.error(`刷新路由列表失败: ${e}`);
-    }
-  }, [messageApi]);
-
-  const refreshRealtime = useCallback(async () => {
-    if (connections.length === 0) return;
-    setRealtimeLoading(true);
-    try {
-      const updates = await Promise.all(
-        connections.map(async (conn) => {
-          try { return await api.dcGetLatest(conn.conn_id, []); } catch { return []; }
-        }),
-      );
-      setRealtimeUpdates(updates.flat());
-      setLastRealtimeAt(Date.now());
-    } catch (e) {
-      messageApi.error(`刷新最新值失败: ${e}`);
+      setRouteError(formatErrorText(e) || '未能读取路由列表');
+      console.error('数据总线读取路由失败', e);
     } finally {
-      setRealtimeLoading(false);
+      if (request === routeRequest.current) setRoutesLoading(false);
     }
-  }, [connections, messageApi]);
-
-  useEffect(() => { void refreshConnections(); void refreshRoutes(); }, [refreshConnections, refreshRoutes]);
+  }, []);
 
   useEffect(() => {
-    if (view !== 'monitor' || !autoRefresh) return undefined;
-    void refreshRealtime();
-    const timer = window.setInterval(() => void refreshRealtime(), 3000);
-    return () => window.clearInterval(timer);
-  }, [view, autoRefresh, refreshRealtime]);
+    let active = true;
+    queueMicrotask(() => { if (active) void refreshConnections(); });
+    return () => {
+      active = false;
+      connectionRequest.current++;
+      routeRequest.current++;
+    };
+  }, [refreshConnections]);
+
+  useEffect(() => {
+    if (view !== 'config') return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active || initialRouteRead.current) return;
+      initialRouteRead.current = true;
+      void refreshRoutes();
+    });
+    return () => { active = false; };
+  }, [refreshRoutes, view]);
+
+  useEffect(() => {
+    if (!monitoring) return;
+    let active = true;
+    let automatic = false;
+    let reading = false;
+    let timer: number | undefined;
+    const refresh = async (fromTimer = false) => {
+      if (!active || reading) return;
+      window.clearTimeout(timer);
+      reading = true;
+      setRealtimeLoading(true);
+      try {
+        // 视图切换能取消排队中的查询，但已发出的调用仍占用通道。新视图等旧批次退出后再读。
+        if (realtimeInFlight.current) await realtimeInFlight.current;
+        if (!active || (fromTimer && !automatic)) return;
+        const batch = readDataCenterConnections(connections, (conn) => api.dcGetLatest(conn.conn_id, []), () => active);
+        realtimeInFlight.current = batch;
+        const results = await batch;
+        if (realtimeInFlight.current === batch) realtimeInFlight.current = null;
+        if (!active || !results) return;
+        const failures = results.flatMap((result, index) => result.status === 'rejected'
+          ? [`${connections[index].conn_name}（${formatErrorText(result.reason)}）`] : []);
+        if (failures.length === results.length) {
+          const error = `全部 ${failures.length} 个连接读取失败，首个失败连接为${failures[0]}`;
+          setRealtime((previous) => ({
+            updates: previous?.updates ?? EMPTY_UPDATES, receivedAt: previous?.receivedAt ?? 0,
+            stale: !!previous?.updates.length, error,
+          }));
+          return;
+        }
+        const updates = results.flatMap((result) => result.status === 'fulfilled' ? result.value : []);
+        const error = failures.length
+          ? `${failures.length} 个连接读取失败，仅显示本轮读取成功的连接。首个失败连接为${failures[0]}` : '';
+        setRealtime({ updates, receivedAt: Date.now(), error, stale: false });
+      } finally {
+        reading = false;
+        if (active) {
+          setRealtimeLoading(false);
+          if (automatic) timer = window.setTimeout(() => void refresh(true), 3000);
+        }
+      }
+    };
+    // 手动刷新与轮询共用在途标记。暂停再恢复也不重发仍在等待的请求。
+    realtimeReader.current = {
+      refresh: () => void refresh(),
+      setAuto(enabled) {
+        automatic = enabled;
+        window.clearTimeout(timer);
+        if (enabled) queueMicrotask(() => { if (automatic) void refresh(true); });
+        else if (!reading) setRealtimeLoading(false);
+      },
+    };
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      realtimeReader.current = null;
+    };
+  }, [connections, monitoring]);
+  useEffect(() => {
+    realtimeReader.current?.setAuto(autoRefresh);
+  }, [autoRefresh, connections, monitoring]);
+  const refreshRealtime = () => realtimeReader.current?.refresh();
 
   const activeRouteDirection = routeDirections.find((direction) => direction.id === activeRouteDirectionId) ?? null;
   const routeBatchMode = activeRouteDirection?.mode ?? 'ordered';
@@ -296,21 +392,14 @@ const DataBus: React.FC = () => {
   })), [selectableConnections]);
 
   useEffect(() => {
-    if (view === 'config' && !catalogCollapsed) void tagDirectory.ensure([selectedConnId]);
-  }, [catalogCollapsed, selectedConnId, tagDirectory, view]);
-
-  useEffect(() => {
-    if (routeModalOpen) void tagDirectory.ensure([routeSourceConnId, routeDestinationConnId]);
-  }, [routeModalOpen, routeSourceConnId, routeDestinationConnId, tagDirectory]);
+    if (connectionsReady && view === 'config' && !catalogCollapsed) void tagDirectory.ensure([selectedConnId]);
+  }, [catalogCollapsed, connectionsReady, selectedConnId, tagDirectory, view]);
 
   const openCreateRoute = useCallback((sourceTag?: string) => {
-    if (loading) return;
+    if (routeReadOnly) return;
+    setBatchReadError('');
     const stored = read(routeDraftKey);
     if (stored) {
-      if (!connectionsReady) {
-        messageApi.warning('请先刷新连接目录，再恢复路由草稿');
-        return;
-      }
       // 连接 ID 可能在设备重启或重建连接后被复用，以模块名和连接名恢复。
       const missing = new Map<number, DcConnectionInfo>();
       const restoreId = (id: number | null) => {
@@ -351,7 +440,7 @@ const DataBus: React.FC = () => {
     setRouteDrag(null);
     setRouteModalOpen(true);
     console.info('数据总线打开新增路由草稿', { sourceConnId: defaultSourceConnId, sourceTag: draft.sourceTags[0] });
-  }, [connections, connectionsReady, loading, messageApi, read, selectedConnId]);
+  }, [connections, read, routeReadOnly, selectedConnId]);
 
   useLayoutEffect(() => {
     if (!routeModalOpen) return;
@@ -362,6 +451,7 @@ const DataBus: React.FC = () => {
 
   const updateActiveDirection = useCallback((patch: Partial<RouteDirectionDraft>) => {
     if (activeRouteDirectionId === null || submittingRef.current) return;
+    setBatchReadError('');
     setRouteDirections((current) => current.map((direction) => (
       direction.id === activeRouteDirectionId ? { ...direction, ...patch } : direction
     )));
@@ -369,6 +459,7 @@ const DataBus: React.FC = () => {
 
   const focusGroup = useCallback((id: number) => {
     if (submittingRef.current) return;
+    setBatchReadError('');
     setActiveRouteDirectionId(id);
     setRouteDrag(null);
     setSourceTagSearch('');
@@ -441,18 +532,20 @@ const DataBus: React.FC = () => {
   };
 
   const openIec104Batch = async () => {
-    if (submittingRef.current || !activeRouteDirection || !routeSourceConn
+    if (routeReadOnly || submittingRef.current || !activeRouteDirection || !routeSourceConn
       || routeDestinationConn?.module_name !== 'IEC104'
       || routeSourceConn.conn_id === routeDestinationConn.conn_id
       || selectedSourceTags.length === 0) return;
 
     submittingRef.current = true;
+    setBatchReadError('');
     setRouteSubmitting(true);
     try {
       const [table, currentRoutes] = await Promise.all([
         api.iec104GetPointTable(routeDestinationConn.conn_name),
         api.dcListRoutes(0, '', 0, '', routes),
       ]);
+      if (table.conn_name !== routeDestinationConn.conn_name) throw new Error('IEC104 点表与目标连接不匹配，请重新读取');
       if (!table.points.length) {
         messageApi.warning('目标 IEC104 连接尚未配置点表');
         return;
@@ -468,7 +561,7 @@ const DataBus: React.FC = () => {
         points: table.points,
       });
     } catch (error) {
-      messageApi.error(`读取 IEC104 点表或现有路由失败：${error}`);
+      setBatchReadError(formatErrorText(error) || '未能读取 IEC104 点表或现有路由');
     } finally {
       submittingRef.current = false;
       setRouteSubmitting(false);
@@ -476,7 +569,8 @@ const DataBus: React.FC = () => {
   };
 
   const createIec104Batch = async (request: Iec104BatchCreateRequest) => {
-    if (!iec104Batch || submittingRef.current) return;
+    if (!iec104Batch || routeReadOnly || submittingRef.current) return;
+    const revision = routeRequest.current;
     submittingRef.current = true;
     setRouteSubmitting(true);
     try {
@@ -485,6 +579,7 @@ const DataBus: React.FC = () => {
         api.dcListRoutes(0, '', 0, '', routes),
         api.dcListConnections(),
       ]);
+      if (table.conn_name !== iec104Batch.destination.conn_name) throw new Error('IEC104 点表与目标连接不匹配，请重新读取');
       const connectionsById = new Map(connections.map((conn) => [conn.conn_id, conn]));
       const currentById = new Map(currentConnections.map((conn) => [conn.conn_id, conn]));
       const requireConnection = (id: number) => {
@@ -496,11 +591,16 @@ const DataBus: React.FC = () => {
         return current;
       };
       const destination = requireConnection(iec104Batch.destination.conn_id);
-      const devices = await Promise.all(request.deviceIds.map(async (id) => {
-        const connection = requireConnection(id);
-        const { tags } = await api.dcGetConnTags(id);
-        return { connection, tags, startIoa: request.startIoas.get(id) };
-      }));
+      const checked = await readDataCenterConnections(request.deviceIds.map(requireConnection), async (connection) => {
+        const response = await api.dcGetConnTags(connection.conn_id);
+        if (response.conn_id !== connection.conn_id) throw new Error('标签响应连接编号不一致');
+        return { connection, tags: response.tags, startIoa: request.startIoas.get(connection.conn_id) };
+      }, () => revision === routeRequest.current);
+      if (!checked || revision !== routeRequest.current) return;
+      const devices = checked.map((result) => {
+        if (result.status === 'rejected') throw result.reason;
+        return result.value;
+      });
       const rows = planIec104BatchRoutes({
         sourceTags: iec104Batch.sourceTags,
         devices,
@@ -564,6 +664,40 @@ const DataBus: React.FC = () => {
     () => draftRouteStatuses.filter((item) => item.status === 'ready').map((item) => item.route),
     [draftRouteStatuses],
   );
+  // 跨组提交会包含未展开的映射。按需读取本次新建路由两端与当前编辑组，不预读整个目录。
+  const pairedIds = useMemo(() => [...new Set(readyRoutes
+    .flatMap(({ src, dst }) => [src.conn_id, dst.conn_id])
+    .filter((id): id is number => id !== undefined))], [readyRoutes]);
+  const mappingIds = useMemo(() => {
+    const ids = new Set(pairedIds);
+    if (routeSourceConn) ids.add(routeSourceConn.conn_id);
+    if (routeDestinationConn) ids.add(routeDestinationConn.conn_id);
+    return [...ids];
+  }, [pairedIds, routeSourceConn, routeDestinationConn]);
+  useEffect(() => {
+    if (!routeModalOpen || !connectionsReady) return;
+    const failed = tagDirectory.getSnapshot().failed;
+    void tagDirectory.ensure(mappingIds.filter((id) => !failed.has(id)));
+  }, [connectionsReady, mappingIds, routeModalOpen, tagDirectory]);
+
+  const failedTagIds = mappingIds.filter((id) => tagSnapshot.failed.has(id));
+  const loadingTags = mappingIds.some((id) => !allConnTags.has(id) && !tagSnapshot.failed.has(id));
+  const missingTag = useMemo(() => {
+    const available = new Map<number, Set<string>>();
+    for (const { src, dst } of readyRoutes) {
+      for (const endpoint of [src, dst]) {
+        const id = endpoint.conn_id;
+        if (id === undefined) return endpoint;
+        const tags = allConnTags.get(id);
+        if (!tags) continue;
+        if (!available.has(id)) available.set(id, new Set(tags));
+        if (!available.get(id)?.has(endpoint.tag)) return endpoint;
+      }
+    }
+    return null;
+  }, [allConnTags, readyRoutes]);
+  const tagsUnconfirmed = !!missingTag || pairedIds.some((id) => !allConnTags.has(id));
+  const createBlocked = routeReadOnly || tagsUnconfirmed;
   const existingRouteCount = draftRouteStatuses.filter((item) => item.status === 'existing').length;
   const duplicateRouteCount = draftRouteStatuses.filter((item) => item.status === 'duplicate').length;
   const bidirectionalRouteCount = draftRouteStatuses.filter((item) => item.status === 'bidirectional').length;
@@ -579,7 +713,7 @@ const DataBus: React.FC = () => {
   }, 0), [routeDirections]);
 
   const submitRouteBatch = useCallback(async (routesToSubmit: DcRoute[]) => {
-    if (submittingRef.current) return;
+    if (createBlocked || submittingRef.current) return;
     if (routesToSubmit.length === 0) {
       messageApi.info('没有新的路由需要创建');
       return;
@@ -600,15 +734,17 @@ const DataBus: React.FC = () => {
       setRouteModalOpen(false);
       await refreshRoutes([...routes, ...routesToSubmit]);
     } catch (e) {
-      messageApi.error(`批量添加路由失败: ${e}`);
+      messageApi.error(`批量添加路由结果未确认，正在重新读取。\n${formatErrorText(e)}`);
+      // 回执丢失时只回读核对，保留草稿并重新标识已存在的路由。
+      await refreshRoutes(routes);
     } finally {
       submittingRef.current = false;
       setRouteSubmitting(false);
     }
-  }, [bidirectionalRouteCount, clear, duplicateRouteCount, existingRouteCount, incompletePairCount, messageApi, refreshRoutes, routes]);
+  }, [bidirectionalRouteCount, clear, duplicateRouteCount, existingRouteCount, incompletePairCount, messageApi, refreshRoutes, createBlocked, routes]);
 
   const handleRouteSubmit = useCallback(async () => {
-    if (submittingRef.current) return;
+    if (createBlocked || submittingRef.current) return;
     if (!routeDirections.some(hasDraftSelection)) {
       messageApi.error('请先配置至少一条路由');
       return;
@@ -652,7 +788,7 @@ const DataBus: React.FC = () => {
       return;
     }
     await submitRouteBatch(readyRoutes);
-  }, [bidirectionalRouteCount, connections, duplicateRouteCount, existingRouteCount, incompletePairCount, messageApi, modal, readyRoutes, routeDirections, selfRouteCount, submitRouteBatch]);
+  }, [bidirectionalRouteCount, connections, duplicateRouteCount, existingRouteCount, incompletePairCount, messageApi, modal, readyRoutes, routeDirections, createBlocked, selfRouteCount, submitRouteBatch]);
 
   const toggleRouteTag = useCallback((side: 'source' | 'destination', tag: string) => {
     const current = side === 'source' ? selectedSourceTags : selectedDestinationTags;
@@ -717,9 +853,6 @@ const DataBus: React.FC = () => {
     updateActiveDirection({ customMappings: customMappings.filter((mapping) => mapping.id !== id) });
   }, [customMappings, updateActiveDirection]);
 
-  const mappingIds = [routeSourceConn, routeDestinationConn].flatMap((connection) => connection ? [connection.conn_id] : []);
-  const failedTagIds = mappingIds.filter((id) => tagSnapshot.failed.has(id));
-  const loadingTags = mappingIds.some((id) => !allConnTags.has(id) && !tagSnapshot.failed.has(id));
   const sourceCandidates = useTagCandidates(routeSourceTags, routeBatchMode === 'ordered' ? sourceTagSearch : '');
   const destinationCandidates = useTagCandidates(routeDestinationTags, routeBatchMode === 'ordered' ? destinationTagSearch : '');
   const filteredSourceTags = sourceCandidates.tags;
@@ -730,7 +863,9 @@ const DataBus: React.FC = () => {
     return `${source ? `${source.module_name}/${source.conn_name}` : '待选源连接'} → ${destination ? `${destination.module_name}/${destination.conn_name}` : '待选目标连接'}`;
   };
   const pairStatusLabel = (status?: string) => status === 'ready' ? '可创建' : status === 'existing' ? '已存在' : status === 'duplicate' ? '本次重复' : status === 'bidirectional' ? '双向不允许' : status === 'self' ? '自环' : '未配对';
-  const pairStatusTag = (status?: string) => <Tag color={status === 'ready' ? 'green' : status === 'self' || status === 'bidirectional' ? 'red' : 'orange'}>{pairStatusLabel(status)}</Tag>;
+  const pairStatusTag = (status?: string) => status === 'ready' && tagsUnconfirmed
+    ? <Tag color="orange">待核对标签</Tag>
+    : <Tag color={status === 'ready' ? 'green' : status === 'self' || status === 'bidirectional' ? 'red' : 'orange'}>{pairStatusLabel(status)}</Tag>;
   const previewSameNameMatch = () => {
     if (!activeRouteDirection || submittingRef.current) return;
     const matches = matchSameNameTags(routeSourceTags, routeDestinationTags);
@@ -758,10 +893,12 @@ const DataBus: React.FC = () => {
   ];
 
   const deleteRouteBatch = useCallback(async (routesToDelete: DcRoute[], successText: string) => {
+    if (routeReadOnly || deletingRef.current || submittingRef.current) return;
     if (routesToDelete.length === 0) {
       messageApi.info('没有可删除的路由');
       return;
     }
+    deletingRef.current = true;
     setRouteDeleting(true);
     try {
       await api.dcDeleteRoutes(routesToDelete);
@@ -770,11 +907,13 @@ const DataBus: React.FC = () => {
       const deleted = new Set(routesToDelete.map(routeKey));
       await refreshRoutes(routes.filter((route) => !deleted.has(routeKey(route))));
     } catch (e) {
-      messageApi.error(`删除路由失败: ${e}`);
+      messageApi.error(`删除路由结果未确认，正在重新读取。\n${formatErrorText(e)}`);
+      await refreshRoutes(routes);
     } finally {
+      deletingRef.current = false;
       setRouteDeleting(false);
     }
-  }, [messageApi, refreshRoutes, routeKey, routes]);
+  }, [messageApi, refreshRoutes, routeKey, routeReadOnly, routes]);
 
   const handleDeleteRoute = useCallback(async (route: DcRoute) => {
     await deleteRouteBatch([route], '路由已删除');
@@ -864,7 +1003,7 @@ const DataBus: React.FC = () => {
     `${connection.module_name} ${connection.conn_name} ${connection.conn_id}`.toLowerCase().includes(connectionSearch.trim().toLowerCase())),
   [connections, connectionSearch]);
   const catalogTags = useMemo(() => filterTags(connTags, catalogTagSearch), [connTags, catalogTagSearch]);
-  const canCreateFromConnection = Boolean(selectedConn && !isControlOrchestratorConnection(selectedConn));
+  const canCreateFromConnection = !routeReadOnly && Boolean(selectedConn && !isControlOrchestratorConnection(selectedConn));
   const clearRouteFilters = useCallback(() => {
     setSelectedRouteKeys([]);
     setRouteSourceFilter('all');
@@ -886,26 +1025,35 @@ const DataBus: React.FC = () => {
     </li>
   )), [canCreateFromConnection, catalogTags, openCreateRoute]);
 
+  const connectionReadState = useMemo(() => <RemoteReadState label="连接目录" compact
+    loading={loading} error={connectionError} stale={connections.length > 0}
+    onRetry={() => void refreshConnections()} />, [connectionError, connections.length, loading, refreshConnections]);
+  const routeReadState = routesReady ? null : <RemoteReadState label="路由配置" loading={routesLoading}
+    error={routeError} compact={visibleRoutes.length > 0 || routeModalOpen} stale={visibleRoutes.length > 0}
+    onRetry={() => void refreshRoutes(routes)} />;
+  const showRealtimeTable = connectionsReady && (connections.length === 0
+    || (realtime && (!realtime.error || filteredRealtimeData.length > 0)));
+
   const connectionPanel = useMemo(() => (
     <Card
       className="data-bus-connection-card"
-      title={<Space size={8}><span>连接与标签</span><Tag>{connections.length}</Tag></Space>}
+      title={<Space size={8}><span>连接与标签</span>{(connectionsReady || connections.length > 0) && <Tag>{connections.length}</Tag>}</Space>}
       size="small"
       extra={<Space size={0}><Button type="text" size="small" title="刷新连接列表" aria-label="刷新连接列表" icon={<ReloadOutlined aria-hidden />} loading={loading} onClick={() => void refreshConnections()} /><Button type="text" size="small" title="收起连接目录" aria-label="收起连接目录" icon={<MenuFoldOutlined />} onClick={toggleCatalog} /></Space>}
       styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 } }}
       style={{ height: '100%', display: 'flex', flexDirection: 'column' }}
     >
-      <div className="data-bus-catalog-hint"><Text type="secondary">连接与标签由协议/控制页面自动同步，选择后可作为路由源。</Text></div>
+      {connectionsReady ? <div className="data-bus-catalog-hint"><Text type="secondary">连接与标签由协议/控制页面自动同步，选择后可作为路由源。</Text></div> : connectionReadState}
       <div className="data-bus-connection-search"><Input aria-label="搜索连接" placeholder="搜索连接名称、模块或编号" prefix={<SearchOutlined />} allowClear value={connectionSearch} onChange={(event) => setConnectionSearch(event.target.value)} /></div>
       <div className="data-bus-connection-list" aria-label="连接列表" aria-busy={loading}>
         {filteredConnections.map((item) => {
           const active = item.conn_id === selectedConnId;
-          return <button key={item.conn_id} type="button" className={`data-bus-connection-item${active ? ' is-active' : ''}`} aria-pressed={active} onClick={() => { setSelectedConnId(item.conn_id); setCatalogTagSearch(''); }}>
+          return <button key={item.conn_id} type="button" className={`data-bus-connection-item${active ? ' is-active' : ''}`} aria-pressed={active} disabled={!connectionsReady} onClick={() => { setSelectedConnId(item.conn_id); setCatalogTagSearch(''); }}>
             <span className="data-bus-connection-heading"><Text strong>{item.conn_name}</Text><Tag color="blue">{item.module_name}</Tag></span>
             <Text type="secondary" style={{ fontSize: 12 }}>编号 {item.conn_id} · {describeTagCount(item, tagSnapshot)}</Text>
           </button>;
         })}
-        {filteredConnections.length === 0 && <div className="data-bus-catalog-empty"><Text type="secondary">{loading ? '正在加载连接…' : connections.length ? '没有匹配的连接' : '暂无已注册连接，请先在协议页面配置连接'}</Text>{connectionSearch && <Button type="link" size="small" onClick={() => setConnectionSearch('')}>清空搜索</Button>}</div>}
+        {connectionsReady && filteredConnections.length === 0 && <div className="data-bus-catalog-empty"><Text type="secondary">{connections.length ? '没有匹配的连接' : '暂无已注册连接，请先在协议页面配置连接'}</Text>{connectionSearch && <Button type="link" size="small" onClick={() => setConnectionSearch('')}>清空搜索</Button>}</div>}
       </div>
       <div className="data-bus-tag-directory">
         <div className="data-bus-tag-header"><Text strong>{selectedConn ? selectedConn.conn_name : '标签目录'}</Text>{selectedConn && allConnTags.has(selectedConn.conn_id) && <Tag>{catalogTags.length} / {connTags.length} 个标签</Tag>}</div>
@@ -913,16 +1061,16 @@ const DataBus: React.FC = () => {
         <div className="data-bus-tag-search"><Input aria-label="搜索当前连接标签" placeholder="搜索当前连接标签" prefix={<SearchOutlined />} allowClear value={catalogTagSearch} onChange={(event) => setCatalogTagSearch(event.target.value)} /></div>
         <ul className="data-bus-tag-list" aria-label="标签目录">
           {catalogRows}
-          {selectedConn && !allConnTags.has(selectedConn.conn_id)
+          {connectionsReady && (selectedConn && !allConnTags.has(selectedConn.conn_id)
             ? <li className="data-bus-catalog-empty">{tagSnapshot.failed.has(selectedConn.conn_id)
               ? <Button size="small" onClick={() => void tagDirectory.ensure([selectedConn.conn_id])}>读取标签失败，重试</Button>
               : '正在读取标签…'}</li>
-            : catalogTags.length === 0 && <li className="data-bus-catalog-empty"><Text type="secondary">{catalogTagSearch ? '没有匹配的标签' : selectedConn ? '该连接暂无已同步标签' : '请选择一个连接'}</Text>{catalogTagSearch && <Button type="link" size="small" onClick={() => setCatalogTagSearch('')}>清空搜索</Button>}</li>}
+            : catalogTags.length === 0 && <li className="data-bus-catalog-empty"><Text type="secondary">{catalogTagSearch ? '没有匹配的标签' : selectedConn ? '该连接暂无已同步标签' : '请选择一个连接'}</Text>{catalogTagSearch && <Button type="link" size="small" onClick={() => setCatalogTagSearch('')}>清空搜索</Button>}</li>)}
         </ul>
       </div>
     </Card>
   ), [allConnTags, canCreateFromConnection, catalogRows, catalogTagSearch, catalogTags.length, connTags.length, connectionSearch,
-    connections.length, filteredConnections, loading, openCreateRoute, refreshConnections, selectedConn, selectedConnId,
+    connectionReadState, connections.length, connectionsReady, filteredConnections, loading, openCreateRoute, refreshConnections, selectedConn, selectedConnId,
     tagDirectory, tagSnapshot, toggleCatalog]);
 
   return <div style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -936,9 +1084,28 @@ const DataBus: React.FC = () => {
       storageKey="mskdsp.layout.data-bus.config"
     >
       <div style={{ minHeight: 0 }}>{connectionPanel}</div>
-      <Card className="data-bus-route-card" title={<Space size={8}>{catalogCollapsed && <Button type="text" size="small" title="展开连接目录" aria-label="展开连接目录" icon={<MenuUnfoldOutlined />} onClick={toggleCatalog} />}<span>路由配置</span><Tag color="blue">{visibleRoutes.length}</Tag>{retainedRoute && <Tag color="warning">未保存 · 草稿已暂存</Tag>}</Space>} size="small" extra={<div className="data-bus-route-actions"><Button icon={<ReloadOutlined aria-hidden />} onClick={() => { void refreshConnections(); void refreshRoutes(routes); }}>刷新</Button><Button type="primary" disabled={loading} icon={<PlusOutlined aria-hidden />} onClick={() => openCreateRoute()}>{retainedRoute ? '继续编辑路由草稿' : '新增路由'}</Button>{visibleRoutes.length > 0 && <Dropdown menu={{ items: [{ key: 'delete-all', label: '全部删除', danger: true, disabled: routeDeleting }], onClick: ({ key }) => { if (key === 'delete-all') handleDeleteAllRoutes(); } }} trigger={['click']}><Button aria-label="更多路由操作" title="更多路由操作" icon={<EllipsisOutlined />} /></Dropdown>}</div>} styles={{ body: { padding: 0 } }}>
+      <Card className="data-bus-route-card" size="small" styles={{ body: { padding: 0 } }}
+        title={<Space size={8}>
+          {catalogCollapsed && <Button type="text" size="small" title="展开连接目录" aria-label="展开连接目录" icon={<MenuUnfoldOutlined />} onClick={toggleCatalog} />}
+          <span>路由配置</span>{(routesReady || visibleRoutes.length > 0) && <Tag color="blue">{visibleRoutes.length}</Tag>}
+          {retainedRoute && <Tag color="warning">未保存 · 草稿已暂存</Tag>}
+        </Space>}
+        extra={<div className="data-bus-route-actions">
+          <Button icon={<ReloadOutlined aria-hidden />} loading={loading || routesLoading}
+            disabled={loading || routesLoading || routeSubmitting || routeDeleting}
+            onClick={() => { void refreshConnections(); void refreshRoutes(routes); }}>刷新</Button>
+          <Button type="primary" disabled={routeReadOnly} icon={<PlusOutlined aria-hidden />} onClick={() => openCreateRoute()}>{retainedRoute ? '继续编辑路由草稿' : '新增路由'}</Button>
+          {visibleRoutes.length > 0 && <Dropdown disabled={routeReadOnly} menu={{
+            items: [{ key: 'delete-all', label: '全部删除', danger: true, disabled: routeReadOnly }],
+            onClick: ({ key }) => { if (key === 'delete-all') handleDeleteAllRoutes(); },
+          }} trigger={['click']}>
+            <Button disabled={routeReadOnly} aria-label="更多路由操作" title="更多路由操作" icon={<EllipsisOutlined />} />
+          </Dropdown>}
+        </div>}>
         <div className="data-bus-route-hint"><Text type="secondary">源点最新值 → 目标点</Text><Tooltip title="同一对点位不允许同时配置两个方向。控制编排自动维护的内部路由不在本页显示。已配置不代表正在转发。"><Button type="text" size="small" aria-label="路由规则说明" icon={<InfoCircleOutlined />} /></Tooltip>{can('realtime') && <Button type="link" size="small" onClick={() => { const next = new URLSearchParams(searchParams); next.set(DATA_BUS_VIEW_QUERY_KEY, 'monitor'); setSearchParams(next, { replace: true }); }}>查看运行数据</Button>}</div>
         {can('workspace.manage') && <div className="data-bus-route-hint"><Tag color="gold">离线工作区</Tag><Text>{workspace?.workspace_name ?? '未命名工作区'}</Text><Text type="secondary">仅修改本地工作区，不会自动下发到设备；可从顶部导出配置。</Text></div>}
+        {catalogCollapsed && connectionReadState}
+        {routeReadState}
         {visibleRoutes.length > 0 ? <><div className="route-filter-toolbar">
           <Select<number | 'all'>
             value={routeSourceFilter}
@@ -973,27 +1140,41 @@ const DataBus: React.FC = () => {
           </Button>
           <Text type="secondary" className="route-filter-count">显示 {filteredRoutes.length} / 共 {visibleRoutes.length} 条</Text>
         </div>
-        {selectedRouteKeys.length > 0 && <div className="data-bus-route-selection"><Text>已选 {selectedRouteKeys.length} 条</Text><Button danger size="small" icon={<DeleteOutlined />} loading={routeDeleting} onClick={handleDeleteSelectedRoutes}>删除选中</Button><Button type="text" size="small" onClick={() => setSelectedRouteKeys([])}>取消选择</Button></div>}
+        {selectedRouteKeys.length > 0 && <div className="data-bus-route-selection"><Text>已选 {selectedRouteKeys.length} 条</Text><Button danger size="small" icon={<DeleteOutlined />} loading={routeDeleting} disabled={routeReadOnly} onClick={handleDeleteSelectedRoutes}>删除选中</Button><Button type="text" size="small" onClick={() => setSelectedRouteKeys([])}>取消选择</Button></div>}
         <RouteTable
           routes={filteredRoutes}
+          readOnly={routeReadOnly}
           rowKey={routeKey}
           selectedRowKeys={selectedRouteKeys}
           onSelectionChange={setSelectedRouteKeys}
           onDelete={handleDeleteRoute}
           onClearFilters={clearRouteFilters}
         />
-        </> : <div className="data-bus-route-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<Space orientation="vertical" size={8}><Text strong>尚未配置路由</Text><Text type="secondary">将源点位的数据转发到目标点位</Text><Text type="secondary">从左侧选择连接或点位，或直接新增批量映射。</Text></Space>}><Button type="primary" icon={<PlusOutlined />} onClick={() => openCreateRoute()}>新增第一条路由</Button></Empty></div>}
+        </> : routesReady && connectionsReady && <div className="data-bus-route-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<Space orientation="vertical" size={8}><Text strong>尚未配置路由</Text><Text type="secondary">将源点位的数据转发到目标点位</Text><Text type="secondary">从左侧选择连接或点位，或直接新增批量映射。</Text></Space>}><Button type="primary" disabled={routeReadOnly} icon={<PlusOutlined />} onClick={() => openCreateRoute()}>新增第一条路由</Button></Empty></div>}
       </Card>
-    </ResizableSplit> : <Card title={<Space size={8}><span>实时值</span><Tag color={autoRefresh ? 'green' : 'default'} icon={autoRefresh ? <SyncOutlined spin /> : undefined}>{autoRefresh ? '自动刷新 3 秒' : '已暂停'}</Tag></Space>} size="small" extra={<Space><Text type="secondary" style={{ fontSize: 12 }}>{lastRealtimeAt ? `上次更新 ${formatTimestamp(lastRealtimeAt)}` : '尚未更新'}</Text><Switch checked={autoRefresh} checkedChildren="自动" unCheckedChildren="暂停" onChange={setAutoRefresh} /><Button icon={<ReloadOutlined aria-hidden />} loading={realtimeLoading} onClick={() => void refreshRealtime()}>刷新</Button></Space>} styles={{ body: { padding: 0, minHeight: 0 } }} style={{ flex: 1, minHeight: 0 }}>
-      <div style={{ padding: '12px 16px', display: 'flex', gap: 12, borderBottom: '1px solid #3e3e42' }}><Select value={monitorConnId} onChange={setMonitorConnId} style={{ width: 220 }} options={[{ value: 'all', label: '全部连接' }, ...connections.map((conn) => ({ value: conn.conn_id, label: `${conn.module_name}/${conn.conn_name}` }))]} /><Input allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} prefix={<SearchOutlined />} placeholder="筛选标签或连接编号" value={monitorSearch} onChange={(event) => setMonitorSearch(event.target.value)} style={{ maxWidth: 320 }} /><Text type="secondary" style={{ marginLeft: 'auto', alignSelf: 'center', fontSize: 12 }}>共 {filteredRealtimeData.length} 条快照</Text></div>
-      <Table rowKey="key" columns={realtimeColumns} dataSource={filteredRealtimeData} pagination={false} size="middle" scroll={{ x: 1100, y: 'calc(100vh - 290px)' }} locale={{ emptyText: connections.length ? '暂无最新值，请确认目标连接已启动并产生数据' : '暂无已注册连接' }} />
+    </ResizableSplit> : <Card title={<Space size={8}>
+      <span>实时值</span><Tag color={autoRefresh ? 'green' : 'default'} icon={autoRefresh ? <SyncOutlined spin /> : undefined}>
+        {autoRefresh ? '自动刷新 3 秒' : '已暂停'}
+      </Tag>
+    </Space>} size="small" extra={<Space>
+      <Text type="secondary" style={{ fontSize: 12 }}>{lastRealtimeAt ? `上次更新 ${formatTimestamp(lastRealtimeAt)}` : '尚未更新'}</Text>
+      <Switch checked={autoRefresh} checkedChildren="自动" unCheckedChildren="暂停" onChange={setAutoRefresh} />
+      <Button icon={<ReloadOutlined aria-hidden />} loading={loading || (monitoring && realtimeLoading)}
+        disabled={loading || (monitoring && realtimeLoading)}
+        onClick={() => { if (monitoring) refreshRealtime(); else void refreshConnections(); }}>刷新</Button>
+    </Space>} styles={{ body: { padding: 0, minHeight: 0 } }} style={{ flex: 1, minHeight: 0 }}>
+      {connectionReadState}
+      {monitoring && <RemoteReadState label="实时值" loading={(!realtime && (autoRefresh || realtimeLoading)) || (realtimeLoading && !!realtime?.error)}
+        error={realtime?.error} stale={realtime?.stale} compact={realtimeUpdates.length > 0} onRetry={refreshRealtime} />}
+      <div style={{ padding: '12px 16px', display: 'flex', gap: 12, borderBottom: '1px solid #3e3e42' }}><Select disabled={!connectionsReady} value={monitorConnId} onChange={setMonitorConnId} style={{ width: 220 }} options={[{ value: 'all', label: '全部连接' }, ...connections.map((conn) => ({ value: conn.conn_id, label: `${conn.module_name}/${conn.conn_name}` }))]} /><Input allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} prefix={<SearchOutlined />} placeholder="筛选标签或连接编号" value={monitorSearch} onChange={(event) => setMonitorSearch(event.target.value)} style={{ maxWidth: 320 }} />{showRealtimeTable && <Text type="secondary" style={{ marginLeft: 'auto', alignSelf: 'center', fontSize: 12 }}>共 {filteredRealtimeData.length} 条快照</Text>}</div>
+      {showRealtimeTable && <Table rowKey="key" columns={realtimeColumns} dataSource={filteredRealtimeData} pagination={false} size="middle" scroll={{ x: 1100, y: 'calc(100vh - 290px)' }} locale={{ emptyText: connections.length ? '暂无最新值，请确认目标连接已启动并产生数据' : '暂无已注册连接' }} />}
     </Card>}
     <Modal
       title={<Space>批量新增路由{routeDirty && <Tag color="warning">未保存 · 草稿已暂存</Tag>}</Space>}
       className="route-mapping-modal"
       open={routeModalOpen && !iec104Batch}
       onOk={() => void handleRouteSubmit()}
-      okText={readyRoutes.length > 0 ? `创建 ${readyRoutes.length} 条新路由` : '创建路由'}
+      okText={tagsUnconfirmed ? '标签待核对' : readyRoutes.length > 0 ? `创建 ${readyRoutes.length} 条新路由` : '创建路由'}
       cancelText="取消"
       confirmLoading={routeSubmitting}
       onCancel={closeRouteModal}
@@ -1001,14 +1182,14 @@ const DataBus: React.FC = () => {
       maskClosable={!routeSubmitting}
       keyboard={!routeSubmitting}
       cancelButtonProps={{ disabled: routeSubmitting, autoInsertSpace: false }}
-      okButtonProps={{ disabled: routeSubmitting }}
+      okButtonProps={{ disabled: createBlocked }}
       styles={{ body: { padding: 0 } }}
       style={{ top: 24 }}
       width={1280}
       destroyOnClose
       footer={(_, { OkBtn, CancelBtn }) => <div className="route-modal-footer">
         <div className="route-total-summary" aria-live="polite">
-          <Text>共 {routeDirections.length} 组 · 可创建 <Text strong>{readyRoutes.length}</Text> 条路由</Text>
+          <Text>共 {routeDirections.length} 组 · {tagsUnconfirmed ? '待核对' : '可创建'} <Text strong>{readyRoutes.length}</Text> 条路由</Text>
           {existingRouteCount + duplicateRouteCount > 0 && <Tag color="orange">重复 {existingRouteCount + duplicateRouteCount} 条</Tag>}
           {bidirectionalRouteCount + selfRouteCount > 0 && <Tag color="red">冲突 {bidirectionalRouteCount + selfRouteCount} 条</Tag>}
           {incompletePairCount > 0 && <Tag color="orange">未配对 {incompletePairCount} 个</Tag>}
@@ -1046,6 +1227,7 @@ const DataBus: React.FC = () => {
           <Text type="secondary" className="route-group-sidebar-hint">各组草稿独立保留，创建时统一提交。</Text>
         </nav>
         <section ref={groupEditorRef} className="route-group-editor" aria-label="当前映射组配置">
+        {routeReadState}
         <div className="route-group-editor-heading">
           <div><Text strong>配置映射组 {routeDirections.findIndex((group) => group.id === activeRouteDirectionId) + 1}</Text><Text type="secondary">选择连接和点位，完成本组映射。</Text></div>
           <Button danger icon={<DeleteOutlined aria-hidden />} onClick={removeActiveDirection} disabled={routeSubmitting || !activeRouteDirection || routeDirections.length <= 1}>删除当前组</Button>
@@ -1060,7 +1242,7 @@ const DataBus: React.FC = () => {
           {routeBatchMode === 'ordered' && routeDestinationConn?.module_name === 'IEC104' && (
             <Button
               disabled={!routeSourceConn || routeSourceConn.conn_id === routeDestinationConn.conn_id
-                || selectedSourceTags.length === 0 || routeSubmitting}
+                || selectedSourceTags.length === 0 || routeReadOnly}
               onClick={() => void openIec104Batch()}
             >
               按样板批量映射
@@ -1096,6 +1278,11 @@ const DataBus: React.FC = () => {
           </div>
         </div>
 
+        {batchReadError && <RemoteReadState compact label="IEC104 点表及路由" loading={false}
+          error={batchReadError} onRetry={routeReadOnly ? undefined : () => void openIec104Batch()} />}
+        {missingTag && <Alert type="warning" showIcon
+          title={`连接 ${missingTag.module_name}/${missingTag.conn_name} 已无标签“${missingTag.tag}”`}
+          description="请重新选择标签，或暂存草稿后刷新连接目录。当前配对已保留。" />}
         {loadingTags && <Text type="secondary">正在读取连接标签…</Text>}
         {failedTagIds.length > 0 && <Button size="small" danger onClick={() => void tagDirectory.ensure(failedTagIds)}>
           连接标签读取失败，重试
@@ -1239,6 +1426,7 @@ const DataBus: React.FC = () => {
         connections={selectableConnections}
         points={iec104Batch.points}
         existingRoutes={routes}
+        routeReadState={routeReadState}
         allConnTags={allConnTags}
         failedTagIds={tagSnapshot.failed}
         loadTags={tagDirectory.ensure}

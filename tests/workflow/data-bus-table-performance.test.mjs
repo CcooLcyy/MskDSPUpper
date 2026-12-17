@@ -95,3 +95,13 @@ test('路由单行删除须确认并传回原始路由，空结果可清空筛�
   empty.table.locale.emptyText.props.children.props.onClick();
   assert.equal(cleared, true);
 });
+
+test('读取失败时保留虚拟表格，禁止从旧快照确认单行删除', async () => {
+  const routes = makeRoutes(2);
+  const { table } = render(routes, { readOnly: true, onDelete: () => assert.fail('旧快照不能删除') });
+  const action = table.columns.find((column) => column.key === 'action');
+  const confirm = action.render(null, table.dataSource[0], 0);
+  assert.equal(confirm.props.disabled, true);
+  assert.equal(confirm.props.children.props.disabled, true);
+  await confirm.props.onConfirm();
+});

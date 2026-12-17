@@ -1,0 +1,512 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { Module } from 'node:module';
+import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import * as views from '../../src/components/data-bus/data-bus-view.ts';
+import * as routeDraft from '../../src/pages/DataBus/route-draft.ts';
+import * as tags from '../../src/pages/DataBus/tag-directory.ts';
+import * as pointValue from '../../src/utils/control-point-value.ts';
+import * as target from '../../src/utils/module-ops-connection.ts';
+import { formatErrorText } from '../../src/utils/runtime-restart.ts';
+import * as connectionReads from '../../src/utils/data-center-reads.ts';
+import * as confirmations from '../../src/utils/read-confirmations.ts';
+
+// 复用配置页及协议轮询用例的内存 TSX 夹具做法。保留页面真实处理器，只替换外部读取、组件和时钟。
+function fixture(t, page, reads, search = '') {
+  const filename = fileURLToPath(new URL('../../src/pages/' + page + '/index.tsx', import.meta.url));
+  const calls = [];
+  const timers = new Set();
+  const drafts = new Map();
+  const messages = { error() {}, success() {}, warning() {}, info() {} };
+  const api = new Proxy(reads, { get: (methods, key) => (...args) => {
+    calls.push(key);
+    return methods[key](...args);
+  } });
+  const slots = [];
+  const effects = [];
+  let cursor;
+  let nodes;
+  const changed = (slot, deps) => !slot || !deps || deps.some((dep, i) => !Object.is(dep, slot.deps[i]));
+  const hooks = {
+    useContext: () => null,
+    useSyncExternalStore: (_, snapshot) => snapshot(),
+    useState(initial) {
+      const slot = slots[cursor++] ??= { value: typeof initial === 'function' ? initial() : initial };
+      return [slot.value, (next) => { slot.value = typeof next === 'function' ? next(slot.value) : next; }];
+    },
+    useRef(initial) { return slots[cursor++] ??= { current: initial }; },
+    useMemo(create, deps) {
+      const id = cursor++;
+      if (changed(slots[id], deps)) slots[id] = { deps, value: create() };
+      return slots[id].value;
+    },
+    useCallback: (fn, deps) => hooks.useMemo(() => fn, deps),
+    useLayoutEffect: (fn, deps) => hooks.useEffect(fn, deps),
+    useEffect(fn, deps) {
+      const id = cursor++;
+      if (changed(slots[id], deps)) effects.push(() => {
+        slots[id]?.cleanup?.();
+        slots[id] = { deps, cleanup: fn() };
+      });
+    },
+  };
+  const jsx = (type, props) => ({ type, props });
+  const dialogs = [];
+  const modal = {
+    confirm(options) {
+      const dialog = { ...options, destroyed: false, destroy() { dialog.destroyed = true; } };
+      dialogs.push(dialog);
+      return dialog;
+    },
+  };
+  const widgets = new Proxy({
+    App: { useApp: () => ({ modal }) }, message: { useMessage: () => [messages, null] },
+    Typography: { Text: 'Text', Title: 'Title' },
+  }, { get: (widgets, name) => widgets[name] ?? name });
+  const draft = { read: (key) => drafts.get(key), write: (key, value) => drafts.set(key, value), clear: (key) => drafts.delete(key) };
+  const modules = {
+    react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx }, antd: widgets,
+    'react-router-dom': { useSearchParams: () => [new URLSearchParams(search)] },
+    '../../adapters': { api }, '../../offline/app-mode-context': { useAppMode: () => ({ can: () => true }) },
+    '../../auth/platform-auth-api': { isPlatformDesktop: () => true },
+    '../../drafts/config-drafts': { useConfigDraft: () => draft, useHasConfigDraft: () => drafts.size > 0 },
+    '../../components/RemoteReadState': { default: 'RemoteReadState' },
+    '../../components/interaction/use-pointer-reorder': { usePointerReorder: () => ({}) },
+    '../../components/data-bus/data-bus-view': views, './route-draft': routeDraft, './tag-directory': tags,
+    '../../utils/control-point-value': pointValue, '../../utils/module-ops-connection': target,
+    '../../utils/data-center-reads': connectionReads,
+    '../../utils/read-confirmations': confirmations,
+    '../../utils/runtime-restart': { formatErrorText }, './RouteTable': { default: 'RouteTable' },
+    clock: {
+      setTimeout: (fn) => { timers.add(fn); return fn; }, clearTimeout: (fn) => timers.delete(fn),
+      addEventListener() {}, removeEventListener() {},
+    },
+  };
+  const loaded = new Module(filename);
+  loaded.require = (name) => modules[name] ?? {};
+  const { outputText } = ts.transpileModule(readFileSync(filename, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: false, jsx: ts.JsxEmit.ReactJSX },
+  });
+  loaded._compile('const window = require("clock");\n' + outputText, filename);
+  const walk = (node) => {
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (!node?.props || (node.type === 'Modal' && !node.props.open)) return;
+    nodes.push(node);
+    walk(node.props.children);
+    walk(node.props.extra);
+    if (node.type === 'Modal' && typeof node.props.footer === 'function') {
+      walk(node.props.footer(null, { OkBtn: 'OkBtn', CancelBtn: 'CancelBtn' }));
+    }
+  };
+  const render = () => {
+    cursor = 0;
+    nodes = [];
+    const tree = loaded.exports.default();
+    walk(page === 'AlertsLogs' ? tree.type() : tree);
+    effects.splice(0).forEach((run) => run());
+  };
+  const settle = async () => { render(); await setImmediate(); render(); await setImmediate(); render(); };
+  const find = (type, label) => nodes.find((node) => node.type === type
+    && (label === undefined || node.props.children === label || node.props.label === label))?.props;
+  const poll = async () => {
+    assert.equal(timers.size, 1);
+    const [next] = timers;
+    timers.delete(next);
+    next();
+    await settle();
+  };
+  t.after(() => slots.forEach((slot) => slot.cleanup?.()));
+  render();
+  const navigate = async (next) => { search = next; await settle(); };
+  return { calls, find, settle, timers, poll, drafts, navigate, dialogs };
+}
+
+const connections = Array.from({ length: 60 }, (_, index) => ({
+  conn_id: index + 1, module_name: 'ModbusRTU', conn_name: '逆变器' + (index + 1),
+}));
+
+test('大站单次读取限制并发、保持顺序及部分失败，离开页面后停止派发后续连接', async () => {
+  const pending = Promise.withResolvers();
+  let count = 0;
+  let current = true;
+  const read = connectionReads.readDataCenterConnections(connections, async ({ conn_id }) => {
+    count++;
+    await pending.promise;
+    return conn_id;
+  }, () => current);
+  assert.ok(count > 0 && count <= 8);
+  const dispatched = count;
+  current = false;
+  pending.resolve();
+  assert.equal(await read, null);
+  assert.equal(count, dispatched);
+  const results = await connectionReads.readDataCenterConnections(connections, async ({ conn_id }) => {
+    if (conn_id === 2) throw new Error('连接 2 异常');
+    return conn_id;
+  }, () => true);
+  assert.equal(results.length, 60);
+  assert.equal(results[0].value, 1);
+  assert.equal(results[1].status, 'rejected');
+  assert.equal(results.at(-1).value, 60);
+});
+
+test('数据总线轮询等待整批结束，部分成功只展示当轮数据，全失败保留上次结果', async (t) => {
+  const first = Promise.withResolvers();
+  const methods = {
+    dcListConnections: async () => connections.slice(0, 2),
+    dcListRoutes: async () => [],
+    dcGetLatest: async (id) => {
+      if (id === 2) throw new Error('隧道中断');
+      return first.promise;
+    },
+  };
+  const ui = fixture(t, 'DataBus', methods, 'view=monitor');
+  await ui.settle();
+  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.find('Table'), undefined);
+  ui.find('Button', '刷新').onClick();
+  ui.find('Switch').onChange(false);
+  await ui.settle();
+  ui.find('Switch').onChange(true);
+  await ui.settle();
+  assert.deepEqual(ui.calls, ['dcListConnections', 'dcGetLatest', 'dcGetLatest']);
+  assert.equal(ui.timers.size, 0);
+  first.resolve([{ src_tag: '电压', dst_tag: '并网点' }]);
+  await ui.settle();
+  assert.match(ui.find('RemoteReadState', '实时值').error, /逆变器2/);
+  assert.equal(ui.find('Table').dataSource.length, 1);
+  methods.dcGetLatest = async () => { throw new Error('远程连接中断'); };
+  await ui.poll();
+  assert.equal(ui.find('RemoteReadState', '实时值').stale, true);
+  assert.equal(ui.find('Table').dataSource.length, 1);
+  methods.dcGetLatest = async () => [];
+  ui.find('RemoteReadState', '实时值').onRetry();
+  await ui.settle();
+  assert.deepEqual(ui.find('Table').dataSource, []);
+  assert.equal(ui.calls.filter((key) => key === 'dcGetLatest').length, 6);
+  assert.equal(ui.timers.size, 1);
+});
+
+test('监视和配置来回切换时等待上一批退出，取消队列并丢弃旧结果', async (t) => {
+  const old = Promise.withResolvers();
+  const latest = Promise.withResolvers();
+  const requests = [];
+  let previous = true;
+  const ui = fixture(t, 'DataBus', {
+    dcListConnections: async () => connections.slice(0, 12).map((item) => ({ ...item, tag_count: 0 })),
+    dcListRoutes: async () => [],
+    dcGetLatest: async (id) => {
+      requests.push(id);
+      return previous ? old.promise : latest.promise;
+    },
+  }, 'view=monitor');
+  await ui.settle();
+  const started = requests.length;
+  assert.ok(started > 0 && started <= 8);
+  for (let i = 0; i < 2; i++) {
+    await ui.navigate('view=config');
+    await ui.navigate('view=monitor');
+    ui.find('Button', '刷新').onClick();
+    await ui.settle();
+    assert.equal(requests.length, started);
+    assert.equal(ui.timers.size, 0);
+  }
+  previous = false;
+  old.resolve([{ src_tag: '已离开的监视页' }]);
+  await ui.settle();
+  assert.equal(ui.find('Table'), undefined);
+  assert.equal(requests.length, 2 * started);
+  latest.resolve([{ src_tag: '当前页' }]);
+  await ui.settle();
+  assert.deepEqual(requests.slice(started), connections.slice(0, 12).map((item) => item.conn_id));
+  assert.equal(ui.find('Table').dataSource.length, 12);
+  assert.ok(ui.find('Table').dataSource.every((item) => item.src_tag === '当前页'));
+  assert.equal(ui.timers.size, 1);
+});
+
+test('编排列表初读和刷新失败不能执行或删除，重读成功后恢复选择且不重放写操作', async (t) => {
+  const first = Promise.withResolvers();
+  const methods = { controlOrchestratorListSequences: () => first.promise };
+  const ui = fixture(t, 'ControlOrchestrator', methods);
+  assert.equal(ui.find('Button', '新建编排').disabled, true);
+  assert.equal(ui.find('Table'), undefined);
+  await ui.settle();
+  first.resolve([{ sequence_name: '当前编排', steps: [] }]);
+  await ui.settle();
+  assert.equal(ui.find('Button', '执行').disabled, false);
+  methods.controlOrchestratorListSequences = async () => { throw new Error('远程连接中断'); };
+  ui.find('Button', '刷新').onClick();
+  await ui.settle();
+  assert.equal(ui.find('RemoteReadState', '控制编排').stale, true);
+  assert.equal(ui.find('Button', '执行').disabled, true);
+  assert.equal(ui.find('Button', '删除').disabled, true);
+  methods.controlOrchestratorListSequences = async () => [];
+  ui.find('RemoteReadState', '控制编排').onRetry();
+  await ui.settle();
+  assert.deepEqual(ui.find('Table').dataSource, []);
+  assert.equal(ui.find('Button', '新建编排').disabled, false);
+  assert.deepEqual(ui.calls, Array(3).fill('controlOrchestratorListSequences'));
+});
+
+test('编排点名只在编辑时读取，重试保留名称，跳过已知零点名连接', async (t) => {
+  const methods = {
+    controlOrchestratorListSequences: async () => [],
+    dcListConnections: async () => { throw new Error('连接目录暂时不可用'); },
+    dcGetConnTags: async (id) => ({ conn_id: id, tags: ['功率'] }),
+  };
+  const ui = fixture(t, 'ControlOrchestrator', methods);
+  await ui.settle();
+  assert.deepEqual(ui.calls, ['controlOrchestratorListSequences']);
+  ui.find('Button', '新建编排').onClick();
+  await ui.settle();
+  assert.equal(ui.find('Modal').okButtonProps.disabled, true);
+  ui.find('Input').onChange({ target: { value: '保留的编排名称' } });
+  await ui.settle();
+  methods.dcListConnections = async () => [{ ...connections[0], tag_count: 0 }, connections[1]];
+  ui.find('RemoteReadState', '连接和点名').onRetry();
+  await ui.settle();
+  assert.equal(ui.find('Modal').okButtonProps.disabled, false);
+  assert.equal(ui.find('Input').value, '保留的编排名称');
+  assert.deepEqual(ui.calls, ['controlOrchestratorListSequences', 'dcListConnections', 'dcListConnections', 'dcGetConnTags']);
+});
+
+test('计算分组和路由必须同时读完，失败保留分组草稿且重试不保存', async (t) => {
+  const methods = {
+    calcListGroups: async () => [{ config: { group_name: '计算组', items: [] } }],
+    dcListRoutes: async () => { throw new Error('路由不可用'); },
+    dcListConnections: async () => [],
+  };
+  const ui = fixture(t, 'Calc', methods);
+  assert.equal(ui.find('Button', '新建分组').disabled, true);
+  await ui.settle();
+  assert.equal(ui.find('Table'), undefined);
+  assert.match(ui.find('RemoteReadState', '计算配置及路由').error, /路由不可用/);
+  methods.dcListRoutes = async () => [];
+  ui.find('RemoteReadState', '计算配置及路由').onRetry();
+  await ui.settle();
+  ui.find('Button', '新建分组').onClick();
+  await ui.settle();
+  ui.find('Input').onChange({ target: { value: '保留的名称' } });
+  await ui.settle();
+  ui.find('Button', '暂存并收起').onClick();
+  await ui.settle();
+  methods.dcListRoutes = async () => { throw new Error('刷新路由失败'); };
+  ui.find('Button', '刷新').onClick();
+  await ui.settle();
+  assert.equal(ui.find('RemoteReadState', '计算配置及路由').stale, true);
+  assert.equal(ui.find('Button', '启动分组').disabled, true);
+  assert.equal(ui.drafts.get('calculation').group.name, '保留的名称');
+  methods.dcListRoutes = async () => [];
+  ui.find('RemoteReadState', '计算配置及路由').onRetry();
+  await ui.settle();
+  ui.find('Button', '继续编辑分组草稿').onClick();
+  await ui.settle();
+  assert.equal(ui.find('Input').value, '保留的名称');
+  assert.deepEqual(ui.calls, Array(4).fill(['calcListGroups', 'dcListRoutes']).flat());
+});
+
+test('计算分组停机回执丢失时只回读，界面状态过期时不能反向启动', async (t) => {
+  let state = 2;
+  const current = () => ({ state, config: { group_name: '计算组', items: [] } });
+  const ui = fixture(t, 'Calc', {
+    calcListGroups: async () => [current()],
+    calcGetGroup: async () => current(),
+    calcStopGroup: async () => { state = 1; throw new Error('回执丢失'); },
+    dcListRoutes: async () => [],
+  });
+  await ui.settle();
+  ui.find('Button', '停止分组').onClick();
+  await ui.settle();
+  assert.equal(ui.find('Button', '启动分组').disabled, false);
+  state = 2;
+  ui.find('Button', '启动分组').onClick();
+  await ui.settle();
+  assert.equal(ui.find('Button', '停止分组').disabled, false);
+  assert.deepEqual(ui.calls.filter(name => /Stop|Start/.test(name)), ['calcStopGroup']);
+});
+
+test('路由加载失败不能展示新增第一条，重试只重读路由，空列表成功后开放新增', async (t) => {
+  const methods = {
+    dcListConnections: async () => [],
+    dcListRoutes: async () => { throw new Error('远程读取失败'); },
+  };
+  const ui = fixture(t, 'DataBus', methods);
+  await ui.settle();
+  assert.equal(ui.find('Button', '新增路由').disabled, true);
+  assert.equal(ui.find('Button', '新增第一条路由'), undefined);
+  methods.dcListRoutes = async () => [];
+  ui.find('RemoteReadState', '路由配置').onRetry();
+  await ui.settle();
+  assert.equal(ui.find('Button', '新增路由').disabled, false);
+  assert.ok(ui.find('Button', '新增第一条路由'));
+  assert.deepEqual(ui.calls, ['dcListConnections', 'dcListRoutes', 'dcListRoutes']);
+});
+
+test('恢复多组路由只核对所需标签，非当前组读取失败阻止整批创建，重试保留草稿且不会写入', async (t) => {
+  const slow = Promise.withResolvers();
+  const ids = [];
+  const writes = [];
+  const methods = {
+    dcListConnections: async () => connections,
+    dcListRoutes: async () => [],
+    dcGetConnTags: async (id) => {
+      ids.push(id);
+      if (id === 4) return slow.promise;
+      return { conn_id: id, tags: ['电压'] };
+    },
+    dcUpsertRoutes: async (routes) => { writes.push(routes); },
+  };
+  const ui = fixture(t, 'DataBus', methods);
+  const directions = [
+    { ...routeDraft.createRouteDirectionDraft(1, 1, 2), sourceTags: ['电压'], destinationTags: ['电压'] },
+    { ...routeDraft.createRouteDirectionDraft(2, 3, 4), mode: 'custom',
+      customMappings: [{ id: 1, sourceTag: '电压', destinationTag: '功率' }] },
+    routeDraft.createRouteDirectionDraft(3, 5, 6),
+  ];
+  ui.drafts.set('routes', { activeId: 1, directions, initial: '[]', connections });
+  await ui.settle();
+  ui.find('Button', '继续编辑路由草稿').onClick();
+  await ui.settle();
+  assert.deepEqual(ids.toSorted((a, b) => a - b), [1, 2, 3, 4]);
+  assert.equal(ui.find('Modal').okButtonProps.disabled, true);
+  ui.find('Modal').onOk();
+  await ui.settle();
+  assert.equal(writes.length, 0);
+  slow.reject(new Error('远程读取失败'));
+  await ui.settle();
+  assert.equal(ui.find('Modal').okButtonProps.disabled, true);
+  ui.find('Modal').onOk();
+  await ui.settle();
+  assert.equal(writes.length, 0);
+  methods.dcGetConnTags = async (id) => { ids.push(id); return { conn_id: id, tags: ['功率'] }; };
+  ui.find('Button', '连接标签读取失败，重试').onClick();
+  await ui.settle();
+  assert.equal(ids.length, 5);
+  assert.equal(ids.at(-1), 4);
+  assert.equal(writes.length, 0);
+  assert.deepEqual(ui.drafts.get('routes').directions, directions);
+  assert.equal(ui.find('Modal').okButtonProps.disabled, false);
+  ui.find('Modal').onOk();
+  await ui.settle();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].length, 2);
+});
+
+test('已成功读取但标签消失时保留原草稿并阻止误写', async (t) => {
+  const ui = fixture(t, 'DataBus', {
+    dcListConnections: async () => connections.slice(0, 2),
+    dcListRoutes: async () => [],
+    dcGetConnTags: async (id) => ({ conn_id: id, tags: ['电压'] }),
+  });
+  const directions = [{ ...routeDraft.createRouteDirectionDraft(1, 1, 2), sourceTags: ['电压'], destinationTags: ['旧标签'] }];
+  ui.drafts.set('routes', { activeId: 1, directions, initial: '[]', connections });
+  await ui.settle();
+  ui.find('Button', '继续编辑路由草稿').onClick();
+  await ui.settle();
+  assert.equal(ui.find('Modal').okButtonProps.disabled, true);
+  assert.match(ui.find('Alert').title, /旧标签/);
+  ui.find('Modal').onOk();
+  await ui.settle();
+  assert.equal(ui.calls.includes('dcUpsertRoutes'), false);
+  assert.deepEqual(ui.drafts.get('routes').directions, directions);
+});
+
+test('重新读取路由或切换目标后，旧的批量删除确认不能提交', async (t) => {
+  const route = { src: { ...connections[0], tag: '电压' }, dst: { ...connections[1], tag: '电压' } };
+  const ui = fixture(t, 'DataBus', {
+    dcListConnections: async () => connections.slice(0, 2).map((conn) => ({ ...conn, tag_count: 0 })),
+    dcListRoutes: async () => [route],
+  });
+  await ui.settle();
+  ui.find('Dropdown').menu.onClick({ key: 'delete-all' });
+  ui.find('Button', '刷新').onClick();
+  await ui.settle();
+  assert.equal(ui.dialogs[0].destroyed, true);
+  await ui.dialogs[0].onOk();
+  ui.find('Dropdown').menu.onClick({ key: 'delete-all' });
+  target.notifyModuleOpsConnectionChange();
+  await ui.dialogs[1].onOk();
+  assert.equal(ui.calls.includes('dcDeleteRoutes'), false);
+});
+
+test('计算分组删除回执丢失后回读空列表，重复确认不会再删除', async (t) => {
+  let groups = [{ state: 1, config: { group_name: '计算组', items: [] } }];
+  const ui = fixture(t, 'Calc', {
+    calcListGroups: async () => groups,
+    dcListRoutes: async () => [],
+    calcDeleteGroup: async () => { groups = []; throw new Error('已删除，回执丢失'); },
+  });
+  await ui.settle();
+  ui.find('Dropdown').menu.onClick({ key: 'delete' });
+  await ui.dialogs[0].onOk();
+  await ui.dialogs[0].onOk();
+  await ui.settle();
+  assert.deepEqual(ui.calls, ['calcListGroups', 'dcListRoutes', 'calcDeleteGroup', 'calcListGroups']);
+  assert.ok(ui.find('Text', '暂无计算分组，请先新建。'));
+  assert.equal(ui.find('Dropdown'), undefined);
+});
+
+test('路由删除响应丢失且回读失败时锁定旧表，重试只读取，不重发删除', async (t) => {
+  const route = { src: { ...connections[0], tag: '电压' }, dst: { ...connections[1], tag: '电压' } };
+  const methods = {
+    dcListConnections: async () => connections.slice(0, 2).map((conn) => ({ ...conn, tag_count: 0 })),
+    dcListRoutes: async () => [route],
+    dcDeleteRoutes: async () => { throw new Error('删除响应丢失'); },
+  };
+  const ui = fixture(t, 'DataBus', methods);
+  await ui.settle();
+  methods.dcListRoutes = async () => { throw new Error('路由暂时不可用'); };
+  await ui.find('RouteTable').onDelete(route);
+  await ui.settle();
+  assert.equal(ui.find('RemoteReadState', '路由配置').stale, true);
+  assert.equal(ui.find('RouteTable').readOnly, true);
+  await ui.find('RouteTable').onDelete(route);
+  methods.dcListRoutes = async () => [];
+  ui.find('RemoteReadState', '路由配置').onRetry();
+  await ui.settle();
+  assert.ok(ui.find('Button', '新增第一条路由'));
+  assert.deepEqual(ui.calls, ['dcListConnections', 'dcListRoutes', 'dcDeleteRoutes', 'dcListRoutes', 'dcListRoutes']);
+});
+
+test('告警在途不重叠，保持旧记录时禁止确认，恢复后才显示成功空态', async (t) => {
+  const first = Promise.withResolvers();
+  const methods = { listAlarms: () => first.promise };
+  const ui = fixture(t, 'AlertsLogs', methods);
+  await ui.settle();
+  assert.equal(ui.find('Table'), undefined);
+  assert.equal(ui.timers.size, 0);
+  first.resolve({ alarms: [{ id: '1' }], target_revision: '7' });
+  await ui.settle();
+  methods.listAlarms = async () => { throw new Error('隧道中断'); };
+  await ui.poll();
+  assert.equal(ui.find('RemoteReadState', '告警日志').stale, true);
+  const table = ui.find('Table');
+  assert.equal(table.columns.at(-1).render(null, table.dataSource[0]).props.disabled, true);
+  methods.listAlarms = async () => ({ alarms: [], target_revision: '7' });
+  ui.find('RemoteReadState', '告警日志').onRetry();
+  await ui.settle();
+  assert.deepEqual(ui.find('Table').dataSource, []);
+  assert.deepEqual(ui.calls, ['listAlarms', 'listAlarms', 'listAlarms']);
+});
+
+test('告警目标变更后移除所有旧行，停止定时轮询，手动重读不带旧版本', async (t) => {
+  const revisions = [];
+  const ui = fixture(t, 'AlertsLogs', {
+    listAlarms: async (_, revision) => {
+      revisions.push(revision);
+      if (revision === '7') throw { code: 'target_changed', message: '目标已切换' };
+      return { alarms: [{ id: String(revisions.length) }], target_revision: '7' };
+    },
+  });
+  await ui.settle();
+  await ui.poll();
+  assert.equal(ui.find('Table'), undefined);
+  assert.equal(ui.timers.size, 0);
+  ui.find('RemoteReadState', '告警日志').onRetry();
+  await ui.settle();
+  assert.equal(ui.find('Table').dataSource[0].id, '3');
+  assert.deepEqual(revisions, [null, '7', null]);
+});

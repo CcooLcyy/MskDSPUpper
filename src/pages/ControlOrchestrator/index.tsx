@@ -38,6 +38,8 @@ import {
 } from '../../utils/control-point-value';
 import type { EditablePointValueType } from '../../utils/control-point-value';
 import { useConfigDraft } from '../../drafts/config-drafts';
+import RemoteReadState from '../../components/RemoteReadState';
+import { readDataCenterConnections } from '../../utils/data-center-reads';
 import './index.css';
 
 const { Text } = Typography;
@@ -312,7 +314,10 @@ const ControlOrchestratorPage: React.FC = () => {
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
   const formContainer = useRef<HTMLDivElement>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [readError, setReadError] = useState('');
+  const listRequest = useRef(0);
+  const listReady = !loading && !readError;
   const operationRef = useRef<Operation | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [pendingBinding, setPendingBinding] = useState<PendingBinding | null>(retained?.pendingBinding ?? null);
@@ -328,8 +333,10 @@ const ControlOrchestratorPage: React.FC = () => {
   const [endpointError, setEndpointError] = useState('');
   const [endpointLoading, setEndpointLoading] = useState(false);
   const endpointLoadingRef = useRef(false);
+  const endpointRequest = useRef(0);
   const busy = operation !== null;
-  const formLocked = busy;
+  const formLocked = busy || !listReady;
+  const pointsLocked = formLocked || endpointLoading || !!endpointError;
   const saving = operation === 'saving';
   const executing = operation === 'executing';
   const deleting = operation === 'deleting';
@@ -345,7 +352,7 @@ const ControlOrchestratorPage: React.FC = () => {
   }, [baseline, clear, dirty, draft, editorConfig, pendingBinding, write]);
 
   const acquire = (next: Operation) => {
-    if (operationRef.current) return false;
+    if (operationRef.current || !listReady) return false;
     operationRef.current = next;
     setOperation(next);
     return true;
@@ -353,45 +360,76 @@ const ControlOrchestratorPage: React.FC = () => {
   const release = () => { operationRef.current = null; setOperation(null); };
 
   const refresh = useCallback(async () => {
+    const request = ++listRequest.current;
     setLoading(true);
+    setReadError('');
     try {
       const next = await api.controlOrchestratorListSequences();
+      if (request !== listRequest.current) return;
       setConfigs(next);
       setSelectedName((current) => current && next.some((item) => item.sequence_name === current) ? current : next[0]?.sequence_name ?? null);
     } catch (error) {
+      if (request !== listRequest.current) return;
       console.error('控制编排列表加载失败', error);
-      messageApi.error(`加载编排失败：${errorText(error)}`);
-    } finally { setLoading(false); }
-  }, [messageApi]);
-  useEffect(() => { void refresh(); }, [refresh]);
+      setReadError(errorText(error) || '未能读取控制编排');
+    } finally { if (request === listRequest.current) setLoading(false); }
+  }, []);
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => { if (active) void refresh(); });
+    return () => { active = false; listRequest.current++; };
+  }, [refresh]);
 
   const refreshEndpointOptions = useCallback(async () => {
     if (endpointLoadingRef.current) return;
+    const request = ++endpointRequest.current;
+    const current = () => request === endpointRequest.current;
     endpointLoadingRef.current = true;
     setEndpointLoading(true);
     setEndpointError('');
     try {
-      const nextConnections = await api.dcListConnections();
-      const tagEntries = await Promise.all(nextConnections.map(async (connection) => {
-        try {
-          return { id: connection.conn_id, tags: (await api.dcGetConnTags(connection.conn_id)).tags, error: '' };
-        } catch (error) {
-          console.error('控制编排连接点名加载失败', { connection: connection.conn_name, error });
-          return { id: connection.conn_id, tags: [] as string[], error: errorText(error) };
+      const nextConnections = await api.dcListConnections(true);
+      const results = await readDataCenterConnections(nextConnections, async (connection) => {
+        if (connection.tag_count === 0) return [];
+        const tags = await api.dcGetConnTags(connection.conn_id);
+        if (tags.conn_id !== connection.conn_id) throw new Error('点名响应连接编号不一致');
+        return tags.tags;
+      }, current);
+      if (!results || !current()) return;
+      const tags = new Map<number, string[]>();
+      const failures = new Map<number, string>();
+      results.forEach((result, index) => {
+        const connection = nextConnections[index];
+        if (result.status === 'fulfilled') tags.set(connection.conn_id, result.value);
+        else {
+          console.error('控制编排连接点名加载失败', { connection: connection.conn_name, error: result.reason });
+          failures.set(connection.conn_id, errorText(result.reason));
         }
-      }));
+      });
       setConnections(nextConnections);
-      setConnectionTags(new Map(tagEntries.map((entry) => [entry.id, entry.tags])));
-      setTagLoadErrors(new Map(tagEntries.filter((entry) => entry.error).map((entry) => [entry.id, entry.error])));
+      setConnectionTags(tags);
+      setTagLoadErrors(failures);
     } catch (error) {
-      setEndpointError(`连接列表加载失败：${errorText(error)}`);
+      if (!current()) return;
+      setEndpointError(errorText(error) || '未能读取连接列表');
       console.error('控制编排连接列表加载失败', error);
     } finally {
-      endpointLoadingRef.current = false;
-      setEndpointLoading(false);
+      if (current()) {
+        endpointLoadingRef.current = false;
+        setEndpointLoading(false);
+      }
     }
   }, []);
-  useEffect(() => { if (modalOpen) void refreshEndpointOptions(); }, [modalOpen, refreshEndpointOptions]);
+  useEffect(() => {
+    if (!modalOpen) return;
+    let active = true;
+    queueMicrotask(() => { if (active) void refreshEndpointOptions(); });
+    return () => {
+      active = false;
+      endpointRequest.current++;
+      endpointLoadingRef.current = false;
+    };
+  }, [modalOpen, refreshEndpointOptions]);
 
   const moduleOptions = useMemo(() => {
     const names = new Set(connections.map((connection) => connection.module_name));
@@ -425,10 +463,10 @@ const ControlOrchestratorPage: React.FC = () => {
     setErrors({});
   };
   const openEditor = (config: ControlOrchestratorWorkflowConfig | null) => {
-    if (operationRef.current || dirty || (pendingBinding && config?.sequence_name !== pendingBinding.config.sequence_name)) return;
+    if (!listReady || operationRef.current || dirty || (pendingBinding && config?.sequence_name !== pendingBinding.config.sequence_name)) return;
     const next = config ? draftFromConfig(config) : emptyDraft();
     setEditorConfig(config); setDraft(next);
-    setBaseline(next); setErrors({}); setModalOpen(true);
+    setBaseline(next); setErrors({}); setEndpointLoading(true); setModalOpen(true);
   };
   const collapseEditor = () => {
     if (operationRef.current) return;
@@ -503,7 +541,7 @@ const ControlOrchestratorPage: React.FC = () => {
   };
 
   const save = async () => {
-    if (operationRef.current || endpointLoadingRef.current || (pendingBinding && editorConfig?.sequence_name !== pendingBinding.config.sequence_name)) return;
+    if (pointsLocked || operationRef.current || endpointLoadingRef.current || (pendingBinding && editorConfig?.sequence_name !== pendingBinding.config.sequence_name)) return;
     if (!validate()) return;
     if (draft.steps.length < 1 || draft.steps.length > 8) { messageApi.warning('步骤数量需为 1 到 8'); return; }
     if (editing && editorConfig && draft.sequence_name.trim() !== editorConfig.sequence_name) return;
@@ -534,7 +572,7 @@ const ControlOrchestratorPage: React.FC = () => {
       }
       setPendingBinding(null);
       messageApi.success('编排已保存，自动路由已同步');
-      setModalOpen(false); await refresh(); setSelectedName(config.sequence_name);
+      setModalOpen(false); await refresh();
     } catch (error) {
       console.error('控制编排保存失败', error); messageApi.error(`保存失败：${errorText(error)}`);
     } finally { release(); }
@@ -561,7 +599,11 @@ const ControlOrchestratorPage: React.FC = () => {
       await api.controlOrchestratorDeleteSequence(selected.sequence_name);
       console.info('控制编排已删除', { sequenceName: selected.sequence_name });
       messageApi.success('编排已删除'); await refresh();
-    } catch (error) { console.error('控制编排删除失败', error); messageApi.error(`删除失败：${errorText(error)}`); }
+    } catch (error) {
+      console.error('控制编排删除失败', error);
+      messageApi.error(`删除结果未确认，正在重新读取。\n${errorText(error)}`);
+      await refresh();
+    }
     finally { release(); }
   };
   const executeNow = async (triggerValue?: DcPointValue) => {
@@ -587,11 +629,11 @@ const ControlOrchestratorPage: React.FC = () => {
     } finally { release(); }
   };
   const execute = () => {
-    if (!selected || operationRef.current || pendingBinding) return;
+    if (!listReady || !selected || operationRef.current || pendingBinding) return;
     setExecuteValueType('Decimal'); setExecuteValue('0'); setExecuteError(''); setExecuteModalOpen(true);
   };
   const confirmExecute = () => {
-    if (!selected || operationRef.current) return;
+    if (!listReady || !selected || operationRef.current) return;
     let value: DcPointValue | undefined;
     if (selected.steps.some((step) => step.use_trigger_value)) {
       try {
@@ -621,12 +663,12 @@ const ControlOrchestratorPage: React.FC = () => {
     <Form.Item key={key} data-field={key} label={label} required={required} validateStatus={errors[key] ? 'error' : undefined} help={errors[key]}>{child}</Form.Item>
   );
   const endpointFields = (key: string, prefix: string, moduleName: string, connName: string, tag: string, onChange: (moduleName: string, connName: string, tag: string) => void, required: boolean) => <>
-    {field(`${key}.module`, `${prefix}模块`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}模块`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} value={moduleName || undefined} options={moduleOptions} placeholder="选择模块" onChange={(value) => onChange(value ?? '', '', '')} />, required)}
-    {field(`${key}.connection`, `${prefix}连接`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}连接`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={formLocked || !moduleName} value={connName || undefined} options={connectionOptions(moduleName, connName)} placeholder="选择连接" onChange={(value) => onChange(moduleName, value ?? '', '')} />, required)}
-    {field(`${key}.tag`, `${prefix}点名`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}点名`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={formLocked || !moduleName || !connName} value={tag || undefined} options={tagOptions(moduleName, connName, tag)} placeholder="选择点名" notFoundContent={tagLoadFailed(moduleName, connName) ? '点名加载失败，请刷新重试' : '暂无已注册点名'} onChange={(value) => onChange(moduleName, connName, value ?? '')} />, required)}
+    {field(`${key}.module`, `${prefix}模块`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}模块`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={pointsLocked} value={moduleName || undefined} options={moduleOptions} placeholder="选择模块" onChange={(value) => onChange(value ?? '', '', '')} />, required)}
+    {field(`${key}.connection`, `${prefix}连接`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}连接`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={pointsLocked || !moduleName} value={connName || undefined} options={connectionOptions(moduleName, connName)} placeholder="选择连接" onChange={(value) => onChange(moduleName, value ?? '', '')} />, required)}
+    {field(`${key}.tag`, `${prefix}点名`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}点名`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={pointsLocked || !moduleName || !connName || tagLoadFailed(moduleName, connName)} value={tag || undefined} options={tagOptions(moduleName, connName, tag)} placeholder="选择点名" notFoundContent={tagLoadFailed(moduleName, connName) ? '点名加载失败，请刷新重试' : '暂无已注册点名'} onChange={(value) => onChange(moduleName, connName, value ?? '')} />, required)}
   </>;
   const boolValueInput = (value: string, onChange: (value: string) => void, label: string) => <Select aria-label={label} value={value === 'true' || value === '1' ? 'true' : 'false'} options={[{ value: 'true', label: '真（置位）' }, { value: 'false', label: '假（复位）' }]} onChange={onChange} />;
-  const pendingNotice = pendingBinding && <Alert type="error" showIcon title={`编排“${pendingBinding.config.sequence_name}”已保存，自动路由未同步`} description={<><div>{pendingBinding.reason}</div><div>可重试路由同步，或编辑本编排修正触发源点及目标后重新保存。重试仅同步已保存的配置，当前草稿需重新保存。恢复前不能执行或删除编排。</div></>} action={<Button loading={retrying} disabled={busy && !retrying} onClick={() => void retryBinding()}>重试路由同步</Button>} />;
+  const pendingNotice = pendingBinding && <Alert type="error" showIcon title={`编排“${pendingBinding.config.sequence_name}”已保存，自动路由未同步`} description={<><div>{pendingBinding.reason}</div><div>可重试路由同步，或编辑本编排修正触发源点及目标后重新保存。重试仅同步已保存的配置，当前草稿需重新保存。恢复前不能执行或删除编排。</div></>} action={<Button loading={retrying} disabled={!listReady || (busy && !retrying)} onClick={() => void retryBinding()}>重试路由同步</Button>} />;
   const columns: ColumnsType<ControlOrchestratorWorkflowConfig> = [
     { title: '编排名称', dataIndex: 'sequence_name', render: (value: string) => <Text strong>{value}</Text> },
     { title: '步骤数', render: (_, record) => <Tag>{record.steps.length}</Tag> },
@@ -635,27 +677,30 @@ const ControlOrchestratorPage: React.FC = () => {
   ];
   const needsTriggerValue = selected?.steps.some((step) => step.use_trigger_value);
   const executionLabels = { running: '执行中', success: '执行成功', failure: '执行失败', 'communication-error': '通信异常，执行结果未知' };
-  const deleteBlocked = !selected || busy || Boolean(pendingBinding) || (dirty && selected.sequence_name === editorConfig?.sequence_name);
+  const deleteBlocked = !selected || formLocked || Boolean(pendingBinding) || (dirty && selected.sequence_name === editorConfig?.sequence_name);
+  const listReadState = <RemoteReadState label="控制编排" loading={loading} error={readError}
+    compact={configs.length > 0} stale={configs.length > 0} onRetry={busy ? undefined : () => void refresh()} />;
 
   return <div className="orchestrator-page">
     {contextHolder}
     {dataRouter && <SaveNavigationGuard blocked={saving || retrying} />}
     {pendingNotice}
     <Card className="orchestrator-toolbar" size="small"><Space wrap>
-      <Button type="primary" icon={<PlusOutlined aria-hidden="true" />} disabled={busy || dirty || Boolean(pendingBinding)} onClick={() => openEditor(null)}>新建编排</Button>
-      <Button icon={<EditOutlined aria-hidden="true" />} disabled={!selected || busy || dirty || Boolean(pendingBinding && selected.sequence_name !== pendingBinding.config.sequence_name)} onClick={() => selected && openEditor(selected)}>编辑</Button>
-      {dirty && !modalOpen && <><Button disabled={busy} onClick={() => { setErrors({}); setModalOpen(true); }}>继续编辑草稿</Button><Tag color="warning">未保存 · 草稿已暂存</Tag></>}
+      <Button type="primary" icon={<PlusOutlined aria-hidden="true" />} disabled={formLocked || dirty || Boolean(pendingBinding)} onClick={() => openEditor(null)}>新建编排</Button>
+      <Button icon={<EditOutlined aria-hidden="true" />} disabled={!selected || formLocked || dirty || Boolean(pendingBinding && selected.sequence_name !== pendingBinding.config.sequence_name)} onClick={() => selected && openEditor(selected)}>编辑</Button>
+      {dirty && !modalOpen && <><Button disabled={formLocked} onClick={() => { setErrors({}); setEndpointLoading(true); setModalOpen(true); }}>继续编辑草稿</Button><Tag color="warning">未保存 · 草稿已暂存</Tag></>}
       <Popconfirm title={`确认删除编排“${selected?.sequence_name ?? ''}”？`} description="删除时会自动清理该编排维护的路由。" okText="删除" cancelText="取消" onConfirm={remove} disabled={deleteBlocked}>
         <Button danger icon={<DeleteOutlined aria-hidden="true" />} loading={deleting} disabled={deleteBlocked}>删除</Button>
       </Popconfirm>
-      <Button icon={<PlayCircleOutlined aria-hidden="true" />} loading={executing} disabled={!selected || busy || Boolean(pendingBinding)} onClick={execute}>{executing ? '执行中' : '执行'}</Button>
-      <Button icon={<ReloadOutlined aria-hidden="true" />} loading={loading} disabled={busy} onClick={() => void refresh()}>刷新</Button>
+      <Button icon={<PlayCircleOutlined aria-hidden="true" />} loading={executing} disabled={!selected || formLocked || Boolean(pendingBinding)} onClick={execute}>{executing ? '执行中' : '执行'}</Button>
+      <Button icon={<ReloadOutlined aria-hidden="true" />} loading={loading} disabled={busy || loading} onClick={() => void refresh()}>刷新</Button>
     </Space></Card>
     <Card className="orchestrator-list" size="small" title="控制编排">
-      <Table rowKey="sequence_name" size="small" loading={loading} dataSource={configs} columns={columns} locale={{ emptyText: '暂无编排，请新建编排' }}
+      {listReadState}
+      {(listReady || configs.length > 0) && <Table rowKey="sequence_name" size="small" dataSource={configs} columns={columns} locale={{ emptyText: '暂无编排，请新建编排' }}
         rowClassName={(record) => record.sequence_name === selectedName ? 'orchestrator-selected-row' : ''}
-        onRow={(record) => ({ onClick: () => { if (!operationRef.current && !executeModalOpen) setSelectedName(record.sequence_name); } })} pagination={false} scroll={{ x: 600 }} />
-      {selected ? <div className="orchestrator-detail"><Text type="secondary">当前步骤：</Text>{selected.steps.map((step, index) => <Tag key={`${step.step_name}-${index}`}>{index + 1}. {step.step_name} · {step.source.module_name}/{step.source.conn_name}/{step.source.tag}</Tag>)}</div> : <div className="orchestrator-empty">请选择或新建一个编排</div>}
+        onRow={(record) => ({ onClick: () => { if (listReady && !operationRef.current && !executeModalOpen) setSelectedName(record.sequence_name); } })} pagination={false} scroll={{ x: 600 }} />}
+      {selected ? <div className="orchestrator-detail"><Text type="secondary">当前步骤：</Text>{selected.steps.map((step, index) => <Tag key={`${step.step_name}-${index}`}>{index + 1}. {step.step_name} · {step.source.module_name}/{step.source.conn_name}/{step.source.tag}</Tag>)}</div> : null}
     </Card>
     <Card size="small" title="最近一次手工执行结果" className="orchestrator-execution" aria-live="polite">
       {execution ? <>
@@ -674,16 +719,18 @@ const ControlOrchestratorPage: React.FC = () => {
     </Card>
     <Modal className="orchestrator-editor-modal" title={editing ? '编辑编排' : '新建编排'} open={modalOpen} onCancel={closeEditor} onOk={() => void save()} confirmLoading={saving}
       cancelText={pendingBinding ? '关闭' : '取消'} okText="保存并同步路由" width={960} style={{ top: 24 }} keyboard={!busy} closable={{ disabled: busy, 'aria-label': '关闭' }} maskClosable={false}
-      cancelButtonProps={{ disabled: busy }} okButtonProps={{ disabled: busy || endpointLoading }}
+      cancelButtonProps={{ disabled: busy }} okButtonProps={{ disabled: pointsLocked }}
       footer={(_, { CancelBtn, OkBtn }) => <Space wrap>{dirty && <Button disabled={busy} onClick={collapseEditor}>暂存并收起</Button>}<CancelBtn /><OkBtn /></Space>}>
       <div ref={formContainer} className="orchestrator-editor-body">
+        {modalOpen && listReadState}
         {pendingNotice}
         {(dirty || (editing && !pendingBinding)) && <Space><Tag color={dirty ? 'warning' : 'success'}>{dirty ? '未保存 · 草稿已暂存' : '已保存'}</Tag></Space>}
         <Alert type="info" showIcon title="选择点位仅更新当前草稿。点击“保存并同步路由”后，才保存编排并自动建立或更新路由。" description="设置触发源点后，来自该源点的同步控制将进入本编排；全部留空时仅支持手工执行。" />
         <div className="orchestrator-point-toolbar"><Text type="secondary">从数据中心已注册点位中选择目标和遥信。</Text><Button icon={<ReloadOutlined aria-hidden="true" />} loading={endpointLoading} disabled={busy} onClick={() => void refreshEndpointOptions()}>刷新点表</Button></div>
-        {endpointError && <Alert type="error" title={endpointError} description="请刷新点表后重试，当前结果不能用于判断连接或点名是否已注册。" />}
-        {tagLoadErrors.size > 0 && <Alert type="warning" title={`有 ${tagLoadErrors.size} 个连接的点名加载失败`} description={[...tagLoadErrors.keys()].map((id) => connections.find((connection) => connection.conn_id === id)).filter(Boolean).map((connection) => `${connection!.module_name}/${connection!.conn_name}`).join('、') + '。请刷新点表重试。'} />}
-        <Form layout="vertical" disabled={busy}>
+        <RemoteReadState compact label="连接和点名" loading={endpointLoading} error={endpointError}
+          stale={connections.length > 0} onRetry={() => void refreshEndpointOptions()} />
+        {!endpointLoading && !endpointError && tagLoadErrors.size > 0 && <Alert type="warning" title={`有 ${tagLoadErrors.size} 个连接的点名加载失败`} description={[...tagLoadErrors.keys()].map((id) => connections.find((connection) => connection.conn_id === id)).filter(Boolean).map((connection) => `${connection!.module_name}/${connection!.conn_name}`).join('、') + '。请刷新点表重试。'} />}
+        <Form layout="vertical" disabled={formLocked}>
           {field('sequence_name', '编排名称', <Input aria-label="编排名称" disabled={editing || formLocked} value={draft.sequence_name} onChange={(event) => { setDraft({ ...draft, sequence_name: event.target.value }); setErrors({}); }} placeholder="例如：逆变器远方调节" />, true)}
           <Card size="small" title="触发源点（可选）"><div className="orchestrator-endpoint-grid">
             {endpointFields('trigger', '触发', draft.trigger_module_name, draft.trigger_conn_name, draft.trigger_tag, (module, connection, tag) => { setDraft((current) => ({ ...current, trigger_module_name: module, trigger_conn_name: connection, trigger_tag: tag })); setErrors({}); }, false)}
@@ -717,7 +764,7 @@ const ControlOrchestratorPage: React.FC = () => {
         </Form>
       </div>
     </Modal>
-    <Modal className="orchestrator-editor-modal" width={600} style={{ top: 24 }} title="确认执行编排" open={executeModalOpen} onCancel={() => { if (!operationRef.current) setExecuteModalOpen(false); }} onOk={confirmExecute} okText="执行" cancelText="取消" confirmLoading={executing} closable={{ 'aria-label': '关闭' }} maskClosable={false}>
+    <Modal className="orchestrator-editor-modal" width={600} style={{ top: 24 }} title="确认执行编排" open={executeModalOpen} onCancel={() => { if (!operationRef.current) setExecuteModalOpen(false); }} onOk={confirmExecute} okButtonProps={{ disabled: formLocked }} okText="执行" cancelText="取消" confirmLoading={executing} closable={{ 'aria-label': '关闭' }} maskClosable={false}>
       <Alert type="warning" showIcon title={`即将执行编排“${selected?.sequence_name ?? ''}”`} description="确认目标和值后执行，命令将按步骤顺序下发。" />
       <ol className="orchestrator-execute-preview">{selected?.steps.map((step, index) => <li key={index}><strong>{step.step_name}</strong><div>{step.source.module_name}/{step.source.conn_name}/{step.source.tag}</div><div>命令值：{step.use_trigger_value ? '使用触发值' : step.value?.type === 'Bool' ? step.value.value ? '真（置位）' : '假（复位）' : String(step.value?.value ?? '')}</div></li>)}</ol>
       {needsTriggerValue && <Form layout="vertical"><Form.Item label="触发值类型" required><Select aria-label="触发值类型" value={executeValueType} options={valueTypeOptions} onChange={(value) => { setExecuteValueType(value); setExecuteError(''); }} /></Form.Item>

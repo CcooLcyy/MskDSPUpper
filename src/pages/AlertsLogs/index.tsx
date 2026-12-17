@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../../adapters';
 import type { DeviceAlarm, DeviceAlarmPage } from '../../adapters/alarms';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
+import RemoteReadState from '../../components/RemoteReadState';
 import { useAppMode } from '../../offline/app-mode-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 
@@ -37,7 +38,7 @@ function formatTime(milliseconds: number) {
 function readAlarmError(error: unknown) {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
   const message = error && typeof error === 'object' && 'message' in error ? String(error.message) : String(error);
-  return { code, message };
+  return { code, message: message.trim() || '告警服务未返回错误详情' };
 }
 
 function renderStatus(alarm: DeviceAlarm) {
@@ -52,7 +53,9 @@ function DeviceAlarms() {
   const [range, setRange] = useState<[number, number]>([0, 0]);
   const [cursors, setCursors] = useState<string[]>([]);
   const [refresh, setRefresh] = useState(0);
+  const [reading, setReading] = useState(false);
   const [acknowledging, setAcknowledging] = useState<string | null>(null);
+  const ackInFlight = useRef(false);
   const [ackError, setAckError] = useState('');
   const target = useRef<string | null>(null);
 
@@ -74,16 +77,18 @@ function DeviceAlarms() {
   const latest = result?.query === query ? result : null;
   const page = latest?.page;
   const queryError = latest?.error;
+  const visiblePage = page && (!queryError || page.alarms.length > 0) ? page : null;
+  const queryBusy = !latest || reading || acknowledging !== null;
 
   useEffect(() => {
     if (acknowledging) return;
     let active = true;
-    let loading = false;
-    let canPoll = true;
+    let timer: number | undefined;
 
     async function load() {
-      if (!active || loading || !canPoll) return;
-      loading = true;
+      if (!active || ackInFlight.current) return;
+      setReading(true);
+      let canPoll = query.active_only;
       try {
         const page = await api.listAlarms(query, target.current);
         if (!active) return;
@@ -92,22 +97,29 @@ function DeviceAlarms() {
       } catch (error) {
         if (!active) return;
         const failure = readAlarmError(error);
-        canPoll = failure.code !== 'unsupported' && failure.code !== 'target_changed';
-        setResult({ query, page: null, error: failure });
+        const sameTarget = failure.code !== 'unsupported' && failure.code !== 'target_changed';
+        canPoll = canPoll && sameTarget;
+        // 仅保留同一设备、同一查询上次读到的告警，确认操作等到刷新成功后再开放。
+        setResult((current) => ({
+          query, page: sameTarget && current?.query === query ? current.page : null, error: failure,
+        }));
       } finally {
-        loading = false;
+        if (active) {
+          setReading(false);
+          if (canPoll) timer = window.setTimeout(() => void load(), REFRESH_INTERVAL_MS);
+        }
       }
     }
 
     queueMicrotask(() => { void load(); });
-    const timer = query.active_only ? window.setInterval(() => { void load(); }, REFRESH_INTERVAL_MS) : undefined;
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [acknowledging, query, refresh]);
 
   function refreshAlarms() {
+    if (queryBusy || ackInFlight.current) return;
     if (queryError?.code === 'target_changed') {
       target.current = null;
       setCursors([]);
@@ -117,7 +129,8 @@ function DeviceAlarms() {
   }
 
   async function acknowledge(alarm: DeviceAlarm, targetRevision: string) {
-    if (acknowledging) return;
+    if (queryBusy || queryError || ackInFlight.current) return;
+    ackInFlight.current = true;
     setAcknowledging(alarm.id);
     setAckError('');
     try {
@@ -134,6 +147,7 @@ function DeviceAlarms() {
     } catch (error) {
       setAckError(readAlarmError(error).message);
     } finally {
+      ackInFlight.current = false;
       setAcknowledging(null);
     }
   }
@@ -159,7 +173,7 @@ function DeviceAlarms() {
             <Typography.Text>{alarm.acknowledged_by}</Typography.Text>
             <Typography.Text type="secondary">{formatTime(alarm.acknowledged_at_ms)}</Typography.Text>
           </Space>
-        : <Button size="small" disabled={!page || acknowledging !== null} loading={acknowledging === alarm.id}
+        : <Button size="small" disabled={!page || !!queryError || queryBusy} loading={acknowledging === alarm.id}
             onClick={() => { if (page) void acknowledge(alarm, page.target_revision); }}>确认告警</Button>,
     },
   ];
@@ -188,14 +202,15 @@ function DeviceAlarms() {
             setCursors([]);
             setAckError('');
           }} />
-        <Button onClick={refreshAlarms}>刷新</Button>
+        <Button disabled={queryBusy} loading={reading} onClick={refreshAlarms}>刷新</Button>
       </Space>
-      {queryError && <Alert showIcon type={queryError.code === 'unsupported' ? 'warning' : 'error'}
-        title={queryError.code === 'unsupported' ? '当前下位机版本暂不支持告警日志' : '读取告警失败'}
-        description={queryError.code === 'unsupported' ? undefined : queryError.message} />}
+      {queryError?.code === 'unsupported' && !reading
+        ? <Alert showIcon type="warning" title="当前下位机版本暂不支持告警日志" />
+        : <RemoteReadState label="告警日志" loading={!latest || (reading && !!queryError)}
+            error={queryError?.message} stale={!!visiblePage} onRetry={refreshAlarms} />}
       {ackError && <Alert showIcon type="error" title="确认告警失败" description={ackError} />}
-      {!queryError && <Table<DeviceAlarm> key={JSON.stringify(query)} rowKey="id" size="small" columns={columns}
-        loading={!latest} dataSource={page?.alarms ?? []} pagination={false} scroll={{ x: 'max-content' }}
+      {visiblePage && <Table<DeviceAlarm> key={JSON.stringify(query)} rowKey="id" size="small" columns={columns}
+        dataSource={visiblePage.alarms} pagination={false} scroll={{ x: 'max-content' }}
         locale={{ emptyText: view === 'current' ? '没有符合条件的当前告警' : '没有符合条件的告警记录' }}
         expandable={{ expandedRowRender: (alarm) => {
           const logFile = logFiles.get(alarm.module);
@@ -208,7 +223,7 @@ function DeviceAlarms() {
       <Flex align="center" justify="end" gap={8}>
         <Button size="small" disabled={!cursors.length} onClick={() => setCursors((previous) => previous.slice(0, -1))}>上一页</Button>
         <Typography.Text type="secondary">第 {cursors.length + 1} 页</Typography.Text>
-        <Button size="small" disabled={!page?.next_before_id} onClick={() => {
+        <Button size="small" disabled={queryBusy || !!queryError || !page?.next_before_id} onClick={() => {
           const next = page?.next_before_id;
           if (next) setCursors((previous) => [...previous, next]);
         }}>下一页</Button>

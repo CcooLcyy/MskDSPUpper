@@ -10,6 +10,7 @@ const SELECTION_COLUMN_WIDTH = 48;
 
 interface RouteTableProps {
   routes: DcRoute[];
+  readOnly?: boolean;
   rowKey: (route: DcRoute) => string;
   selectedRowKeys: string[];
   onSelectionChange: (keys: string[]) => void;
@@ -27,7 +28,7 @@ const renderEndpoint = (endpoint: DcRoute['src']) => (
   </div>
 );
 
-function RouteTable({ routes, rowKey, selectedRowKeys, onSelectionChange, onDelete, onClearFilters }: RouteTableProps) {
+function RouteTable({ routes, readOnly = false, rowKey, selectedRowKeys, onSelectionChange, onDelete, onClearFilters }: RouteTableProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [bodyHeight, setBodyHeight] = useState(180);
 
@@ -65,19 +66,21 @@ function RouteTable({ routes, rowKey, selectedRowKeys, onSelectionChange, onDele
         <Popconfirm
           title="确认删除该路由？" okText="删除" cancelText="取消"
           description={`${endpointLabel(route.src)} → ${endpointLabel(route.dst)}`}
-          onConfirm={() => void onDelete(route)}
+          disabled={readOnly}
+          onConfirm={() => { if (!readOnly) void onDelete(route); }}
         >
-          <Button danger type="text" size="small">删除</Button>
+          <Button disabled={readOnly} danger type="text" size="small">删除</Button>
         </Popconfirm>
       ),
     },
-  ], [onDelete]);
+  ], [onDelete, readOnly]);
   const rowSelection = useMemo<TableRowSelection<DcRoute>>(() => ({
     columnWidth: SELECTION_COLUMN_WIDTH,
     fixed: 'left',
+    getCheckboxProps: readOnly ? () => ({ disabled: true }) : undefined,
     selectedRowKeys,
     onChange: (keys) => onSelectionChange(keys.map(String)),
-  }), [selectedRowKeys, onSelectionChange]);
+  }), [selectedRowKeys, onSelectionChange, readOnly]);
   const scroll = useMemo(() => ({
     x: columns.reduce((total, column) => total + (typeof column.width === 'number' ? column.width : 0), SELECTION_COLUMN_WIDTH),
     y: bodyHeight,

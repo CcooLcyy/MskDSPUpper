@@ -78,3 +78,29 @@ test('按样板选择多台设备合并通知，连接编号不符时不把错�
   await directory.ensure([4]);
   assert.equal(notifications, 1);
 });
+
+test('大站样板全选时排队中的读取可复用，离页后停止调度且不发布迟到结果', async () => {
+  const release = Promise.withResolvers();
+  const calls = [];
+  const directory = createTagDirectory(connections, async (id) => {
+    calls.push(id);
+    await release.promise;
+    return { conn_id: id, tags: ['功率'] };
+  });
+  let notifications = 0;
+  directory.subscribe(() => { notifications++; });
+  const first = directory.ensure(connections.map(({ conn_id }) => conn_id));
+  const dispatched = calls.length;
+  assert.ok(dispatched > 0 && dispatched <= 8);
+  const queued = directory.ensure([60]);
+  assert.equal(calls.length, dispatched);
+  directory.cancelPending();
+  release.resolve();
+  await Promise.all([first, queued]);
+  assert.equal(calls.length, dispatched);
+  assert.equal(notifications, 0);
+  await directory.ensure([60]);
+  assert.equal(calls.at(-1), 60);
+  assert.deepEqual(directory.getSnapshot().tags.get(60), ['功率']);
+  assert.equal(notifications, 1);
+});
