@@ -377,7 +377,7 @@ const ControlOrchestratorPage: React.FC = () => {
   useEffect(() => {
     let active = true;
     queueMicrotask(() => { if (active) void refresh(); });
-    return () => { active = false; listRequest.current++; };
+    return () => { active = false; listRequest.current += 1; };
   }, [refresh]);
 
   const refreshEndpointOptions = useCallback(async () => {
@@ -426,7 +426,7 @@ const ControlOrchestratorPage: React.FC = () => {
     queueMicrotask(() => { if (active) void refreshEndpointOptions(); });
     return () => {
       active = false;
-      endpointRequest.current++;
+      endpointRequest.current += 1;
       endpointLoadingRef.current = false;
     };
   }, [modalOpen, refreshEndpointOptions]);

@@ -292,8 +292,8 @@ const DataBus: React.FC = () => {
     queueMicrotask(() => { if (active) void refreshConnections(); });
     return () => {
       active = false;
-      connectionRequest.current++;
-      routeRequest.current++;
+      connectionRequest.current += 1;
+      routeRequest.current += 1;
     };
   }, [refreshConnections]);
 
