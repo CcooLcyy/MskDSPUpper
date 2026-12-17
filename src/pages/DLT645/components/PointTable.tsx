@@ -70,6 +70,7 @@ interface Props {
   realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
   realtimeLoading: boolean;
   pointsLoading?: boolean;
+  readConfirmed: boolean;
   actionsDisabled?: boolean;
   onAddPoint: () => void;
   onApplyTemplate?: () => void;
@@ -91,6 +92,7 @@ const PointTable: React.FC<Props> = ({
   realtimeRevisionByTag,
   realtimeLoading,
   pointsLoading = false,
+  readConfirmed,
   actionsDisabled = false,
   onAddPoint,
   onApplyTemplate,
@@ -276,6 +278,7 @@ const PointTable: React.FC<Props> = ({
             </Tooltip>
             <Popconfirm
               title="确认删除该点位？"
+              okButtonProps={{ disabled: actionsDisabled }}
               onConfirm={() => onDeletePoint(originalIndex)}
               disabled={actionsDisabled}
             >
@@ -439,6 +442,7 @@ const PointTable: React.FC<Props> = ({
             </Tooltip>
             <Popconfirm
               title="确认删除该数据块？"
+              okButtonProps={{ disabled: actionsDisabled }}
               onConfirm={() => onDeleteBlock(originalIndex)}
               disabled={actionsDisabled}
             >
@@ -474,7 +478,7 @@ const PointTable: React.FC<Props> = ({
     />
   );
 
-  const pointEmptyText = selectedConn ? (
+  const pointEmptyText = selectedConn && !readConfirmed ? '点表待确认' : selectedConn ? (
     points.length > 0 ? (
       <Space direction="vertical" size={4}>
         <Text type="secondary">没有符合当前筛选条件的点位</Text>
@@ -490,7 +494,7 @@ const PointTable: React.FC<Props> = ({
     )
   ) : <Text type="secondary">请先选择连接</Text>;
 
-  const blockEmptyText = selectedConn ? (
+  const blockEmptyText = selectedConn && !readConfirmed ? '点表待确认' : selectedConn ? (
     blocks.length > 0 ? (
       <Space direction="vertical" size={4}>
         <Text type="secondary">没有符合当前筛选条件的数据块</Text>
@@ -602,6 +606,7 @@ const PointTable: React.FC<Props> = ({
             <Popconfirm
               title="确认删除全部点位？"
               description={`当前连接的 ${points.length} 个点位将被清空，数据块配置会保留`}
+              okButtonProps={{ disabled: !selectedConn || points.length === 0 || actionsDisabled }}
               onConfirm={onDeleteAllPoints}
               disabled={!selectedConn || points.length === 0 || actionsDisabled}
             >

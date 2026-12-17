@@ -1,7 +1,7 @@
 import type { ModbusTemplateContext } from '../../adapters/types';
 import type { TemplateCommit } from '../../features/modbus-templates/bindings';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Col, Form, Input, InputNumber, message, Modal, Row, Select, Space, Typography } from 'antd';
+import { Button, Card, Col, Form, Input, InputNumber, message, Modal, Row, Select, Space, Typography } from 'antd';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
 import { useProtocolLinks } from '../../components/protocol/use-protocol-links';
@@ -24,7 +24,9 @@ import TemplateModal from '../../features/modbus-templates/TemplateModal';
 import { saveBoundTemplatePoints, pointRenameSaveOptions } from '../../features/modbus-templates/save-template';
 import MqttConfigPanel from './components/MqttConfigPanel';
 import { useProtocolRealtime } from '../../components/protocol/protocol-realtime';
-import { usePointTableOwner, usePointTableState } from '../../components/protocol/point-table-owner';
+import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
+import RemoteReadState from '../../components/RemoteReadState';
+import { usePointTableOwner, usePointTableRead, usePointTableState } from '../../components/protocol/point-table-owner';
 import { useVisiblePointRows } from '../../components/protocol/visible-point-rows';
 import {
   MODBUS_ADDRESS_BASE,
@@ -153,18 +155,16 @@ const readLinkChanges = (cursor: string) => api.modbusRtuListLinkChanges(cursor)
 const ModbusRTU: React.FC = () => {
   const { clear: clearReadPlanDraft } = useConfigDraft('/protocol/modbus-rtu');
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
-  const [pointsLoading, setPointsLoading] = useState(false);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [editingLink, setEditingLink] = useState<ModbusLinkConfig | null>(null);
   const [linkSubmitting, setLinkSubmitting] = useState(false);
-  const [pointModalOpen, setPointModalOpen] = useState(false);
   const [editingPointIndex, setEditingPointIndex] = useState<number | null>(null);
   const [pointSubmitting, setPointSubmitting] = useState(false);
   const [readPlanSaving, setReadPlanSaving] = useState(false);
   const [runtimeAction, setRuntimeAction] = useState<'start' | 'stop' | null>(null);
   const [linkMutation, setLinkMutation] = useState<'copy' | 'delete' | null>(null);
   const writing = linkSubmitting || pointSubmitting || readPlanSaving || runtimeAction !== null || linkMutation !== null;
-  const { links, loading, refreshLinks, refreshError, lastRefreshAt, linkGeneration, markPointTableFailure } = useProtocolLinks(
+  const { links, loading, linksReady, refreshLinks, refreshError, lastRefreshAt, linkGeneration, markPointTableFailure } = useProtocolLinks(
     readLinkChanges, 3000, setSelectedConn, writing,
   );
   const [messageApi, contextHolder] = message.useMessage();
@@ -177,18 +177,30 @@ const ModbusRTU: React.FC = () => {
 
   const selectedLink = links.find((l) => l.config?.conn_name === selectedConn) ?? null;
   const pointTableOwner = usePointTableOwner(selectedConn, selectedLink?.conn_id, linkGeneration, pointLoadRequestRef);
+  const [pointModalOpen, setPointModalOpen] = usePointTableState(pointTableOwner, false);
   const [points, setPoints] = usePointTableState<ModbusPoint[]>(pointTableOwner, []);
+  const readPoints = useCallback(async (connName: string, requestId: number) => {
+    const table = await api.modbusRtuGetPointTable(connName);
+    if (requestId !== pointLoadRequestRef.current) return;
+    if (table.conn_name !== connName) throw new Error('下位机返回的点表连接不匹配');
+    setPoints(table.points.map(normalizeModbusPointEngineeringFields));
+  }, [setPoints]);
+  const { loadPoints, pointsLoading, pointTableReady, pointTableError } = usePointTableRead(
+    pointTableOwner, pointLoadRequestRef, markPointTableFailure, readPoints, '加载 ModbusRTU 点表失败',
+  );
+  const pointWriteBlocked = !linksReady || !pointTableReady;
   const [templateModalOpen, setTemplateModalOpen] = usePointTableState(pointTableOwner, false);
   const [templateContext, setTemplateContext] = usePointTableState<ModbusTemplateContext<ModbusLinkInfo> | null>(pointTableOwner, null);
   const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY));
   const { observeTag, realtimeTags, realtimeSession } = useVisiblePointRows(
-    currentView === 'config' && !writing && !pointsLoading ? pointTableOwner : null,
+    currentView === 'config' && !writing && pointTableReady ? pointTableOwner : null,
   );
   const {
     realtimeByTag,
     realtimeRevisionByTag,
     loading: realtimeLoading,
     error: realtimeError,
+    retry: retryRealtime,
   } = useProtocolRealtime(
     selectedLink?.conn_id ?? null,
     realtimeTags,
@@ -218,40 +230,13 @@ const ModbusRTU: React.FC = () => {
     (point, index) => index !== editingPointIndex && point.tag.trim() === pointTagTrimmed,
   );
   const modalOpen = linkModalOpen || pointModalOpen || templateModalOpen;
-  const actionsDisabled = pointsLoading
+  const actionsDisabled = !linksReady || pointsLoading
     || pointSubmitting
     || linkSubmitting
     || readPlanSaving
     || runtimeAction !== null
     || linkMutation !== null
     || modalOpen;
-
-  const loadPoints = useCallback(async (connName: string) => {
-    if (!pointTableOwner?.isCurrent() || pointTableOwner.connName !== connName) return;
-    markPointTableFailure(null);
-    const requestId = pointLoadRequestRef.current + 1;
-    pointLoadRequestRef.current = requestId;
-    setPoints([]);
-    setPointsLoading(true);
-    try {
-      const table = await api.modbusRtuGetPointTable(connName);
-      if (requestId !== pointLoadRequestRef.current) {
-        return;
-      }
-      setPoints(table.points.map(normalizeModbusPointEngineeringFields));
-    } catch (error) {
-      if (requestId !== pointLoadRequestRef.current) {
-        return;
-      }
-      setPoints([]);
-      markPointTableFailure(pointTableOwner);
-      messageApi.error(`加载 ModbusRTU 点表失败: ${error}`);
-    } finally {
-      if (requestId === pointLoadRequestRef.current) {
-        setPointsLoading(false);
-      }
-    }
-  }, [pointTableOwner, markPointTableFailure, setPoints, messageApi]);
 
   const getLinkState = useCallback(async (connName: string): Promise<number | null> => {
     const link = await api.modbusRtuGetLink(connName);
@@ -365,6 +350,7 @@ const ModbusRTU: React.FC = () => {
   }, [selectedLink, linkFormDraft]);
 
   const handleLinkSubmit = useCallback(async () => {
+    if (!linksReady) return;
     if (linkSubmitting || linkFormDraft.stale) return;
     const finishDraft = linkFormDraft.beginSubmit();
     let renameCompleted = false;
@@ -476,10 +462,10 @@ const ModbusRTU: React.FC = () => {
     } finally {
       setLinkSubmitting(false);
     }
-  }, [editingLink, linkForm, linkFormDraft, linkSubmitting, messageApi, refreshLinks, runSelectedLinkStopped]);
+  }, [linksReady, editingLink, linkForm, linkFormDraft, linkSubmitting, messageApi, refreshLinks, runSelectedLinkStopped]);
 
   const handleReadPlanSave = useCallback(async (readPlan: ModbusReadPlan): Promise<boolean> => {
-    if (!selectedLink?.config || !selectedConn) {
+    if (!selectedLink?.config || !selectedConn || !pointTableOwner?.isCurrent() || pointWriteBlocked) {
       return false;
     }
     setReadPlanSaving(true);
@@ -509,7 +495,7 @@ const ModbusRTU: React.FC = () => {
     } finally {
       setReadPlanSaving(false);
     }
-  }, [messageApi, refreshLinks, runSelectedLinkStopped, selectedConn, selectedLink]);
+  }, [messageApi, pointTableOwner, pointWriteBlocked, refreshLinks, runSelectedLinkStopped, selectedConn, selectedLink]);
 
   const handleDeleteLink = useCallback(async (connName: string) => {
     if (linkMutation !== null) {
@@ -658,7 +644,7 @@ const ModbusRTU: React.FC = () => {
       address_base: addressBase,
     });
     setPointModalOpen(true);
-  }, [pointFormDraft, selectedConn, selectedLink?.config?.address_base]);
+  }, [setPointModalOpen, pointFormDraft, selectedConn, selectedLink?.config?.address_base]);
 
   const openEditPoint = useCallback((index: number) => {
     const point = points[index];
@@ -682,7 +668,7 @@ const ModbusRTU: React.FC = () => {
       address_base: addressBase,
     });
     setPointModalOpen(true);
-  }, [pointFormDraft, points, selectedConn, selectedLink?.config?.address_base]);
+  }, [setPointModalOpen, pointFormDraft, points, selectedConn, selectedLink?.config?.address_base]);
 
   const openCopyPoint = useCallback((index: number) => {
     const point = points[index];
@@ -709,7 +695,7 @@ const ModbusRTU: React.FC = () => {
       address_base: addressBase,
     });
     setPointModalOpen(true);
-  }, [pointFormDraft, points, selectedConn, selectedLink?.config?.address_base]);
+  }, [setPointModalOpen, pointFormDraft, points, selectedConn, selectedLink?.config?.address_base]);
 
   useEffect(() => {
     if (!pointModalOpen || editingPointIndex !== null) {
@@ -722,6 +708,7 @@ const ModbusRTU: React.FC = () => {
   }, [editingPointIndex, pointForm, pointModalOpen, points]);
 
   const handlePointSubmit = useCallback(async () => {
+    if (pointWriteBlocked) return;
     if (!selectedConn || pointSubmitting || pointFormDraft.stale) {
       return;
     }
@@ -807,7 +794,7 @@ const ModbusRTU: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPoints, pointTableOwner, editingPointIndex, messageApi, pointForm, pointFormDraft, pointSubmitting, points, runSelectedLinkStopped, selectedConn]);
+  }, [setPointModalOpen, pointWriteBlocked, setPoints, pointTableOwner, editingPointIndex, messageApi, pointForm, pointFormDraft, pointSubmitting, points, runSelectedLinkStopped, selectedConn]);
 
   const handleDeletePoint = useCallback(async (index: number) => {
     if (!selectedConn || pointSubmitting) {
@@ -846,7 +833,7 @@ const ModbusRTU: React.FC = () => {
   };
 
   const handleTemplateApply = async (commit: TemplateCommit): Promise<boolean> => {
-    if (!selectedConn || pointSubmitting || !templateContext?.link.config) return false;
+    if (pointWriteBlocked || !selectedConn || pointSubmitting || !templateContext?.link.config) return false;
     const context = templateContext;
     const expectedConfig = context.link.config!;
     setPointSubmitting(true);
@@ -908,10 +895,13 @@ const ModbusRTU: React.FC = () => {
   useEffect(() => {
     if (selectedConn && pointTableOwner) {
       void loadPoints(selectedConn);
-    } else {
-      setPointsLoading(false);
     }
   }, [selectedConn, pointTableOwner, loadPoints]);
+
+  const listReadError = !linksReady && (
+    <RemoteReadState label="Modbus RTU 连接列表" compact loading={loading} error={refreshError}
+      stale={links.length > 0} onRetry={writing ? undefined : () => void refreshLinks()} />
+  );
 
   const renderLinkModal = (): React.ReactNode => (
     <Modal
@@ -933,7 +923,7 @@ const ModbusRTU: React.FC = () => {
       onOk={() => void handleLinkSubmit()}
       okText={editingLink ? '保存修改' : '创建连接'}
       cancelText={linkFormDraft.dirty ? '关闭并保留草稿' : '取消'}
-      okButtonProps={{ disabled: linkFormDraft.stale }}
+      okButtonProps={{ disabled: !linksReady || linkFormDraft.stale }}
       confirmLoading={linkSubmitting}
       maskClosable={!linkSubmitting}
       closable={!linkSubmitting}
@@ -941,6 +931,7 @@ const ModbusRTU: React.FC = () => {
       className="modbus-config-modal"
       destroyOnClose
     >
+      {listReadError}
       <Form form={linkForm} disabled={linkSubmitting} layout="vertical" autoComplete="off" onValuesChange={linkFormDraft.onValuesChange}>
         <div className="modbus-form-section">
           <Text className="modbus-form-section-title">基础信息</Text>
@@ -1109,7 +1100,7 @@ const ModbusRTU: React.FC = () => {
       onOk={() => void handlePointSubmit()}
       okText={editingPointIndex !== null ? '保存修改' : '添加点位'}
       cancelText={pointFormDraft.dirty ? '关闭并保留草稿' : '取消'}
-      okButtonProps={{ disabled: pointFormDraft.stale }}
+      okButtonProps={{ disabled: pointWriteBlocked || pointFormDraft.stale }}
       confirmLoading={pointSubmitting}
       maskClosable={!pointSubmitting}
       closable={!pointSubmitting}
@@ -1117,6 +1108,7 @@ const ModbusRTU: React.FC = () => {
       className="modbus-config-modal"
       destroyOnClose
     >
+      {listReadError}
       <Form form={pointForm} disabled={pointSubmitting} layout="vertical" onValuesChange={pointFormDraft.onValuesChange}>
         <Form.Item name="address_base" hidden>
           <InputNumber />
@@ -1311,29 +1303,14 @@ const ModbusRTU: React.FC = () => {
     <div className="protocol-page modbus-page">
       {contextHolder}
 
-      {refreshError ? (
-        <Alert
-          className="modbus-page-alert"
-          type="warning"
-          showIcon
-          message="连接列表刷新失败"
-          description={`${refreshError}${lastRefreshAt ? `；上次成功刷新于 ${new Date(lastRefreshAt).toLocaleTimeString()}` : ''}`}
-          action={(
-            <Button size="small" onClick={() => void refreshLinks()}>
-              重试
-            </Button>
-          )}
-        />
-      ) : null}
-      {realtimeError ? (
-        <Alert
-          className="modbus-page-alert"
-          type="warning"
-          showIcon
-          message="实时数据暂不可用"
-          description={`点表配置仍可继续；实时数据流错误：${realtimeError}`}
-        />
-      ) : null}
+      <ProtocolReadBoundary
+        label="Modbus RTU 连接列表" loading={loading} error={refreshError} hasData={links.length > 0}
+        lastRefreshAt={lastRefreshAt} onRetry={writing ? undefined : () => void refreshLinks()}
+      >
+      {realtimeError && (
+        <RemoteReadState label="实时数据" compact loading={realtimeLoading} error={realtimeError}
+          stale={Object.keys(realtimeByTag).length > 0} onRetry={retryRealtime} />
+      )}
 
       {currentView === 'config' ? (
         <ResizableSplit
@@ -1388,10 +1365,11 @@ const ModbusRTU: React.FC = () => {
             <div className="modbus-connection-shell">
               <ConnectionConfig
                 link={selectedLink}
-                pointCount={points.length}
+                pointCount={pointTableReady ? points.length : null}
+                pointsLoading={pointsLoading}
                 busy={actionsDisabled}
                 runtimeAction={runtimeAction}
-                globalAction={<MqttConfigPanel />}
+                globalAction={<MqttConfigPanel readOnly={!linksReady} />}
                 onEdit={openEditLink}
                 onStart={() => void handleStartLink()}
                 onStop={() => void handleStopLink()}
@@ -1399,28 +1377,35 @@ const ModbusRTU: React.FC = () => {
             </div>
           </ResizableSplit>
 
-          <PointTable
-            key={selectedConn ?? 'no-connection'}
-            points={points}
-            selectedConn={selectedConn}
-            observeTag={observeTag}
-            realtimeByTag={realtimeByTag}
-            realtimeRevisionByTag={realtimeRevisionByTag}
-            realtimeLoading={realtimeLoading}
-            pointsLoading={pointsLoading}
-            actionsDisabled={actionsDisabled || !pointTableOwner}
-            readPlan={selectedLink?.config?.read_plan ?? { mode: 1, blocks: [] }}
-            addressBase={selectedLink?.config?.address_base ?? MODBUS_ADDRESS_BASE.ZERO}
-            readPlanSaving={readPlanSaving}
-            runtimeRunning={selectedLink?.state === 2}
-            onReadPlanSave={handleReadPlanSave}
-            onAdd={openCreatePoint}
-            onApplyTemplate={() => void openTemplateModal()}
-            onEdit={(index) => openEditPoint(index)}
-            onCopy={(index) => openCopyPoint(index)}
-            onDelete={(index) => void handleDeletePoint(index)}
-            onDeleteAll={() => void handleDeleteAllPoints()}
-          />
+          <ProtocolReadBoundary
+            label="Modbus RTU 点表" loading={pointsLoading || (!!selectedConn && !pointTableOwner)} error={pointTableError}
+            hasData={points.length > 0}
+            onRetry={selectedConn && linksReady && !writing ? () => void loadPoints(selectedConn) : undefined}
+          >
+            <PointTable
+              key={selectedConn ?? 'no-connection'}
+              points={points}
+              selectedConn={selectedConn}
+              observeTag={observeTag}
+              realtimeByTag={realtimeByTag}
+              realtimeRevisionByTag={realtimeRevisionByTag}
+              realtimeLoading={realtimeLoading}
+              pointsLoading={pointsLoading}
+              readConfirmed={!pointWriteBlocked}
+              actionsDisabled={actionsDisabled || pointWriteBlocked}
+              readPlan={selectedLink?.config?.read_plan ?? { mode: 1, blocks: [] }}
+              addressBase={selectedLink?.config?.address_base ?? MODBUS_ADDRESS_BASE.ZERO}
+              readPlanSaving={readPlanSaving}
+              runtimeRunning={selectedLink?.state === 2}
+              onReadPlanSave={handleReadPlanSave}
+              onAdd={openCreatePoint}
+              onApplyTemplate={() => void openTemplateModal()}
+              onEdit={(index) => openEditPoint(index)}
+              onCopy={(index) => openCopyPoint(index)}
+              onDelete={(index) => void handleDeletePoint(index)}
+              onDeleteAll={() => void handleDeleteAllPoints()}
+            />
+          </ProtocolReadBoundary>
         </ResizableSplit>
       ) : (
         <Card title="报文日志" size="small" bordered className="protocol-log-card">
@@ -1436,6 +1421,7 @@ const ModbusRTU: React.FC = () => {
           </div>
         </Card>
       )}
+      </ProtocolReadBoundary>
 
       {renderLinkModal()}
       {renderPointModal()}

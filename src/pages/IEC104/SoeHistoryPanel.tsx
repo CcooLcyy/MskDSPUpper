@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Card, Input, InputNumber, Select, Space, Statistic, Table, Typography, message } from 'antd';
+import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
+import { Button, Card, Input, InputNumber, Select, Space, Statistic, Table, Typography, message } from 'antd';
 import { DownloadOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { api, type Iec104Point, type Iec104SoeQuery, type Iec104SoeRecord } from '../../adapters';
@@ -31,9 +32,10 @@ const csvCell = (value: unknown): string => {
 interface Props {
   connName: string | null;
   points: Iec104Point[];
+  pointTableReady: boolean;
 }
 
-const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
+const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady }) => {
   const [rows, setRows] = useState<Iec104SoeRecord[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [unacknowledgedCount, setUnacknowledgedCount] = useState(0);
@@ -48,13 +50,15 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
   const [messageApi, contextHolder] = message.useMessage();
   const loadRef = useRef<(beforeEventSequence?: number, silent?: boolean) => Promise<void>>(() => Promise.resolve());
   const requestIdRef = useRef(0);
+  const busyRef = useRef(false);
+  const failedCursor = useRef<number | undefined>(undefined);
   const pointNameByIoa = useMemo(
     () => new Map(points.map((point) => [point.ioa, point.tag.trim()])),
     [points],
   );
   const getPointName = useCallback(
-    (ioa: number): string => pointNameByIoa.get(ioa) || '未配置',
-    [pointNameByIoa],
+    (ioa: number): string => pointNameByIoa.get(ioa) || (pointTableReady ? '未配置' : '点表待确认'),
+    [pointNameByIoa, pointTableReady],
   );
 
   const buildQuery = useCallback((beforeEventSequence?: number): Iec104SoeQuery | null => {
@@ -71,15 +75,17 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
   }, [acknowledgedFilter, connName, endInput, ioaInput, startInput]);
 
   const load = useCallback(async (beforeEventSequence?: number, silent = false): Promise<void> => {
+    if (busyRef.current) return;
     const query = buildQuery(beforeEventSequence);
-    if (!query) {
-      setRows([]); setTotalCount(0); setUnacknowledgedCount(0); setHasMore(false); return;
-    }
+    if (!query) return;
     const requestId = ++requestIdRef.current;
-    setLoading(true); setError(null);
+    busyRef.current = true;
+    setLoading(true);
     try {
       const page = await api.iec104QuerySoe(query);
       if (requestId !== requestIdRef.current) return;
+      setError(null);
+      failedCursor.current = undefined;
       setRows(page.events);
       setTotalCount(page.total_count);
       setUnacknowledgedCount(page.unacknowledged_count);
@@ -88,10 +94,14 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
     } catch (cause) {
       if (requestId !== requestIdRef.current) return;
       const text = cause instanceof Error ? cause.message : String(cause);
-      setError(text);
+      failedCursor.current = beforeEventSequence;
+      setError(text || '未知错误');
       if (!silent) messageApi.error(`SOE 查询失败：${text}`);
     } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
+      if (requestId === requestIdRef.current) {
+        busyRef.current = false;
+        setLoading(false);
+      }
     }
   }, [buildQuery, messageApi]);
 
@@ -100,16 +110,18 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
   }, [load]);
 
   useEffect(() => {
-    void load();
-    // 连接切换时立即加载；筛选条件由“查询”按钮显式提交。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connName]);
-
-  useEffect(() => {
     if (!connName) return undefined;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) void loadRef.current();
+    });
     const timer = window.setInterval(() => { void loadRef.current(undefined, true); }, 5000);
-    return () => window.clearInterval(timer);
-    // 自动刷新仅随连接切换重建，筛选条件由“查询”按钮提交。
+    return () => {
+      active = false;
+      requestIdRef.current += 1;
+      busyRef.current = false;
+      window.clearInterval(timer);
+    };
   }, [connName]);
 
   const exportRows = useCallback((items: Iec104SoeRecord[], filename: string) => {
@@ -124,7 +136,9 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
 
   const exportAll = useCallback(async (): Promise<void> => {
     const first = buildQuery();
-    if (!first) return;
+    if (!first || busyRef.current) return;
+    const requestId = ++requestIdRef.current;
+    busyRef.current = true;
     setLoading(true);
     try {
       const all: Iec104SoeRecord[] = [];
@@ -132,6 +146,7 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
       let guard = 0;
       do {
         const page = await api.iec104QuerySoe({ ...first, before_event_sequence: cursor ?? null, page_size: 8000 });
+        if (requestId !== requestIdRef.current) return;
         all.push(...page.events);
         cursor = page.has_more ? (page.next_event_sequence ?? undefined) : undefined;
         guard += 1;
@@ -139,8 +154,14 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
       exportRows(all, `iec104-soe-${connName}-${new Date().toISOString().slice(0, 10)}.csv`);
       messageApi.success(`已导出 ${all.length} 条 SOE 记录`);
     } catch (cause) {
+      if (requestId !== requestIdRef.current) return;
       messageApi.error(`导出失败：${cause instanceof Error ? cause.message : String(cause)}`);
-    } finally { setLoading(false); }
+    } finally {
+      if (requestId === requestIdRef.current) {
+        busyRef.current = false;
+        setLoading(false);
+      }
+    }
   }, [buildQuery, connName, exportRows, messageApi]);
 
   const columns = useMemo<ColumnsType<Iec104SoeRecord>>(() => [
@@ -166,16 +187,20 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points }) => {
         <Input aria-label="结束时间（北京时间）" type="datetime-local" size="small" value={endInput} onChange={(event) => setEndInput(event.target.value)} />
         <InputNumber aria-label="IOA" size="small" min={0} max={16777215} placeholder="IOA" value={ioaInput ?? undefined} onChange={(value) => setIoaInput(value == null ? null : Number(value))} />
         <Select aria-label="确认状态" size="small" allowClear placeholder="全部确认状态" value={acknowledgedFilter} options={[{ value: 1, label: '已确认' }, { value: 2, label: '未确认' }]} onChange={(value) => setAcknowledgedFilter(value)} />
-        <Button type="primary" size="small" icon={<SearchOutlined />} onClick={() => void load()}>查询</Button>
+        <Button type="primary" size="small" icon={<SearchOutlined />} disabled={loading} onClick={() => void load()}>查询</Button>
       </Space>
-      {error ? <Alert type="warning" showIcon message="SOE 查询失败" description={error} style={{ marginBottom: 12 }} /> : null}
-      <Space size={24} style={{ marginBottom: 12 }}>
-        <Statistic title="缓存总数" value={totalCount} suffix="条" />
-        <Statistic title="未确认" value={unacknowledgedCount} suffix="条" />
-        <Text type="secondary">每 5 秒自动刷新{lastRefreshAt ? ` · 最近 ${formatBeijingTime(lastRefreshAt)}` : ''}</Text>
-      </Space>
-      <Table<Iec104SoeRecord> rowKey="event_sequence" size="small" loading={loading} columns={columns} dataSource={rows} pagination={false} scroll={{ x: 940 }} locale={{ emptyText: '暂无 SOE 记录' }} />
-      {hasMore ? <Button type="link" size="small" onClick={() => void load(rows[rows.length - 1]?.event_sequence)}>加载更早记录</Button> : null}
+      <ProtocolReadBoundary label="SOE 历史" loading={lastRefreshAt === null ? !error || loading : !!error && loading}
+        error={error} hasData={rows.length > 0} lastRefreshAt={lastRefreshAt}
+        onRetry={() => void load(failedCursor.current)}
+      >
+        <Space size={24} style={{ marginBottom: 12 }}>
+          <Statistic title="缓存总数" value={totalCount} suffix="条" />
+          <Statistic title="未确认" value={unacknowledgedCount} suffix="条" />
+          <Text type="secondary">每 5 秒自动刷新{lastRefreshAt ? ` · 最近 ${formatBeijingTime(lastRefreshAt)}` : ''}</Text>
+        </Space>
+        <Table<Iec104SoeRecord> rowKey="event_sequence" size="small" loading={loading} columns={columns} dataSource={rows} pagination={false} scroll={{ x: 940 }} locale={{ emptyText: '暂无 SOE 记录' }} />
+        {hasMore ? <Button type="link" size="small" disabled={loading} onClick={() => void load(rows[rows.length - 1]?.event_sequence)}>加载更早记录</Button> : null}
+      </ProtocolReadBoundary>
     </Card>
   </>;
 };

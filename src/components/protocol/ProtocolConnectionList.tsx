@@ -161,9 +161,12 @@ function ProtocolConnectionList<T extends ProtocolConnectionListItemBase>({
                       </Tooltip>
                     ) : null}
                     <Popconfirm
+                      key={JSON.stringify([item.conn_id, connName])}
                       title={getDeleteTitle(connName)}
                       okText="确认"
                       cancelText="取消"
+                      disabled={itemActionsDisabled}
+                      okButtonProps={{ disabled: itemActionsDisabled }}
                       onConfirm={() => onDelete(connName)}
                     >
                       <Tooltip title="删除连接">

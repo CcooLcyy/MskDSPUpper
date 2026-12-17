@@ -20,7 +20,8 @@ const ADDRESS_BASE_LABELS: Record<number, string> = {
 
 interface Props {
   link: ModbusTcpLinkInfo | null;
-  pointCount: number;
+  pointCount: number | null;
+  pointsLoading: boolean;
   busy: boolean;
   runtimeAction: 'start' | 'stop' | null;
   onEdit: () => void;
@@ -31,6 +32,7 @@ interface Props {
 const ConnectionConfig: React.FC<Props> = ({
   link,
   pointCount,
+  pointsLoading,
   busy,
   runtimeAction,
   onEdit,
@@ -43,7 +45,7 @@ const ConnectionConfig: React.FC<Props> = ({
   const isStopped = link?.state === 1;
   const isRunning = link?.state === 2;
   const isPendingDelete = link?.state === 3;
-  const pointTableReady = pointCount > 0;
+  const pointTableReady = pointCount !== null && pointCount > 0;
 
   return (
     <Card
@@ -76,9 +78,11 @@ const ConnectionConfig: React.FC<Props> = ({
           </CapabilityGate>
           <CapabilityGate need="runtime.control">
             <Popconfirm
+              key={JSON.stringify([link?.conn_id, config.conn_name])}
               title="确认停止轮询？"
               description="停止后将断开 TCP 连接，并停止采集和写点。"
               disabled={!isRunning || busy}
+              okButtonProps={{ disabled: !isRunning || busy }}
               onConfirm={onStop}
             >
               <Button
@@ -108,12 +112,12 @@ const ConnectionConfig: React.FC<Props> = ({
             </Descriptions.Item>
             <Descriptions.Item label="读取策略">逐点读取</Descriptions.Item>
             <Descriptions.Item label="点表状态">
-              {pointTableReady
-                ? <Tag color="success">已配置 {pointCount} 个点位</Tag>
-                : <Tag color="warning">未配置</Tag>}
+              {pointCount === null
+                ? <Tag>{pointsLoading ? '读取中' : '读取失败'}</Tag>
+                : pointTableReady ? <Tag color="success">已配置 {pointCount} 个点位</Tag> : <Tag color="warning">未配置</Tag>}
             </Descriptions.Item>
           </Descriptions>
-          {!pointTableReady && isStopped ? (
+          {pointCount === 0 && isStopped ? (
             <Alert
               className="modbus-last-error"
               type="warning"

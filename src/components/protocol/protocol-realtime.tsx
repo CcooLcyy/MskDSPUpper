@@ -220,6 +220,7 @@ export function useProtocolRealtime(
   realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
   loading: boolean;
   error: string | null;
+  retry: () => void;
 } {
   const normalizedTags = useMemo(() => normalizeTags(tags), [tags]);
   // 离线工作区没有实时数据：直接视为无查询，既不请求也不轮询。
@@ -230,6 +231,7 @@ export function useProtocolRealtime(
       : null
   ), [realtimeEnabled, sourceConnId, normalizedTags, mode, session]);
   const requestInFlight = useRef<Promise<boolean> | null>(null);
+  const retryRef = useRef<(() => void) | null>(null);
   const published = useRef<RealtimeResult | null>(null);
   const [result, setResult] = useState<RealtimeResult | null>(null);
 
@@ -265,7 +267,7 @@ export function useProtocolRealtime(
       } catch (reason) {
         cursor = '';
         failures++;
-        publishResult(String(reason));
+        publishResult(String(reason) || '实时数据读取失败');
         return false;
       }
     };
@@ -296,10 +298,16 @@ export function useProtocolRealtime(
       timer = window.setTimeout(() => { void refresh(); }, delayMs);
     };
 
+    retryRef.current = () => {
+      if (cancelled || requestInFlight.current) return;
+      window.clearTimeout(timer);
+      void refresh();
+    };
     void refresh();
 
     return () => {
       cancelled = true;
+      retryRef.current = null;
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [query]);
@@ -310,6 +318,7 @@ export function useProtocolRealtime(
     ...visible,
     loading: query !== null && current === null && visible === EMPTY_REALTIME_STATE,
     error: current?.error ?? null,
+    retry: () => retryRef.current?.(),
   };
 }
 

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
 
 const pageSource = readFileSync(new URL('../../src/pages/ModbusRTU/index.tsx', import.meta.url), 'utf8');
 const pointTableSource = readFileSync(
@@ -124,6 +126,57 @@ test('ModbusRTU 区间应用对未覆盖点位提供确认语义', () => {
     '应用批量方案应根据覆盖情况禁用或明确确认/警告',
   );
   assert.match(pointTableSource, /on(?:Click|Confirm)=\{(?:applyReadPlan|restorePointReadPlan)\}/);
+});
+
+test('ModbusRTU 读取策略两次确认均绑定当前点表，迟到或重复确认不写入', async () => {
+  const start = pointTableSource.indexOf('const pendingReadPlan =');
+  const end = pointTableSource.indexOf('const visiblePoints =', start);
+  assert.ok(start !== -1 && end > start);
+  const handlers = ts.transpileModule(pointTableSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  assert.match(pageSource, /const handleReadPlanSave = useCallback[^\n]*\s+if \([^\n]*!pointTableOwner\?\.isCurrent\(\) \|\| pointWriteBlocked/);
+  assert.match(pointTableSource, /\[readPlanEditorKey, draft, points, readConfirmed, actionsDisabled, runtimeRunning\]/);
+  for (const invalidateAt of ['coverage', 'restart', 'cancel', 'never']) {
+    const dialogs = [];
+    const saves = [];
+    let invalidate;
+    const apply = vm.runInNewContext(handlers + '\napplyReadPlan', {
+      useRef: current => ({ current }),
+      useLayoutEffect: effect => { invalidate = effect(); },
+      modal: {
+        confirm: options => {
+          const dialog = { ...options, destroyed: false, destroy: () => { dialog.destroyed = true; } };
+          dialogs.push(dialog);
+          return dialog;
+        },
+      },
+      readPlanEditorKey: '连接一', draft: undefined, points: [], readConfirmed: true, actionsDisabled: false,
+      runtimeRunning: true, readPlanMode: 2, currentReadPlan: { mode: 2 }, draftConflict: false, draftKey: null,
+      readPlanInvalid: false, readPlanStale: true, uncoveredPoints: [{}],
+      onReadPlanSave: async plan => { saves.push(plan.mode); return true; },
+    });
+    apply();
+    assert.equal(dialogs[0].okText, '仍然应用');
+    if (invalidateAt === 'coverage') {
+      invalidate();
+      assert.equal(dialogs[0].destroyed, true);
+    }
+    dialogs[0].onOk();
+    dialogs[0].onOk();
+    assert.deepEqual(saves, []);
+    assert.equal(dialogs.length, invalidateAt === 'coverage' ? 1 : 2);
+    if (invalidateAt === 'coverage') continue;
+    assert.equal(dialogs[1].okText, '应用并重启');
+    if (invalidateAt === 'restart') {
+      invalidate();
+      assert.equal(dialogs[1].destroyed, true);
+    }
+    if (invalidateAt === 'cancel') dialogs[1].onCancel();
+    await dialogs[1].onOk();
+    await dialogs[1].onOk();
+    assert.deepEqual(saves, invalidateAt === 'never' ? [2] : []);
+  }
 });
 
 // 无论连接新建还是点表首次进入，默认策略必须保持 POINT（逐点读取，协议值 1）。

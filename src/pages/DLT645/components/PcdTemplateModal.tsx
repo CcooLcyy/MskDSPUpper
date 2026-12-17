@@ -26,13 +26,14 @@ function describePoint(point: Dlt645Point | Dlt645BlockItem, dataType: string, u
 
 interface Props {
   connectionName: string;
+  readOnly: boolean;
   applying: boolean;
   setApplying: (value: boolean) => void;
   onClose: () => void;
   onSaved: (result: { restart_error: string | null; target_changed: boolean }) => void;
 }
 
-export default function PcdTemplateModal({ connectionName, applying, setApplying, onClose, onSaved }: Props) {
+export default function PcdTemplateModal({ connectionName, readOnly, applying, setApplying, onClose, onSaved }: Props) {
   const [summaries, setSummaries] = useState<PlatformTemplateSummary[]>([]);
   const [context, setContext] = useState<PcdTemplateContext | null>(null);
   const [selection, setSelection] = useState<PlatformTemplateSummary | null>(null);
@@ -65,7 +66,7 @@ export default function PcdTemplateModal({ connectionName, applying, setApplying
       setSummaries(items);
       setContext(snapshot);
     }).catch((cause: unknown) => {
-      if (active) setError(String(cause));
+      if (active) setError(String(cause) || '平台模板读取失败');
     }).finally(() => {
       if (active) setLoading(false);
     });
@@ -80,7 +81,7 @@ export default function PcdTemplateModal({ connectionName, applying, setApplying
     }).then((record) => {
       if (active) setEntry(parsePcdTemplate(record.template_json));
     }).catch((cause: unknown) => {
-      if (active) setError(String(cause));
+      if (active) setError(String(cause) || '平台模板读取失败');
     }).finally(() => {
       if (active) setLoadingTemplate(false);
     });
@@ -120,7 +121,7 @@ export default function PcdTemplateModal({ connectionName, applying, setApplying
   }
 
   async function applySelection() {
-    if (submitting.current || !context || !chosen.length) return;
+    if (readOnly || submitting.current || !context || !chosen.length) return;
     submitting.current = true;
     setApplying(true);
     setError('');
@@ -159,20 +160,22 @@ export default function PcdTemplateModal({ connectionName, applying, setApplying
     <Modal title="应用平台 PCD 模板" open width={1120} onCancel={onClose}
       closable={!applying} mask={{ closable: false }} keyboard={!applying}
       confirmLoading={applying} cancelButtonProps={{ disabled: applying }}
-      okButtonProps={{ disabled: !context || !chosen.length || isBusy }}
+      okButtonProps={{ disabled: readOnly || !context || !chosen.length || isBusy }}
       okText={countText} onOk={() => void applySelection()}>
       <div className="mt-intro">
         <Text>目标连接 <Text strong>{connectionName}</Text>{context?.link.config && ` · 设备序号 ${context.link.config.device_no}`}</Text>
         <Button size="small" onClick={refresh} disabled={isBusy}>刷新目录和点表</Button>
       </div>
-      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 10 }} />}
+      {readOnly && <Alert type="warning" showIcon title="当前连接或点表尚未确认，暂不能应用模板" />}
+      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 10 }}
+        description={!context && summaries.length > 0 ? '目录显示的是上次读取结果，请重新刷新目录和点表。' : undefined} />}
       <div className="mt-layout" style={{ height: 'min(52vh, 530px)' }}>
         <aside className="mt-picker">
           <Input aria-label="搜索模板" placeholder="搜索名称、厂家或型号" value={search} allowClear
             onChange={(event) => setSearch(event.target.value)} disabled={applying} />
           <div className="mt-template-list">
             {loading && <Spin />}
-            {!loading && !filtered.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未找到平台 PCD 模板" />}
+            {!loading && !error && !filtered.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未找到平台 PCD 模板" />}
             {filtered.map((item) => (
               <button key={item.id} className={`mt-template-item${item.id === selection?.id ? ' selected' : ''}`}
                 onClick={() => selectTemplate(item)} disabled={isBusy || !context}>

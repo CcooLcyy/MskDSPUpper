@@ -173,7 +173,9 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   const snapshot = { cursor: 'a', full: true, removed_conn_ids: [], links: [
     { conn_id: 7, config: { conn_name: 'A' }, state: 2, connection_state: 3 },
   ] };
-  render();
+  const opening = render();
+  assert.equal(opening.linksReady, false);
+  assert.equal(opening.loading, true);
   await setImmediate();
   window.dispatchEvent(new Event('focus'));
   assert.equal(pending.length, 1);
@@ -181,6 +183,8 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   await setImmediate();
   assert.equal(selected, 'A');
   const first = render();
+  assert.equal(first.linksReady, true);
+  assert.equal(first.loading, false);
   assert.equal(first.linkGeneration, 0);
   render(true);
   advance(3000);
@@ -195,13 +199,18 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   assert.equal(pending[1].cursor, 'a');
   pending[1].reject(new Error('网络异常'));
   await setImmediate();
-  assert.equal(render().links[0].connection_state, 0);
+  const stale = render();
+  assert.equal(stale.links[0].connection_state, 0);
+  assert.equal(stale.linksReady, false);
+  assert.match(stale.refreshError, /网络异常/);
+  assert.ok(stale.lastRefreshAt);
   advance(6000);
   assert.equal(pending[2].cursor, '');
   pending[2].resolve(snapshot);
   await setImmediate();
   assert.equal(render().linkGeneration, 0);
-  first.markPointTableFailure({ isCurrent: () => true });
+  assert.equal(render().linksReady, true);
+  first.markPointTableFailure({ connName: 'A', connId: 7, isCurrent: () => true });
   advance(3000);
   pending[3].reject(new Error('断线'));
   await setImmediate();
@@ -211,19 +220,40 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   assert.equal(render().linkGeneration, 1);
   reconnect();
   assert.equal(render().links.length, 0);
+  assert.equal(render().linksReady, false);
+  assert.equal(render().loading, true);
   assert.equal(pending[5].cursor, '');
   pending[5].resolve(snapshot);
   await setImmediate();
   assert.equal(render().linkGeneration, 2);
+  reconnect();
+  assert.equal(render().linksReady, false);
+  assert.equal(pending[6].cursor, '');
+  pending[6].reject(new Error('重连首读失败'));
+  await setImmediate();
+  const failed = render();
+  assert.equal(failed.loading, false);
+  assert.equal(failed.linksReady, false);
+  assert.equal(failed.lastRefreshAt, null);
+  assert.match(failed.refreshError, /重连首读失败/);
+  const retry = failed.refreshLinks();
+  void render().refreshLinks();
+  assert.equal(pending.length, 8);
+  assert.equal(render().loading, true);
+  pending[7].resolve(snapshot);
+  await retry;
+  assert.equal(render().linkGeneration, 3);
   const removed = render(true).refreshLinks({ silent: true, deleted: 'A' });
   assert.equal(render().links.length, 0);
-  pending[6].resolve({ cursor: 'b', full: false, removed_conn_ids: [7], links: [] });
+  pending[8].resolve({ cursor: 'b', full: false, removed_conn_ids: [7], links: [] });
   await removed;
   assert.equal(selected, null);
+  assert.equal(render().linksReady, true);
+  assert.equal(render().links.length, 0);
   unmount();
   advance(10000);
   assert.equal(reconnect, undefined);
-  assert.equal(pending.length, 7);
+  assert.equal(pending.length, 9);
 });
 
 test('点表按名称、ID 和重连代次隔离，普通状态刷新保持原表，旧读取和保存不能覆盖新表', () => {
@@ -271,6 +301,83 @@ test('点表按名称、ID 和重连代次隔离，普通状态刷新保持原�
   assert.equal(restored.owner.isCurrent(), false);
 });
 
+// 复用连接归属和慢请求时钟，检查首读、首次空表和带旧值刷新失败的实际可写状态。
+test('点表重试合并，首读成功前不可编辑，重读失败保留上次结果，切换连接丢弃迟到响应', async () => {
+  const { react, runHook, unmount, stateWrites } = pollingFixture();
+  const context = { exports: {}, require: () => react, console: { warn() {} } };
+  vm.runInNewContext(ts.transpileModule(read('../../src/components/protocol/point-table-owner.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 },
+  }).outputText, context);
+  const request = { current: 0 };
+  const pending = [];
+  let failedOwner = null;
+  const mark = owner => { failedOwner = owner; };
+  const render = (name = 'A', generation = 0) => runHook(() => {
+    const owner = context.exports.usePointTableOwner(name, 7, generation, request);
+    const [points, setPoints] = context.exports.usePointTableState(owner, []);
+    const readPoints = async (connName, id) => {
+      const rows = await new Promise((resolve, reject) => pending.push({ connName, resolve, reject }));
+      if (id === request.current) setPoints(rows);
+    };
+    return { points, owner, ...context.exports.usePointTableRead(owner, request, mark, readPoints, '加载点表失败') };
+  });
+  const first = render();
+  assert.equal(first.pointsLoading, true);
+  assert.equal(first.pointTableReady, false);
+  // StrictMode 会对相同 owner 先清理再挂载，同一毫秒失效的读取也不能吞掉下一次请求。
+  void first.loadPoints('A');
+  request.current += 1;
+  const loading = first.loadPoints('A');
+  void first.loadPoints('A');
+  await setImmediate();
+  assert.equal(pending.length, 1);
+  pending[0].reject(new Error('网络中断'));
+  await loading;
+  const failure = render();
+  assert.equal(failedOwner, first.owner);
+  assert.equal(failure.pointsLoading, false);
+  assert.equal(failure.pointTableReady, false);
+  assert.match(failure.pointTableError, /网络中断/);
+  const retry = failure.loadPoints('A');
+  await setImmediate();
+  pending[1].resolve([]);
+  await retry;
+  assert.equal(render().pointTableReady, true);
+  assert.equal(render().points.length, 0);
+  const refresh = render().loadPoints('A');
+  await setImmediate();
+  pending[2].resolve(['已保存点位']);
+  await refresh;
+  const disconnect = render().loadPoints('A');
+  await setImmediate();
+  pending[3].reject(new Error('超时'));
+  await disconnect;
+  assert.deepEqual(render().points, ['已保存点位']);
+  assert.equal(render().pointTableReady, false);
+  const late = render().loadPoints('A');
+  await setImmediate();
+  const changed = render('B');
+  assert.equal(changed.points.length, 0);
+  assert.equal(changed.pointsLoading, true);
+  assert.equal(changed.pointTableError, null);
+  void changed.loadPoints('B');
+  const back = render('A', 1);
+  const current = back.loadPoints('A');
+  await setImmediate();
+  assert.equal(pending.length, 5);
+  pending[4].resolve(['旧连接']);
+  await late;
+  await setImmediate();
+  assert.equal(pending.length, 6);
+  assert.equal(pending[5].connName, 'A');
+  assert.equal(render('A', 1).points.length, 0);
+  unmount();
+  const writes = stateWrites();
+  pending[5].reject(new Error('卸载后失败'));
+  await current;
+  assert.equal(stateWrites(), writes);
+});
+
 test('协议实时轮询保持 500 ms 最短起点间隔，慢请求完成后立即继续', async () => {
   const { render, requests, advance } = pollingFixture();
   render();
@@ -308,6 +415,26 @@ test('协议实时轮询失败后从完成时刻等待 500 ms 再重试', async 
   requests[1].resolve([]);
   await setImmediate();
   assert.equal(render().error, null);
+});
+
+test('实时值手动重读取消退避计时，不与慢请求叠加，卸载后不再发送', async () => {
+  const { render, requests, advance, unmount } = pollingFixture({ incremental: true });
+  render();
+  requests[0].reject(new Error('断线'));
+  await setImmediate();
+  const { retry } = render();
+  retry();
+  retry();
+  advance(1500);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].cursor, '');
+  requests[1].resolve({ cursor: 'base', full: true, updates: [], removed: [], times: [] });
+  await setImmediate();
+  assert.equal(render().error, null);
+  unmount();
+  retry();
+  advance(5000);
+  assert.equal(requests.length, 2);
 });
 
 for (const [change, selection] of [

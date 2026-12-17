@@ -40,7 +40,7 @@ export default function TemplatePreview() {
           <p style={{ color: '#aaa', marginTop: 20 }}>这里使用与正式 RTU/TCP 页面相同的模板组件。试用连接不会访问设备，刷新后恢复为空点表。</p>
           <p style={{ color: '#aaa', marginTop: 10 }}>模板统一从平台获取；独立预览未登录平台时不提供模板。</p></section></div>
         <PointTable points={points} selectedConn={connection?.name ?? null} addressBase={1} actionsDisabled={templateOpen}
-          realtimeByTag={{}} realtimeRevisionByTag={{}} realtimeLoading={false} pointsLoading={false} readPlan={null} readPlanSaving={false}
+          realtimeByTag={{}} realtimeRevisionByTag={{}} realtimeLoading={false} pointsLoading={false} readConfirmed={true} readPlan={null} readPlanSaving={false}
           runtimeRunning={false} showReadPlan={false} onReadPlanSave={async () => true} onApplyTemplate={() => setTemplateOpen(true)}
           onAdd={() => {
             const address = Math.max(0, ...points.map((point) => point.address + point.reg_count));

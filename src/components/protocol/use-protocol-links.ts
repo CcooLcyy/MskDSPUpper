@@ -21,10 +21,11 @@ export function useProtocolLinks<T extends ProtocolLink>(
 ) {
   const [links, setLinks] = useState<T[]>([]);
   const [loading, setLoading] = useState(false);
+  const [hasSnapshot, setHasSnapshot] = useState(false);
   const [linkGeneration, setLinkGeneration] = useState(0);
-  const failedPointTable = useRef<PointTableOwner | null>(null);
-  const markPointTableFailure = useCallback((owner: PointTableOwner | null) => {
-    failedPointTable.current = owner;
+  const failedPointTable = useRef<{ owner: PointTableOwner; retry?: () => void } | null>(null);
+  const markPointTableFailure = useCallback((owner: PointTableOwner | null, retry?: () => void) => {
+    failedPointTable.current = owner ? { owner, retry } : null;
   }, []);
   const [failure, setFailure] = useState<{ message: string; lastRefreshAt: number | null } | null>(null);
   const control = useRef<{
@@ -51,22 +52,26 @@ export function useProtocolLinks<T extends ProtocolLink>(
 
     const reader = createLinkReader(read, (list) => {
       // 仅在点表也曾读取失败时随网络恢复补读，正常编辑不因一次列表超时而丢失。
-      const retryTable = (failures > 0 || manualRetry) && failedPointTable.current?.isCurrent();
+      const failed = failedPointTable.current;
+      const retryTable = (failures > 0 || manualRetry) && failed?.owner.isCurrent()
+        && list.some((link) => link.conn_id === failed.owner.connId && link.config?.conn_name === failed.owner.connName);
       manualRetry = false;
       failures = 0;
       lastSuccess = Date.now();
       setFailure(null);
       setLinks(list);
+      setHasSnapshot(true);
       if (reconnecting || retryTable) {
-        reconnecting = false;
         failedPointTable.current = null;
-        setLinkGeneration((value) => value + 1);
+        if (!reconnecting && failed?.retry) failed.retry();
+        else setLinkGeneration((value) => value + 1);
+        reconnecting = false;
       }
       setSelectedConn((current) => nextSelection(current, list, iec104));
     }, (error) => {
       failures++;
       if (iec104) setLinks((current) => current.map((link) => ({ ...link, connection_state: 0 })));
-      setFailure({ message: formatErrorText(error), lastRefreshAt: lastSuccess });
+      setFailure({ message: formatErrorText(error) || '连接列表读取失败', lastRefreshAt: lastSuccess });
     });
 
     const schedule = () => {
@@ -109,6 +114,7 @@ export function useProtocolLinks<T extends ProtocolLink>(
       lastSuccess = null;
       failures = 0;
       setLinks([]);
+      setHasSnapshot(false);
       setFailure(null);
       refreshWhenActive();
     });
@@ -129,7 +135,10 @@ export function useProtocolLinks<T extends ProtocolLink>(
   }, [read, intervalMs, setSelectedConn, iec104]);
 
   return {
-    links, loading, refreshLinks, linkGeneration, markPointTableFailure,
+    links, refreshLinks, linkGeneration, markPointTableFailure,
+    // 静默轮询、首次挂载和重连时不能根据数组长度判定设备没有连接。
+    loading: loading || (!hasSnapshot && !failure),
+    linksReady: hasSnapshot && !failure,
     refreshError: failure?.message ?? null,
     lastRefreshAt: failure?.lastRefreshAt ?? null,
   };

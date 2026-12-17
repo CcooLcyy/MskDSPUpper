@@ -1,14 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Button, Form, Input, InputNumber, Modal, Switch, message } from 'antd';
+import React, { useState } from 'react';
+import { Alert, Button, Form, Input, InputNumber, Modal, Switch, message } from 'antd';
 import { EditOutlined } from '@ant-design/icons';
 import { api } from '../../../adapters';
 import { PARAMETER_HELP } from '../../../components/help/parameter-help';
 import type { Dlt645MqttConfig } from '../../../adapters';
 import { createDefaultMqttConfig, loadStoredMqttConfig, saveStoredMqttConfig } from '../../../utils/mqtt';
+import RemoteReadState from '../../../components/RemoteReadState';
+import { useMqttConfig, type MqttReadOptions } from '../../../components/protocol/use-mqtt-config';
 import { initializeMqttConfig } from '../../../utils/mqtt-initialization';
 
 interface Props {
   block?: boolean;
+  readOnly?: boolean;
 }
 
 const STORAGE_KEY = 'protocol.dlt645.mqtt';
@@ -19,67 +22,31 @@ const DEFAULT_MQTT_CONFIG: Dlt645MqttConfig = createDefaultMqttConfig({
   client_id: 'mskdsp-dlt645',
 });
 
-const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
-  const [storedMqttConfig] = useState<Dlt645MqttConfig | null>(() =>
-    loadStoredMqttConfig<Dlt645MqttConfig>(STORAGE_KEY),
-  );
-  const [initialMqttConfig] = useState<Dlt645MqttConfig>(() => storedMqttConfig ?? DEFAULT_MQTT_CONFIG);
-  const [mqttConfig, setMqttConfig] = useState<Dlt645MqttConfig>(() => initialMqttConfig);
+const loadConfig = (options: MqttReadOptions) => initializeMqttConfig({
+  ...options,
+  getConfig: api.dlt645GetConfig,
+  updateConfig: api.dlt645UpdateConfig,
+  refreshRuntime: api.getRunningModuleInfo,
+  storedConfig: options.platformRemote ? null : loadStoredMqttConfig<Dlt645MqttConfig>(STORAGE_KEY),
+  defaultConfig: DEFAULT_MQTT_CONFIG,
+  onRetry: (attempt, error) => console.warn('DLT645 MQTT 配置读取失败，将重试', attempt, error),
+});
+
+const MqttConfigPanel: React.FC<Props> = ({ block = false, readOnly = false }) => {
+  const { config: mqttConfig, error, missing, retry, beginSave, saved, platformRemote } = useMqttConfig(STORAGE_KEY, loadConfig, readOnly);
   const [modalOpen, setModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [messageApi, contextHolder] = message.useMessage();
   const [form] = Form.useForm<Dlt645MqttConfig>();
-  const initializationVersionRef = useRef(0);
-
-  useEffect(() => {
-    const initializationVersion = ++initializationVersionRef.current;
-    const initialize = async (): Promise<void> => {
-      try {
-        const result = await initializeMqttConfig({
-          getConfig: api.dlt645GetConfig,
-          updateConfig: api.dlt645UpdateConfig,
-          refreshRuntime: api.getRunningModuleInfo,
-          storedConfig: storedMqttConfig,
-          defaultConfig: DEFAULT_MQTT_CONFIG,
-          isCancelled: () => initializationVersion !== initializationVersionRef.current,
-          onRetry: (attempt, error) => {
-            console.warn(`DLT645 MQTT 配置初始化第 ${attempt} 次尝试失败，将重试: ${String(error)}`);
-          },
-        });
-        if (result.cancelled || initializationVersion !== initializationVersionRef.current) {
-          return;
-        }
-        setMqttConfig(result.config);
-        try {
-          await saveStoredMqttConfig(STORAGE_KEY, result.config);
-        } catch (error) {
-          console.warn(`DLT645 MQTT 配置已下发，但本地缓存保存失败: ${String(error)}`);
-        }
-        console.info(
-          result.initialized
-            ? 'DLT645 MQTT 默认配置已自动初始化'
-            : 'DLT645 MQTT 配置已从模块端同步',
-        );
-      } catch (error) {
-        if (initializationVersion === initializationVersionRef.current) {
-          console.warn(`DLT645 MQTT 配置初始化失败: ${String(error)}`);
-        }
-      }
-    };
-
-    void initialize();
-  }, [storedMqttConfig]);
 
   const openModal = (): void => {
+    if (!mqttConfig || readOnly) return;
     form.setFieldsValue(mqttConfig);
     setModalOpen(true);
   };
 
   const handleSubmit = async (): Promise<void> => {
-    if (submitting) {
-      return;
-    }
-    initializationVersionRef.current += 1;
+    if (!mqttConfig || readOnly || submitting) return;
     setSubmitting(true);
     try {
       const values = await form.validateFields();
@@ -93,10 +60,16 @@ const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
         clean_session: values.clean_session ?? true,
         connect_timeout_ms: values.connect_timeout_ms ?? 3000,
       };
+      if (!beginSave()) return;
       const response = await api.dlt645UpdateConfig(payload);
-      setMqttConfig(payload);
-      await saveStoredMqttConfig(STORAGE_KEY, payload);
-      messageApi.success(response.message || 'MQTT 配置已保存');
+      if (!response.ok) throw new Error(response.message || '模块未确认 MQTT 配置已保存');
+      saved(payload);
+      try {
+        if (!platformRemote) await saveStoredMqttConfig(STORAGE_KEY, payload);
+        messageApi.success(response.message || 'MQTT 配置已保存');
+      } catch {
+        messageApi.warning('MQTT 配置已保存到模块，本地缓存更新失败。');
+      }
       setModalOpen(false);
     } catch (error) {
       messageApi.error(`保存 MQTT 配置失败: ${error}`);
@@ -105,10 +78,12 @@ const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
     }
   };
 
+  if (error) return <RemoteReadState label="MQTT 配置" compact loading={false} error={error} onRetry={retry} />;
+
   return (
     <>
       {contextHolder}
-      <Button block={block} icon={<EditOutlined />} onClick={openModal} style={{ whiteSpace: 'nowrap' }}>
+      <Button block={block} disabled={readOnly} loading={!mqttConfig} icon={<EditOutlined />} onClick={openModal} style={{ whiteSpace: 'nowrap' }}>
         编辑 MQTT 全局配置
       </Button>
 
@@ -117,11 +92,14 @@ const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
         open={modalOpen}
         onCancel={() => setModalOpen(false)}
         onOk={() => void handleSubmit()}
+        okButtonProps={{ disabled: readOnly || !mqttConfig }}
         confirmLoading={submitting}
         maskClosable={!submitting}
         closable={!submitting}
         destroyOnClose
       >
+        {missing && <Alert type="info" showIcon title="模块未配置 MQTT，以下为待确认的初始值，保存后才会下发。" />}
+        {readOnly && <Alert type="warning" showIcon title="连接列表尚未确认，暂不能保存。" />}
         <Form form={form} layout="vertical" size="small">
           <Form.Item label="主机地址" tooltip={PARAMETER_HELP.mqtt.host} name="host" rules={[{ required: true, message: '请输入主机地址' }]}>
             <Input placeholder="127.0.0.1" />

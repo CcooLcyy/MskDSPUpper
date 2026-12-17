@@ -34,6 +34,32 @@ function compileCallback(expression, environment) {
   return new Function(...Object.keys(environment), `${compiled}\nreturn callback;`)(...Object.values(environment));
 }
 
+test('连接删除和停止确认框随连接名称或编号变化而重建', () => {
+  const cases = [
+    ['components/protocol/ProtocolConnectionList', 'getDeleteTitle(connName)'],
+    ['pages/IEC104/index', '确认停止链路？'],
+    ...protocols.map(([name]) => [`pages/${name}/components/ConnectionConfig`, '确认停止轮询？']),
+  ];
+  for (const [path, title] of cases) {
+    const file = new URL(`../../src/${path}.tsx`, import.meta.url);
+    const source = ts.createSourceFile(path, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const popup = findNode(source, (node) => ts.isJsxOpeningElement(node)
+      && node.tagName.getText(source) === 'Popconfirm' && node.getText(source).includes(title));
+    assert.ok(popup, path);
+    const key = findNode(popup, (node) => ts.isJsxAttribute(node) && node.name.getText(source) === 'key');
+    assert.ok(key, path);
+    const getKey = (connName, id) => {
+      const link = { conn_id: id, config: { conn_name: connName } };
+      return compileCallback(key.initializer.expression.getText(source), {
+        connName, link, item: link, config: link.config, selectedLink: link, selectedConn: connName, linkGeneration: 1,
+      });
+    };
+    assert.equal(getKey('连接一', 1), getKey('连接一', 1), path);
+    assert.notEqual(getKey('连接一', 1), getKey('连接一', 2), path);
+    assert.notEqual(getKey('连接一', 1), getKey('连接二', 1), path);
+  }
+});
+
 function createEnvironment(operation, state = 2, mutation = null) {
   const calls = [];
   const environment = {

@@ -41,7 +41,8 @@ const STATE_MAP: Record<number, { label: string; color: string }> = {
 
 interface Props {
   link: ModbusLinkInfo | null;
-  pointCount: number;
+  pointCount: number | null;
+  pointsLoading: boolean;
   busy: boolean;
   runtimeAction: 'start' | 'stop' | null;
   globalAction: React.ReactNode;
@@ -53,6 +54,7 @@ interface Props {
 const ConnectionConfig: React.FC<Props> = ({
   link,
   pointCount,
+  pointsLoading,
   busy,
   runtimeAction,
   globalAction,
@@ -66,7 +68,7 @@ const ConnectionConfig: React.FC<Props> = ({
   const isRunning = link?.state === 2;
   const isPendingDelete = link?.state === 3;
   const readBlockCount = config?.read_plan?.blocks.length ?? 0;
-  const pointTableReady = pointCount > 0;
+  const pointTableReady = pointCount !== null && pointCount > 0;
 
   return (
     <Card
@@ -102,11 +104,13 @@ const ConnectionConfig: React.FC<Props> = ({
               </CapabilityGate>
               <CapabilityGate need="runtime.control">
                 <Popconfirm
+                  key={JSON.stringify([link?.conn_id, config.conn_name])}
                   title="确认停止轮询？"
                   description="停止后将不再采集或处理该连接的写点。"
                   okText="确认"
                   cancelText="取消"
                   disabled={!isRunning || busy}
+                  okButtonProps={{ disabled: !isRunning || busy }}
                   onConfirm={onStop}
                 >
                   <Button
@@ -140,7 +144,9 @@ const ConnectionConfig: React.FC<Props> = ({
               {config.read_plan?.mode === 2 ? `（${readBlockCount} 个区间）` : ''}
             </Descriptions.Item>
             <Descriptions.Item label="点表状态">
-              {pointTableReady ? <Tag color="success">已配置 {pointCount} 个点位</Tag> : <Tag color="warning">未配置</Tag>}
+              {pointCount === null
+                ? <Tag>{pointsLoading ? '读取中' : '读取失败'}</Tag>
+                : pointTableReady ? <Tag color="success">已配置 {pointCount} 个点位</Tag> : <Tag color="warning">未配置</Tag>}
             </Descriptions.Item>
 
             {config.transport_type === 1 && config.serial ? (
@@ -175,7 +181,7 @@ const ConnectionConfig: React.FC<Props> = ({
               </>
             ) : null}
           </Descriptions>
-          {!pointTableReady && isStopped ? (
+          {pointCount === 0 && isStopped ? (
             <Alert
               className="modbus-last-error"
               type="warning"

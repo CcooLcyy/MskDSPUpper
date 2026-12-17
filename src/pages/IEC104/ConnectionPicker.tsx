@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeftOutlined,
   CheckOutlined,
@@ -8,7 +8,8 @@ import {
   ReloadOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
-import { Alert, Button, Empty, Input, Modal, Spin, Tooltip } from 'antd';
+import { Button, Empty, Input, Modal, Spin, Tooltip } from 'antd';
+import RemoteReadState from '../../components/RemoteReadState';
 import type { InputRef } from 'antd';
 import type { Iec104LinkInfo } from '../../adapters/types';
 import './connection-picker.css';
@@ -78,14 +79,26 @@ export default function Iec104ConnectionPicker({
     name, endpoint, link.config?.local?.ip, link.config?.remote?.ip,
   ].some((value) => value?.toLowerCase().includes(search)));
 
-  const confirmDelete = (name: string) => {
+  // Modal.confirm 保留打开时的闭包。确认时重新核对连接 ID 和读取状态。
+  const deleteRef = useRef<((name: string, connId: number) => void | Promise<void>) | null>(null);
+  useLayoutEffect(() => {
+    deleteRef.current = (name, connId) => {
+      if (!open || actionsDisabled || refreshError) return;
+      if (links.some((item) => item.conn_id === connId && item.config?.conn_name === name && item.state !== 3)) {
+        return onDelete(name);
+      }
+    };
+    return () => { deleteRef.current = null; };
+  }, [open, actionsDisabled, refreshError, links, onDelete]);
+
+  const confirmDelete = (name: string, connId: number) => {
     modal.confirm({
       title: `确认删除 ${name}？`,
       okText: '确认',
       cancelText: '取消',
       okButtonProps: { danger: true },
       focusable: { autoFocusButton: 'cancel' },
-      onOk: () => onDelete(name),
+      onOk: () => deleteRef.current?.(name, connId),
     });
   };
 
@@ -131,12 +144,14 @@ export default function Iec104ConnectionPicker({
           <Button icon={<ReloadOutlined />} disabled={actionsDisabled} loading={loading} onClick={onRefresh}>
             刷新
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={onCreate}>
-            新增连接
-          </Button>
+          {!refreshError && (!loading || links.length > 0) && (
+            <Button type="primary" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={onCreate}>
+              新增连接
+            </Button>
+          )}
         </div>
       </div>
-      {refreshError && <Alert type="error" showIcon title="连接列表刷新失败" description={refreshError} />}
+      {refreshError && <RemoteReadState label="IEC104 连接列表" compact loading={loading} error={refreshError} stale={links.length > 0} onRetry={onRefresh} />}
       <div className="iec104-connection-picker-scroll" aria-busy={loading}>
         {rows.length === 0 ? (
           (!refreshError || loading) && (
@@ -209,7 +224,7 @@ export default function Iec104ConnectionPicker({
                             icon={<DeleteOutlined />}
                             aria-label={`删除连接 ${name}`}
                             disabled={itemActionsDisabled}
-                            onClick={() => confirmDelete(name)}
+                            onClick={() => confirmDelete(name, link.conn_id)}
                           />
                         </Tooltip>
                       </div>

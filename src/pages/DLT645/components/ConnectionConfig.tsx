@@ -42,7 +42,8 @@ const STATE_MAP: Record<number, { label: string; color: string }> = {
 interface Props {
   link: Dlt645LinkInfo | null;
   selectedConn: string | null;
-  pointCount: number;
+  pointCount: number | null;
+  pointsLoading: boolean;
   blockCount: number;
   busy: boolean;
   runtimeAction: 'start' | 'stop' | null;
@@ -56,6 +57,7 @@ const ConnectionConfig: React.FC<Props> = ({
   link,
   selectedConn,
   pointCount,
+  pointsLoading,
   blockCount,
   busy,
   runtimeAction,
@@ -100,7 +102,7 @@ const ConnectionConfig: React.FC<Props> = ({
                 <Button
                   type="primary"
                   icon={<LinkOutlined />}
-                  disabled={!isStopped || !hasSelection || busy}
+                  disabled={!isStopped || !hasSelection || busy || pointCount === null}
                   loading={runtimeAction === 'start'}
                   onClick={onStart}
                 >
@@ -109,9 +111,11 @@ const ConnectionConfig: React.FC<Props> = ({
               </CapabilityGate>
               <CapabilityGate need="runtime.control">
                 <Popconfirm
+                  key={JSON.stringify([link?.conn_id, config.conn_name])}
                   title="确认停止轮询？"
                   description="停止后将不再轮询和处理该连接的数据。"
                   disabled={!isRunning || !hasSelection || busy}
+                  okButtonProps={{ disabled: !isRunning || !hasSelection || busy }}
                   onConfirm={onStop}
                 >
                   <Button
@@ -151,10 +155,14 @@ const ConnectionConfig: React.FC<Props> = ({
                 <Descriptions.Item label="设备序号">{config.device_no || '-'}</Descriptions.Item>
               ) : null}
               <Descriptions.Item label="点表状态">
-                <Space size={4} wrap>
-                  <Tag color={pointCount > 0 ? 'success' : 'warning'}>单点 {pointCount}</Tag>
-                  <Tag color={blockCount > 0 ? 'success' : 'default'}>数据块 {blockCount}</Tag>
-                </Space>
+                {pointCount === null ? (
+                  <Tag>{pointsLoading ? '读取中' : '读取失败'}</Tag>
+                ) : (
+                  <Space size={4} wrap>
+                    <Tag color={pointCount > 0 ? 'success' : 'warning'}>单点 {pointCount}</Tag>
+                    <Tag color={blockCount > 0 ? 'success' : 'default'}>数据块 {blockCount}</Tag>
+                  </Space>
+                )}
               </Descriptions.Item>
             </Descriptions>
           </div>

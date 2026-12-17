@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import vm from 'node:vm';
 
 const pageSource = readFileSync(new URL('../../src/pages/IEC104/index.tsx', import.meta.url), 'utf8');
 
@@ -25,9 +26,32 @@ test('IEC104 删除点位下拉菜单提供两种删除范围', () => {
 
 // 验证下拉菜单选择后统一通过受控确认框执行对应删除操作。
 test('IEC104 删除点位下拉菜单沿用二次确认', () => {
-  assert.match(pageSource, /const \[pointDeleteConfirmMode, setPointDeleteConfirmMode\] = useState<PointDeleteMode \| null>\(null\)/);
+  assert.match(pageSource, /const \[pointDeleteConfirmMode, setPointDeleteConfirmMode\] = usePointTableState<PointDeleteMode \| null>\(pointTableOwner, null\)/);
   assert.match(pageSource, /if \(key === 'all' \|\| key === 'selected'\) \{[\s\S]*setPointDeleteConfirmMode\(key\)/);
   assert.match(pageSource, /title=\{pointDeleteConfirmMode === 'all' \? '确认删除全部点位？' : '确认删除选中点位？'\}/);
-  assert.match(pageSource, /open=\{pointDeleteConfirmMode !== null\}/);
+  assert.match(pageSource, /const pointDeleteConfirmDisabled = pointDeleteConfirmMode === 'selected' \? selectedPointDeleteDisabled : pointDeleteDisabled/);
+  assert.match(pageSource, /open=\{pointDeleteConfirmMode !== null && !pointDeleteConfirmDisabled\}/);
+  assert.match(pageSource, /okButtonProps=\{\{ disabled: pointDeleteConfirmDisabled \}\}\s*onConfirm=\{handlePointDeleteConfirm\}/);
   assert.match(pageSource, /const handlePointDeleteConfirm = useCallback\([\s\S]*handleDeleteAllPoints\(\)[\s\S]*handleDeleteSelectedPoints\(\)/);
+});
+
+// 复用页面的实际处理函数，模拟自动换连接后才送达的旧弹窗确认事件。
+test('IEC104 旧连接或未确认点表的删除回调不下发，当前连接只执行所选范围', () => {
+  const handler = pageSource.match(/const handlePointDeleteConfirm = useCallback\((\(\) => \{[\s\S]*?\n  \}), \[/);
+  assert.ok(handler);
+  for (const mode of ['all', 'selected']) {
+    for (const [current, disabled] of [[false, false], [true, true], [true, false]]) {
+      const calls = [];
+      const confirm = vm.runInNewContext(handler[1], {
+        pointDeleteConfirmMode: mode,
+        setPointDeleteConfirmMode: next => calls.push(next),
+        pointTableOwner: { isCurrent: () => current },
+        pointDeleteConfirmDisabled: disabled,
+        handleDeleteAllPoints: () => calls.push('all'),
+        handleDeleteSelectedPoints: () => calls.push('selected'),
+      });
+      confirm();
+      assert.deepEqual(calls, current && !disabled ? [null, mode] : [null]);
+    }
+  }
 });

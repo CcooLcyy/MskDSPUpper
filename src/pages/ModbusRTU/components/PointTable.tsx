@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   App,
@@ -91,6 +91,7 @@ interface Props {
   realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
   realtimeLoading: boolean;
   pointsLoading: boolean;
+  readConfirmed: boolean;
   actionsDisabled: boolean;
   readPlan: ModbusReadPlan | null;
   addressBase: number;
@@ -170,6 +171,7 @@ const PointTable: React.FC<Props> = ({
   realtimeRevisionByTag,
   realtimeLoading,
   pointsLoading,
+  readConfirmed,
   actionsDisabled,
   readPlan,
   addressBase,
@@ -235,6 +237,30 @@ const PointTable: React.FC<Props> = ({
     storeReadPlan({ ...currentReadPlan, blocks: typeof next === 'function' ? next(readPlanBlocks) : next });
   };
 
+  // App 级弹窗会跨页面保留。点表、草稿或操作条件变化后，旧确认不得再打开下一步或提交。
+  const pendingReadPlan = useRef<ReturnType<typeof modal.confirm> | null>(null);
+  useLayoutEffect(() => () => {
+    const previous = pendingReadPlan.current;
+    pendingReadPlan.current = null;
+    previous?.destroy();
+  }, [readPlanEditorKey, draft, points, readConfirmed, actionsDisabled, runtimeRunning]);
+
+  const confirmReadPlan = (options: Parameters<typeof modal.confirm>[0], apply: () => void | Promise<void>) => {
+    if (pendingReadPlan.current) return;
+    const confirmation = modal.confirm({
+      ...options,
+      onCancel: () => {
+        if (pendingReadPlan.current === confirmation) pendingReadPlan.current = null;
+      },
+      onOk: () => {
+        if (pendingReadPlan.current !== confirmation) return;
+        pendingReadPlan.current = null;
+        return apply();
+      },
+    });
+    pendingReadPlan.current = confirmation;
+  };
+
   const persistReadPlan = async (nextReadPlan: ModbusReadPlan) => {
     const saved = await onReadPlanSave(nextReadPlan);
     if (saved && draftKey && read(draftKey) === draft) {
@@ -244,17 +270,16 @@ const PointTable: React.FC<Props> = ({
   };
 
   const requestReadPlanApply = (nextReadPlan: ModbusReadPlan, title: string) => {
-    if (draftConflict) return;
+    if (draftConflict || actionsDisabled || !readConfirmed) return;
     const apply = () => persistReadPlan(nextReadPlan);
     if (runtimeRunning) {
       console.info('Modbus RTU 请求确认应用读取策略并重启连接');
-      modal.confirm({
+      confirmReadPlan({
         title,
         content: '当前连接正在运行，应用策略会短暂停止并重新启动连接。',
         okText: '应用并重启',
         cancelText: '取消',
-        onOk: apply,
-      });
+      }, apply);
       return;
     }
     apply();
@@ -288,19 +313,18 @@ const PointTable: React.FC<Props> = ({
       readPlanMode === 2 ? '应用区间读取策略？' : '应用逐点读取策略？',
     );
 
-    if (readPlanInvalid) {
+    if (readPlanInvalid || draftConflict || actionsDisabled || !readConfirmed) {
       return;
     }
 
     if (readPlanStale) {
       console.info('Modbus RTU 请求确认应用存在未覆盖点位的读取区间');
-      modal.confirm({
+      confirmReadPlan({
         title: '仍有寄存器点位未覆盖',
         content: `当前区间未覆盖 ${uncoveredPoints.length} 个寄存器点位，应用后这些点位不会从批量响应中解析。`,
         okText: '仍然应用',
         cancelText: '返回调整',
-        onOk: apply,
-      });
+      }, apply);
       return;
     }
 
@@ -478,7 +502,7 @@ const PointTable: React.FC<Props> = ({
                 onClick={() => onCopy(originalIndex)}
               />
             </Tooltip>
-            <Popconfirm title="确认删除该点位？" onConfirm={() => onDelete(originalIndex)}>
+            <Popconfirm title="确认删除该点位？" disabled={actionsDisabled} okButtonProps={{ disabled: actionsDisabled }} onConfirm={() => onDelete(originalIndex)}>
               <Tooltip title="删除点位">
                 <Button
                   type="text"
@@ -532,7 +556,7 @@ const PointTable: React.FC<Props> = ({
     onEdit,
   ]);
 
-  const tableEmptyText = selectedConn ? (
+  const tableEmptyText = selectedConn && !readConfirmed ? '点表待确认' : selectedConn ? (
     points.length > 0 ? (
       <Space direction="vertical" size={4}>
         <Text type="secondary">没有符合当前筛选条件的点位</Text>
@@ -616,8 +640,9 @@ const PointTable: React.FC<Props> = ({
           <Popconfirm
             title="确认删除全部点位？"
             description={`当前连接的 ${points.length} 个点位将被清空。运行中的连接会先停止，清空后不会自动恢复；如需继续采集，请重新配置点位后手动启动。`}
+            disabled={!selectedConn || points.length === 0 || actionsDisabled}
+            okButtonProps={{ disabled: !selectedConn || points.length === 0 || actionsDisabled }}
             onConfirm={onDeleteAll}
-            disabled={!selectedConn || points.length === 0}
           >
             <Button
               danger

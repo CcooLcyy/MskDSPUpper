@@ -1,6 +1,11 @@
 import { parseTemplateBindings, positiveRevision } from '../features/modbus-templates/bindings';
 import type { ModbusPointTable, ModbusPointTableSaveOptions } from '../adapters/types';
 import { open, save } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
+import { isPlatformDesktop } from '../auth/platform-auth-api';
+import { getAppMode } from '../offline/mode';
+import { getModuleOpsConnectionChange } from './module-ops-connection';
+import { confirmedMqttConfig } from './mqtt-initialization';
 import { api } from '../adapters';
 import { AgcUpperLimitPolicy } from '../adapters/types';
 import type {
@@ -493,18 +498,28 @@ async function loadIec104Config(runningModules: Set<string>): Promise<FullConfig
   return { links: tasks };
 }
 
+// 本机协议缓存没有设备归属，平台远程导入导出只使用当前设备及导入文件的配置。
+async function configTargetIsRemote() {
+  if (!isPlatformDesktop() || getAppMode() !== 'online') return false;
+  const status = await invoke<{ remote: boolean; active: boolean }>('remote_connection_status');
+  if (status.remote && !status.active) throw new Error('平台设备连接已失效，请在模块运维重新连接');
+  return status.remote;
+}
+
 async function loadModbusRtuConfig(
   runningModules: Set<string>,
+  remote: boolean,
 ): Promise<FullConfigExportSnapshot['config']['modbus_rtu']> {
   if (!runningModules.has(MODULE_MODBUS_RTU)) {
     return { mqtt: null, links: [] };
   }
 
   const links = await api.modbusRtuListLinks();
-  const mqtt = loadStoredMqttConfig<ModbusMqttConfig>(MODBUS_MQTT_STORAGE_KEY);
+  const mqtt = remote ? confirmedMqttConfig(await api.modbusRtuGetConfig())
+    : loadStoredMqttConfig<ModbusMqttConfig>(MODBUS_MQTT_STORAGE_KEY);
 
   if (links.some((item) => item.config?.transport_type === 2) && !mqtt) {
-    throw new Error('本地存储中缺少 ModbusRTU 的 MQTT 配置');
+    throw new Error(remote ? '当前设备缺少 ModbusRTU 的 MQTT 配置' : '本地存储中缺少 ModbusRTU 的 MQTT 配置');
   }
 
   const tasks = await Promise.all(
@@ -554,16 +569,17 @@ async function loadModbusTcpConfig(
   return { links: tasks };
 }
 
-async function loadDlt645Config(runningModules: Set<string>): Promise<FullConfigExportSnapshot['config']['dlt645']> {
+async function loadDlt645Config(runningModules: Set<string>, remote: boolean): Promise<FullConfigExportSnapshot['config']['dlt645']> {
   if (!runningModules.has(MODULE_DLT645)) {
     return { mqtt: null, links: [] };
   }
 
   const links = await api.dlt645ListLinks();
-  const mqtt = loadStoredMqttConfig<Dlt645MqttConfig>(DLT645_MQTT_STORAGE_KEY);
+  const mqtt = remote ? confirmedMqttConfig(await api.dlt645GetConfig())
+    : loadStoredMqttConfig<Dlt645MqttConfig>(DLT645_MQTT_STORAGE_KEY);
 
   if (links.length > 0 && !mqtt) {
-    throw new Error('本地存储中缺少 DLT645 的 MQTT 配置');
+    throw new Error(remote ? '当前设备缺少 DLT645 的 MQTT 配置' : '本地存储中缺少 DLT645 的 MQTT 配置');
   }
 
   const tasks = await Promise.all(
@@ -1173,11 +1189,12 @@ async function syncModbusRtu(
   snapshot: FullConfigExportSnapshot,
   mode: ConfigImportMode,
   warnings: string[],
+  remote: boolean,
 ): Promise<void> {
   const replace = mode === 'replace';
   if (snapshot.config.modbus_rtu.mqtt) {
     await api.modbusRtuUpdateConfig(snapshot.config.modbus_rtu.mqtt);
-    await saveStoredMqttConfig(MODBUS_MQTT_STORAGE_KEY, snapshot.config.modbus_rtu.mqtt);
+    if (!remote) await saveStoredMqttConfig(MODBUS_MQTT_STORAGE_KEY, snapshot.config.modbus_rtu.mqtt);
   }
 
   const targetNames = new Set(snapshot.config.modbus_rtu.links.map((task) => task.link.config.conn_name));
@@ -1271,11 +1288,12 @@ async function syncDlt645(
   snapshot: FullConfigExportSnapshot,
   mode: ConfigImportMode,
   warnings: string[],
+  remote: boolean,
 ): Promise<void> {
   const replace = mode === 'replace';
   if (snapshot.config.dlt645.mqtt) {
     await api.dlt645UpdateConfig(snapshot.config.dlt645.mqtt);
-    await saveStoredMqttConfig(DLT645_MQTT_STORAGE_KEY, snapshot.config.dlt645.mqtt);
+    if (!remote) await saveStoredMqttConfig(DLT645_MQTT_STORAGE_KEY, snapshot.config.dlt645.mqtt);
   }
 
   const targetNames = new Set(snapshot.config.dlt645.links.map((task) => task.link.config.conn_name));
@@ -1559,9 +1577,12 @@ async function syncDataBus(snapshot: FullConfigExportSnapshot, mode: ConfigImpor
 export async function buildConfigExportSnapshot(
   sections: readonly ConfigExportSectionId[] = ALL_CONFIG_SECTION_IDS,
 ): Promise<FullConfigExportSnapshot> {
-  const [appVersionResult, runningModulesInfo] = await Promise.all([
+  const connection = getModuleOpsConnectionChange();
+  if (connection.pending) throw new Error('设备连接正在切换，请稍后重新导出');
+  const [appVersionResult, runningModulesInfo, remote] = await Promise.all([
     api.getAppVersion().catch(() => null),
     api.getRunningModuleInfo(),
+    configTargetIsRemote(),
   ]);
   const runningModules = new Set(
     runningModulesInfo
@@ -1570,18 +1591,22 @@ export async function buildConfigExportSnapshot(
   );
   const normalizedSections = dedupeConfigSections(sections);
   assertExportModulesRunning(runningModules, normalizedSections);
+  const selected = remote ? getSectionModuleNames(normalizedSections) : runningModules;
   const exportedAt = new Date().toISOString();
   const [iec104, modbusRtu, modbusTcp, dlt645, agc, avc, calc, dataBus, agcControlProfiles] = await Promise.all([
-    loadIec104Config(runningModules),
-    loadModbusRtuConfig(runningModules),
-    loadModbusTcpConfig(runningModules),
-    loadDlt645Config(runningModules),
-    loadAgcConfig(runningModules),
-    loadAvcConfig(runningModules),
-    loadCalcConfig(runningModules),
-    loadDataBusConfig(runningModules),
-    loadAgcControlProfiles(runningModules),
+    loadIec104Config(selected),
+    loadModbusRtuConfig(selected, remote),
+    loadModbusTcpConfig(selected),
+    loadDlt645Config(selected, remote),
+    loadAgcConfig(selected),
+    loadAvcConfig(selected),
+    loadCalcConfig(selected),
+    loadDataBusConfig(selected),
+    loadAgcControlProfiles(selected),
   ]);
+  if (getModuleOpsConnectionChange().revision !== connection.revision) {
+    throw new Error('导出期间设备连接发生变化，请重新读取');
+  }
 
   const snapshot: FullConfigExportSnapshot = {
     schema_version: 1,
@@ -1674,6 +1699,7 @@ export async function applyConfigImport(
   const sections = dedupeConfigSections(options.sections ?? getIncludedConfigSections(selection.snapshot));
   const mode = normalizeConfigImportMode(options.mode);
   const scopedSnapshot = scopeConfigSnapshot(selection.snapshot, sections);
+  const remote = await configTargetIsRemote();
   const warnings: string[] = [];
 
   const {
@@ -1706,7 +1732,7 @@ export async function applyConfigImport(
   }
 
   if (desiredModules.has(MODULE_MODBUS_RTU) && runningModules.has(MODULE_MODBUS_RTU)) {
-    syncTasks.push(syncModbusRtu(snapshot, mode, warnings));
+    syncTasks.push(syncModbusRtu(snapshot, mode, warnings, remote));
   } else if (desiredModules.has(MODULE_MODBUS_RTU)) {
     warnings.push('ModbusRTU 未运行，已跳过其链路导入');
   }
@@ -1718,7 +1744,7 @@ export async function applyConfigImport(
   }
 
   if (desiredModules.has(MODULE_DLT645) && runningModules.has(MODULE_DLT645)) {
-    syncTasks.push(syncDlt645(snapshot, mode, warnings));
+    syncTasks.push(syncDlt645(snapshot, mode, warnings, remote));
   } else if (desiredModules.has(MODULE_DLT645)) {
     warnings.push('DLT645 未运行，已跳过其链路导入');
   }

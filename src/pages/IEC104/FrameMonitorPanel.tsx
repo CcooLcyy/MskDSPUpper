@@ -223,8 +223,8 @@ function FrameMonitor({ connName, linkStatus }: { connName: string; linkStatus?:
   }}>重新订阅</Button>;
   const paused = pausedRows !== null;
   const emptyText = state.type === 'connecting' ? '正在连接报文订阅'
-    : state.type === 'ready' && records.length > 0 ? '当前筛选没有匹配记录'
-      : '暂无报文记录';
+    : state.type !== 'ready' ? '报文订阅未就绪'
+      : records.length > 0 ? '当前筛选没有匹配记录' : '暂无报文记录';
 
   return (
     <>
@@ -251,7 +251,7 @@ function FrameMonitor({ connName, linkStatus }: { connName: string; linkStatus?:
         {dropped > 0 && <Tag color="warning">下位机监看已丢弃 {dropped} 条</Tag>}
       </Space>
       {state.type === 'unsupported' && <Alert type="info" showIcon title="当前下位机版本不支持实时报文订阅" />}
-      {state.type === 'error' && <Alert type="warning" showIcon title="报文订阅中断" description={state.message} action={retry} />}
+      {state.type === 'error' && <Alert type="warning" showIcon title="报文订阅中断" description={records.length ? `当前显示的是上次接收的报文。\n${state.message}` : state.message} action={retry} />}
       {state.type === 'target_changed' && <Alert type="info" showIcon title="设备已切换，原报文订阅已结束" action={retry} />}
       {state.type === 'ended' && <Alert type="info" showIcon title="报文订阅已结束" action={retry} />}
       <div ref={container} className="iec104-frame-table">

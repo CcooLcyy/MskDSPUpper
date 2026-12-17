@@ -1,14 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Button, Col, Form, Input, InputNumber, Modal, Row, Switch, message } from 'antd';
+import React, { useState } from 'react';
+import { Alert, Button, Col, Form, Input, InputNumber, Modal, Row, Switch, message } from 'antd';
 import { SettingOutlined } from '@ant-design/icons';
 import { api } from '../../../adapters';
 import { PARAMETER_HELP } from '../../../components/help/parameter-help';
 import type { ModbusMqttConfig } from '../../../adapters';
 import { createDefaultMqttConfig, loadStoredMqttConfig, saveStoredMqttConfig } from '../../../utils/mqtt';
+import RemoteReadState from '../../../components/RemoteReadState';
+import { useMqttConfig, type MqttReadOptions } from '../../../components/protocol/use-mqtt-config';
 import { initializeMqttConfig } from '../../../utils/mqtt-initialization';
 
 interface Props {
   block?: boolean;
+  readOnly?: boolean;
 }
 
 const STORAGE_KEY = 'protocol.modbus_rtu.mqtt';
@@ -19,64 +22,31 @@ const DEFAULT_MQTT_CONFIG: ModbusMqttConfig = createDefaultMqttConfig({
   client_id: 'mskdsp-modbus-rtu',
 });
 
-const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
-  const [storedMqttConfig] = useState<ModbusMqttConfig | null>(() =>
-    loadStoredMqttConfig<ModbusMqttConfig>(STORAGE_KEY),
-  );
-  const [initialMqttConfig] = useState<ModbusMqttConfig>(() => storedMqttConfig ?? DEFAULT_MQTT_CONFIG);
-  const [mqttConfig, setMqttConfig] = useState<ModbusMqttConfig>(() => initialMqttConfig);
+const loadConfig = (options: MqttReadOptions) => initializeMqttConfig({
+  ...options,
+  getConfig: api.modbusRtuGetConfig,
+  updateConfig: api.modbusRtuUpdateConfig,
+  refreshRuntime: api.getRunningModuleInfo,
+  storedConfig: options.platformRemote ? null : loadStoredMqttConfig<ModbusMqttConfig>(STORAGE_KEY),
+  defaultConfig: DEFAULT_MQTT_CONFIG,
+  onRetry: (attempt, error) => console.warn('ModbusRTU MQTT 配置读取失败，将重试', attempt, error),
+});
+
+const MqttConfigPanel: React.FC<Props> = ({ block = false, readOnly = false }) => {
+  const { config: mqttConfig, error, missing, retry, beginSave, saved, platformRemote } = useMqttConfig(STORAGE_KEY, loadConfig, readOnly);
   const [modalOpen, setModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [messageApi, contextHolder] = message.useMessage();
   const [form] = Form.useForm<ModbusMqttConfig>();
-  const initializationVersionRef = useRef(0);
-
-  useEffect(() => {
-    const initializationVersion = ++initializationVersionRef.current;
-    const initialize = async (): Promise<void> => {
-      try {
-        const result = await initializeMqttConfig({
-          getConfig: api.modbusRtuGetConfig,
-          updateConfig: api.modbusRtuUpdateConfig,
-          refreshRuntime: api.getRunningModuleInfo,
-          storedConfig: storedMqttConfig,
-          defaultConfig: DEFAULT_MQTT_CONFIG,
-          isCancelled: () => initializationVersion !== initializationVersionRef.current,
-          onRetry: (attempt, error) => {
-            console.warn(`ModbusRTU MQTT 配置初始化第 ${attempt} 次尝试失败，将重试: ${String(error)}`);
-          },
-        });
-        if (result.cancelled || initializationVersion !== initializationVersionRef.current) {
-          return;
-        }
-        setMqttConfig(result.config);
-        try {
-          await saveStoredMqttConfig(STORAGE_KEY, result.config);
-        } catch (error) {
-          console.warn(`ModbusRTU MQTT 配置已下发，但本地缓存保存失败: ${String(error)}`);
-        }
-        console.info(
-          result.initialized
-            ? 'ModbusRTU MQTT 默认配置已自动初始化'
-            : 'ModbusRTU MQTT 配置已从模块端同步',
-        );
-      } catch (error) {
-        if (initializationVersion === initializationVersionRef.current) {
-          console.warn(`ModbusRTU MQTT 配置初始化失败: ${String(error)}`);
-        }
-      }
-    };
-
-    void initialize();
-  }, [storedMqttConfig]);
 
   const openModal = (): void => {
+    if (!mqttConfig || readOnly) return;
     form.setFieldsValue(mqttConfig);
     setModalOpen(true);
   };
 
   const handleSubmit = async (): Promise<void> => {
-    initializationVersionRef.current += 1;
+    if (!mqttConfig || readOnly || submitting) return;
     let values: ModbusMqttConfig;
     try {
       values = await form.validateFields();
@@ -96,10 +66,16 @@ const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
         clean_session: values.clean_session ?? true,
         connect_timeout_ms: values.connect_timeout_ms ?? 5000,
       };
+      if (!beginSave()) return;
       const response = await api.modbusRtuUpdateConfig(payload);
-      setMqttConfig(payload);
-      await saveStoredMqttConfig(STORAGE_KEY, payload);
-      messageApi.success(response.message || 'MQTT 配置已保存');
+      if (!response.ok) throw new Error(response.message || '模块未确认 MQTT 配置已保存');
+      saved(payload);
+      try {
+        if (!platformRemote) await saveStoredMqttConfig(STORAGE_KEY, payload);
+        messageApi.success(response.message || 'MQTT 配置已保存');
+      } catch {
+        messageApi.warning('MQTT 配置已保存到模块，本地缓存更新失败。');
+      }
       setModalOpen(false);
     } catch (error) {
       messageApi.error(`保存 MQTT 配置失败: ${error}`);
@@ -108,10 +84,12 @@ const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
     }
   };
 
+  if (error) return <RemoteReadState label="MQTT 配置" compact loading={false} error={error} onRetry={retry} />;
+
   return (
     <>
       {contextHolder}
-      <Button block={block} icon={<SettingOutlined />} onClick={openModal} style={{ whiteSpace: 'nowrap' }}>
+      <Button block={block} disabled={readOnly} loading={!mqttConfig} icon={<SettingOutlined />} onClick={openModal} style={{ whiteSpace: 'nowrap' }}>
         MQTT 全局配置
       </Button>
 
@@ -122,12 +100,15 @@ const MqttConfigPanel: React.FC<Props> = ({ block = false }) => {
         onOk={() => void handleSubmit()}
         okText="保存配置"
         cancelText="取消"
+        okButtonProps={{ disabled: readOnly || !mqttConfig }}
         confirmLoading={submitting}
         maskClosable={!submitting}
         closable={!submitting}
         className="modbus-config-modal"
         destroyOnClose
       >
+        {missing && <Alert type="info" showIcon title="模块未配置 MQTT，以下为待确认的初始值，保存后才会下发。" />}
+        {readOnly && <Alert type="warning" showIcon title="连接列表尚未确认，暂不能保存。" />}
         <Form form={form} layout="vertical">
           <Row gutter={16}>
             <Col xs={24} sm={16}>

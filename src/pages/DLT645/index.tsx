@@ -19,7 +19,9 @@ import MqttConfigPanel from './components/MqttConfigPanel';
 import PcdTemplateModal from './components/PcdTemplateModal';
 import { useAppMode } from '../../offline/app-mode-context';
 import { useProtocolRealtime } from '../../components/protocol/protocol-realtime';
-import { usePointTableOwner, usePointTableState } from '../../components/protocol/point-table-owner';
+import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
+import RemoteReadState from '../../components/RemoteReadState';
+import { usePointTableOwner, usePointTableRead, usePointTableState } from '../../components/protocol/point-table-owner';
 import { useVisiblePointRows } from '../../components/protocol/visible-point-rows';
 import {
   findDlt645PointConflict,
@@ -112,7 +114,6 @@ const readLinkChanges = (cursor: string) => api.dlt645ListLinkChanges(cursor);
 
 const DLT645: React.FC = () => {
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
-  const [pointsLoading, setPointsLoading] = useState(false);
   const [linkSubmitting, setLinkSubmitting] = useState(false);
   const [pointSubmitting, setPointSubmitting] = useState(false);
   const [blockSubmitting, setBlockSubmitting] = useState(false);
@@ -121,14 +122,12 @@ const DLT645: React.FC = () => {
   const [templateApplying, setTemplateApplying] = useState(false);
   const writing = linkSubmitting || pointSubmitting || blockSubmitting || templateApplying
     || runtimeAction !== null || linkMutation !== null;
-  const { links, loading, refreshLinks, refreshError, linkGeneration, markPointTableFailure } = useProtocolLinks(
+  const { links, loading, linksReady, refreshLinks, refreshError, lastRefreshAt, linkGeneration, markPointTableFailure } = useProtocolLinks(
     readLinkChanges, 3000, setSelectedConn, writing,
   );
   const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [editingLink, setEditingLink] = useState<Dlt645LinkConfig | null>(null);
-  const [pointModalOpen, setPointModalOpen] = useState(false);
   const [editingPointIndex, setEditingPointIndex] = useState<number | null>(null);
-  const [blockModalOpen, setBlockModalOpen] = useState(false);
   const [editingBlockIndex, setEditingBlockIndex] = useState<number | null>(null);
   const [messageApi, contextHolder] = message.useMessage();
   const [linkForm] = Form.useForm();
@@ -146,14 +145,29 @@ const DLT645: React.FC = () => {
 
   const selectedLink = links.find((l) => l.config?.conn_name === selectedConn) ?? null;
   const pointTableOwner = usePointTableOwner(selectedConn, selectedLink?.conn_id, linkGeneration, pointLoadRequestRef);
+  const [pointModalOpen, setPointModalOpen] = usePointTableState(pointTableOwner, false);
   const [points, setPoints] = usePointTableState<Dlt645Point[]>(pointTableOwner, []);
+  const [blockModalOpen, setBlockModalOpen] = usePointTableState(pointTableOwner, false);
   const [blocks, setBlocks] = usePointTableState<Dlt645Block[]>(pointTableOwner, []);
+  const readPoints = useCallback(async (connName: string, requestId: number) => {
+    const table = await api.dlt645GetPointTable(connName);
+    if (requestId !== pointLoadRequestRef.current) return;
+    if (table.conn_name !== connName) throw new Error('下位机返回的点表连接不匹配');
+    const nextPoints = table.points.map(normalizeDlt645PointEngineeringFields);
+    const nextBlocks = table.blocks.map(normalizeDlt645Block);
+    setPoints(nextPoints);
+    setBlocks(nextBlocks);
+  }, [setPoints, setBlocks]);
+  const { loadPoints: loadPointTable, pointsLoading, pointTableReady, pointTableError } = usePointTableRead(
+    pointTableOwner, pointLoadRequestRef, markPointTableFailure, readPoints, '加载 DLT645 点表失败',
+  );
+  const pointWriteBlocked = !linksReady || !pointTableReady;
   const [templateConnection, setTemplateConnection] = usePointTableState<string | null>(pointTableOwner, null);
   const templateAvailable = desktopRuntime && can('runtime.control')
     && selectedLink?.config?.protocol_variant === 2 && (selectedLink.state === 1 || selectedLink.state === 2);
   const templateOpen = templateConnection !== null && templateConnection === selectedConn && templateAvailable;
   const modalOpen = linkModalOpen || pointModalOpen || blockModalOpen || templateOpen;
-  const actionsDisabled = pointsLoading
+  const actionsDisabled = !linksReady || pointsLoading
     || linkSubmitting
     || pointSubmitting
     || blockSubmitting
@@ -162,13 +176,14 @@ const DLT645: React.FC = () => {
     || modalOpen;
   const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY));
   const { observeTag, realtimeTags, realtimeSession } = useVisiblePointRows(
-    currentView === 'config' && !writing && !pointsLoading ? pointTableOwner : null,
+    currentView === 'config' && !writing && pointTableReady ? pointTableOwner : null,
   );
   const {
     realtimeByTag,
     realtimeRevisionByTag,
     loading: realtimeLoading,
     error: realtimeError,
+    retry: retryRealtime,
   } = useProtocolRealtime(
     selectedLink?.conn_id ?? null,
     realtimeTags,
@@ -187,36 +202,6 @@ const DLT645: React.FC = () => {
   );
 
   // ── Data fetching ──
-
-  const loadPointTable = useCallback(async (connName: string) => {
-    if (!pointTableOwner?.isCurrent() || pointTableOwner.connName !== connName) return;
-    markPointTableFailure(null);
-    const requestId = pointLoadRequestRef.current + 1;
-    pointLoadRequestRef.current = requestId;
-    setPoints([]);
-    setBlocks([]);
-    setPointsLoading(true);
-    try {
-      const table = await api.dlt645GetPointTable(connName);
-      if (requestId !== pointLoadRequestRef.current) {
-        return;
-      }
-      setPoints(table.points.map(normalizeDlt645PointEngineeringFields));
-      setBlocks(table.blocks.map(normalizeDlt645Block));
-    } catch (error) {
-      if (requestId !== pointLoadRequestRef.current) {
-        return;
-      }
-      setPoints([]);
-      setBlocks([]);
-      markPointTableFailure(pointTableOwner);
-      messageApi.error(`加载 DLT645 点表失败: ${error}`);
-    } finally {
-      if (requestId === pointLoadRequestRef.current) {
-        setPointsLoading(false);
-      }
-    }
-  }, [pointTableOwner, markPointTableFailure, setPoints, setBlocks, messageApi]);
 
   const getLinkState = useCallback(async (connName: string): Promise<number | null> => {
     const link = await api.dlt645GetLink(connName);
@@ -330,6 +315,7 @@ const DLT645: React.FC = () => {
   }, [beginLinkDraft, selectedLink]);
 
   const handleLinkSubmit = useCallback(async () => {
+    if (!linksReady) return;
     if (linkDraft.stale) return;
     if (linkSubmitting) {
       return;
@@ -423,7 +409,7 @@ const DLT645: React.FC = () => {
     } finally {
       setLinkSubmitting(false);
     }
-  }, [editingLink, linkDraft.stale, linkForm, linkSubmitting, messageApi, moveLinkDraft, refreshLinks, runSelectedLinkStopped, submitLinkDraft]);
+  }, [linksReady, editingLink, linkDraft.stale, linkForm, linkSubmitting, messageApi, moveLinkDraft, refreshLinks, runSelectedLinkStopped, submitLinkDraft]);
 
   const handleDeleteLink = useCallback(async (connName: string) => {
     if (linkMutation !== null) {
@@ -567,7 +553,7 @@ const DLT645: React.FC = () => {
       bit_index: null,
     });
     setPointModalOpen(true);
-  }, [beginPointDraft, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
+  }, [setPointModalOpen, beginPointDraft, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
 
   const openEditPoint = useCallback((index: number) => {
     const point = points[index];
@@ -588,7 +574,7 @@ const DLT645: React.FC = () => {
       bit_index: point.bit_index ?? null,
     });
     setPointModalOpen(true);
-  }, [beginPointDraft, points, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
+  }, [setPointModalOpen, beginPointDraft, points, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
 
   const openCopyPoint = useCallback((index: number) => {
     const point = points[index];
@@ -612,7 +598,7 @@ const DLT645: React.FC = () => {
       bit_index: point.bit_index ?? null,
     });
     setPointModalOpen(true);
-  }, [beginPointDraft, points, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
+  }, [setPointModalOpen, beginPointDraft, points, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
 
   useEffect(() => {
     if (!pointModalOpen || editingPointIndex !== null) {
@@ -625,6 +611,7 @@ const DLT645: React.FC = () => {
   }, [editingPointIndex, pointForm, pointModalOpen, points]);
 
   const handlePointSubmit = useCallback(async () => {
+    if (pointWriteBlocked) return;
     if (!selectedConn || pointEditorConn.current !== selectedConn || pointDraft.stale || pointSubmitting) {
       return;
     }
@@ -691,7 +678,7 @@ const DLT645: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPoints, blocks, editingPointIndex, isPointBool, messageApi, pointDraft.stale, pointForm, pointSubmitting, points, selectedConn, runSelectedLinkStopped, submitPointDraft]);
+  }, [setPointModalOpen, pointWriteBlocked, setPoints, blocks, editingPointIndex, isPointBool, messageApi, pointDraft.stale, pointForm, pointSubmitting, points, selectedConn, runSelectedLinkStopped, submitPointDraft]);
 
   const handleDeletePoint = useCallback(async (index: number) => {
     if (!selectedConn || pointSubmitting) {
@@ -747,7 +734,7 @@ const DLT645: React.FC = () => {
       items: [],
     });
     setBlockModalOpen(true);
-  }, [blockForm]);
+  }, [setBlockModalOpen, blockForm]);
 
   const openEditBlock = useCallback((index: number) => {
     const block = blocks[index];
@@ -769,9 +756,10 @@ const DLT645: React.FC = () => {
       })),
     });
     setBlockModalOpen(true);
-  }, [blockForm, blocks]);
+  }, [setBlockModalOpen, blockForm, blocks]);
 
   const handleBlockSubmit = useCallback(async () => {
+    if (pointWriteBlocked) return;
     if (!selectedConn || blockSubmitting) {
       return;
     }
@@ -819,7 +807,7 @@ const DLT645: React.FC = () => {
     } finally {
       setBlockSubmitting(false);
     }
-  }, [setBlocks, blocks, blockForm, blockSubmitting, editingBlockIndex, messageApi, points, selectedConn, runSelectedLinkStopped]);
+  }, [setBlockModalOpen, pointWriteBlocked, setBlocks, blocks, blockForm, blockSubmitting, editingBlockIndex, messageApi, points, selectedConn, runSelectedLinkStopped]);
 
   const handleDeleteBlock = useCallback(async (index: number) => {
     if (!selectedConn || blockSubmitting) {
@@ -848,12 +836,15 @@ const DLT645: React.FC = () => {
   useEffect(() => {
     if (selectedConn && pointTableOwner) {
       void loadPointTable(selectedConn);
-    } else {
-      setPointsLoading(false);
     }
   }, [selectedConn, pointTableOwner, loadPointTable]);
 
   // ── Link Modal ──
+
+  const listReadError = !linksReady && (
+    <RemoteReadState label="DLT645 连接列表" compact loading={loading} error={refreshError}
+      stale={links.length > 0} onRetry={writing ? undefined : () => void refreshLinks()} />
+  );
 
   const renderLinkModal = (): React.ReactNode => (
     <Modal
@@ -869,7 +860,7 @@ const DLT645: React.FC = () => {
       className="dlt645-config-modal"
       cancelText={linkDraft.dirty ? '暂存并收起' : '取消'}
       cancelButtonProps={{ disabled: linkSubmitting }}
-      okButtonProps={{ disabled: linkDraft.stale }}
+      okButtonProps={{ disabled: !linksReady || linkDraft.stale }}
       confirmLoading={linkSubmitting}
       footer={(_, { CancelBtn, OkBtn }) => <Space wrap>
         {linkDraft.dirty && <Button danger disabled={linkSubmitting} onClick={() => {
@@ -885,6 +876,7 @@ const DLT645: React.FC = () => {
     >
       {linkDraft.dirty ? <Tag color="warning">未保存 · 草稿已暂存</Tag> : editingLink ? <Tag color="success">已保存</Tag> : null}
       {linkDraft.stale && <Alert type="warning" showIcon title="原配置已变化，请核对草稿并放弃后重新编辑。" />}
+      {listReadError}
       <Form form={linkForm} layout="vertical" onValuesChange={linkDraft.onValuesChange} disabled={linkSubmitting} size="small" autoComplete="off">
         <div className="dlt645-form-section">
           <div className="dlt645-form-section-title">基础信息</div>
@@ -1019,7 +1011,7 @@ const DLT645: React.FC = () => {
       className="dlt645-config-modal"
       cancelText={pointDraft.dirty ? '暂存并收起' : '取消'}
       cancelButtonProps={{ disabled: pointSubmitting }}
-      okButtonProps={{ disabled: pointDraft.stale }}
+      okButtonProps={{ disabled: pointWriteBlocked || pointDraft.stale }}
       confirmLoading={pointSubmitting}
       footer={(_, { CancelBtn, OkBtn }) => <Space wrap>
         {pointDraft.dirty && <Button danger disabled={pointSubmitting} onClick={() => {
@@ -1035,6 +1027,7 @@ const DLT645: React.FC = () => {
     >
       {pointDraft.dirty ? <Tag color="warning">未保存 · 草稿已暂存</Tag> : editingPointIndex !== null ? <Tag color="success">已保存</Tag> : null}
       {pointDraft.stale && <Alert type="warning" showIcon title="原配置已变化，请核对草稿并放弃后重新编辑。" />}
+      {listReadError}
       <Form form={pointForm} layout="vertical" onValuesChange={pointDraft.onValuesChange} disabled={pointSubmitting} size="small">
         <div className="dlt645-form-section">
           <div className="dlt645-form-section-title">基础信息</div>
@@ -1185,12 +1178,14 @@ const DLT645: React.FC = () => {
       onOk={() => void handleBlockSubmit()}
       width={960}
       className="dlt645-config-modal"
+      okButtonProps={{ disabled: pointWriteBlocked }}
       confirmLoading={blockSubmitting}
       maskClosable={!blockSubmitting}
       closable={!blockSubmitting}
       keyboard={!blockSubmitting}
       destroyOnClose
     >
+      {listReadError}
       <Form form={blockForm} layout="vertical" size="small">
         <div className="dlt645-form-section">
           <div className="dlt645-form-section-title">块信息</div>
@@ -1384,29 +1379,14 @@ const DLT645: React.FC = () => {
     <div className="protocol-page dlt645-page">
       {contextHolder}
 
-      {refreshError ? (
-        <Alert
-          className="dlt645-page-alert"
-          type="warning"
-          showIcon
-          message="连接列表刷新失败"
-          description={refreshError}
-          action={(
-            <Button size="small" onClick={() => void refreshLinks()}>
-              重试
-            </Button>
-          )}
-        />
-      ) : null}
-      {realtimeError ? (
-        <Alert
-          className="dlt645-page-alert"
-          type="warning"
-          showIcon
-          message="实时数据暂不可用"
-          description={`点表配置仍可继续；实时数据流错误：${realtimeError}`}
-        />
-      ) : null}
+      <ProtocolReadBoundary
+        label="DLT645 连接列表" loading={loading} error={refreshError} hasData={links.length > 0}
+        lastRefreshAt={lastRefreshAt} onRetry={writing ? undefined : () => void refreshLinks()}
+      >
+      {realtimeError && (
+        <RemoteReadState label="实时数据" compact loading={realtimeLoading} error={realtimeError}
+          stale={Object.keys(realtimeByTag).length > 0} onRetry={retryRealtime} />
+      )}
 
       {currentView === 'config' ? (
         <ResizableSplit
@@ -1467,11 +1447,12 @@ const DLT645: React.FC = () => {
               <ConnectionConfig
                 link={selectedLink}
                 selectedConn={selectedConn}
-                pointCount={points.length}
+                pointCount={pointTableReady ? points.length : null}
+                pointsLoading={pointsLoading}
                 blockCount={blocks.length}
                 busy={actionsDisabled}
                 runtimeAction={runtimeAction}
-                globalAction={<MqttConfigPanel />}
+                globalAction={<MqttConfigPanel readOnly={!linksReady} />}
                 onEdit={openEditLink}
                 onStart={() => void handleStartLink()}
                 onStop={() => void handleStopLink()}
@@ -1479,26 +1460,33 @@ const DLT645: React.FC = () => {
             </div>
           </ResizableSplit>
 
-          <PointTable
-            points={points}
-            blocks={blocks}
-            selectedConn={selectedConn}
-            observeTag={observeTag}
-            realtimeByTag={realtimeByTag}
-            realtimeRevisionByTag={realtimeRevisionByTag}
-            realtimeLoading={realtimeLoading}
-            pointsLoading={pointsLoading}
-            actionsDisabled={actionsDisabled || !pointTableOwner}
-            onAddPoint={openCreatePoint}
-            onApplyTemplate={templateAvailable ? () => setTemplateConnection(selectedConn) : undefined}
-            onEditPoint={(index) => openEditPoint(index)}
-            onCopyPoint={(index) => openCopyPoint(index)}
-            onDeletePoint={(index) => void handleDeletePoint(index)}
-            onDeleteAllPoints={() => void handleDeleteAllPoints()}
-            onAddBlock={openCreateBlock}
-            onEditBlock={(index) => openEditBlock(index)}
-            onDeleteBlock={(index) => void handleDeleteBlock(index)}
-          />
+          <ProtocolReadBoundary
+            label="DLT645 点表" loading={pointsLoading || (!!selectedConn && !pointTableOwner)} error={pointTableError}
+            hasData={points.length > 0 || blocks.length > 0}
+            onRetry={selectedConn && linksReady && !writing ? () => void loadPointTable(selectedConn) : undefined}
+          >
+            <PointTable
+              points={points}
+              blocks={blocks}
+              selectedConn={selectedConn}
+              observeTag={observeTag}
+              realtimeByTag={realtimeByTag}
+              realtimeRevisionByTag={realtimeRevisionByTag}
+              realtimeLoading={realtimeLoading}
+              pointsLoading={pointsLoading}
+              readConfirmed={!pointWriteBlocked}
+              actionsDisabled={actionsDisabled || pointWriteBlocked}
+              onAddPoint={openCreatePoint}
+              onApplyTemplate={templateAvailable ? () => setTemplateConnection(selectedConn) : undefined}
+              onEditPoint={(index) => openEditPoint(index)}
+              onCopyPoint={(index) => openCopyPoint(index)}
+              onDeletePoint={(index) => void handleDeletePoint(index)}
+              onDeleteAllPoints={() => void handleDeleteAllPoints()}
+              onAddBlock={openCreateBlock}
+              onEditBlock={(index) => openEditBlock(index)}
+              onDeleteBlock={(index) => void handleDeleteBlock(index)}
+            />
+          </ProtocolReadBoundary>
         </ResizableSplit>
       ) : (
         <Card title="报文日志" size="small" bordered className="protocol-log-card">
@@ -1514,6 +1502,7 @@ const DLT645: React.FC = () => {
           </div>
         </Card>
       )}
+      </ProtocolReadBoundary>
 
       {renderLinkModal()}
       {renderPointModal()}
@@ -1522,6 +1511,7 @@ const DLT645: React.FC = () => {
         <PcdTemplateModal
           key={templateConnection}
           connectionName={templateConnection}
+          readOnly={pointWriteBlocked}
           applying={templateApplying}
           setApplying={setTemplateApplying}
           onClose={() => setTemplateConnection(null)}
