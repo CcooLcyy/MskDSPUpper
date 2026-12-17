@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Alert,
   Button,
@@ -73,7 +73,8 @@ import {
   readRemoteOperation,
 } from '../../utils/control-runtime-values';
 import type { RemoteOperationReadback } from '../../utils/control-runtime-values';
-import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { isGroupTuning } from '../../utils/agvc-setpoint';
 import {
   calculateControlAllocationShares,
 } from '../../utils/control-allocation';
@@ -461,13 +462,16 @@ const collectMappingFields = (config: Partial<AgcGroupConfig>): ControlMappingFi
 };
 
 type GroupDraft = ControlGroupDraft<AgcGroupConfig, AgcGroupConfig, AgcMemberConfig, AgcMemberEndpoints> & { editorTab: string; advancedCommandKeys: string[]; groupDirty: boolean };
-type RuntimeAction = 'start' | 'stop' | 'delete' | 'remote-operation';
+type RuntimeAction = 'start' | 'stop' | 'delete' | 'remote-operation' | 'setpoint';
 
 const AGC: React.FC = () => {
   const { read: readGroupDraft, write: writeGroupDraft, clear: clearGroupDraft } = useConfigDraft<GroupDraft>('/control');
   const [groupDraftAvailable, setGroupDraftAvailable] = useState(() => Boolean(readGroupDraft('agc')));
   const [draftOriginal, setDraftOriginal] = useState<GroupDraft['original']>(null);
   const [groups, setGroups] = useState<AgcGroupInfo[]>([]);
+  const connectionTarget = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
+  const [groupRevision, setGroupRevision] = useState<number | null>(null);
+  const [runtimeRevision, setRuntimeRevision] = useState<number | null>(null);
   const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
@@ -593,9 +597,13 @@ const AGC: React.FC = () => {
   );
 
   const refreshGroups = useCallback(async () => {
+    const device = getModuleOpsConnectionChange();
+    if (device.pending) return;
     setLoading(true);
     try {
       const list = await api.agcListGroups();
+      if (device !== getModuleOpsConnectionChange()) return;
+      setGroupRevision(device.revision);
       setGroups(list);
       setSelectedGroupName((prev) => {
         if (prev && list.some((item) => item.config?.group_name === prev)) {
@@ -612,10 +620,12 @@ const AGC: React.FC = () => {
   }, [messageApi]);
 
   useEffect(() => {
-    void refreshGroups();
-  }, [refreshGroups]);
+    if (!connectionTarget.pending) void refreshGroups();
+  }, [connectionTarget, refreshGroups]);
 
   const refreshRuntime = useCallback(async () => {
+    const device = getModuleOpsConnectionChange();
+    if (device.pending || groupRevision !== device.revision) return;
     const requestId = ++runtimeRequestIdRef.current;
     if (!selectedGroup?.conn_id) {
       setRuntimeUpdates({});
@@ -637,13 +647,14 @@ const AGC: React.FC = () => {
         api.dcGetSourceLatest(selectedGroup.conn_id, tags),
       ]);
       const nextUpdates = mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates);
-      if (requestId !== runtimeRequestIdRef.current) return;
+      if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) return;
+      setRuntimeRevision(device.revision);
       setRuntimeUpdates(nextUpdates);
       setRuntimePublishedUpdates(mergeControlRuntimeUpdates([], sourceUpdates));
       setRuntimeOffline(false);
       runtimeErrorToastRef.current = null;
     } catch (e) {
-      if (requestId !== runtimeRequestIdRef.current) return;
+      if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) return;
       setRuntimeOffline(true);
       const errorText = formatErrorText(e);
       console.error('AGC 运行监视连接异常，保留最后点值', { 控制组: selectedGroup.config?.group_name, 错误: errorText });
@@ -656,16 +667,17 @@ const AGC: React.FC = () => {
     } finally {
       if (requestId === runtimeRequestIdRef.current) setRuntimeLoading(false);
     }
-  }, [messageApi, selectedGroup]);
+  }, [groupRevision, messageApi, selectedGroup]);
 
   useEffect(() => {
     runtimeRequestIdRef.current += 1;
+    setRuntimeRevision(null);
     setRuntimeUpdates({});
     setRuntimePublishedUpdates({});
     setRuntimeOffline(false);
     setRuntimeLoading(false);
     runtimeErrorToastRef.current = null;
-  }, [selectedGroupName, selectedGroup?.conn_id]);
+  }, [connectionTarget, selectedGroupName, selectedGroup?.conn_id]);
 
   useEffect(() => {
     if ((currentView !== 'strategy' && currentView !== 'default-points') || !selectedGroup?.conn_id) {
@@ -720,7 +732,9 @@ const AGC: React.FC = () => {
   };
 
   const handleSelectGroup = useCallback((groupName: string) => {
+    if (runtimeActionRef.current === 'setpoint') return;
     runtimeRequestIdRef.current += 1;
+    setRuntimeRevision(null);
     setRuntimeUpdates({});
     setRuntimePublishedUpdates({});
     setRuntimeOffline(false);
@@ -731,7 +745,7 @@ const AGC: React.FC = () => {
     setTuningStatus(null);
     setTuningConfig(null);
     setTuningConfigGroupName(null);
-  }, [selectedGroupName]);
+  }, [connectionTarget, selectedGroupName, selectedGroup?.conn_id]);
 
   const openCreateGroup = useCallback(() => {
     if (readGroupDraft('agc')) { messageApi.info('请先继续编辑或放弃现有草稿'); return; }
@@ -1116,24 +1130,35 @@ const AGC: React.FC = () => {
     }
   }, [messageApi, tuningStatus]);
 
+  const groupTuning = isGroupTuning(selectedGroupName, tuningStatus);
   useEffect(() => {
-    if (!tuningModalOpen || !selectedGroupName || tuningStatus?.state !== 2) return undefined;
+    // 离开调试窗口后仍跟踪当前组的在途任务，结束后解除调节限制。
+    if (!selectedGroupName || !groupTuning || groupRevision !== connectionTarget.revision) return undefined;
+    let cancelled = false;
+    let reading = false;
     const timer = window.setInterval(() => {
+      if (reading || connectionTarget !== getModuleOpsConnectionChange()) return;
+      reading = true;
       void api.agcGetTuningStatus(selectedGroupName).then((status) => {
-        setTuningStatus(normalizeAgcTuningStatusDecimalFields(status));
+        if (cancelled || connectionTarget !== getModuleOpsConnectionChange()) return;
+        setTuningStatus(tuningModalOpen || status.state === 2 ? normalizeAgcTuningStatusDecimalFields(status) : null);
         if (status.state !== 2) void refreshGroups();
       }).catch((error) => {
-        messageApi.error(`刷新自动调试状态失败: ${error}`);
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [messageApi, refreshGroups, selectedGroupName, tuningModalOpen, tuningStatus?.state]);
+        if (!cancelled && tuningModalOpen) messageApi.error(`刷新自动调试状态失败: ${error}`);
+      }).finally(() => { reading = false; });
+    }, tuningModalOpen ? 1000 : 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [connectionTarget, groupRevision, groupTuning, messageApi, refreshGroups, selectedGroupName, tuningModalOpen]);
 
   useEffect(() => {
-    if (!selectedGroupName || selectedGroup?.state !== 2 || tuningModalOpen) return undefined;
+    if (!selectedGroupName || selectedGroup?.state !== 2 || tuningModalOpen || groupTuning
+        || groupRevision !== connectionTarget.revision) return undefined;
     let cancelled = false;
     void api.agcGetTuningStatus(selectedGroupName).then((status) => {
-      if (cancelled) return;
+      if (cancelled || connectionTarget !== getModuleOpsConnectionChange()) return;
       setTuningStatus(status.state === 2 ? normalizeAgcTuningStatusDecimalFields(status) : null);
       if (status.state !== 2) void refreshGroups();
     }).catch(() => {
@@ -1142,7 +1167,7 @@ const AGC: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [refreshGroups, selectedGroup?.state, selectedGroupName, tuningModalOpen]);
+  }, [connectionTarget, groupRevision, groupTuning, refreshGroups, selectedGroup?.conn_id, selectedGroup?.state, selectedGroupName, tuningModalOpen]);
 
   const switchMemberEditor = (open: () => void) => {
     if (memberSubmitting || groupSubmitting) return;
@@ -1540,8 +1565,21 @@ const AGC: React.FC = () => {
   const remoteEnabled = selectedGroup && remoteTag
     ? readRemoteOperation(selectedGroup, remotePoint, remoteOperationReadback)
     : null;
-  const connectionTarget = getModuleOpsConnectionChange();
   const remoteOperationDisabled = loading || runtimeAction !== null || !!connectionTarget.pending || selectedGroup?.state === 3;
+  const tuning = !!tuningAction || groupTuning;
+  const setpointOperation = {
+    deviceRevision: runtimeRevision === groupRevision ? groupRevision : null,
+    begin: () => {
+      if (runtimeActionRef.current || groupSubmitting || tuning) return false;
+      runtimeActionRef.current = 'setpoint';
+      setRuntimeAction('setpoint');
+      return true;
+    },
+    end: () => {
+      runtimeActionRef.current = null;
+      setRuntimeAction(null);
+    },
+  };
   const handleRemoteOperation = async (nextRemoteEnabled: boolean) => {
     const groupName = selectedConfig?.group_name;
     const isCurrent = () => connectionTarget === getModuleOpsConnectionChange() && getAppMode() === 'online';
@@ -1630,9 +1668,11 @@ const AGC: React.FC = () => {
             allocationLabel={allocationModeLabel(selectedGroup.config.members)}
             commandModeLabel={VALUE_MODE_LABELS[selectedConfig?.p_cmd?.mode ?? 0] ?? '未指定'}
             runtimeAction={runtimeAction}
+            setpointOperation={setpointOperation}
+            tuning={tuning}
             startDisabled={startDisabled}
             stopDisabled={stopDisabled}
-            tuningDisabled={selectedGroup.state === 3 || (selectedGroup.state === 2 && tuningStatus?.state !== 2)}
+            tuningDisabled={selectedGroup.state === 3 || (selectedGroup.state === 2 && !groupTuning)}
             functionEnabled={functionEnabled}
             remoteEnabled={remoteEnabled}
             remoteOperationDisabled={remoteOperationDisabled}

@@ -298,6 +298,7 @@ const UNSUPPORTED_METHODS = [
   'acknowledgeAlarm',
   'agcSetRemoteOperation',
   'avcSetRemoteOperation',
+  'executeAgvcSetpoint',
   'reconnectLowerUpdateRuntime',
   'iec61850ImportScl',
   'iec61850ListModels',

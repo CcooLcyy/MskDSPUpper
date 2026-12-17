@@ -197,6 +197,8 @@ export type {
   AgcSignalSpec,
   AgcStrategyConfig,
   AgcValueSpec,
+  AgvcSetpointInput,
+  AgvcSetpointResult,
   Dlt645ExportTask,
   FullConfigExportSnapshot,
   Iec104ExportTask,

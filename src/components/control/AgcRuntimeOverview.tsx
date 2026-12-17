@@ -4,8 +4,10 @@ import type { ColumnsType } from 'antd/es/table';
 import { DeleteOutlined, EditOutlined, PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { AgcGroupInfo, AgcMemberConfig, AgcSignalSpec, DcPointUpdate } from '../../adapters';
 import CapabilityGate from '../../offline/ui/CapabilityGate';
+import AgvcSetpointButton from './AgvcSetpointButton';
 import ControlRemoteOperationButton from './ControlRemoteOperationButton';
 import ControlRuntimeStatus from './ControlRuntimeStatus';
+import type { SetpointOperation } from '../../utils/agvc-setpoint';
 import { calculateControlAllocationShares } from '../../utils/control-allocation';
 import { inferAgcAllocationMode, resolveAgcDecimalText } from '../../utils/agc-decimal';
 import { formatDecimalDisplay } from '../../utils/realtime-value';
@@ -22,7 +24,9 @@ export interface AgcRuntimeOverviewProps {
   controlModeLabel: string;
   allocationLabel: string;
   commandModeLabel: string;
-  runtimeAction: 'start' | 'stop' | 'delete' | 'remote-operation' | null;
+  runtimeAction: 'start' | 'stop' | 'delete' | 'remote-operation' | 'setpoint' | null;
+  setpointOperation: SetpointOperation;
+  tuning: boolean;
   startDisabled: boolean;
   stopDisabled: boolean;
   tuningDisabled: boolean;
@@ -121,6 +125,11 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
           disabled={props.remoteOperationDisabled}
           localDescription="切到就地后，已接收的有功目标可能继续执行。"
           onChange={props.onRemoteOperation}
+        />
+        <AgvcSetpointButton
+          group={group} publishedUpdates={props.publishedUpdates} maxAgeMs={maxAgeMs} nowMs={nowMs}
+          remoteEnabled={props.remoteEnabled} functionEnabled={props.functionEnabled} tuning={props.tuning}
+          offline={offline} busy={props.remoteOperationDisabled} operation={props.setpointOperation} onRefresh={props.onRefresh}
         />
       </Space>
         <div className="agc-runtime-context"><Text type="secondary">{props.controlModeLabel} · {props.allocationLabel} · {props.commandModeLabel}</Text></div>

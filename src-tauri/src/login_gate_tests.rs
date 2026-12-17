@@ -52,6 +52,7 @@ fn native_ipc_rejects_configuration_before_login_and_after_revocation() {
         "save_workspace",
         "iec104_upsert_link",
         "agc_start_group",
+        "execute_agvc_setpoint",
         "load_workspace",
     ] {
         assert!(invoke(command).is_err(), "匿名命令必须拒绝：{command}");

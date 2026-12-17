@@ -15,6 +15,9 @@ const member = (name, capacity) => ({ member_name: name, controllable: true, cap
 const group = { conn_id: 10, state: 2, last_error: '', function_enabled: true, remote_enabled: true, default_points: [{ kind: 7, tag: 'AGC功能投入', name: 'AGC功能投入' }, { kind: 8, tag: 'AGC远方操作', name: 'AGC远方操作' }], config: { group_name: '总览控制组', control_mode: 1, calculation_execution_period_seconds: 1, command_control_period_seconds: 4, p_cmd: { signal: signal('总控输入'), mode: 1, delta_base: 0, base_tag: '' }, strategy: { strategy_type: 'weighted' }, members: [member('#1-1', 150), member('#1-2', 110)], outputs: { p_total_meas: signal('总有功实测'), p_total_target: signal('实际总目标'), p_total_error: signal('总有功偏差') } } };
 const point = value => ({ value: { type: 'Decimal', value }, age: 0, quality: 1 });
 const initialPoints = { 总控输入: point('999'), 总有功实测: point('57.71'), 实际总目标: point('100'), 总有功偏差: point('42.29'), '#1-1_实测': point('57.67'), '#1-1_设定': point('57.69'), '#1-2_实测': point('0.04'), '#1-2_设定': point('42.31'), AGC功能投入: { value: { type: 'Bool', value: true }, age: 45000, quality: 1 }, AGC远方操作: { value: { type: 'Bool', value: true }, age: 50000, quality: 3 } };
+group.default_points.push({ kind: 9, tag: 'AGC增闭锁', name: 'AGC增闭锁' }, { kind: 10, tag: 'AGC减闭锁', name: 'AGC减闭锁' });
+initialPoints.AGC增闭锁 = { value: { type: 'Bool', value: true }, age: 0, quality: 1 };
+initialPoints.AGC减闭锁 = { value: { type: 'Bool', value: false }, age: 0, quality: 1 };
 const entry = path.join(output, 'entry.tsx');
 await fs.writeFile(entry, `
 import React from 'react';
@@ -35,13 +38,19 @@ const server = await createServer({ configFile: false, root, cacheDir: path.join
   load(id) {
     if (id.replaceAll('\\', '/') !== root + '/src/adapters/index.ts') return;
     return `
-window.runtimeFixture={group:${JSON.stringify(group)},points:${JSON.stringify(initialPoints)},destinations:{},offline:false,reads:0,writes:[],control:[]};
+window.runtimeFixture={group:${JSON.stringify(group)},points:${JSON.stringify(initialPoints)},destinations:{},offline:false,reads:0,writes:[],control:[],setpoints:[]};
 const f=()=>window.runtimeFixture;
 export const api={
 agcListGroups:async()=>[structuredClone(f().group)],agcGetGroup:async()=>structuredClone(f().group),
 agcStartGroup:async name=>{f().control.push({action:'start',name});f().group.state=2;},
 agcStopGroup:async name=>{f().control.push({action:'stop',name});f().group.state=1;},
 agcGetTuningStatus:async()=>({state:0,group_name:'总览控制组',members:[]}),
+executeAgvcSetpoint:async input=>{
+  f().setpoints.push(input);
+  return {status:'accepted',request_id:'上位机测试',reason:'已接收总有功',reject_code:0,
+    requested_value_decimal:input.engineering_value_decimal,accepted_value_decimal:input.engineering_value_decimal,
+    lower_limit_decimal:'0',upper_limit_decimal:'260'};
+},
 agcUpsertGroup:async(...args)=>f().writes.push({kind:'group',args}),
 dcUpsertRoutes:async(...args)=>f().writes.push({kind:'routes',args}),dcDeleteRoutes:async(...args)=>f().writes.push({kind:'deleteRoutes',args}),
 dcListConnections:async()=>[],dcListRoutes:async()=>[],dcGetConnTags:async()=>({tags:[]}),
@@ -80,6 +89,35 @@ try {
     assert.doesNotMatch(await card('总有功目标').innerText(), /999/);
     assert.match(await row('#1-2').innerText(), /0\.04[\s\S]*42\.31[\s\S]*42\.27/);
     await page.screenshot({ path: path.join(output, 'agc-runtime-overview.png') });
+  });
+  // 复用真实运行总览验证两步确认。组增闭锁不拦截反向命令，受理后不补造控制组实测。
+  await scenario('增闭锁时可核对并确认一次减出力指令', async () => {
+    const open = overview().getByRole('button', { name: '下发调节指令', exact: true });
+    const dialog = page.getByRole('dialog', { name: '下发调节指令', exact: true });
+    await open.click();
+    await dialog.getByText('闭锁', { exact: true }).waitFor();
+    await dialog.getByText('未闭锁', { exact: true }).waitFor();
+    const value = '45.12345678901234567891';
+    await dialog.getByPlaceholder('请输入工程量').fill(value);
+    await dialog.getByRole('button', { name: '核对指令' }).click();
+    await dialog.getByText(value + ' kW', { exact: true }).waitFor();
+    assert.deepEqual((await values()).setpoints, []);
+    await dialog.getByRole('button', { name: '返回修改' }).click();
+    assert.equal(await dialog.getByPlaceholder('请输入工程量').inputValue(), value);
+    await dialog.getByRole('button', { name: '核对指令' }).click();
+    await dialog.getByRole('button', { name: '确认下发' }).click();
+    await dialog.getByText('指令已受理', { exact: true }).waitFor();
+    const state = await values();
+    assert.deepEqual(state.setpoints, [{
+      module_name: 'AGC', group_name: '总览控制组', conn_id: 10, tag: '总控输入', kind: 'active_power',
+      delta: false, delta_base: 0, base_tag: '', unit: 'kW', scale_decimal: '1', offset_decimal: '0',
+      control_mode: 1, engineering_value_decimal: value,
+    }]);
+    assert.deepEqual(state.writes, []);
+    assert.deepEqual(state.control, []);
+    await dialog.locator('.ant-modal-footer').getByRole('button', { name: /关\s*闭/ }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.match(await card('总有功实测').innerText(), /57\.71/);
   });
   // 点位和数据问题的只读展开不得提交配置或路由。
   await scenario('成员详情和异常明细只读可追溯', async () => {

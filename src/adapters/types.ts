@@ -1248,6 +1248,35 @@ export interface CalcGroupInfo {
   items: CalcItemInfo[];
 }
 
+/** 仅提交已确认的单组远方指令，输入及换算参数保留十进制文本。 */
+export interface AgvcSetpointInput {
+  module_name: 'AGC' | 'AVC';
+  group_name: string;
+  conn_id: number;
+  tag: string;
+  kind: 'active_power' | 'reactive_power' | 'voltage';
+  delta: boolean;
+  delta_base: number;
+  base_tag: string;
+  unit: string;
+  scale_decimal: string;
+  offset_decimal: string;
+  control_mode: number;
+  engineering_value_decimal: string;
+}
+
+/** 电压模式的数值回执仍为总无功，输入电压由本次请求单独展示。 */
+export interface AgvcSetpointResult {
+  status: 'accepted' | 'rejected' | 'unknown';
+  reason: string;
+  request_id: string;
+  reject_code: number;
+  requested_value_decimal: string;
+  accepted_value_decimal: string;
+  lower_limit_decimal: string;
+  upper_limit_decimal: string;
+}
+
 export interface AgcSignalSpec {
   tag: string;
   unit: string;

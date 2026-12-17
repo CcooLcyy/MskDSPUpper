@@ -7,6 +7,8 @@ import CapabilityGate from '../../offline/ui/CapabilityGate';
 import { resolveAgcDecimalText } from '../../utils/agc-decimal';
 import { readRuntimeNumericText, runtimePointState, selectAgcOverviewUpdates } from '../../utils/agc-runtime-overview';
 import { formatDecimalDisplay } from '../../utils/realtime-value';
+import type { SetpointOperation } from '../../utils/agvc-setpoint';
+import AgvcSetpointButton from './AgvcSetpointButton';
 import AvcLocalVoltagePolicyPanel from './AvcLocalVoltagePolicyPanel';
 import ControlRemoteOperationButton from './ControlRemoteOperationButton';
 import ControlRuntimeStatus from './ControlRuntimeStatus';
@@ -20,7 +22,8 @@ export interface AvcRuntimeOverviewProps {
   maxAgeMs: number;
   error: string | null;
   loading: boolean;
-  operation: 'start' | 'stop' | 'delete' | 'remote-operation' | null;
+  operation: 'start' | 'stop' | 'delete' | 'remote-operation' | 'setpoint' | null;
+  setpointOperation: SetpointOperation;
   groupBusy: boolean;
   functionEnabled: boolean;
   remoteEnabled: boolean | null;
@@ -150,6 +153,11 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
           <Tag>{props.functionEnabled ? '功能投入' : '功能退出'}</Tag>
           <Tag>{remoteEnabled === null ? '远方／就地未知' : remote ? '远方' : '就地'}</Tag>
           <ControlRemoteOperationButton groupName={config.group_name} remoteEnabled={remoteEnabled} loading={operation === 'remote-operation'} disabled={props.remoteOperationDisabled} onChange={props.onRemoteOperation} />
+          <AgvcSetpointButton
+            group={group} publishedUpdates={publishedUpdates} maxAgeMs={maxAgeMs} nowMs={nowMs}
+            remoteEnabled={remoteEnabled} functionEnabled={props.functionEnabled}
+            offline={offline} busy={props.remoteOperationDisabled} operation={props.setpointOperation} onRefresh={props.onRefresh}
+          />
         </Space>
         <div className="agc-runtime-context"><Text type="secondary">{controlModeLabel} · {props.allocationLabel}{remote && ` · ${commandModeLabel}`}</Text></div>
       </div>

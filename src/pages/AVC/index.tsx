@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Alert,
   Button,
@@ -65,7 +65,7 @@ import {
   readRemoteOperation,
 } from '../../utils/control-runtime-values';
 import type { RemoteOperationReadback } from '../../utils/control-runtime-values';
-import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import {
   calculateControlAllocationShares,
   inferControlAllocationMode,
@@ -108,10 +108,11 @@ type AvcGroupFormValues = {
   members: AvcMemberConfig[];
 };
 
-type GroupOperation = 'start' | 'stop' | 'delete' | 'remote-operation';
+type GroupOperation = 'start' | 'stop' | 'delete' | 'remote-operation' | 'setpoint';
 
 type RuntimeSnapshot = {
   connId: number;
+  deviceRevision: number;
   updates: Record<string, DcPointUpdate>;
   publishedUpdates: Record<string, DcPointUpdate>;
 };
@@ -619,6 +620,8 @@ const AVC: React.FC = () => {
   const [groupDraftAvailable, setGroupDraftAvailable] = useState(() => Boolean(readGroupDraft('avc')));
   const [draftOriginal, setDraftOriginal] = useState<GroupDraft['original']>(null);
   const [groups, setGroups] = useState<AvcGroupInfo[]>([]);
+  const connectionTarget = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
+  const [groupRevision, setGroupRevision] = useState<number | null>(null);
   const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
@@ -711,7 +714,8 @@ const AVC: React.FC = () => {
   }, []);
   const selectedConfig = selectedGroup?.config ?? null;
   const observedRuntimeTags = useMemo(() => collectObservedTags(selectedGroup), [selectedGroup]);
-  const currentSnapshot = runtimeSnapshot?.connId === selectedGroup?.conn_id ? runtimeSnapshot : null;
+  const currentSnapshot = runtimeSnapshot?.connId === selectedGroup?.conn_id
+    && runtimeSnapshot?.deviceRevision === connectionTarget.revision ? runtimeSnapshot : null;
   const runtimeUpdates = currentSnapshot?.updates ?? EMPTY_RUNTIME_UPDATES;
   const runtimeMaxAgeMs = Math.max(30000, Math.max(
     selectedConfig?.calculation_execution_period_seconds || 1,
@@ -728,7 +732,6 @@ const AVC: React.FC = () => {
   const remoteEnabled = selectedGroup && remoteTag
     ? readRemoteOperation(selectedGroup, remotePoint, remoteOperationReadback)
     : null;
-  const connectionTarget = getModuleOpsConnectionChange();
   const groupBusy = groupOperation !== null || groupSubmitting;
   const remoteOperationDisabled = loading || groupBusy || !!connectionTarget.pending || selectedGroup?.state === 3;
 
@@ -752,9 +755,13 @@ const AVC: React.FC = () => {
   }, []);
 
   const refreshGroups = useCallback(async () => {
+    const device = getModuleOpsConnectionChange();
+    if (device.pending) return;
     setLoading(true);
     try {
       const list = await api.avcListGroups();
+      if (device !== getModuleOpsConnectionChange()) return;
+      setGroupRevision(device.revision);
       setGroups(list);
       setSelectedGroupName((prev) => {
         if (prev && list.some((item) => item.config?.group_name === prev)) {
@@ -770,6 +777,8 @@ const AVC: React.FC = () => {
   }, [messageApi]);
 
   const refreshRuntime = useCallback(async () => {
+    const device = getModuleOpsConnectionChange();
+    if (device.pending || groupRevision !== device.revision) return;
     const requestId = runtimeRequestIdRef.current + 1;
     runtimeRequestIdRef.current = requestId;
     if (!selectedGroup?.conn_id || observedRuntimeTags.length === 0) {
@@ -785,17 +794,18 @@ const AVC: React.FC = () => {
         api.dcGetLatest(selectedGroup.conn_id, observedRuntimeTags),
         api.dcGetSourceLatest(selectedGroup.conn_id, observedRuntimeTags),
       ]);
-      if (requestId !== runtimeRequestIdRef.current) {
+      if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) {
         return;
       }
       setRuntimeSnapshot({
         connId: selectedGroup.conn_id,
+        deviceRevision: device.revision,
         updates: mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates),
         publishedUpdates: mergeControlRuntimeUpdates([], sourceUpdates),
       });
       setRuntimeError(null);
     } catch (error) {
-      if (requestId !== runtimeRequestIdRef.current) {
+      if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) {
         return;
       }
       const errorText = formatErrorText(error);
@@ -811,11 +821,11 @@ const AVC: React.FC = () => {
         setRuntimeLoading(false);
       }
     }
-  }, [messageApi, observedRuntimeTags, selectedGroup?.conn_id]);
+  }, [groupRevision, messageApi, observedRuntimeTags, selectedGroup?.conn_id]);
 
   useEffect(() => {
-    void refreshGroups();
-  }, [refreshGroups]);
+    if (!connectionTarget.pending) void refreshGroups();
+  }, [connectionTarget, refreshGroups]);
 
   useEffect(() => {
     if ((currentView !== 'strategy' && currentView !== 'default-points') || !selectedGroup?.conn_id) {
@@ -1523,6 +1533,10 @@ const AVC: React.FC = () => {
             error={runtimeError}
             loading={runtimeLoading}
             operation={groupOperation}
+            setpointOperation={{
+              deviceRevision: currentSnapshot?.deviceRevision === groupRevision ? groupRevision : null,
+              begin: () => beginGroupOperation('setpoint'), end: endGroupOperation,
+            }}
             groupBusy={groupBusy}
             functionEnabled={functionEnabled}
             remoteEnabled={remoteEnabled}

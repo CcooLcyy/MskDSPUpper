@@ -13,6 +13,8 @@ import type {
   AgcGroupInfo,
   AgcTuningConfig,
   AgcTuningStatus,
+  AgvcSetpointInput,
+  AgvcSetpointResult,
   AppUpdateDownloadEvent,
   AppUpdateInfo,
   AppSettingsMap,
@@ -585,6 +587,9 @@ export const api = {
     invoke<void>('control_orchestrator_delete_sequence', { sequenceName }),
   controlOrchestratorExecuteSequence: (request: ControlOrchestratorExecuteRequest) =>
     invoke<ControlOrchestratorExecuteResponse>('control_orchestrator_execute_sequence', { request }),
+
+  executeAgvcSetpoint: (input: AgvcSetpointInput) =>
+    invoke<AgvcSetpointResult>('execute_agvc_setpoint', { input }),
 
   agcUpsertGroup: (config: AgcGroupConfig, createOnly: boolean) =>
     invoke<AgcGroupInfo>('agc_upsert_group', { config, createOnly }),

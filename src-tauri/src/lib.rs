@@ -216,6 +216,7 @@ pub fn run() {
                 commands::data_center::dc_get_source_latest,
                 commands::data_center::dc_read_visible_points,
                 commands::data_center::dc_get_throughput_snapshot,
+                commands::agvc_setpoint::execute_agvc_setpoint,
                 commands::agc::agc_upsert_group,
                 commands::agc::agc_get_group,
                 commands::agc::agc_set_remote_operation,

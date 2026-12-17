@@ -1975,6 +1975,10 @@ export const browserApi: typeof tauriApi = {
     };
   },
 
+  executeAgvcSetpoint: async () => {
+    throw new Error('浏览器开发模式未连接下位机，请在桌面上位机中下发调节指令。');
+  },
+
   agcUpsertGroup: async (config: AgcGroupConfig, createOnly: boolean) => {
     const normalizedConfig = normalizeAgcGroupConfigDecimalFields({
       ...config,

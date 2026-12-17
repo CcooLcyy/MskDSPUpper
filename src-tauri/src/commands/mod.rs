@@ -1,4 +1,5 @@
 pub mod agc;
+pub mod agvc_setpoint;
 pub mod alarms;
 pub mod app_storage;
 pub mod app_update;

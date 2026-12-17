@@ -14,4 +14,10 @@
 .agc-runtime-point-details {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0;}
 .agc-runtime-point-details .ant-descriptions-item-content,.agc-runtime-overview .ant-descriptions-item-content {overflow-wrap:anywhere;}
 .agc-runtime-overview>.ant-collapse {border-top:1px solid rgba(255,255,255,.12);border-radius:0;}
+.agvc-setpoint-modal .ant-modal-body {overflow-wrap:anywhere;font-variant-numeric:tabular-nums;}
+.agvc-setpoint-input {display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;}
+.agvc-setpoint-input strong {font-size:20px;}
+.agvc-setpoint-values {display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-top:8px;}
+.agvc-setpoint-values>div {display:flex;flex-direction:column;gap:3px;padding:10px;background:rgba(128,128,128,.08);border-radius:6px;}
+.agvc-setpoint-values .ant-typography:last-child {font-size:12px;}
 @media(max-width:760px) {.agc-runtime-overview {padding:12px;}.agc-runtime-power-grid {grid-template-columns:minmax(0,1fr);gap:10px;}.agc-runtime-power-card {padding:14px;}.agc-runtime-power-value {margin:6px 0;}.agc-runtime-point-details {grid-template-columns:minmax(0,1fr);}}
