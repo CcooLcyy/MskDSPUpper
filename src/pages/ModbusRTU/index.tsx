@@ -107,6 +107,8 @@ const BYTE_ORDER_OPTIONS = [
   { value: 2, label: 'BA' },
 ];
 
+const DEFAULT_MQTT_UART_REQUEST_TIMEOUT_MS = 2000;
+
 const LINK_STATE_LABELS: Record<number, string> = {
   0: '状态未知',
   1: '已停止',
@@ -314,7 +316,7 @@ const ModbusRTU: React.FC = () => {
       stop_bits: 1,
       read_timeout_ms: 0,
       serial_port: 'RS485-1',
-      request_timeout_ms: 3000,
+      request_timeout_ms: DEFAULT_MQTT_UART_REQUEST_TIMEOUT_MS,
       serial_byte_timeout_ms: 100,
       serial_frame_timeout_ms: 100,
       serial_est_size: 256,
@@ -399,7 +401,7 @@ const ModbusRTU: React.FC = () => {
         read_plan: readPlan,
         transport_type: values.transport_type ?? 1,
         serial_port: values.serial_port || 'RS485-1',
-        request_timeout_ms: values.request_timeout_ms ?? 3000,
+        request_timeout_ms: values.request_timeout_ms ?? DEFAULT_MQTT_UART_REQUEST_TIMEOUT_MS,
         serial_byte_timeout_ms: values.serial_byte_timeout_ms ?? 100,
         serial_frame_timeout_ms: values.serial_frame_timeout_ms ?? 100,
         serial_est_size: values.serial_est_size ?? 256,
@@ -1026,7 +1028,9 @@ const ModbusRTU: React.FC = () => {
         {transportType === 2 ? (
           <div className="modbus-form-section">
             <Text className="modbus-form-section-title">透传超时参数</Text>
-            <Text className="modbus-form-section-hint">填 0 表示使用模块默认值。</Text>
+            <Text className="modbus-form-section-hint">
+              新建连接的请求超时为 {DEFAULT_MQTT_UART_REQUEST_TIMEOUT_MS} 毫秒。共用串口时请与已有连接保持一致。填 0 使用模块默认值。
+            </Text>
             <Row gutter={16}>
               <Col xs={24} sm={12} lg={8}>
                 <Form.Item label="请求超时（毫秒）" tooltip={PARAMETER_HELP.common.requestTimeout} name="request_timeout_ms" rules={[{ required: true, message: '请输入请求超时' }]}>

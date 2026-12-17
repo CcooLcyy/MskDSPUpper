@@ -10,9 +10,12 @@ const mqttPanelSource = readFileSync(
 );
 const browserAdapterSource = readFileSync(new URL('../../src/adapters/browser.ts', import.meta.url), 'utf8');
 
-// 验证 MQTT UART 新建连接使用与下位机一致的请求、字节和帧超时默认值。
+// 验证 MQTT UART 新建与缺省提交共用请求超时，编辑保留原值，字节和帧超时不变。
 test('Modbus MQTT UART defaults match the module contract', () => {
-  assert.match(modbusSource, /request_timeout_ms:\s*3000/);
+  assert.match(modbusSource, /const DEFAULT_MQTT_UART_REQUEST_TIMEOUT_MS = 2000;/);
+  assert.match(modbusSource, /request_timeout_ms:\s*DEFAULT_MQTT_UART_REQUEST_TIMEOUT_MS,/);
+  assert.match(modbusSource, /request_timeout_ms:\s*c\.request_timeout_ms,/);
+  assert.match(modbusSource, /request_timeout_ms:\s*values\.request_timeout_ms \?\? DEFAULT_MQTT_UART_REQUEST_TIMEOUT_MS,/);
   assert.match(modbusSource, /serial_byte_timeout_ms:\s*100/);
   assert.match(modbusSource, /serial_frame_timeout_ms:\s*100/);
 });
