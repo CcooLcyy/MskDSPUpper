@@ -1,4 +1,6 @@
-use anyhow::Result;
+use anyhow::{ensure, Result};
+use prost::Message;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use tonic::{codec::CompressionEncoding, GrpcMethod};
 
@@ -51,6 +53,47 @@ struct StableDeleteRoutesRequest {
 pub struct StableListRoutesResponse {
     #[prost(message, repeated, tag = "1")]
     pub routes: Vec<StableRoute>,
+    #[prost(bool, tag = "2")]
+    pub not_modified: bool,
+}
+
+impl StableListRoutesResponse {
+    fn predicted(mut routes: Vec<StableRoute>) -> Self {
+        // 与 DataCenterCore::ListRoutes 保持一致，按六个 UTF-8 字段排序，不能用界面自然排序。
+        fn key(ep: &StableRouteEndpoint) -> (&str, &str, &str) {
+            (&ep.module_name, &ep.conn_name, &ep.tag)
+        }
+        routes.sort_unstable_by(|a, b| {
+            (a.src.as_ref().map(key), a.dst.as_ref().map(key))
+                .cmp(&(b.src.as_ref().map(key), b.dst.as_ref().map(key)))
+        });
+        Self {
+            routes,
+            not_modified: false,
+        }
+    }
+
+    fn resolve(self, predicted: Option<Self>) -> Result<Self> {
+        // 全量空表可能由另一客户端清空，不能根据 routes 为空来判定摘要命中。
+        if !self.not_modified {
+            return Ok(self);
+        }
+        ensure!(
+            self.routes.is_empty(),
+            "下位机同时返回路由列表和摘要命中标记"
+        );
+        let confirmed = predicted.ok_or_else(|| anyhow::anyhow!("下位机确认了本次未发送的路由摘要"))?;
+        tracing::info!(route_count = confirmed.routes.len(), "下位机已确认本次路由摘要");
+        Ok(confirmed)
+    }
+
+    fn needs_connection_lookup(&self) -> bool {
+        self.routes
+            .iter()
+            .flat_map(|r| [r.src.as_ref(), r.dst.as_ref()])
+            .flatten()
+            .any(|e| e.conn_id != 0 && (e.module_name.is_empty() || e.conn_name.is_empty()))
+    }
 }
 
 const DATA_CENTER_SERVICE: &str = "DataCenterProto.DataCenterService";
@@ -117,17 +160,30 @@ impl<'a> DataCenterClient<'a> {
     }
 
     pub async fn list_connections(&self) -> Result<ListConnectionsResponse> {
-        let channel = self.conn.module_channel("DataCenter").await?;
-        let mut client = DataCenterServiceClient::new(channel);
-        let resp = client.list_connections(Empty {}).await?;
-        Ok(resp.into_inner())
+        let read = ReadSession::open(self.conn, "DataCenter").await?;
+        Self::read_connections(&read).await
+    }
+
+    async fn read_connections(read: &ReadSession<'_>) -> Result<ListConnectionsResponse> {
+        read.unary("ListConnections", Empty {}, |channel, request| async move {
+            DataCenterServiceClient::new(channel)
+                .accept_compressed(CompressionEncoding::Gzip)
+                .list_connections(request)
+                .await
+        })
+        .await
     }
 
     pub async fn get_conn_tags(&self, conn_id: u32) -> Result<ConnTags> {
-        let channel = self.conn.module_channel("DataCenter").await?;
-        let mut client = DataCenterServiceClient::new(channel);
-        let resp = client.get_conn_tags(GetConnTagsRequest { conn_id }).await?;
-        Ok(resp.into_inner())
+        let read = ReadSession::open(self.conn, "DataCenter").await?;
+        let request = GetConnTagsRequest { conn_id };
+        read.unary("GetConnTags", request, |channel, request| async move {
+            DataCenterServiceClient::new(channel)
+                .accept_compressed(CompressionEncoding::Gzip)
+                .get_conn_tags(request)
+                .await
+        })
+        .await
     }
 
     pub async fn get_or_create_connection(
@@ -186,14 +242,49 @@ impl<'a> DataCenterClient<'a> {
 
     pub async fn list_routes(
         &self,
-        request: ListRoutesRequest,
-    ) -> Result<StableListRoutesResponse> {
-        self.route_unary(
-            "/DataCenterProto.DataCenterService/ListRoutes",
-            "ListRoutes",
-            request,
-        )
-        .await
+        mut request: ListRoutesRequest,
+        expected_routes: Option<Vec<StableRoute>>,
+    ) -> Result<(Vec<StableRoute>, Vec<ConnectionInfo>)> {
+        let read = ReadSession::open(self.conn, "DataCenter").await?;
+        // 仅本次无过滤查询可携带预测快照的摘要，旧设备忽略新字段后仍返回完整结果。
+        let predicted = expected_routes
+            .filter(|_| {
+                request.src_conn_id == 0
+                    && request.dst_conn_id == 0
+                    && request.src_tag.is_empty()
+                    && request.dst_tag.is_empty()
+            })
+            .map(StableListRoutesResponse::predicted);
+        request.known_routes_sha256 = predicted
+            .as_ref()
+            .map(|snapshot| Sha256::digest(snapshot.encode_to_vec()).to_vec())
+            .unwrap_or_default();
+        let response: StableListRoutesResponse = read
+            .unary("ListRoutes", request, |channel, mut request| async move {
+                let mut client = tonic::client::Grpc::new(channel)
+                    .accept_compressed(CompressionEncoding::Gzip);
+                client.ready().await.map_err(|error| {
+                    tonic::Status::unavailable(format!("路由查询服务未就绪: {error}"))
+                })?;
+                let path = tonic::codegen::http::uri::PathAndQuery::from_static(
+                    "/DataCenterProto.DataCenterService/ListRoutes",
+                );
+                request
+                    .extensions_mut()
+                    .insert(GrpcMethod::new(DATA_CENTER_SERVICE, "ListRoutes"));
+                client
+                    .unary(request, path, tonic::codec::ProstCodec::default())
+                    .await
+            })
+            .await?;
+        let snapshot = response.resolve(predicted)?;
+        // 旧设备可能只提供 conn_id。仅在需要补全名称时沿用本次通道读取连接列表。
+        let connections = if snapshot.needs_connection_lookup() {
+            Self::read_connections(&read).await?.conns
+        } else {
+            Vec::new()
+        };
+        Ok((snapshot.routes, connections))
     }
 
     pub async fn upsert_routes(&self, routes: Vec<StableRoute>, replace: bool) -> Result<()> {
@@ -443,6 +534,7 @@ mod tests {
                     conn_name: "g-1".to_string(),
                 }),
             }],
+            not_modified: false,
         };
 
         let mut bytes = Vec::new();
@@ -450,6 +542,7 @@ mod tests {
 
         let legacy =
             crate::proto::data_center_proto::ListRoutesResponse::decode(bytes.as_slice()).unwrap();
+        assert_eq!(legacy.encode_to_vec(), bytes);
         assert_eq!(legacy.routes[0].src.as_ref().unwrap().conn_id, 11);
         assert_eq!(legacy.routes[0].dst.as_ref().unwrap().tag, "P_CMD");
 
@@ -458,5 +551,48 @@ mod tests {
         assert_eq!(stable.routes[0].src.as_ref().unwrap().conn_name, "line-1");
         assert_eq!(stable.routes[0].dst.as_ref().unwrap().module_name, "AGC");
         assert_eq!(stable.routes[0].dst.as_ref().unwrap().conn_name, "g-1");
+    }
+
+    // 对齐下位机的稳定主键顺序，连接编号参与摘要但不影响排序。
+    #[test]
+    fn predicted_routes_match_device_order_and_include_runtime_ids() {
+        let route = |id, source: &str, target: &str| StableRoute {
+            src: Some(StableRouteEndpoint {
+                conn_id: id,
+                tag: source.into(),
+                module_name: "AGC".into(),
+                conn_name: "控制组".into(),
+            }),
+            dst: Some(StableRouteEndpoint {
+                conn_id: 2,
+                tag: target.into(),
+                module_name: "IEC104".into(),
+                conn_name: "线路".into(),
+            }),
+        };
+        let sorted = vec![route(7, "10", "A"), route(7, "10", "B"), route(3, "2", "A")];
+        let mut shuffled = sorted.clone();
+        shuffled.reverse();
+        let predicted = StableListRoutesResponse::predicted(shuffled);
+        assert_eq!(predicted.routes, sorted);
+        assert!(!predicted.not_modified);
+        let mut changed = predicted.clone();
+        changed.routes[0].src.as_mut().unwrap().conn_id = 8;
+        assert_ne!(changed.encode_to_vec(), predicted.encode_to_vec());
+    }
+
+    // 显式确认才采用预测结果。旧设备的全量空表必须清空本地数据，矛盾的响应应报错。
+    #[test]
+    fn empty_snapshot_and_digest_confirmation_are_distinct() {
+        let predicted = StableListRoutesResponse::predicted(vec![StableRoute::default()]);
+        let empty = StableListRoutesResponse::default();
+        assert!(empty.resolve(Some(predicted.clone())).unwrap().routes.is_empty());
+        let mut hit = StableListRoutesResponse {
+            not_modified: true,
+            ..Default::default()
+        };
+        assert!(hit.clone().resolve(None).is_err());
+        hit.routes.push(StableRoute::default());
+        assert!(hit.resolve(Some(predicted)).is_err());
     }
 }

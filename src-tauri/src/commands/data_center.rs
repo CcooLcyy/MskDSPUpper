@@ -19,6 +19,8 @@ pub struct ConnectionInfoDto {
     pub conn_id: u32,
     pub module_name: String,
     pub conn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_count: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -103,6 +105,7 @@ impl From<ConnectionInfo> for ConnectionInfoDto {
             conn_id: info.conn_id,
             module_name: info.module_name,
             conn_name: info.conn_name,
+            tag_count: info.tag_count,
         }
     }
 }
@@ -228,21 +231,21 @@ impl From<ThroughputSnapshot> for ThroughputSnapshotDto {
 // ── To Proto ──
 
 impl EndpointDto {
-    fn to_proto(&self) -> Endpoint {
+    fn into_proto(self) -> Endpoint {
         Endpoint {
             conn_id: self.conn_id.unwrap_or_default(),
-            module_name: self.module_name.clone(),
-            conn_name: self.conn_name.clone(),
-            tag: self.tag.clone(),
+            module_name: self.module_name,
+            conn_name: self.conn_name,
+            tag: self.tag,
         }
     }
 }
 
 impl RouteDto {
-    fn to_proto(&self) -> Route {
+    fn into_proto(self) -> Route {
         Route {
-            src: Some(self.src.to_proto()),
-            dst: Some(self.dst.to_proto()),
+            src: Some(self.src.into_proto()),
+            dst: Some(self.dst.into_proto()),
         }
     }
 }
@@ -320,31 +323,29 @@ pub async fn dc_list_routes(
     src_tag: String,
     dst_conn_id: u32,
     dst_tag: String,
+    expected_routes: Option<Vec<RouteDto>>,
 ) -> Result<Vec<RouteDto>, String> {
     let client = DataCenterClient::new(&state.conn_manager);
-    let connections = client.list_connections().await.map_err(|error| {
-        tracing::error!(error = %error, "获取 DataCenter 连接列表失败");
-        error.to_string()
-    })?;
-    let mut connection_lookup = HashMap::new();
-    for conn in connections.conns {
-        connection_lookup.insert(conn.conn_id, (conn.module_name, conn.conn_name));
-    }
-
-    let resp = client
-        .list_routes(ListRoutesRequest {
-            src_conn_id,
-            src_tag,
-            dst_conn_id,
-            dst_tag,
-        })
+    let request = ListRoutesRequest {
+        src_conn_id,
+        src_tag,
+        dst_conn_id,
+        dst_tag,
+        ..Default::default()
+    };
+    let expected = expected_routes.map(|routes| routes.into_iter().map(RouteDto::into_proto).collect());
+    let (routes, connections) = client
+        .list_routes(request, expected)
         .await
         .map_err(|error| {
             tracing::error!(src_conn_id, dst_conn_id, error = %error, "获取 DataCenter 路由失败");
             error.to_string()
         })?;
-    let routes = resp
-        .routes
+    let connection_lookup = connections
+        .into_iter()
+        .map(|conn| (conn.conn_id, (conn.module_name, conn.conn_name)))
+        .collect();
+    let routes = routes
         .into_iter()
         .map(|r| RouteDto::from_proto(r, &connection_lookup))
         .collect::<Vec<_>>();
@@ -365,7 +366,7 @@ pub async fn dc_upsert_routes(
     );
     let client = DataCenterClient::new(&state.conn_manager);
     client
-        .upsert_routes(routes.into_iter().map(|r| r.to_proto()).collect(), replace)
+        .upsert_routes(routes.into_iter().map(RouteDto::into_proto).collect(), replace)
         .await
         .map_err(|error| {
             tracing::error!(error = %error, "保存 DataCenter 路由失败");
@@ -383,7 +384,7 @@ pub async fn dc_delete_routes(
     tracing::info!(route_count = routes.len(), "开始删除 DataCenter 路由");
     let client = DataCenterClient::new(&state.conn_manager);
     client
-        .delete_routes(routes.into_iter().map(|r| r.to_proto()).collect())
+        .delete_routes(routes.into_iter().map(RouteDto::into_proto).collect())
         .await
         .map_err(|error| {
             tracing::error!(error = %error, "删除 DataCenter 路由失败");
@@ -492,6 +493,24 @@ pub async fn dc_get_throughput_snapshot(
         "获取 DataCenter 吞吐量快照完成"
     );
     Ok(snapshot.into())
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    // 标签数量未知时省略字段，显式零仍可与旧设备的未知数区分。
+    #[test]
+    fn preserves_optional_tag_count() {
+        for count in [None, Some(0), Some(614)] {
+            let dto = ConnectionInfoDto::from(ConnectionInfo {
+                tag_count: count,
+                ..Default::default()
+            });
+            let json = serde_json::to_value(dto).unwrap();
+            assert_eq!(json.get("tag_count").map(|v| v.as_u64().unwrap()), count.map(u64::from));
+        }
+    }
 }
 
 #[cfg(test)]

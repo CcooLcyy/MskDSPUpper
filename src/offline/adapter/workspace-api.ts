@@ -661,7 +661,14 @@ function workspaceOverrides(): OverriddenApi {
     dlt645GetPointTable: async (connName: string): Promise<Dlt645PointTable> =>
       clone(requireFind(workspaceDlt645Links(), MODULE_DLT645, connName).point_table),
 
-    dcListConnections: async (): Promise<DcConnectionInfo[]> => listWorkspaceConnections(getWorkspace()),
+    dcListConnections: async (includeTagCounts = false): Promise<DcConnectionInfo[]> => {
+      const workspace = getWorkspace();
+      const connections = listWorkspaceConnections(workspace);
+      if (includeTagCounts) {
+        for (const connection of connections) connection.tag_count = registeredTagSet(workspace, connection).size;
+      }
+      return connections;
+    },
     dcGetOrCreateConnection: async (moduleName: string, connName: string): Promise<DcConnectionInfo> => {
       mutateWorkspace((workspace) => {
         ensureConnection(workspace, moduleName, connName);
@@ -1118,13 +1125,17 @@ function getRegisteredTags(workspace: OfflineWorkspace, connId: number): string[
     return [];
   }
 
+  return sortTags([...registeredTagSet(workspace, connection)]);
+}
+
+function registeredTagSet(workspace: OfflineWorkspace, connection: DcConnectionInfo): Set<string> {
   const tags = new Set<string>(readConnTags(workspace, connection.module_name, connection.conn_name));
 
   for (const tag of deriveKnownTags(workspace, connection.module_name, connection.conn_name)) {
     tags.add(tag);
   }
 
-  return sortTags([...tags]);
+  return tags;
 }
 
 function readConnTags(workspace: OfflineWorkspace, moduleName: string, connName: string): string[] {

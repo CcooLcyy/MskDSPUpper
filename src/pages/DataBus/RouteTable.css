@@ -1,0 +1,18 @@
+.data-bus-config-grid .data-bus-route-card > .ant-card-body {
+  overflow-y: auto;
+}
+
+.data-bus-route-card .route-filter-toolbar {
+  flex-shrink: 0;
+}
+
+.data-bus-route-table {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 160px;
+}
+
+.data-bus-route-endpoint {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}

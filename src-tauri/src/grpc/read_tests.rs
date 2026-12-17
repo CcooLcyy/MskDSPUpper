@@ -20,6 +20,8 @@ struct Device {
     points: Arc<Mutex<Vec<dc::ReadVisiblePointsRequest>>>,
     links: Arc<Mutex<Vec<String>>>,
     writes: Arc<AtomicU64>,
+    route_requests: Arc<Mutex<Vec<dc::ListRoutesRequest>>>,
+    connection_reads: Arc<AtomicU64>,
 }
 
 fn check_metadata<T>(request: &Request<T>) {
@@ -29,6 +31,58 @@ fn check_metadata<T>(request: &Request<T>) {
 
 #[tonic::async_trait]
 impl DataCenterService for Device {
+    async fn list_connections(
+        &self,
+        request: Request<dc::Empty>,
+    ) -> Result<Response<dc::ListConnectionsResponse>, Status> {
+        check_metadata(&request);
+        self.connection_reads.fetch_add(1, Ordering::Relaxed);
+        Ok(Response::new(dc::ListConnectionsResponse {
+            conns: vec![dc::ConnectionInfo {
+                conn_id: 1,
+                module_name: "A".into(),
+                conn_name: "a".into(),
+                tag_count: Some(614),
+            }],
+        }))
+    }
+
+    async fn get_conn_tags(
+        &self,
+        request: Request<dc::GetConnTagsRequest>,
+    ) -> Result<Response<dc::ConnTags>, Status> {
+        check_metadata(&request);
+        Ok(Response::new(dc::ConnTags {
+            conn_id: request.into_inner().conn_id,
+            tags: (0..614).map(|i| format!("目标点位{i}")).collect(),
+            ..Default::default()
+        }))
+    }
+
+    async fn list_routes(
+        &self,
+        request: Request<dc::ListRoutesRequest>,
+    ) -> Result<Response<dc::ListRoutesResponse>, Status> {
+        use sha2::{Digest, Sha256};
+
+        check_metadata(&request);
+        let request = request.into_inner();
+        self.route_requests.lock().push(request.clone());
+        // 与下位机共用固定线格式样例，源 (1, A/a, x) 到目标 (2, B/b, y)。
+        let bytes = b"\x0a\x1a\x0a\x0b\x08\x01\x12\x01x\x1a\x01A\x22\x01a\x12\x0b\x08\x02\x12\x01y\x1a\x01B\x22\x01b";
+        let mut response = dc::ListRoutesResponse::decode(bytes.as_slice()).unwrap();
+        if request.src_conn_id == 1 {
+            // 旧端点仅含编号和标签，模拟按需补查连接注册表。
+            let source = response.routes[0].src.as_mut().unwrap();
+            source.module_name.clear();
+            source.conn_name.clear();
+        } else if request.known_routes_sha256 == Sha256::digest(bytes).to_vec() {
+            response.routes.clear();
+            response.not_modified = true;
+        }
+        Ok(Response::new(response))
+    }
+
     async fn read_visible_points(
         &self,
         request: Request<dc::ReadVisiblePointsRequest>,
@@ -189,6 +243,44 @@ async fn device(gzip: bool) -> (ConnectionManager, Device) {
 
 fn tags() -> Vec<String> {
     ["投运", "功率", "电压"].map(str::to_owned).into()
+}
+
+// 验证路由摘要跨端一致，完整端点不重复查连接，旧格式只补查一次，三种只读请求均可计量。
+#[tokio::test]
+async fn route_reads_confirm_predictions_and_resolve_only_legacy_connections() {
+    let (manager, device) = device(true).await;
+    let client = DataCenterClient::new(&manager);
+    let (routes, lookup) = client.list_routes(Default::default(), None).await.unwrap();
+    assert!(lookup.is_empty());
+    assert_eq!(routes[0].src.as_ref().unwrap().module_name, "A");
+    let (confirmed, _) = client.list_routes(Default::default(), Some(routes.clone())).await.unwrap();
+    assert_eq!(confirmed, routes);
+    let (actual, _) = client.list_routes(Default::default(), Some(Vec::new())).await.unwrap();
+    assert_eq!(actual, routes);
+    assert_eq!(device.connection_reads.load(Ordering::Relaxed), 0);
+
+    let filter = crate::proto::data_center_proto::ListRoutesRequest {
+        src_conn_id: 1,
+        ..Default::default()
+    };
+    let (_, lookup) = client.list_routes(filter, Some(routes)).await.unwrap();
+    assert_eq!(device.connection_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(lookup[0].tag_count, Some(614));
+    assert_eq!(client.get_conn_tags(1).await.unwrap().tags.len(), 614);
+    let requests = device.route_requests.lock();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].known_routes_sha256.is_empty());
+    assert_eq!(requests[1].known_routes_sha256.len(), 32);
+    assert_eq!(requests[2].known_routes_sha256.len(), 32);
+    assert!(requests[3].known_routes_sha256.is_empty());
+    let stats = manager.read_state.entries.lock();
+    let totals = &stats[&("DataCenter", "ListRoutes")].totals;
+    // 两次完整响应 28 字节、摘要命中 2 字节、一次旧端点响应 22 字节。
+    assert_eq!(totals.response_bytes, 28 * 2 + 2 + 22);
+    assert_eq!(stats[&("DataCenter", "ListConnections")].totals.calls, 1);
+    let tags = &stats[&("DataCenter", "GetConnTags")].totals;
+    assert_eq!(tags.compressed, 1);
+    assert!(tags.received_bytes < tags.response_bytes);
 }
 
 // 首次带标签，后续只传游标。对照普通响应与 gzip 响应的真实消息体大小。

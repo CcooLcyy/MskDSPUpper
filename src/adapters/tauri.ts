@@ -524,15 +524,18 @@ export const api = {
   dlt645GetPointTable: (connName: string) =>
     invoke<Dlt645PointTable>('dlt645_get_point_table', { connName }),
 
-  dcListConnections: () => invoke<DcConnectionInfo[]>('dc_list_connections'),
+  dcListConnections: async (includeTagCounts = false): Promise<DcConnectionInfo[]> => {
+    const connections = await invoke<DcConnectionInfo[]>('dc_list_connections');
+    return includeTagCounts ? connections : connections.map(({ conn_id, module_name, conn_name }) => ({ conn_id, module_name, conn_name }));
+  },
   dcGetOrCreateConnection: (moduleName: string, connName: string) =>
     invoke<DcConnectionInfo>('dc_get_or_create_connection', { moduleName, connName }),
   dcGetConnTags: (connId: number) =>
     invoke<DcConnTags>('dc_get_conn_tags', { connId }),
   dcUpsertConnTags: (connId: number, tags: string[], replace: boolean) =>
     invoke<void>('dc_upsert_conn_tags', { connId, tags, replace }),
-  dcListRoutes: (srcConnId: number, srcTag: string, dstConnId: number, dstTag: string) =>
-    invoke<DcRoute[]>('dc_list_routes', { srcConnId, srcTag, dstConnId, dstTag }),
+  dcListRoutes: (srcConnId: number, srcTag: string, dstConnId: number, dstTag: string, expectedRoutes?: DcRoute[]) =>
+    invoke<DcRoute[]>('dc_list_routes', { srcConnId, srcTag, dstConnId, dstTag, expectedRoutes }),
   dcUpsertRoutes: (routes: DcRoute[], replace: boolean) =>
     invoke<void>('dc_upsert_routes', { routes, replace }),
   dcDeleteRoutes: (routes: DcRoute[]) =>

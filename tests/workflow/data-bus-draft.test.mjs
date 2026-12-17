@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   createRouteDirectionDraft, hasDraftSelection, changeDraftConnection,
-  getDraftPairs, removeDraftPair, buildDirectionRoutes, classifyDraftRoutes,
+  getDraftPairs, removeDraftPair, buildDirectionRoutes, classifyDraftRoutes, indexExistingRoutes,
   filterTags, sortRouteTags, selectFilteredTags, matchSameNameTags,
   findInvalidConnectionGroups,
 } from '../../src/pages/DataBus/route-draft.ts';
@@ -112,6 +112,23 @@ test('跨组去重与双向校验保留所属组信息', () => {
   const existing = buildDirectionRoutes(first, connections);
   assert.equal(classifyDraftRoutes([first], connections, existing)[0].status, 'existing');
   assert.equal(classifyDraftRoutes([reverse], connections, existing)[0].status, 'bidirectional');
+  const { keys } = indexExistingRoutes(existing);
+  for (const drafts of [[first], [reverse], [first, reverse], [first, duplicate], [group(4, 3, 4)]]) {
+    assert.deepEqual(classifyDraftRoutes(drafts, connections, keys), classifyDraftRoutes(drafts, connections, existing));
+  }
+  assert.equal(keys.size, 1, '编辑多个草稿不得污染现有路由索引');
+});
+
+test('滚动与筛选复用路由标识，同名端点更换连接编号后仍匹配', () => {
+  const [route] = buildDirectionRoutes(group(1), connections);
+  let reads = 0;
+  const watched = { get src() { reads++; return route.src; }, dst: route.dst };
+  const { keys, rowKey } = indexExistingRoutes([watched]);
+  const readsAfterIndex = reads;
+  for (let i = 0; i < 100; i++) assert.ok(keys.has(rowKey(watched)));
+  assert.equal(reads, readsAfterIndex);
+  assert.equal(rowKey({ ...route, src: { ...route.src, conn_id: 99 } }), rowKey(watched));
+  assert.notEqual(rowKey({ src: route.dst, dst: route.src }), rowKey(watched));
 });
 
 // 同一连接不同点可以转发，自环必须禁止；一对多不受误判。
@@ -173,12 +190,12 @@ const batchOptions = (overrides = {}) => ({
 test('104 批量按设备顺序和固定步长映射每台 11 个点位', () => {
   const sourceTags = Array.from({ length: 11 }, (_, index) => `采集点${index + 1}`);
   const devices = [connections[2], connections[0], connections[1]]
-    .map((connection) => ({ connection, tags: [...sourceTags].reverse() }));
+    .map((connection) => ({ connection: { ...connection, tag_count: 11 }, tags: [...sourceTags].reverse() }));
   const points = devices.flatMap((device, index) => sourceTags.map((sourceTag, offset) => ({
     tag: `${device.connection.conn_name}_${sourceTag}`,
     ioa: baseIoa + index * 16 + offset,
   }))).reverse();
-  const rows = planIec104BatchRoutes(batchOptions({ sourceTags, devices, points }));
+  const rows = planIec104BatchRoutes(batchOptions({ sourceTags, devices, points, destination: { ...iec104, tag_count: 614 } }));
 
   assert.equal(rows.length, 33);
   assert.ok(rows.every((row) => row.status === 'ready'));

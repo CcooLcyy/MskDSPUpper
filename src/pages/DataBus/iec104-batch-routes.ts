@@ -1,6 +1,6 @@
 import type { DcConnectionInfo, DcRoute, Iec104Point } from '../../adapters';
 import { MAX_IOA } from '../IEC104/ioa-category.ts';
-import { endpointKey } from './route-draft.ts';
+import { endpointKey, routeEndpoint } from './route-draft.ts';
 
 export type Iec104BatchOptions = {
   sourceTags: readonly string[];
@@ -76,7 +76,7 @@ export function planIec104BatchRoutes({
     }
     if (!sourceTag || !sourceAvailable) return { ...row, status: 'missing-source' };
     if (!targetTag) return { ...row, status: 'missing-target' };
-    const route = { src: { ...connection, tag: sourceTag }, dst: { ...destination, tag: targetTag } };
+    const route = { src: routeEndpoint(connection, sourceTag), dst: routeEndpoint(destination, targetTag) };
     return { ...row, status: 'ready', route };
   });
 

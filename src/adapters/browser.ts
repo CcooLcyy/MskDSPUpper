@@ -1845,7 +1845,13 @@ export const browserApi: typeof tauriApi = {
   dlt645GetPointTable: async (connName: string) =>
     clone(dlt645Tables.get(connName) ?? { conn_name: connName, points: [], blocks: [] }),
 
-  dcListConnections: async () => clone(listConnections()),
+  dcListConnections: async (includeTagCounts = false) => {
+    const connections = clone(listConnections());
+    if (includeTagCounts) {
+      for (const connection of connections) connection.tag_count = tagsForConnection(connection.conn_id).length;
+    }
+    return connections;
+  },
   dcGetOrCreateConnection: async (moduleName: string, connName: string) => {
     const existing = listConnections().find((item) => item.module_name === moduleName && item.conn_name === connName);
     if (existing) return clone(existing);

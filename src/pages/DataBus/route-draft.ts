@@ -82,13 +82,27 @@ export const endpointKey = (endpoint: DcRoute['src']): string =>
   JSON.stringify([endpoint.module_name, endpoint.conn_name, endpoint.tag]);
 const routeKey = (route: DcRoute): string => JSON.stringify([endpointKey(route.src), endpointKey(route.dst)]);
 
+// 过滤保留原始路由对象，虚拟滚动、全选和草稿冲突判断共用同一批稳定标识。
+export function indexExistingRoutes(routes: readonly DcRoute[]) {
+  const byRoute = new Map(routes.map((route) => [route, routeKey(route)] as const));
+  return {
+    keys: new Set(byRoute.values()),
+    rowKey: (route: DcRoute) => byRoute.get(route) ?? routeKey(route),
+  };
+}
+
+// 只复制端点字段，连接目录的标签计数不参与配置保存。
+export function routeEndpoint({ module_name, conn_name, conn_id }: DcConnectionInfo, tag: string): DcRoute['src'] {
+  return { module_name, conn_name, conn_id, tag };
+}
+
 function pairRoute(draft: RouteDirectionDraft, pair: DraftPair, connections: DcConnectionInfo[]): DcRoute | null {
   const src = connections.find((connection) => connection.conn_id === draft.sourceConnId);
   const dst = connections.find((connection) => connection.conn_id === draft.destinationConnId);
   if (!src || !dst || !pair.sourceTag || !pair.destinationTag) return null;
   return {
-    src: { module_name: src.module_name, conn_name: src.conn_name, conn_id: src.conn_id, tag: pair.sourceTag },
-    dst: { module_name: dst.module_name, conn_name: dst.conn_name, conn_id: dst.conn_id, tag: pair.destinationTag },
+    src: routeEndpoint(src, pair.sourceTag),
+    dst: routeEndpoint(dst, pair.destinationTag),
   };
 }
 
@@ -101,13 +115,13 @@ export function buildDirectionRoutes(draft: RouteDirectionDraft, connections: Dc
 
 // 使用所有组及完整现有路由检查冲突，不能只检查当前可见组。
 export function classifyDraftRoutes(
-  drafts: RouteDirectionDraft[], connections: DcConnectionInfo[], existing: DcRoute[],
+  drafts: RouteDirectionDraft[], connections: DcConnectionInfo[], existing: DcRoute[] | ReadonlySet<string>,
 ): ClassifiedDraftRoute[] {
   const entries = drafts.flatMap((draft) => getDraftPairs(draft).flatMap((pair) => {
     const route = pairRoute(draft, pair, connections);
     return route ? [{ route, directionId: draft.id, kind: pair.kind, id: pair.id }] : [];
   }));
-  const existingKeys = new Set(existing.map(routeKey));
+  const existingKeys = Array.isArray(existing) ? indexExistingRoutes(existing).keys : existing;
   const draftKeys = new Set(entries.map(({ route }) => routeKey(route)));
   const seen = new Set<string>();
   return entries.map((entry) => {

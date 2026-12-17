@@ -1072,6 +1072,8 @@ export interface DcConnectionInfo {
   conn_id: number;
   module_name: string;
   conn_name: string;
+  /** 仅连接列表提供，旧下位机缺少该字段时数量未知。 */
+  tag_count?: number;
 }
 
 export interface DcConnTags {

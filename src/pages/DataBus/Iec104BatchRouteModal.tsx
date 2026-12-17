@@ -22,6 +22,8 @@ type Props = {
   points: readonly Pick<Iec104Point, 'tag' | 'ioa'>[];
   existingRoutes: readonly DcRoute[];
   allConnTags: ReadonlyMap<number, readonly string[]>;
+  failedTagIds: ReadonlySet<number>;
+  loadTags: (ids: readonly number[]) => Promise<void>;
   onCancel: () => void;
   onCreate: (request: Iec104BatchCreateRequest) => Promise<void>;
 };
@@ -54,7 +56,7 @@ const validIoa = (value: number | null): value is number =>
   value !== null && Number.isInteger(value) && value >= 1 && value <= MAX_IOA;
 
 export function Iec104BatchRouteModal({
-  source, sourceTags, destination, connections, points, existingRoutes, allConnTags, onCancel, onCreate,
+  source, sourceTags, destination, connections, points, existingRoutes, allConnTags, failedTagIds, loadTags, onCancel, onCreate,
 }: Props) {
   const [otherIds, setOtherIds] = useState<number[]>([]);
   const [firstIoa, setFirstIoa] = useState<number | null>(null);
@@ -91,12 +93,17 @@ export function Iec104BatchRouteModal({
     .map((point) => ({ label: `${formatIoa(point.ioa)} · ${point.tag}`, value: point.ioa })), [points]);
   const firstIoaAvailable = ioaOptions.some(({ value }) => value === firstIoa);
 
-  const devices = useMemo(() => [source.conn_id, ...otherIds].flatMap((id) => {
+  const deviceIds = useMemo(() => [source.conn_id, ...otherIds], [source.conn_id, otherIds]);
+  useEffect(() => { void loadTags(deviceIds); }, [deviceIds, loadTags]);
+  const failedIds = deviceIds.filter((id) => failedTagIds.has(id));
+  const loadingTags = deviceIds.some((id) => !allConnTags.has(id) && !failedTagIds.has(id));
+  const tagsReady = !loadingTags && failedIds.length === 0;
+  const devices = useMemo(() => deviceIds.flatMap((id) => {
     const connection = connectionsById.get(id);
     return connection ? [{ connection, tags: allConnTags.get(id) ?? [], startIoa: startIoas.get(id) }] : [];
-  }), [allConnTags, connectionsById, otherIds, source.conn_id, startIoas]);
+  }), [allConnTags, connectionsById, deviceIds, startIoas]);
   const { rows, totals, countsByDevice } = useMemo(() => {
-    const planned = firstIoaAvailable && validIoa(firstIoa) && validIoa(stride)
+    const planned = tagsReady && firstIoaAvailable && validIoa(firstIoa) && validIoa(stride)
       ? planIec104BatchRoutes({ sourceTags, devices, destination, points, firstIoa, stride, existingRoutes })
       : [];
     const totals = emptyCounts();
@@ -108,7 +115,7 @@ export function Iec104BatchRouteModal({
       countsByDevice.set(row.connId, counts);
     }
     return { rows: planned, totals, countsByDevice };
-  }, [destination, devices, existingRoutes, firstIoa, firstIoaAvailable, points, sourceTags, stride]);
+  }, [destination, devices, existingRoutes, firstIoa, firstIoaAvailable, points, sourceTags, stride, tagsReady]);
   const missingCount = totals['missing-source'] + totals['missing-target'];
   const canSubmit = rows.length > 0 && totals.ready > 0 && totals.conflict === 0 && (missingCount === 0 || skipMissing);
 
@@ -301,6 +308,10 @@ export function Iec104BatchRouteModal({
             onChange={(value) => { setStride(value); resetPreviewDecision(); }} />
         </Flex>
       </Flex>
+      {loadingTags && <Text type="secondary">正在读取所选设备的标签…</Text>}
+      {failedIds.length > 0 && <Alert type="error"
+        title={`${failedIds.length} 个连接的标签读取失败，请重试后核对预览。`}
+        action={<Button size="small" onClick={() => void loadTags(failedIds)}>重试</Button>} />}
       {firstIoa !== null && !firstIoaAvailable && <Alert type="error" showIcon title="起始点已从 104 点表移除，请重新选择。" />}
       {error && <div ref={errorMessage} tabIndex={-1}><Alert type="error" showIcon title={error} /></div>}
       <Text type="secondary">按表中顺序分配地址。每台设备内部沿用样板点位顺序，单台起始 IOA 留空时按步长计算。</Text>
@@ -314,7 +325,7 @@ export function Iec104BatchRouteModal({
           key: 'details', label: `映射明细（${rows.length}）`,
           children: <Table size="small" rowKey={(row) => `${row.connId}:${row.sourceTag}`}
             columns={detailColumns} dataSource={rows} scroll={{ x: 680 }} pagination={pageOptions}
-            locale={{ emptyText: '请选择 104 起始点并填写设备 IOA 步长' }} />,
+            locale={{ emptyText: tagsReady ? '请选择 104 起始点并填写设备 IOA 步长' : '等待获取设备标签' }} />,
         },
       ]} />
       {totals.conflict > 0 && <Alert type="error" showIcon
