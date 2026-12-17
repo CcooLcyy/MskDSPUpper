@@ -27,18 +27,17 @@ impl<'a> ControlOrchestratorClient<'a> {
     }
 
     pub async fn get_sequence(&self, sequence_name: String) -> Result<WorkflowConfig> {
-        let channel = self.conn.module_channel("ControlOrchestrator").await?;
-        let mut client = ControlOrchestratorServiceClient::new(channel);
-        Ok(client
-            .get_sequence(GetSequenceRequest { sequence_name })
-            .await?
-            .into_inner())
+        super::read::read_rpc!(
+            self.conn, "ControlOrchestrator", ControlOrchestratorServiceClient, get_sequence,
+            GetSequenceRequest { sequence_name },
+        )
     }
 
     pub async fn list_sequences(&self) -> Result<ListSequencesResponse> {
-        let channel = self.conn.module_channel("ControlOrchestrator").await?;
-        let mut client = ControlOrchestratorServiceClient::new(channel);
-        Ok(client.list_sequences(ListSequencesRequest {}).await?.into_inner())
+        super::read::read_rpc!(
+            self.conn, "ControlOrchestrator", ControlOrchestratorServiceClient, list_sequences,
+            ListSequencesRequest {},
+        )
     }
 
     pub async fn delete_sequence(&self, sequence_name: String) -> Result<()> {

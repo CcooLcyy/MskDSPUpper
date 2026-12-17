@@ -36,7 +36,7 @@ impl<'a> ModuleManagerClient<'a> {
         operation: &'static str,
         request: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        // 平台远程沿用通道自身的超时策略；仅限制直连的列表读取。
+        // 远程读的建连和恢复由公共只读入口限时；直连保留五秒总预算。
         if self.conn.is_remote() {
             return request.await;
         }
@@ -54,10 +54,10 @@ impl<'a> ModuleManagerClient<'a> {
     /// 获取可用模块列表（扫描 ./module 目录）
     pub async fn get_module_info(&self) -> Result<Vec<ModuleInfo>> {
         self.read_module_list("读取可用模块列表", async {
-            let channel = self.conn.manager_channel().await?;
-            let mut client = ModuleManageClient::new(channel);
-            let resp = client.get_module_info(Empty {}).await?;
-            Ok(resp.into_inner().module_info)
+            let response = super::read::read_rpc!(
+                self.conn, "ModuleManager", ModuleManageClient, get_module_info, Empty {},
+            )?;
+            Ok(response.module_info)
         })
         .await
     }
@@ -74,10 +74,10 @@ impl<'a> ModuleManagerClient<'a> {
         &self,
     ) -> Result<Vec<crate::proto::module_manager_proto::ModuleRunningInfo>> {
         let request_generation = self.conn.runtime_generation();
-        let channel = self.conn.manager_channel().await?;
-        let mut client = ModuleManageClient::new(channel);
-        let resp = client.get_running_module_info(Empty {}).await?;
-        let infos = resp.into_inner().module_running_info;
+        let response = super::read::read_rpc!(
+            self.conn, "ModuleManager", ModuleManageClient, get_running_module_info, Empty {},
+        )?;
+        let infos = response.module_running_info;
 
         // 刷新模块地址缓存
         // 模块上报的 outer_grpc_server 可能是 "0.0.0.0:port"（监听所有网卡），

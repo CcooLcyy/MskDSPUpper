@@ -1,7 +1,7 @@
 use super::*;
 use protocol::remote_access_service_server::{RemoteAccessService, RemoteAccessServiceServer};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Response, Status};
@@ -11,7 +11,9 @@ struct Platform {
     mode: Arc<AtomicU8>,
     revoke: Arc<Notify>,
     devices: Vec<Device>,
+    lists: Arc<AtomicUsize>,
     opens: Arc<parking_lot::Mutex<Vec<TunnelOpen>>>,
+    relay: Option<String>,
 }
 #[tonic::async_trait]
 impl RemoteAccessService for Platform {
@@ -19,6 +21,13 @@ impl RemoteAccessService for Platform {
         &self,
         _: Request<ListDevicesRequest>,
     ) -> std::result::Result<Response<ListDevicesResponse>, Status> {
+        let attempt = self.lists.fetch_add(1, Ordering::SeqCst);
+        match self.mode.load(Ordering::SeqCst) {
+            12 if attempt == 0 => return Err(Status::unknown("transport error")),
+            13 => return Err(Status::permission_denied("无设备列表权限")),
+            14 => return Err(Status::unknown("h2 protocol error: connection reset")),
+            _ => {}
+        }
         Ok(Response::new(ListDevicesResponse {
             devices: self.devices.clone(),
         }))
@@ -37,11 +46,24 @@ impl RemoteAccessService for Platform {
         let mode = self.mode.load(Ordering::SeqCst);
         let revoke = self.revoke.clone();
         let opens = self.opens.clone();
+        let relay = self.relay.clone();
         tokio::spawn(async move {
             let Some(Payload::Open(open)) = input.message().await.unwrap().unwrap().payload else {
                 panic!("隧道首帧必须为 Open");
             };
-            opens.lock().push(open);
+            let first = {
+                let mut opens = opens.lock();
+                opens.push(open);
+                opens.len() == 1
+            };
+            if mode == 10 {
+                let _ = tx.send(Err(Status::permission_denied("服务授权已撤销"))).await;
+                return;
+            }
+            if mode == 15 {
+                let _ = tx.send(Err(Status::unavailable("设备当前离线"))).await;
+                return;
+            }
             if mode == 4 {
                 tx.send(Ok(frame(Payload::Data(vec![1])))).await.unwrap();
                 return;
@@ -88,6 +110,35 @@ impl RemoteAccessService for Platform {
                 let _ = tx.send(Err(status)).await;
                 return;
             }
+            if (mode == 9 && first) || mode == 11 {
+                // 第一次收到业务字节后丢失连接，模拟已就绪的旧连接中断。
+                let _ = input.message().await;
+                let _ = tx.send(Err(Status::unknown("h2 protocol error: error reading a body from connection"))).await;
+                return;
+            }
+            if let Some(address) = relay {
+                let socket = TcpStream::connect(address).await.unwrap();
+                let (mut read, mut write) = socket.into_split();
+                let mut buffer = vec![0; FRAME_LIMIT];
+                loop {
+                    tokio::select! {
+                        _ = revoke.notified() => return,
+                        next = input.message() => match next {
+                            Ok(Some(TunnelFrame { payload: Some(Payload::Data(bytes)) })) => {
+                                if write.write_all(&bytes).await.is_err() { break; }
+                            }
+                            _ => break,
+                        },
+                        result = read.read(&mut buffer) => match result {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                if tx.send(Ok(frame(Payload::Data(buffer[..count].to_vec())))).await.is_err() { break; }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             while let Ok(Some(message)) = input.message().await {
                 match message.payload.unwrap() {
                     Payload::Data(bytes) => {
@@ -119,10 +170,10 @@ async fn platform_with_devices(
     mode: u8,
     devices: Vec<Device>,
 ) -> (String, Platform, JoinHandleAbort) {
-    let service = Platform {
-        devices,
-        ..Platform::default()
-    };
+    serve_platform(Platform { devices, ..Platform::default() }, mode).await
+}
+
+async fn serve_platform(service: Platform, mode: u8) -> (String, Platform, JoinHandleAbort) {
     service.mode.store(mode, Ordering::SeqCst);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -133,6 +184,52 @@ async fn platform_with_devices(
     );
     (endpoint, service, JoinHandleAbort(server.abort_handle()))
 }
+
+// 复用隧道服务和实际业务 gRPC 替身，计数的是 OpenTunnel 而不是本地函数调用。
+pub(crate) async fn remote_device(
+    address: String,
+    mode: u8,
+) -> (Arc<RemoteConnection>, impl Fn() -> usize, impl Drop) {
+    let (remote, opens, _, server) = interruptible_remote_device(address, mode).await;
+    (remote, opens, server)
+}
+
+pub(crate) async fn interruptible_remote_device(
+    address: String,
+    mode: u8,
+) -> (Arc<RemoteConnection>, impl Fn() -> usize, Arc<Notify>, impl Drop) {
+    let (endpoint, platform, server) =
+        serve_platform(Platform { relay: Some(address), ..Platform::default() }, mode).await;
+    let auth = Arc::new(PlatformAuthManager::test_session(endpoint));
+    let remote = RemoteConnection::new(device(), auth).unwrap();
+    let interrupt = platform.revoke.clone();
+    (remote, move || platform.opens.lock().len(), interrupt, server)
+}
+
+#[tokio::test]
+async fn device_list_reconnects_once_for_transport_only() {
+    for (mode, attempts, success) in [(12, 2, true), (13, 1, false), (14, 2, false)] {
+        let (endpoint, platform, _server) = platform(mode).await;
+        let auth = PlatformAuthManager::test_session(endpoint);
+        let result = list_devices(&auth).await;
+        assert_eq!(result.is_ok(), success);
+        assert_eq!(platform.lists.load(Ordering::SeqCst), attempts);
+    }
+}
+
+#[test]
+fn business_errors_are_not_transport_failures() {
+    for status in [
+        Status::invalid_argument("transport error"),
+        Status::permission_denied("h2 protocol error: forbidden"),
+        Status::unavailable("设备当前离线"),
+        Status::unknown("设备拒绝操作"),
+        Status::unimplemented("旧版本"),
+    ] {
+        assert!(!is_transport_failure(&status.into()));
+    }
+}
+
 struct JoinHandleAbort(tokio::task::AbortHandle);
 impl Drop for JoinHandleAbort {
     fn drop(&mut self) {

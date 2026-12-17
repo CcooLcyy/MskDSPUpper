@@ -68,10 +68,10 @@ impl<'a> ModbusTcpClient<'a> {
     }
 
     pub async fn get_link(&self, conn_name: String) -> Result<LinkInfo> {
-        let channel = self.conn.module_channel("ModbusTCP").await?;
-        let mut client = ModbusTcpServiceClient::new(channel);
-        let response = client.get_link(GetLinkRequest { conn_name }).await?;
-        Ok(response.into_inner())
+        super::read::read_rpc!(
+            self.conn, "ModbusTCP", ModbusTcpServiceClient, get_link,
+            GetLinkRequest { conn_name },
+        )
     }
 
     super::read::protocol_reads!(

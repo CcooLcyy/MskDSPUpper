@@ -50,17 +50,17 @@ impl<'a> CalcClient<'a> {
     }
 
     pub async fn get_group(&self, group_name: String) -> Result<CalcGroupInfo> {
-        let channel = self.conn.module_channel("Calc").await?;
-        let mut client = CalcServiceClient::new(channel);
-        let response = client.get_group(GetGroupRequest { group_name }).await?;
-        Ok(response.into_inner())
+        super::read::read_rpc!(
+            self.conn, "Calc", CalcServiceClient, get_group,
+            GetGroupRequest { group_name },
+        )
     }
 
     pub async fn list_groups(&self) -> Result<ListGroupsResponse> {
-        let channel = self.conn.module_channel("Calc").await?;
-        let mut client = CalcServiceClient::new(channel);
-        let response = client.list_groups(Empty {}).await?;
-        Ok(response.into_inner())
+        super::read::read_rpc!(
+            self.conn, "Calc", CalcServiceClient, list_groups,
+            Empty {},
+        )
     }
 
     pub async fn delete_group(&self, group_name: String) -> Result<()> {

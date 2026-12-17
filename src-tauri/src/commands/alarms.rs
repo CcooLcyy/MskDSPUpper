@@ -138,21 +138,32 @@ pub async fn list_alarms(
         .unwrap_or("0")
         .parse()
         .map_err(|_| AlarmError::request("告警分页游标无效"))?;
-    let mut request = Request::new(ListAlarmsRequest {
+    let query = ListAlarmsRequest {
         active_only: query.active_only,
         module: query.module,
         from_ms: query.from_ms,
         to_ms: query.to_ms,
         before_id,
         limit: query.limit,
-    });
-    request.set_timeout(TIMEOUT);
-    let mut client = alarm_client(&state, &target).await?;
-    let result = tokio::time::timeout(TIMEOUT, client.list_alarms(request)).await;
-    check_target(&target)?;
-    let response = result
-        .map_err(|_| AlarmError::request("读取下位机告警超时"))??
-        .into_inner();
+    };
+    let response = if target.remote.is_some() {
+        let result = crate::grpc::read::read_only(
+            &state.conn_manager, "ModuleManager", "ListAlarms", query,
+            |channel, query| async move { AlarmServiceClient::new(channel).list_alarms(query).await },
+        ).await;
+        check_target(&target)?;
+        result.map_err(|error| match error.downcast::<Status>() {
+            Ok(status) => AlarmError::from(status),
+            Err(error) => AlarmError::request(error.to_string()),
+        })?
+    } else {
+        let mut request = Request::new(query);
+        request.set_timeout(TIMEOUT);
+        let mut client = alarm_client(&state, &target).await?;
+        let result = tokio::time::timeout(TIMEOUT, client.list_alarms(request)).await;
+        check_target(&target)?;
+        result.map_err(|_| AlarmError::request("读取下位机告警超时"))??.into_inner()
+    };
     let target_label = match target.remote {
         Some(remote) => format!("平台远程 · {}", remote.device.device_id),
         None => format!("直连 · {}", target.manager_addr),

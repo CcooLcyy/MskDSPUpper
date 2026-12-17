@@ -451,10 +451,10 @@ impl<'a> DataCenterClient<'a> {
     }
 
     pub async fn get_throughput_snapshot(&self) -> Result<ThroughputSnapshot> {
-        let channel = self.conn.module_channel("DataCenter").await?;
-        let mut client = DataCenterServiceClient::new(channel);
-        let resp = client.get_throughput_snapshot(Empty {}).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "DataCenter", DataCenterServiceClient, get_throughput_snapshot,
+            Empty {},
+        )
     }
 
     pub async fn subscribe(

@@ -49,10 +49,10 @@ impl<'a> AvcClient<'a> {
     }
 
     pub async fn get_group(&self, group_name: String) -> Result<GroupInfo> {
-        let channel = self.conn.module_channel("AVC").await?;
-        let mut client = AvcServiceClient::new(channel);
-        let resp = client.get_group(GetGroupRequest { group_name }).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "AVC", AvcServiceClient, get_group,
+            GetGroupRequest { group_name },
+        )
     }
 
     pub async fn set_remote_operation(
@@ -85,22 +85,20 @@ impl<'a> AvcClient<'a> {
     }
 
     pub async fn list_groups(&self) -> Result<ListGroupsResponse> {
-        let channel = self.conn.module_channel("AVC").await?;
-        let mut client = AvcServiceClient::new(channel);
-        let resp = client.list_groups(Empty {}).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "AVC", AvcServiceClient, list_groups,
+            Empty {},
+        )
     }
 
     pub async fn get_local_voltage_policy(
         &self,
         group_name: String,
     ) -> Result<LocalVoltagePolicyInfo> {
-        let channel = self.conn.module_channel("AVC").await?;
-        let mut client = AvcServiceClient::new(channel);
-        let resp = client
-            .get_local_voltage_policy(GetGroupRequest { group_name })
-            .await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "AVC", AvcServiceClient, get_local_voltage_policy,
+            GetGroupRequest { group_name },
+        )
     }
 
     pub async fn apply_local_voltage_policy(

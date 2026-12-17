@@ -1,4 +1,4 @@
-//! 有界环回适配器：平台只看到服务名称，不使用设备返回的现场地址。
+//! 远程模块使用有界内存通道，SSH 等使用环回适配器。平台只接收逻辑服务名。
 use crate::platform_auth::PlatformAuthManager;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
@@ -24,6 +24,9 @@ use protocol::{remote_access_service_client::RemoteAccessServiceClient, tunnel_f
 #[path = "remote_access_nss3000.rs"]
 mod nss3000;
 pub(crate) use nss3000::Nss3000ForwardStatus;
+#[path = "remote_module_channel.rs"]
+mod module_channel;
+pub(crate) use module_channel::RemoteChannel;
 
 pub const FRAME_LIMIT: usize = 65536;
 pub(crate) const UPDATE_TUNNEL_INTERRUPTED: &str = "LOWER_UPDATE_TUNNEL_INTERRUPTED:";
@@ -157,7 +160,7 @@ impl RemoteDevice {
 
 #[cfg(test)]
 #[path = "remote_access_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 impl From<Device> for RemoteDevice {
     fn from(d: Device) -> Self {
         Self {
@@ -183,8 +186,12 @@ fn validate_remote_endpoint(endpoint: &str) -> Result<()> {
 
 pub(crate) async fn client(endpoint: &str) -> Result<RemoteAccessServiceClient<Channel>> {
     validate_remote_endpoint(endpoint)?;
-    let endpoint_builder =
-        Endpoint::from_shared(endpoint.to_string())?.connect_timeout(Duration::from_secs(10));
+    // 在上位机到平台这一段发 HTTP/2 PING。业务隧道本身不注入探测字节。
+    let endpoint_builder = Endpoint::from_shared(endpoint.to_string())?
+        .connect_timeout(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true);
     Ok(RemoteAccessServiceClient::new(
         endpoint_builder.connect().await?,
     ))
@@ -196,25 +203,59 @@ pub(crate) fn authorized<T>(body: T, token: &str) -> Result<Request<T>> {
         .insert("authorization", format!("Bearer {token}").parse()?);
     Ok(request)
 }
+
+/// 只识别传输故障。业务层的 UNKNOWN、未实现、权限和参数错误都原样返回。
+pub(crate) fn is_transport_failure(error: &anyhow::Error) -> bool {
+    if let Some(status) = error.downcast_ref::<tonic::Status>() {
+        if !matches!(status.code(), tonic::Code::Unknown | tonic::Code::Unavailable
+            | tonic::Code::Internal | tonic::Code::Cancelled)
+        {
+            return false;
+        }
+        let message = status.message();
+        if message == "transport error" || message.starts_with("h2 protocol error:")
+            || message.starts_with("connection error:")
+        {
+            return true;
+        }
+    }
+    error.chain().any(|cause| {
+        cause.is::<tonic::transport::Error>() || cause.downcast_ref::<std::io::Error>()
+            .is_some_and(|err| matches!(err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut))
+    })
+}
+
 pub async fn list_devices(auth: &PlatformAuthManager) -> Result<Vec<RemoteDevice>> {
     let (endpoint, token, generation) = auth.remote_credentials().map_err(|e| anyhow!(e))?;
-    let response = timeout(Duration::from_secs(10), async {
-        client(&endpoint)
-            .await?
-            .list_devices(authorized(ListDevicesRequest {}, &token)?)
-            .await
-            .map_err(anyhow::Error::from)
-    })
-    .await??;
-    if !auth.remote_generation_valid(generation) {
-        bail!("平台登录已切换，请重新刷新设备");
+    // 设备目录不经过模块缓存，重读时用同一账号重新拨号，总计仍不超过十秒。
+    let start = tokio::time::Instant::now();
+    let mut retried = false;
+    loop {
+        if !auth.remote_generation_valid(generation) {
+            bail!("平台登录已切换，请重新刷新设备");
+        }
+        let deadline = start + Duration::from_secs(if retried { 10 } else { 6 });
+        let response = tokio::time::timeout_at(deadline, async {
+            client(&endpoint)
+                .await?
+                .list_devices(authorized(ListDevicesRequest {}, &token)?)
+                .await
+                .map_err(anyhow::Error::from)
+        }).await;
+        if !auth.remote_generation_valid(generation) {
+            bail!("平台登录已切换，请重新刷新设备");
+        }
+        match response {
+            Ok(Ok(value)) => return Ok(value.into_inner().devices.into_iter().map(Into::into).collect()),
+            Ok(Err(error)) if retried || !is_transport_failure(&error) => return Err(error),
+            Err(_) if retried => bail!("读取平台设备列表超时，请重新读取"),
+            _ => tracing::warn!(generation, "读取平台设备列表中断，重新连接后再读一次"),
+        }
+        retried = true;
     }
-    Ok(response
-        .into_inner()
-        .devices
-        .into_iter()
-        .map(Into::into)
-        .collect())
 }
 
 pub struct RemoteConnection {
@@ -285,7 +326,7 @@ impl RemoteConnection {
         }))
     }
     pub fn cancel(&self) {
-        let _ = self.cancel.send(true);
+        self.cancel.send_replace(true);
     }
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.cancel.subscribe()
@@ -294,7 +335,7 @@ impl RemoteConnection {
         !*self.cancel.borrow() && self.auth.remote_generation_valid(self.generation)
     }
 
-    pub async fn adapter(&self, service: &str) -> Result<String> {
+    fn validate_service(&self, service: &str) -> Result<()> {
         if !self.active() {
             bail!("远程连接已失效，请重新选择设备");
         }
@@ -307,6 +348,11 @@ impl RemoteConnection {
         {
             bail!("服务名称无效");
         }
+        Ok(())
+    }
+
+    pub async fn adapter(&self, service: &str) -> Result<String> {
+        self.validate_service(service)?;
         let mut adapters = self.adapters.lock().await;
         if let Some(addr) = adapters.get(service) {
             return Ok(addr.clone());
@@ -355,13 +401,6 @@ impl RemoteConnection {
         });
         adapters.insert(adapter_key, address.clone());
         Ok(address)
-    }
-    pub async fn channel(&self, service: &str) -> Result<Channel> {
-        let addr = self.adapter(service).await?;
-        Ok(Endpoint::from_shared(format!("http://{addr}"))?
-            .connect_timeout(OPEN_TIMEOUT)
-            .connect()
-            .await?)
     }
 
     /// 等待固定目标 TCP 就绪后交付内部流，调用方持有隧道直到探测或管理会话结束。
@@ -428,7 +467,7 @@ pub(crate) async fn tunnel(
 }
 
 async fn tunnel_with_ready(
-    socket: TcpStream,
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     endpoint: &str,
     token: &str,
     device_id: &str,
@@ -463,7 +502,7 @@ async fn tunnel_with_ready(
     if let Some(ready) = ready {
         let _ = ready.send(());
     }
-    let (mut read, mut write) = socket.into_split();
+    let (mut read, mut write) = tokio::io::split(socket);
     let (half_tx, mut half_rx) = tokio::sync::oneshot::channel();
     let sender = async {
         let mut buffer = vec![0; FRAME_LIMIT];

@@ -116,6 +116,20 @@ async fn direct_module_lists_still_return_successfully() {
     );
 }
 
+// 设备管理和告警共用的远程管理服务也必须走只读恢复，成功后才更新模块地址。
+#[tokio::test]
+async fn remote_module_lists_recover_on_the_same_device() {
+    let (connection, _server) = manager(false).await;
+    let (remote, opens, _platform) =
+        crate::remote_access::tests::remote_device(connection.manager_addr(), 9).await;
+    connection.select_remote(Some(remote)).await;
+    let client = ModuleManagerClient::new(&connection);
+    assert_eq!(client.get_running_module_info().await.unwrap().len(), 1);
+    assert!(client.get_module_info().await.unwrap().is_empty());
+    assert_eq!(opens(), 2);
+    assert_eq!(connection.get_module_addr("IEC104").as_deref(), Some("127.0.0.1:17234"));
+}
+
 // 服务已经接受 gRPC，但不返回可用模块列表时，直连应在五秒预算后退出。
 #[tokio::test]
 async fn direct_available_list_has_bounded_rpc_wait() {

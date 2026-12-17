@@ -2897,6 +2897,7 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "http-body-util",
+ "hyper-util",
  "keyring",
  "native-tls",
  "parking_lot",

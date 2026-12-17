@@ -1,5 +1,5 @@
 use super::*;
-use crate::grpc::{data_center::DataCenterClient, modbus_rtu::ModbusRtuClient};
+use crate::grpc::{agc::AgcClient, data_center::DataCenterClient, modbus_rtu::ModbusRtuClient};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{codec::CompressionEncoding, Code};
@@ -12,6 +12,11 @@ mod dc {
 mod rtu {
     tonic::include_proto!("modbus_rtu_proto");
 }
+#[allow(dead_code)]
+mod agc {
+    tonic::include_proto!("agc_proto");
+}
+use agc::agc_service_server::{AgcService, AgcServiceServer};
 use dc::data_center_service_server::{DataCenterService, DataCenterServiceServer};
 use rtu::modbus_rtu_service_server::{ModbusRtuService, ModbusRtuServiceServer};
 
@@ -22,6 +27,28 @@ struct Device {
     writes: Arc<AtomicU64>,
     route_requests: Arc<Mutex<Vec<dc::ListRoutesRequest>>>,
     connection_reads: Arc<AtomicU64>,
+    stall_next_read: Arc<AtomicBool>,
+    interrupt_write: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    interrupt_group_read: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    group_reads: Arc<AtomicU64>,
+}
+
+#[tonic::async_trait]
+impl AgcService for Device {
+    async fn list_groups(
+        &self,
+        _: Request<agc::Empty>,
+    ) -> Result<Response<agc::ListGroupsResponse>, Status> {
+        self.group_reads.fetch_add(1, Ordering::Relaxed);
+        let interrupt = self.interrupt_group_read.lock().take();
+        if let Some(interrupt) = interrupt {
+            interrupt.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(Response::new(agc::ListGroupsResponse {
+            groups: vec![agc::GroupInfo { conn_id: 81, ..Default::default() }],
+        }))
+    }
 }
 
 fn check_metadata<T>(request: &Request<T>) {
@@ -37,6 +64,9 @@ impl DataCenterService for Device {
     ) -> Result<Response<dc::ListConnectionsResponse>, Status> {
         check_metadata(&request);
         self.connection_reads.fetch_add(1, Ordering::Relaxed);
+        if self.stall_next_read.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(dc::ListConnectionsResponse {
             conns: vec![dc::ConnectionInfo {
                 conn_id: 1,
@@ -182,6 +212,11 @@ impl ModbusRtuService for Device {
         self.writes.fetch_add(1, Ordering::Relaxed);
         assert!(request.metadata().get("x-msk-accept-gzip").is_none());
         assert!(request.metadata().get("grpc-encoding").is_none());
+        let interrupt = self.interrupt_write.lock().take();
+        if let Some(interrupt) = interrupt {
+            interrupt.notify_one();
+            std::future::pending::<()>().await;
+        }
         Err(Status::unimplemented("不支持写入"))
     }
 
@@ -236,6 +271,7 @@ async fn device(gzip: bool) -> (ConnectionManager, Device) {
     }
     tokio::spawn(tonic::transport::Server::builder()
         .add_service(dc)
+        .add_service(AgcServiceServer::new(device.clone()))
         .add_service(ModbusRtuServiceServer::new(device.clone()))
         .serve_with_incoming(TcpListenerStream::new(listener)));
     (manager, device)
@@ -243,6 +279,164 @@ async fn device(gzip: bool) -> (ConnectionManager, Device) {
 
 fn tags() -> Vec<String> {
     ["投运", "功率", "电压"].map(str::to_owned).into()
+}
+
+// 进入控制策略、离开再返回，第二次请求已经送达，但原隧道在回包前关闭。
+#[tokio::test]
+async fn agc_list_groups_reopens_a_previously_useful_tunnel_after_losing_the_reply() {
+    let (manager, device) = device(false).await;
+    let (remote, opens, interrupt, _server) =
+        crate::remote_access::tests::interruptible_remote_device(manager.manager_addr(), 0).await;
+    manager.select_remote(Some(remote)).await;
+    let agc = AgcClient::new(&manager);
+    assert_eq!(agc.list_groups().await.unwrap().groups[0].conn_id, 81);
+    assert_eq!(opens(), 1);
+    *device.interrupt_group_read.lock() = Some(interrupt);
+    let after = tokio::time::timeout(Duration::from_secs(15), agc.list_groups()).await.unwrap().unwrap();
+    assert_eq!(after.groups[0].conn_id, 81);
+    assert_eq!(device.group_reads.load(Ordering::Relaxed), 3);
+    assert_eq!(opens(), 2);
+}
+
+// 远程压缩读遇到已建隧道中断，重建一次并保留原请求。随后复用恢复后的连接。
+#[tokio::test]
+async fn remote_retry_keeps_compression_and_reuses_the_replacement() {
+    let (manager, device) = device(true).await;
+    let (remote, opens, _server) =
+        crate::remote_access::tests::remote_device(manager.manager_addr(), 9).await;
+    manager.select_remote(Some(remote)).await;
+    let generation = manager.runtime_generation();
+    let client = DataCenterClient::new(&manager);
+    let list = client.list_connections().await.unwrap();
+    assert_eq!(list.conns[0].tag_count, Some(614));
+    assert_eq!(opens(), 2);
+    assert_eq!(device.connection_reads.load(Ordering::Relaxed), 1);
+    let tags = client.get_conn_tags(91).await.unwrap();
+    assert_eq!(tags.conn_id, 91);
+    assert_eq!(tags.tags.len(), 614);
+    assert_eq!(opens(), 2);
+    assert_eq!(generation, manager.runtime_generation());
+}
+
+// 第一次读已经成功。第二次在已复用的连接上不再返回，其他服务的通道保持不变。
+#[tokio::test]
+async fn silent_cached_channel_is_replaced_without_resetting_other_modules() {
+    let (manager, device) = device(false).await;
+    let (remote, opens, _server) =
+        crate::remote_access::tests::remote_device(manager.manager_addr(), 0).await;
+    manager.select_remote(Some(remote)).await;
+    let generation = manager.runtime_generation();
+    let dc = DataCenterClient::new(&manager);
+    dc.list_connections().await.unwrap();
+    let old = manager.remote_service(generation, "DataCenter").await.unwrap();
+    let rtu = manager.remote_service(generation, "ModbusRTU").await.unwrap();
+    ModbusRtuClient::new(&manager).list_links().await.unwrap();
+    device.stall_next_read.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(20), dc.list_connections())
+        .await.unwrap().unwrap();
+    assert_eq!(device.connection_reads.load(Ordering::Relaxed), 3);
+    assert_eq!(opens(), 3);
+    let recovered = manager.remote_service(generation, "DataCenter").await.unwrap();
+    assert!(!Arc::ptr_eq(&old, &recovered));
+    // 第二个并发读现在才收到旧通道的错误。
+    manager.discard_remote_service(generation, "DataCenter", &old).await;
+    assert!(Arc::ptr_eq(&recovered, &manager.remote_service(generation, "DataCenter").await.unwrap()));
+    assert!(Arc::ptr_eq(&rtu, &manager.remote_service(generation, "ModbusRTU").await.unwrap()));
+}
+
+#[tokio::test]
+async fn late_success_or_failure_after_switch_never_retries_against_new_device() {
+    for success in [true, false] {
+        let (manager, _) = device(false).await;
+        let (first, _, _first_server) =
+            crate::remote_access::tests::remote_device(manager.manager_addr(), 0).await;
+        let (second, opens, _second_server) =
+            crate::remote_access::tests::remote_device(manager.manager_addr(), 0).await;
+        manager.select_remote(Some(first)).await;
+        let session = ReadSession::open(&manager, "DataCenter").await.unwrap();
+        let calls = AtomicU64::new(0);
+        let result = session.invoke("ListConnections", (), None, |_, _| async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            manager.select_remote(Some(second.clone())).await;
+            if success { Ok(()) } else { Err(Status::unknown("transport error")) }
+        }).await;
+        assert!(result.unwrap_err().to_string().contains("切换"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(opens(), 0);
+    }
+}
+
+#[tokio::test]
+async fn lost_ack_after_device_recorded_a_write_is_not_replayed() {
+    let (manager, device) = device(false).await;
+    let (remote, opens, interrupt, _server) =
+        crate::remote_access::tests::interruptible_remote_device(manager.manager_addr(), 0).await;
+    manager.select_remote(Some(remote)).await;
+    *device.interrupt_write.lock() = Some(interrupt);
+    let client = ModbusRtuClient::new(&manager);
+    let result = tokio::time::timeout(Duration::from_secs(10),
+        client.upsert_point_table("总线".into(), vec![], true, Some(9), Some("{}".into())),
+    ).await.unwrap();
+    assert!(result.is_err());
+    assert_eq!(device.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(opens(), 1);
+}
+
+// 外层平台拒绝授权和业务端未实现都不能被当作连接故障重复打开隧道。
+#[tokio::test]
+async fn remote_denial_and_legacy_fallback_do_not_reopen_tunnels() {
+    let (manager, device) = device(false).await;
+    let (denied, denied_opens, _denied_server) =
+        crate::remote_access::tests::remote_device(manager.manager_addr(), 10).await;
+    manager.select_remote(Some(denied)).await;
+    let dc = DataCenterClient::new(&manager);
+    let error = dc.list_connections().await.unwrap_err();
+    assert!(error.to_string().contains("授权"));
+    assert_eq!(denied_opens(), 1);
+    assert_eq!(device.connection_reads.load(Ordering::Relaxed), 0);
+
+    let (offline, offline_opens, _offline_server) =
+        crate::remote_access::tests::remote_device(manager.manager_addr(), 15).await;
+    manager.select_remote(Some(offline)).await;
+    assert!(dc.list_connections().await.unwrap_err().to_string().contains("离线"));
+    assert_eq!(offline_opens(), 1);
+
+    let (remote, opens, _server) =
+        crate::remote_access::tests::remote_device(manager.manager_addr(), 0).await;
+    manager.select_remote(Some(remote)).await;
+    let values = dc.read_visible_points(2, tags(), false, String::new()).await.unwrap();
+    assert!(values.full && values.cursor.is_empty());
+    assert_eq!(device.points.lock().len(), 1);
+    assert_eq!(opens(), 1);
+}
+
+// 持续断流时每个只读调用最多两次。名字带 Get 的创建操作也绝不能重发。
+#[tokio::test]
+async fn broken_remote_read_has_one_retry_but_mutations_have_none() {
+    let (manager, _) = device(false).await;
+    let (remote, opens, _server) =
+        crate::remote_access::tests::remote_device(manager.manager_addr(), 11).await;
+    manager.select_remote(Some(remote)).await;
+    let dc = DataCenterClient::new(&manager);
+    assert!(dc.list_connections().await.is_err());
+    assert_eq!(opens(), 2);
+    assert!(dc.get_or_create_connection("A".into(), "B".into()).await.is_err());
+    assert_eq!(opens(), 3);
+}
+
+// 模板预检可恢复，后续写使用恢复成功的通道且没有读取协商元数据。
+#[tokio::test]
+async fn remote_template_check_recovers_before_one_uncompressed_write() {
+    let (manager, device) = device(false).await;
+    let (remote, opens, _server) =
+        crate::remote_access::tests::remote_device(manager.manager_addr(), 9).await;
+    manager.select_remote(Some(remote)).await;
+    let error = ModbusRtuClient::new(&manager)
+        .upsert_point_table("总线".into(), vec![], true, Some(9), Some("{}".into()))
+        .await.unwrap_err();
+    assert_eq!(error.downcast_ref::<Status>().unwrap().code(), Code::Unimplemented);
+    assert_eq!(opens(), 2);
+    assert_eq!(device.writes.load(Ordering::Relaxed), 1);
 }
 
 // 验证路由摘要跨端一致，完整端点不重复查连接，旧格式只补查一次，三种只读请求均可计量。

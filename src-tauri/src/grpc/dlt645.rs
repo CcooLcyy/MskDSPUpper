@@ -27,10 +27,10 @@ impl<'a> Dlt645Client<'a> {
     }
 
     pub async fn get_config(&self) -> Result<GetConfigResponse> {
-        let channel = self.conn.module_channel("DLT645").await?;
-        let mut client = Dlt645ServiceClient::new(channel);
-        let resp = client.get_config(crate::proto::dlt645_proto::Empty {}).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "DLT645", Dlt645ServiceClient, get_config,
+            Empty {},
+        )
     }
 
     pub async fn upsert_link(&self, config: LinkConfig, create_only: bool) -> Result<LinkInfo> {
@@ -62,10 +62,10 @@ impl<'a> Dlt645Client<'a> {
     }
 
     pub async fn get_link(&self, conn_name: String) -> Result<LinkInfo> {
-        let channel = self.conn.module_channel("DLT645").await?;
-        let mut client = Dlt645ServiceClient::new(channel);
-        let resp = client.get_link(GetLinkRequest { conn_name }).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "DLT645", Dlt645ServiceClient, get_link,
+            GetLinkRequest { conn_name },
+        )
     }
 
     super::read::protocol_reads!(

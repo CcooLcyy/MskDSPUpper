@@ -58,10 +58,10 @@ impl<'a> Iec104Client<'a> {
     }
 
     pub async fn get_link(&self, conn_name: String) -> Result<LinkInfo> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        let resp = client.get_link(GetLinkRequest { conn_name }).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "IEC104", Iec104ServiceClient, get_link,
+            GetLinkRequest { conn_name },
+        )
     }
 
     super::read::protocol_reads!(
@@ -144,9 +144,10 @@ impl<'a> Iec104Client<'a> {
     }
 
     pub async fn get_simulation_snapshot(&self, conn_name: String) -> Result<SimulationSnapshot> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        Ok(client.get_simulation_snapshot(SimulationRequest { conn_name, mode: 0, bool_mode: 0 }).await?.into_inner())
+        super::read::read_rpc!(
+            self.conn, "IEC104", Iec104ServiceClient, get_simulation_snapshot,
+            SimulationRequest { conn_name, mode: 0, bool_mode: 0 },
+        )
     }
 
     pub async fn apply_simulation_values(&self, conn_name: String) -> Result<()> {
@@ -179,18 +180,16 @@ impl<'a> Iec104Client<'a> {
     }
 
     pub async fn get_simulation_periodic_status(&self, conn_name: String) -> Result<SimulationPeriodicStatus> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        Ok(client.get_simulation_periodic_status(SimulationRequest {
-            conn_name,
-            mode: 0,
-            bool_mode: 0,
-        }).await?.into_inner())
+        super::read::read_rpc!(
+            self.conn, "IEC104", Iec104ServiceClient, get_simulation_periodic_status,
+            SimulationRequest { conn_name, mode: 0, bool_mode: 0 },
+        )
     }
 
     pub async fn query_soe(&self, request: QuerySoeRequest) -> Result<QuerySoeResponse> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        Ok(client.query_soe(request).await?.into_inner())
+        super::read::read_rpc!(
+            self.conn, "IEC104", Iec104ServiceClient, query_soe,
+            request,
+        )
     }
 }

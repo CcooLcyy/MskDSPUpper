@@ -34,10 +34,10 @@ impl<'a> AgcClient<'a> {
     }
 
     pub async fn get_group(&self, group_name: String) -> Result<GroupInfo> {
-        let channel = self.conn.module_channel("AGC").await?;
-        let mut client = AgcServiceClient::new(channel);
-        let resp = client.get_group(GetGroupRequest { group_name }).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "AGC", AgcServiceClient, get_group,
+            GetGroupRequest { group_name },
+        )
     }
 
     pub async fn set_remote_operation(
@@ -70,10 +70,10 @@ impl<'a> AgcClient<'a> {
     }
 
     pub async fn list_groups(&self) -> Result<ListGroupsResponse> {
-        let channel = self.conn.module_channel("AGC").await?;
-        let mut client = AgcServiceClient::new(channel);
-        let resp = client.list_groups(Empty {}).await?;
-        Ok(resp.into_inner())
+        super::read::read_rpc!(
+            self.conn, "AGC", AgcServiceClient, list_groups,
+            Empty {},
+        )
     }
 
     pub async fn delete_group(&self, group_name: String) -> Result<()> {
@@ -115,21 +115,17 @@ impl<'a> AgcClient<'a> {
     }
 
     pub async fn get_tuning_status(&self, group_name: String) -> Result<TuningStatus> {
-        let channel = self.conn.module_channel("AGC").await?;
-        let mut client = AgcServiceClient::new(channel);
-        Ok(client
-            .get_tuning_status(GetTuningStatusRequest { group_name })
-            .await?
-            .into_inner())
+        super::read::read_rpc!(
+            self.conn, "AGC", AgcServiceClient, get_tuning_status,
+            GetTuningStatusRequest { group_name },
+        )
     }
 
     pub async fn get_control_profile(&self, group_name: String) -> Result<GroupControlProfile> {
-        let channel = self.conn.module_channel("AGC").await?;
-        let mut client = AgcServiceClient::new(channel);
-        Ok(client
-            .get_control_profile(GetControlProfileRequest { group_name })
-            .await?
-            .into_inner())
+        super::read::read_rpc!(
+            self.conn, "AGC", AgcServiceClient, get_control_profile,
+            GetControlProfileRequest { group_name },
+        )
     }
 
     pub async fn confirm_control_profile(&self, profile: GroupControlProfile) -> Result<GroupControlProfile> {

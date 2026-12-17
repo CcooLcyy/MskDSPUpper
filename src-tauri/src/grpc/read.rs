@@ -1,5 +1,6 @@
-//! 只读 RPC 的响应压缩、流量计量与旧设备兼容。所有重读固定在同一设备通道。
+//! 只读 RPC 的远程恢复、响应压缩、流量计量与旧设备兼容。重读固定在同一设备。
 use super::connection::ConnectionManager;
+use crate::remote_access::RemoteChannel;
 use anyhow::{ensure, Result};
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
@@ -24,6 +25,9 @@ use tonic::{
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;
+
+#[path = "remote_read.rs"]
+mod recovery;
 
 #[derive(Clone, Copy, Default)]
 struct Totals {
@@ -95,7 +99,21 @@ pub(super) struct ReadSession<'a> {
     module: &'static str,
     generation: u64,
     direct_addr: Option<String>,
-    channel: Channel,
+    channel: Arc<Mutex<ReadTarget>>,
+}
+
+#[derive(Clone)]
+enum ReadTarget {
+    Direct(Channel),
+    Remote(Arc<RemoteChannel>),
+}
+
+fn direct_address(manager: &ConnectionManager, module: &str) -> Option<String> {
+    if module == "ModuleManager" {
+        Some(manager.manager_addr())
+    } else {
+        manager.get_module_addr(module)
+    }
 }
 
 fn poll_budget(remote: bool) -> Duration {
@@ -116,29 +134,47 @@ impl<'a> ReadSession<'a> {
     {
         let remote = manager.is_remote();
         let budget = poll_budget(remote);
-        tokio::time::timeout(budget, async {
+        let mut polling = None;
+        let outcome = tokio::time::timeout(budget, async {
             let read = Self::open(manager, module).await?;
+            polling = Some((read.generation, read.channel.clone()));
             invoke(read).await
         })
-        .await
-        .map_err(|_| {
-            let timeout_seconds = budget.as_secs();
-            let transport = if remote { "平台远程" } else { "直连" };
-            tracing::warn!(module, operation, remote, timeout_seconds, "增量读取超时");
-            anyhow::anyhow!("{transport}{module} {operation}超时（{timeout_seconds} 秒）")
-        })?
+        .await;
+        if let Ok(result) = outcome {
+            return result;
+        }
+        // 外层总预算可能先于单次 RPC 到期，淘汰最后等待的实例，避免下一轮继续命中它。
+        if let Some((generation, channel)) = polling {
+            let current = channel.lock().clone();
+            if let ReadTarget::Remote(remote) = current {
+                manager.discard_remote_service(generation, module, &remote).await;
+            }
+        }
+        let timeout_seconds = budget.as_secs();
+        let transport = if remote { "平台远程" } else { "直连" };
+        tracing::warn!(module, operation, remote, timeout_seconds, "增量读取超时");
+        anyhow::bail!("{transport}{module} {operation}超时（{timeout_seconds} 秒）")
     }
 
     pub(super) async fn open(manager: &'a ConnectionManager, module: &'static str) -> Result<Self> {
         let generation = manager.runtime_generation();
-        let direct_addr = if manager.is_remote() { None } else { manager.get_module_addr(module) };
-        let channel = manager.module_channel(module).await?;
+        let (direct_addr, channel) = if manager.is_remote() {
+            let remote = manager.remote_service(generation, module).await?;
+            (None, ReadTarget::Remote(remote))
+        } else {
+            let addr = direct_address(manager, module).ok_or_else(|| {
+                anyhow::anyhow!("模块 {module} 地址未知，请先刷新运行信息")
+            })?;
+            let channel = manager.get_channel(&addr).await?;
+            (Some(addr), ReadTarget::Direct(channel))
+        };
         let session = Self {
             manager,
             module,
             generation,
             direct_addr,
-            channel,
+            channel: Arc::new(Mutex::new(channel)),
         };
         session.ensure_current()?;
         Ok(session)
@@ -146,10 +182,7 @@ impl<'a> ReadSession<'a> {
 
     fn ensure_current(&self) -> Result<()> {
         ensure!(
-            self.generation == self.manager.runtime_generation()
-                && self.direct_addr.as_ref().is_none_or(|addr| {
-                    self.manager.get_module_addr(self.module).as_ref() == Some(addr)
-                }),
+            self.manager.read_target_is_current(self.generation, self.module, self.direct_addr.as_deref()),
             "设备连接已切换，请重新读取"
         );
         Ok(())
@@ -158,7 +191,13 @@ impl<'a> ReadSession<'a> {
     // 模板保存校验与后续写入沿用同一个通道，写入本身不带读取元数据。
     pub(super) fn checked_channel(&self) -> Result<Channel> {
         self.ensure_current()?;
-        Ok(self.channel.clone())
+        match &*self.channel.lock() {
+            ReadTarget::Direct(channel) => Ok(channel.clone()),
+            ReadTarget::Remote(remote) => {
+                ensure!(!remote.closed(), "远程连接已中断，请重新读取");
+                Ok(remote.channel.clone())
+            }
+        }
     }
 
     fn entry<T>(&self, method: &'static str, f: impl FnOnce(&mut Entry) -> T) -> Result<T> {
@@ -201,26 +240,26 @@ impl<'a> ReadSession<'a> {
         }
     }
 
-    pub(super) async fn unary<Q: Message, R: Message, F>(
+    pub(super) async fn unary<Q: Message + Clone, R: Message, F>(
         &self,
         method: &'static str,
         message: Q,
-        invoke: impl FnOnce(ReadChannel, Request<Q>) -> F,
+        invoke: impl Fn(ReadChannel, Request<Q>) -> F,
     ) -> Result<R>
     where
         F: Future<Output = Result<Response<R>, Status>>,
     {
         self.ensure_current()?;
         let request_bytes = message.encoded_len() as u64;
-        let mut request = Request::new(message);
-        request.metadata_mut().insert("x-msk-accept-gzip", "1".parse()?);
-        let receipt = Arc::new(Receipt::default());
-        let channel = ReadChannel {
-            inner: self.channel.clone(),
-            receipt: receipt.clone(),
-        };
         let start = Instant::now();
-        let response = invoke(channel, request).await?.into_inner();
+        let receipt = Arc::new(Receipt::default());
+        let response = self.invoke(method, message, Some(&receipt), |inner, message| {
+            let mut request = Request::new(message);
+            request.metadata_mut().insert("x-msk-accept-gzip", tonic::metadata::MetadataValue::from_static("1"));
+            receipt.bytes.store(0, Ordering::Relaxed);
+            receipt.compressed.store(false, Ordering::Relaxed);
+            invoke(ReadChannel { inner, receipt: receipt.clone() }, request)
+        }).await?.into_inner();
         let elapsed_us = start.elapsed().as_micros() as u64;
         let response_bytes = response.encoded_len() as u64;
         let summary = self.entry(method, |entry| {
@@ -249,6 +288,32 @@ impl<'a> ReadSession<'a> {
         Ok(response)
     }
 }
+
+/// 仅供主动声明为无副作用的单响应 RPC 使用。不能按方法名前缀自动判断可否重发。
+pub(crate) async fn read_only<Q: Clone, R, F>(
+    manager: &ConnectionManager,
+    module: &'static str,
+    method: &'static str,
+    request: Q,
+    call: impl Fn(Channel, Q) -> F,
+) -> Result<R>
+where
+    F: Future<Output = Result<Response<R>, Status>>,
+{
+    let session = ReadSession::open(manager, module).await?;
+    Ok(session.invoke(method, request, None, call).await?.into_inner())
+}
+
+macro_rules! read_rpc {
+    ($conn:expr, $module:literal, $client:ident, $method:ident, $request:expr $(,)?) => {
+        $crate::grpc::read::read_only(
+            $conn, $module, stringify!($method), $request,
+            |channel, request| async move { $client::new(channel).$method(request).await },
+        ).await
+    };
+}
+
+pub(super) use read_rpc;
 
 #[derive(serde::Serialize)]
 pub struct LinkChanges<T> {

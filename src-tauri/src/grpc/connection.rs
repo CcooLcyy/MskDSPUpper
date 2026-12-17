@@ -1,4 +1,4 @@
-use crate::remote_access::RemoteConnection;
+use crate::remote_access::{RemoteChannel, RemoteConnection};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -28,7 +28,7 @@ pub struct ConnectionManager {
     remote: RwLock<Option<Arc<RemoteConnection>>>,
     nss3000_listener_owner: Arc<Semaphore>,
     target_revision: watch::Sender<u64>,
-    remote_channels: tokio::sync::Mutex<HashMap<(u64, String), Channel>>,
+    remote_channels: tokio::sync::Mutex<HashMap<(u64, String), Arc<RemoteChannel>>>,
     pub(super) read_state: super::read::ReadState,
 }
 
@@ -297,7 +297,27 @@ impl ConnectionManager {
     pub fn remote_connection(&self) -> Option<Arc<RemoteConnection>> {
         self.remote.read().clone()
     }
+
+    /// 持有设备选择读锁直至代次核对完成，避免旧代次与新设备的 active 状态拼在一起。
+    pub(super) fn read_target_is_current(
+        &self,
+        generation: u64,
+        module: &str,
+        direct_addr: Option<&str>,
+    ) -> bool {
+        let remote = self.remote.read();
+        let same_target = match (remote.as_ref(), direct_addr) {
+            (Some(connection), None) => connection.active(),
+            (None, Some(addr)) if module == "ModuleManager" => self.manager_addr() == addr,
+            (None, Some(addr)) => self.get_module_addr(module).as_deref() == Some(addr),
+            _ => false,
+        };
+        same_target && generation == self.runtime_generation()
+    }
+
     pub async fn select_direct(&self, addr: String) {
+        // 与 publish_runtime_refresh、remote_service 保持相同锁顺序。
+        let mut cache = self.remote_channels.lock().await;
         {
             let mut remote = self.remote.write();
             let mut manager_addr = self.manager_addr.write();
@@ -311,9 +331,10 @@ impl ConnectionManager {
             }
             self.clear_runtime_cache();
         }
-        self.remote_channels.lock().await.clear();
+        cache.clear();
     }
     pub async fn select_remote(&self, remote: Option<Arc<RemoteConnection>>) {
+        let mut cache = self.remote_channels.lock().await;
         {
             let mut current = self.remote.write();
             if current.is_some() || remote.is_some() {
@@ -325,13 +346,14 @@ impl ConnectionManager {
             }
             self.clear_runtime_cache();
         }
-        self.remote_channels.lock().await.clear();
+        cache.clear();
     }
     pub async fn select_remote_if_current(
         &self,
         expected_generation: u64,
         remote: Arc<RemoteConnection>,
     ) -> Result<()> {
+        let mut cache = self.remote_channels.lock().await;
         {
             // 与退出清理共用设备选择锁，检查和发布之间不能插入一次注销。
             let mut current = self.remote.write();
@@ -351,34 +373,53 @@ impl ConnectionManager {
             self.target_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
             self.clear_runtime_cache();
         }
-        self.remote_channels.lock().await.clear();
+        cache.clear();
         Ok(())
     }
     async fn remote_channel(&self, service: &str) -> Result<Channel> {
-        let (generation, remote) = {
-            let current = self.remote.read();
-            (
-                self.runtime_generation(),
-                current.clone().ok_or_else(|| anyhow!("远程连接已切换"))?,
-            )
-        };
-        if !remote.active() {
-            return Err(anyhow!("远程连接已失效，请重新选择设备"));
-        }
+        let channel = self.remote_service(self.runtime_generation(), service).await?;
+        Ok(channel.channel.clone())
+    }
+
+    pub(super) async fn remote_service(
+        &self,
+        generation: u64,
+        service: &str,
+    ) -> Result<Arc<RemoteChannel>> {
         let mut cache = self.remote_channels.lock().await;
+        let remote = self.remote_connection().ok_or_else(|| anyhow!("远程连接已切换"))?;
         if generation != self.runtime_generation() {
             return Err(anyhow!("远程设备已切换"));
         }
+        if !remote.active() {
+            return Err(anyhow!("远程连接已失效，请重新选择设备"));
+        }
         let key = (generation, service.to_string());
-        if let Some(channel) = cache.get(&key) {
+        if let Some(channel) = cache.get(&key).filter(|channel| !channel.closed()) {
             return Ok(channel.clone());
         }
-        let channel = remote.channel(service).await?;
+        // 创建有界内存流和转发任务，等待平台就绪不占用其他服务的缓存锁。
+        let channel = remote.module_channel(service)?;
         if generation != self.runtime_generation() || !remote.active() {
             return Err(anyhow!("远程设备已切换"));
         }
         cache.insert(key, channel.clone());
         Ok(channel)
+    }
+
+    /// 并发读可能同时失败。晚到的失败不能清掉其他请求刚刚重建的通道。
+    pub(super) async fn discard_remote_service(
+        &self,
+        generation: u64,
+        service: &str,
+        failed: &Arc<RemoteChannel>,
+    ) {
+        let key = (generation, service.to_string());
+        let mut cache = self.remote_channels.lock().await;
+        if cache.get(&key).is_some_and(|current| Arc::ptr_eq(current, failed)) {
+            cache.remove(&key);
+            tracing::info!(generation, service, "已移除失效的远程模块通道");
+        }
     }
 }
 
@@ -496,7 +537,7 @@ mod tests {
             .remote_channels
             .lock()
             .await
-            .insert((manager.runtime_generation(), "old".into()), channel);
+            .insert((manager.runtime_generation(), "old".into()), super::RemoteChannel::test_channel(channel));
         let generation = manager.runtime_generation();
         let current = remote("current");
         manager
@@ -526,7 +567,7 @@ mod tests {
             .remote_channels
             .lock()
             .await
-            .insert((0, "old".into()), channel.clone());
+            .insert((0, "old".into()), super::RemoteChannel::test_channel(channel.clone()));
         let snapshot = manager.runtime_refresh_snapshot();
         assert_eq!(snapshot.connection.manager_addr(), "device:17999");
         snapshot
