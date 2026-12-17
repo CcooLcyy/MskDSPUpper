@@ -8,6 +8,7 @@ import { getModuleOpsConnectionChange } from './module-ops-connection';
 import { confirmedMqttConfig } from './mqtt-initialization';
 import { api } from '../adapters';
 import { AgcUpperLimitPolicy } from '../adapters/types';
+import { agcRefreshWarning } from './agc-refresh';
 import type {
   AgcControlProfile,
   AgcGroupConfig,
@@ -1377,6 +1378,8 @@ async function syncAgc(
         snapshot.config.agc.groups,
         async (config, createOnly) => {
           const saved = await api.agcUpsertGroup(config, createOnly);
+          const refreshWarning = agcRefreshWarning(config.setpoint_refresh_interval_seconds, saved);
+          if (refreshWarning) warnings.push(`AGC 控制组 ${config.group_name}：${refreshWarning}`);
           if (config.upper_limit_policy === AgcUpperLimitPolicy.Clamp
             && saved.config?.upper_limit_policy !== AgcUpperLimitPolicy.Clamp) {
             warnings.push(`AGC 控制组 ${config.group_name} 的限幅执行未得到设备确认，请核对设备版本和控制组配置`);

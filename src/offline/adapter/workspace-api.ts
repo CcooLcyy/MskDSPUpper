@@ -1973,8 +1973,11 @@ function requireDlt645LinkInfo(connName: string): Dlt645LinkInfo {
 
 /** 分组读取结果：state 恒为已停止（1）、last_error 恒为空串。 */
 function agcGroupInfo(group: AgcGroup): AgcGroupInfo {
+  const config = clone(normalizeAgcGroupConfigDecimalFields(group.upsert.config));
+  config.setpoint_refresh_interval_seconds ??= 0;
   return {
-    config: clone(normalizeAgcGroupConfigDecimalFields(group.upsert.config)),
+    config,
+    supports_setpoint_refresh_interval: true,
     conn_id: requireConnId(group, MODULE_AGC, group.upsert.config.group_name),
     state: LINK_STATE_STOPPED,
     last_error: '',
@@ -2081,6 +2084,7 @@ function normalizeCalcGroupConfig(config: CalcGroupConfig): CalcGroupConfig {
 function normalizeAgcGroupConfig(config: AgcGroupConfig): AgcGroupConfig {
   return normalizeAgcGroupConfigDecimalFields({
     ...clone(config),
+    setpoint_refresh_interval_seconds: config.setpoint_refresh_interval_seconds ?? 0,
     control_mode: config.control_mode ?? DEFAULT_AGC_CONTROL_MODE,
     calculation_execution_period_seconds:
       config.calculation_execution_period_seconds ?? DEFAULT_AGC_PERIOD_SECONDS,

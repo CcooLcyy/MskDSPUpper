@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { agcRefreshWarning } from '../../src/utils/agc-refresh.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
 const read = (relativePath) => fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
@@ -20,9 +21,26 @@ test('AGC 与 AVC 控制周期协议字段保持一致', () => {
   assert.match(agcProto, /control_mode\s*=\s*7/);
   assert.match(agcProto, /calculation_execution_period_seconds\s*=\s*8/);
   assert.match(agcProto, /command_control_period_seconds\s*=\s*9/);
+  assert.match(agcProto, /optional uint32 setpoint_refresh_interval_seconds\s*=\s*11/);
+  assert.match(agcProto, /bool supports_setpoint_refresh_interval\s*=\s*8/);
   assert.match(avcProto, /control_mode\s*=\s*8/);
   assert.match(avcProto, /calculation_execution_period_seconds\s*=\s*9/);
   assert.match(avcProto, /command_control_period_seconds\s*=\s*10/);
+});
+
+// 旧端可能原样转发未知字段，只有支持该设置且间隔回读一致时才能确认生效。
+test('AGC 同值刷新核对设备能力与回读间隔', () => {
+  const group = (seconds, supported) => ({
+    supports_setpoint_refresh_interval: supported,
+    config: { setpoint_refresh_interval_seconds: seconds },
+  });
+  assert.equal(agcRefreshWarning(undefined, group(0, true)), null);
+  assert.equal(agcRefreshWarning(90, group(90, true)), null);
+  assert.match(agcRefreshWarning(90, group(90, false)), /旧版.*30 秒/);
+  assert.match(agcRefreshWarning(0, group(undefined, undefined)), /旧版.*30 秒/);
+  assert.match(agcRefreshWarning(0, group(undefined, true)), /未返回/);
+  assert.match(agcRefreshWarning(90, group(0, true)), /90.*0/);
+  assert.match(agcRefreshWarning(0, null), /未返回/);
 });
 
 test('周期分配表单仅允许标准规定的周期范围', () => {

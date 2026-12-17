@@ -49,7 +49,15 @@ const server = await createServer({ configFile: false, root, cacheDir: path.join
     export const api={
       agcListGroups:async()=>structuredClone(fixture().groups),
       agcGetGroup:async name=>structuredClone(fixture().groups.find(g=>g.config.group_name===name)),
-      agcUpsertGroup:async(config,createOnly)=>{const f=fixture();f.saves.push(structuredClone({config,createOnly}));const existing=f.groups.find(g=>g.config.group_name===config.group_name);if(existing)existing.config=structuredClone(config);else f.groups.push({config:structuredClone(config),state:1,conn_id:20,default_points:[]});},
+      agcUpsertGroup:async(config,createOnly)=>{
+        const f=fixture();
+        f.saves.push(structuredClone({config,createOnly}));
+        const existing=f.groups.find(g=>g.config.group_name===config.group_name);
+        const group=existing??{state:1,conn_id:20,default_points:[],supports_setpoint_refresh_interval:true};
+        group.config=structuredClone(config);
+        if(!existing)f.groups.push(group);
+        return structuredClone(group);
+      },
       dcListConnections:async()=>[{module_name:'IEC104',conn_name:'主站连接',conn_id:100}],
       dcGetConnTags:async()=>({tags:['发送甲','发送乙','发送丙']}),
       dcListRoutes:async()=>structuredClone(fixture().routes),
@@ -109,16 +117,19 @@ try {
     await outputsHidden();
     await tab('基础与总控');
     await dialog().getByPlaceholder('agc_group_1', { exact: true }).fill('新增验收组');
+    assert.equal(await dialog().locator('#setpoint_refresh_interval_seconds').inputValue(), '0');
     await save();
     const saved = (await values()).saves.at(-1);
     assert.equal(saved.createOnly, true);
     assert.equal(saved.config.upper_limit_policy, 0);
+    assert.equal(saved.config.setpoint_refresh_interval_seconds, 0);
     assert.deepEqual(saved.config.outputs, { p_total_meas: signal('AGC总有功测量点'), p_total_target: signal('AGC总有功目标点'), p_total_error: signal('AGC总有功偏差点') });
   });
   // 跨页签来回切换只更新同一份草稿，统一保存时携带未激活页签字段。
   await scenario('跨页签保留基础参数且只在最终保存提交', async () => {
     await page.getByRole('button', { name: /新增控制组/ }).click();
     await dialog().getByPlaceholder('agc_group_1', { exact: true }).fill('跨页签验收组');
+    await dialog().locator('#setpoint_refresh_interval_seconds').fill('90');
     await dialog().locator('#control_mode').click();
     await page.locator('.ant-select-item-option-content').getByText('周期分配', { exact: true }).click();
     await dialog().locator('#command_control_period_seconds').fill('9');
@@ -130,6 +141,7 @@ try {
     assert.equal(await dialog().getByRole('combobox', { name: /总控输入/ }).count(), 0, '总控来源不再混入上送分区');
     await tab('基础与总控');
     assert.equal(await dialog().locator('#command_control_period_seconds').inputValue(), '9');
+    assert.equal(await dialog().locator('#setpoint_refresh_interval_seconds').inputValue(), '90');
     assert.equal(await dialog().getByRole('combobox', { name: /总控输入/ }).count(), 1, '总控来源与总控参数在同一分区');
     const after = await values();
     assert.deepEqual(after.saves, before.saves);
@@ -141,11 +153,13 @@ try {
     assert.equal(saved.config.group_name, '跨页签验收组');
     assert.equal(saved.config.control_mode, 2);
     assert.equal(saved.config.command_control_period_seconds, 9);
+    assert.equal(saved.config.setpoint_refresh_interval_seconds, 90);
     assert.equal(saved.config.p_cmd.signal.tag, 'AGC总控点');
     assert.equal(saved.config.upper_limit_policy, 1);
     await page.getByText('跨页签验收组', { exact: true }).first().click();
     await page.getByRole('button', { name: /编\s*辑/ }).click();
     await dialog().getByText('限幅执行', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await dialog().locator('#setpoint_refresh_interval_seconds').inputValue(), '90');
     await dialog().getByRole('button', { name: /取\s*消/ }).click();
     await dialog().waitFor({ state: 'hidden' });
   });
@@ -158,6 +172,7 @@ try {
     assert.equal(await dialog().getByText('IEC104 / 主站连接 / 发送甲', { exact: true }).count(), 1);
     assert.equal(await dialog().getByText('IEC104 / 主站连接 / 发送乙', { exact: true }).count(), 1);
     await save();
+    await page.locator('.ant-message-warning').filter({ hasText: /旧版.*30 秒/ }).waitFor();
     const current = await values();
     assert.equal(current.saves.at(-1).createOnly, false);
     assert.equal(current.saves.at(-1).config.upper_limit_policy, 0);

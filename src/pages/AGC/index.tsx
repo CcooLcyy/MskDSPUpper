@@ -29,6 +29,7 @@ import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
 import { getAppMode } from '../../offline/mode';
 import { AgcUpperLimitPolicy } from '../../adapters/types';
+import { AGC_REFRESH_UNSUPPORTED, agcRefreshWarning } from '../../utils/agc-refresh';
 import type {
   AgcDefaultPointInfo,
   AgcDerivedOutputs,
@@ -230,6 +231,7 @@ const buildEmptyConfig = (): AgcGroupConfig => ({
     base_tag: '',
   },
   upper_limit_policy: AgcUpperLimitPolicy.Reject,
+  setpoint_refresh_interval_seconds: 0,
   control_mode: CONTROL_MODE_EVENT_TRIGGERED,
   calculation_execution_period_seconds: 1,
   command_control_period_seconds: 4,
@@ -775,6 +777,7 @@ const AGC: React.FC = () => {
       group_name: selectedGroup.config.group_name,
       p_cmd: cloneValueSpec(selectedGroup.config.p_cmd),
       upper_limit_policy: selectedGroup.config.upper_limit_policy ?? AgcUpperLimitPolicy.Reject,
+      setpoint_refresh_interval_seconds: selectedGroup.config.setpoint_refresh_interval_seconds ?? 0,
       control_mode: effectiveControlMode(selectedGroup.config.control_mode),
       calculation_execution_period_seconds:
         selectedGroup.config.calculation_execution_period_seconds || 1,
@@ -799,6 +802,7 @@ const AGC: React.FC = () => {
       group_name: config.group_name,
       p_cmd: config.p_cmd,
       upper_limit_policy: config.upper_limit_policy,
+      setpoint_refresh_interval_seconds: config.setpoint_refresh_interval_seconds,
       control_mode: config.control_mode,
       calculation_execution_period_seconds: config.calculation_execution_period_seconds,
       command_control_period_seconds: config.command_control_period_seconds,
@@ -873,6 +877,7 @@ const AGC: React.FC = () => {
     groupForm.setFieldsValue({
       ...structuredClone(draft.values),
       upper_limit_policy: draft.values.upper_limit_policy ?? AgcUpperLimitPolicy.Reject,
+      setpoint_refresh_interval_seconds: draft.values.setpoint_refresh_interval_seconds ?? 0,
     });
     setMemberEditorOpen(Boolean(draft.member));
     setMemberDirty(Boolean(draft.member));
@@ -1384,6 +1389,7 @@ const AGC: React.FC = () => {
         group_name: values.group_name.trim(),
         p_cmd: normalizeValueSpec(values.p_cmd),
         upper_limit_policy: values.upper_limit_policy ?? AgcUpperLimitPolicy.Reject,
+        setpoint_refresh_interval_seconds: values.setpoint_refresh_interval_seconds ?? 0,
         control_mode: effectiveControlMode(values.control_mode),
         calculation_execution_period_seconds: values.calculation_execution_period_seconds ?? 1,
         command_control_period_seconds: values.command_control_period_seconds ?? 4,
@@ -1433,13 +1439,19 @@ const AGC: React.FC = () => {
       const plan = mappings.plan(planFields, [], config.group_name);
       const createOnly = !editingGroup;
       let routesSubmitted = 0;
+      let refreshConfirmed = false;
       const saveGroup = async () => {
         const result = await saveControlGroupWithOptionalRoutes({
           assertTarget,
           createRoutes: plan.routes.length > 0 || plan.removedRoutes.length > 0,
           routes: plan.routes,
           removedRoutes: plan.removedRoutes,
-          saveGroup: () => api.agcUpsertGroup(config, createOnly),
+          saveGroup: () => api.agcUpsertGroup(config, createOnly).then((saved) => {
+            submittedConfig = saved?.config ?? null;
+            const warning = agcRefreshWarning(config.setpoint_refresh_interval_seconds, saved);
+            refreshConfirmed = !warning;
+            if (warning) messageApi.warning(warning);
+          }),
           saveRoutes: (nextRoutes) => api.dcUpsertRoutes(nextRoutes, false),
           deleteRoutes: (oldRoutes) => api.dcDeleteRoutes(oldRoutes),
         });
@@ -1454,9 +1466,10 @@ const AGC: React.FC = () => {
           failOnRestartError: false,
         })
         : await runSelectedGroupStopped(saveGroup, config.group_name);
-      console.info('AGC 控制组保存完成', {
+      console.info('AGC 控制组保存应答', {
         groupName: config.group_name,
         routeCount: routesSubmitted,
+        同值刷新已确认: refreshConfirmed,
       });
       if (restartResult.restartError) {
         messageApi.warning(
@@ -1464,13 +1477,13 @@ const AGC: React.FC = () => {
             ? `控制组配置和 ${routesSubmitted} 条 DataCenter 路由已保存，但重新启动失败: ${formatErrorText(restartResult.restartError)}`
             : `控制组配置已保存，但重新启动失败: ${formatErrorText(restartResult.restartError)}`,
         );
-      } else if (restartResult.stoppedBeforeRun) {
+      } else if (refreshConfirmed && restartResult.stoppedBeforeRun) {
         messageApi.success(
           routesSubmitted > 0
             ? `控制组已更新，提交 ${routesSubmitted} 条 DataCenter 路由并重新启动成功`
             : '控制组已更新并重新启动成功',
         );
-      } else {
+      } else if (refreshConfirmed) {
         const savedText = createOnly ? '控制组创建成功' : '控制组更新成功';
         messageApi.success(
           routesSubmitted > 0
@@ -1561,6 +1574,8 @@ const AGC: React.FC = () => {
   ];
 
   const selectedConfig = selectedGroup?.config ?? null;
+  const refreshUnsupported = editingGroup && groups.some((group) =>
+    group.config?.group_name === editingGroup.group_name && !group.supports_setpoint_refresh_interval);
   const functionEnabled = readControlRuntimeBool(
     runtimeUpdates,
     selectedGroup?.default_points.find((point) => point.kind === 7)?.tag,
@@ -2000,7 +2015,18 @@ const AGC: React.FC = () => {
                 <Input />
               </Form.Item>
             </div>
+            <div>
+              <Form.Item
+                name="setpoint_refresh_interval_seconds"
+                label="同值刷新间隔（秒）"
+                tooltip="仅用于成员绝对设点。填 0 关闭。正整数表示在事件触发或周期分配正常重算时，距上次发布满该秒数才可重发同值。不会单独定时发令。"
+                rules={[{ type: 'integer', min: 0, max: 4294967295, message: '请输入 0～4294967295 的整数秒数' }]}
+              >
+                <InputNumber min={0} max={4294967295} step={1} placeholder="0 关闭" style={{ width: '100%' }} />
+              </Form.Item>
             </div>
+            </div>
+            {refreshUnsupported && <Alert type="warning" showIcon message={AGC_REFRESH_UNSUPPORTED} />}
             {controlMode === CONTROL_MODE_PERIODIC_ALLOCATION ? (
               <div className="control-config-grid control-config-grid--overview">
                 <div style={{ width: 220 }}>

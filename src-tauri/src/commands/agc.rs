@@ -91,6 +91,9 @@ pub struct GroupConfigDto {
     /// 周期分配模式的命令控制最小间隔，单位秒。
     #[serde(default)]
     pub command_control_period_seconds: f64,
+    /// 成员绝对设点的同值刷新间隔，单位秒。旧配置缺省或 0 时关闭。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setpoint_refresh_interval_seconds: Option<u32>,
     pub strategy: Option<StrategyConfigDto>,
     pub members: Vec<MemberConfigDto>,
     pub outputs: Option<DerivedOutputsDto>,
@@ -105,6 +108,8 @@ pub struct GroupInfoDto {
     pub default_points: Vec<DefaultPointInfoDto>,
     pub function_enabled: bool,
     pub remote_enabled: bool,
+    #[serde(default)]
+    pub supports_setpoint_refresh_interval: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -274,6 +279,7 @@ impl From<GroupConfig> for GroupConfigDto {
             control_mode: config.control_mode,
             calculation_execution_period_seconds: config.calculation_execution_period_seconds,
             command_control_period_seconds: config.command_control_period_seconds,
+            setpoint_refresh_interval_seconds: config.setpoint_refresh_interval_seconds,
             strategy: config.strategy.map(|strategy| strategy.into()),
             members: config
                 .members
@@ -306,6 +312,7 @@ impl From<GroupInfo> for GroupInfoDto {
             default_points: group.default_points.into_iter().map(Into::into).collect(),
             function_enabled: group.function_enabled,
             remote_enabled: group.remote_enabled,
+            supports_setpoint_refresh_interval: group.supports_setpoint_refresh_interval,
         }
     }
 }
@@ -524,6 +531,7 @@ impl GroupConfigDto {
             control_mode: self.control_mode,
             calculation_execution_period_seconds: self.calculation_execution_period_seconds,
             command_control_period_seconds: self.command_control_period_seconds,
+            setpoint_refresh_interval_seconds: self.setpoint_refresh_interval_seconds,
             strategy: self.strategy.as_ref().map(|strategy| strategy.to_proto()),
             members: self
                 .members
@@ -778,6 +786,7 @@ pub async fn agc_upsert_group(
         control_mode = config.control_mode,
         calculation_execution_period_seconds = config.calculation_execution_period_seconds,
         command_control_period_seconds = config.command_control_period_seconds,
+        setpoint_refresh_interval_seconds = config.setpoint_refresh_interval_seconds.unwrap_or_default(),
         "开始保存控制组配置"
     );
     let client = AgcClient::new(&state.conn_manager);
@@ -788,7 +797,13 @@ pub async fn agc_upsert_group(
             tracing::error!(control = "AGC", group_name = %group_name, error = %error, "保存控制组配置失败");
             error.to_string()
         })?;
-    tracing::info!(control = "AGC", group_name = %group_name, "保存控制组配置完成");
+    tracing::info!(
+        control = "AGC",
+        group_name = %group_name,
+        supports_setpoint_refresh_interval = group.supports_setpoint_refresh_interval,
+        setpoint_refresh_interval_seconds = ?group.config.as_ref().and_then(|c| c.setpoint_refresh_interval_seconds),
+        "收到控制组配置保存应答"
+    );
     Ok(group.into())
 }
 
@@ -992,6 +1007,24 @@ mod member_config_tests {
             ..Default::default()
         }
         .into()
+    }
+
+    // 旧设备可能在配置中回显 0，前端必须能单独取得能力标志。
+    #[test]
+    fn refresh_capability_is_independent_of_echoed_interval() {
+        for supported in [false, true] {
+            let info = GroupInfoDto::from(GroupInfo {
+                config: Some(GroupConfig {
+                    setpoint_refresh_interval_seconds: Some(0),
+                    ..Default::default()
+                }),
+                supports_setpoint_refresh_interval: supported,
+                ..Default::default()
+            });
+            let json = serde_json::to_value(info).unwrap();
+            assert_eq!(json["supports_setpoint_refresh_interval"], supported);
+            assert_eq!(json["config"]["setpoint_refresh_interval_seconds"], 0);
+        }
     }
 
     // 验证旧成员配置不绑定可选输入，配置值经协议往返完整保留。

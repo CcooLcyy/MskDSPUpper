@@ -118,12 +118,13 @@ test('workspace file names get the mskwsp extension once', () => {
 });
 
 
-// 验证 AGC 组上越限策略、成员通信配置及绑定路由经离线文件保存载入后原样保留。
-test('AGC 上越限策略和通信关联通过离线工作区保存与解析往返', () => {
+// 验证 AGC 组同值刷新、上越限策略、成员通信配置及绑定路由经离线文件保存载入后原样保留。
+test('AGC 同值刷新、上越限策略和通信关联通过离线工作区保存与解析往返', () => {
   const workspace = createEmptyWorkspace('通信联动', '2026-11-05T00:00:00.000Z');
   const member = { member_name: '逆变器1', controllable: true, p_meas: { tag: '有功' }, communication_state: { tag: '通信输入', unit: '', scale: 1, offset: 0 }, communication_timeout_ms: 45000 };
   workspace.config.agc.groups = [
-    { upsert: { config: { group_name: '控制组1', members: [member], upper_limit_policy: 1 }, create_only: false } },
+    { upsert: { config: { group_name: '控制组1', members: [member], upper_limit_policy: 1, setpoint_refresh_interval_seconds: 90 }, create_only: false } },
+    { upsert: { config: { group_name: '关闭刷新', members: [], setpoint_refresh_interval_seconds: 0 }, create_only: false } },
     { upsert: { config: { group_name: '旧控制组', members: [] }, create_only: false } },
   ];
   workspace.config.data_bus.routes.items = [{

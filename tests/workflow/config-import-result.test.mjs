@@ -28,6 +28,7 @@ test('config import keeps runtime items stopped after successful restore', () =>
     agcSource,
     /upsertImportedControlGroups\([\s\S]*?MODULE_AGC[\s\S]*?api\.agcUpsertGroup[\s\S]*?api\.agcStopGroup/,
   );
+  assert.match(agcSource, /agcRefreshWarning\(config\.setpoint_refresh_interval_seconds, saved\)[\s\S]*?warnings\.push/);
   assert.match(
     agcSource,
     /upsertImportedControlGroups\([\s\S]*?api\.agcStopGroup,[\s\S]*?\);[\s\S]*?for \(const profile of snapshot\.agc_control_profiles \?\? \[\]\)[\s\S]*?api\.agcConfirmControlProfile/,

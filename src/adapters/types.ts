@@ -1340,6 +1340,8 @@ export interface AgcGroupConfig {
   calculation_execution_period_seconds: number;
   /** 命令控制最小间隔，单位秒；仅周期分配生效。 */
   command_control_period_seconds: number;
+  /** 成员绝对设点的同值刷新间隔，单位秒。缺省或 0 时关闭。 */
+  setpoint_refresh_interval_seconds?: number;
   strategy: AgcStrategyConfig | null;
   members: AgcMemberConfig[];
   outputs: AgcDerivedOutputs | null;
@@ -1360,6 +1362,8 @@ export interface AgcGroupInfo {
   default_points: AgcDefaultPointInfo[];
   function_enabled: boolean;
   remote_enabled: boolean;
+  /** 设备明确声明支持同值刷新间隔，不能仅凭配置回显推断。 */
+  supports_setpoint_refresh_interval?: boolean;
 }
 
 export interface AgcMemberControlProfile {

@@ -981,6 +981,7 @@ function seedDemoData() {
   });
 
   const agcConfig = normalizeAgcGroupConfigDecimalFields({
+    setpoint_refresh_interval_seconds: 0,
     group_name: '储能有功控制',
     control_mode: 1,
     calculation_execution_period_seconds: 1,
@@ -1011,11 +1012,13 @@ function seedDemoData() {
     state: 1,
     last_error: '',
     default_points: makeDefaultAgcPoints(),
+    supports_setpoint_refresh_interval: true,
     function_enabled: true,
     remote_enabled: true,
   });
 
   const agcSecondaryConfig = normalizeAgcGroupConfigDecimalFields({
+    setpoint_refresh_interval_seconds: 0,
     group_name: '风场有功控制',
     control_mode: 2,
     calculation_execution_period_seconds: 5,
@@ -1046,6 +1049,7 @@ function seedDemoData() {
     state: 2,
     last_error: '',
     default_points: makeDefaultAgcPoints(),
+    supports_setpoint_refresh_interval: true,
     function_enabled: true,
     remote_enabled: true,
   });
@@ -1988,6 +1992,7 @@ export const browserApi: typeof tauriApi = {
   agcUpsertGroup: async (config: AgcGroupConfig, createOnly: boolean) => {
     const normalizedConfig = normalizeAgcGroupConfigDecimalFields({
       ...config,
+      setpoint_refresh_interval_seconds: config.setpoint_refresh_interval_seconds ?? 0,
       control_mode: config.control_mode ?? 1,
       calculation_execution_period_seconds: config.calculation_execution_period_seconds ?? 1,
       command_control_period_seconds: config.command_control_period_seconds ?? 4,
@@ -2000,6 +2005,7 @@ export const browserApi: typeof tauriApi = {
       state: previous?.state ?? 0,
       last_error: '',
       default_points: previous?.default_points ?? makeDefaultAgcPoints(),
+      supports_setpoint_refresh_interval: true,
       function_enabled: previous?.function_enabled ?? true,
       remote_enabled: previous?.remote_enabled ?? true,
     };

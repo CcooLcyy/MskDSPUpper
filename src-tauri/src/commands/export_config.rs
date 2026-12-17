@@ -1326,6 +1326,12 @@ mod tests {
         let clamp_agc_group = super::AgcGroupConfigDto {
             group_name: "clamp-group".into(),
             upper_limit_policy: UpperLimitPolicy::Clamp as i32,
+            setpoint_refresh_interval_seconds: Some(90),
+            ..legacy_agc_group.clone()
+        };
+        let disabled_agc_group = super::AgcGroupConfigDto {
+            group_name: "disabled-refresh-group".into(),
+            setpoint_refresh_interval_seconds: Some(0),
             ..legacy_agc_group.clone()
         };
         let snapshot = FullConfigExportSnapshotDto {
@@ -1351,7 +1357,7 @@ mod tests {
                     links: Vec::new(),
                 },
                 agc: AgcExportConfigDto {
-                    groups: [legacy_agc_group, clamp_agc_group]
+                    groups: [legacy_agc_group, clamp_agc_group, disabled_agc_group]
                         .into_iter()
                         .map(|config| super::AgcExportTaskDto {
                             upsert: super::AgcUpsertRequestDto { config },
@@ -1395,6 +1401,12 @@ mod tests {
 
         let decoded_snapshot = super::decode_full_config_export(bytes.as_slice()).unwrap();
         let agc_groups = &decoded_snapshot.config.agc.groups;
+        // 旧配置缺省、指定间隔与显式关闭经过文件编解码后仍然可区分。
+        let intervals: Vec<_> = agc_groups
+            .iter()
+            .map(|group| group.upsert.config.setpoint_refresh_interval_seconds)
+            .collect();
+        assert_eq!(intervals, [None, Some(90), Some(0)]);
         assert_eq!(
             agc_groups[0].upsert.config.upper_limit_policy,
             UpperLimitPolicy::Reject as i32
