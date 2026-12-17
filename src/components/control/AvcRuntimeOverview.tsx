@@ -169,7 +169,7 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
         <Dropdown trigger={['click']} menu={{ items: [{ key: 'rename', label: '重命名', disabled: props.renameDisabled }], onClick: props.onRename }}>
           <Button icon={<EllipsisOutlined />}>更多</Button>
         </Dropdown>
-        <Button aria-label="刷新运行数据" icon={<ReloadOutlined />} loading={props.loading} onClick={props.onRefresh} />
+        <Button aria-label="刷新运行数据" icon={<ReloadOutlined />} loading={props.loading} disabled={props.groupBusy} onClick={props.onRefresh} />
         <CapabilityGate need="runtime.control">
           {running ? <Popconfirm title="确认停止该控制组？" okText="停止控制组" cancelText="取消" onConfirm={props.onStop}>
             <Button danger icon={<PauseCircleOutlined />} loading={operation === 'stop'} disabled={props.stopDisabled}>停止控制组</Button>
@@ -178,7 +178,6 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
       </Space>
     </div>
     <ControlRuntimeStatus updates={runtimeUpdates} tags={observedTags} maxAgeMs={maxAgeMs} offline={offline} details />
-    {props.error && <Alert type="warning" showIcon title="读取运行数据失败" description={props.error} />}
     {group.last_error && <Alert type="error" showIcon title="最近错误" description={group.last_error} />}
     {remote && <div className="agc-runtime-power-grid">
       {remoteCards.map(({ label, kind, unit, description }) => {

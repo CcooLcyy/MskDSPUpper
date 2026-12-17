@@ -27,6 +27,7 @@ export interface AgcRuntimeOverviewProps {
   runtimeAction: 'start' | 'stop' | 'delete' | 'remote-operation' | 'setpoint' | null;
   setpointOperation: SetpointOperation;
   tuning: boolean;
+  groupBusy: boolean;
   startDisabled: boolean;
   stopDisabled: boolean;
   tuningDisabled: boolean;
@@ -135,9 +136,9 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
         <div className="agc-runtime-context"><Text type="secondary">{props.controlModeLabel} · {props.allocationLabel} · {props.commandModeLabel}</Text></div>
       </div>
       <Space wrap>
-        <Popconfirm title={`确认删除 ${config.group_name}？${group.state === 2 ? ' 删除前会停止正在运行的控制组。' : ''}`} okText="确认" cancelText="取消" onConfirm={props.onDelete}><Button danger icon={<DeleteOutlined />} loading={props.runtimeAction === 'delete'} disabled={props.runtimeAction !== null || props.pendingRouteError}>{group.state === 3 ? '重试删除' : '删除'}</Button></Popconfirm>
-        <Button icon={<EditOutlined />} onClick={props.onEdit} disabled={props.runtimeAction !== null || props.pendingRouteError}>编辑</Button>
-        <Button aria-label="刷新运行数据" icon={<ReloadOutlined />} loading={props.loading} onClick={props.onRefresh} />
+        <Popconfirm title={`确认删除 ${config.group_name}？${group.state === 2 ? ' 删除前会停止正在运行的控制组。' : ''}`} okText="确认" cancelText="取消" onConfirm={props.onDelete}><Button danger icon={<DeleteOutlined />} loading={props.runtimeAction === 'delete'} disabled={props.groupBusy || props.pendingRouteError}>{group.state === 3 ? '重试删除' : '删除'}</Button></Popconfirm>
+        <Button icon={<EditOutlined />} onClick={props.onEdit} disabled={props.groupBusy || props.pendingRouteError}>编辑</Button>
+        <Button aria-label="刷新运行数据" icon={<ReloadOutlined />} loading={props.loading} disabled={props.groupBusy} onClick={props.onRefresh} />
         <CapabilityGate need="runtime.control">
           {group.state === 2 ? <Popconfirm title="确认停止该控制组？" okText="停止控制组" cancelText="取消" onConfirm={props.onStop}><Button danger icon={<PauseCircleOutlined />} loading={props.runtimeAction === 'stop'} disabled={props.stopDisabled}>停止控制组</Button></Popconfirm>
             : <Button type="primary" icon={<PlayCircleOutlined />} loading={props.runtimeAction === 'start'} disabled={props.startDisabled} onClick={props.onStart}>启动控制组</Button>}

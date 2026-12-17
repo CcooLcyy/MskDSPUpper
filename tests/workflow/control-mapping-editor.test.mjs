@@ -5,7 +5,10 @@ import {
   getControlMappingEndpoints,
   controlMappingFieldKey,
 } from '../../src/utils/control-mapping-editor.ts';
-import { saveControlGroupWithOptionalRoutes, retryControlRoutes } from '../../src/utils/control-auto-routing.ts';
+import { ControlGroupRoutesError, saveControlGroupWithOptionalRoutes, retryControlRoutes } from '../../src/utils/control-auto-routing.ts';
+import { controlTargetCheck, createControlGroupReader } from '../../src/components/control/control-group-read.ts';
+import { getAppMode, setAppMode } from '../../src/offline/mode.ts';
+import { getModuleOpsConnectionChange, notifyModuleOpsConnectionChange } from '../../src/utils/module-ops-connection.ts';
 
 const group = (tag) => ({ module_name: 'AGC', conn_name: '控制组', tag });
 const external = (tag) => ({ module_name: 'ModbusRTU', conn_name: 'PCS', tag });
@@ -13,6 +16,75 @@ const field = { label: '目标', tag: '目标', direction: 'input' };
 const oldRoute = { src: external('旧目标'), dst: group('目标') };
 const unrelated = { src: external('量测'), dst: group('成员测量') };
 const options = { moduleName: 'AGC', groupName: '控制组', fields: [field], baselineRoutes: [oldRoute, unrelated] };
+
+function submittedPlan() {
+  let workspace = 1;
+  const current = controlTargetCheck(getAppMode(), getModuleOpsConnectionChange(), workspace, () => workspace);
+  const reader = createControlGroupReader(async () => [], current, assert.fail);
+  const leave = reader.subscribe(() => {});
+  const calls = [];
+  const plan = buildControlMappingPlan({ ...options, edited: { [controlMappingFieldKey(field)]: [external('新目标')] } });
+  const writer = {
+    assertTarget: reader.assertTarget,
+    saveRoutes: async () => calls.push('新增'),
+    deleteRoutes: async () => calls.push('删除'),
+  };
+  const save = () => saveControlGroupWithOptionalRoutes({
+    ...plan, ...writer, createRoutes: true, saveGroup: async () => calls.push('保存'),
+  });
+  return { plan, calls, leave, writer, save, switchWorkspace: () => { workspace++; } };
+}
+
+test('已提交的保存切页后仍完成，设备切换时禁止在新目标保存或继续写映射', async () => {
+  const same = submittedPlan();
+  const saving = same.save();
+  same.leave();
+  await saving;
+  assert.deepEqual(same.calls, ['保存', '新增', '删除']);
+
+  const before = submittedPlan();
+  notifyModuleOpsConnectionChange();
+  await assert.rejects(before.save(), /已切换/);
+  assert.deepEqual(before.calls, []);
+  before.leave();
+
+  const after = submittedPlan();
+  const changing = after.save();
+  notifyModuleOpsConnectionChange();
+  await assert.rejects(changing, (error) => {
+    assert.ok(error instanceof ControlGroupRoutesError);
+    assert.equal(error.groupSaved, true);
+    assert.equal(error.phase, 'upsert');
+    assert.deepEqual(error.routes, after.plan.routes);
+    assert.deepEqual(error.removedRoutes, [oldRoute]);
+    return true;
+  });
+  assert.deepEqual(after.calls, ['保存']);
+  after.leave();
+});
+
+test('仅重试映射期间切换工作模式或离线工作区，不继续删除，保留待核对的原计划', async (t) => {
+  const mode = getAppMode();
+  t.after(() => setAppMode(mode));
+  for (const original of ['online', 'offline']) {
+    setAppMode(original);
+    const f = submittedPlan();
+    const pending = new ControlGroupRoutesError(new Error('已保存'), f.plan.routes, f.plan.removedRoutes);
+    const retry = retryControlRoutes(pending, f.writer);
+    f.leave();
+    if (original === 'online') setAppMode('offline');
+    else f.switchWorkspace();
+    await assert.rejects(retry, (error) => {
+      assert.ok(error instanceof ControlGroupRoutesError);
+      assert.equal(error.phase, 'delete');
+      assert.match(error.routeError.message, /已切换/);
+      assert.deepEqual(error.routes, pending.routes);
+      assert.deepEqual(error.removedRoutes, pending.removedRoutes);
+      return true;
+    });
+    assert.deepEqual(f.calls, ['新增']);
+  }
+});
 
 // 验证映射回显保留多个外部端点，并忽略运行期连接编号。
 test('映射回显保留一对多的稳定端点', () => {

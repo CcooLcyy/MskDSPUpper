@@ -149,7 +149,7 @@ const MainLayout: React.FC = () => {
   const path = location.pathname;
   const [visit, setVisit] = useState({ path, mode, id: 0 });
   if (visit.path !== path || visit.mode !== mode) setVisit({ path, mode, id: visit.id + 1 });
-  const [target, setTarget] = useState<{ visitId: number; revision: number; scope: string | null }>();
+  const [target, setTarget] = useState<{ visitId: number; revision: number; scope: string | null; remote: boolean }>();
   const [targetRetry, retryTarget] = useState(0);
   const needsOnlineTarget = mode === 'online' && desktopRuntime;
   const visitId = visit.id;
@@ -162,12 +162,12 @@ const MainLayout: React.FC = () => {
         const scope = status.remote
           ? status.endpoint && status.device_id && JSON.stringify(['remote', status.endpoint, status.device_id])
           : status.manager_addr && JSON.stringify(['direct', status.manager_addr]);
-        setTarget({ visitId, revision: connectionChange.revision, scope: scope || null });
+        setTarget({ visitId, revision: connectionChange.revision, scope: scope || null, remote: status.remote });
       })
       .catch((error: unknown) => {
         if (!current) return;
         console.warn('无法确认配置草稿所属设备', error);
-        setTarget({ visitId, revision: connectionChange.revision, scope: null });
+        setTarget({ visitId, revision: connectionChange.revision, scope: null, remote: false });
       });
     return () => { current = false; };
   }, [needsOnlineTarget, connectionChange, targetRetry, visitId]);
@@ -263,7 +263,10 @@ const MainLayout: React.FC = () => {
   const contentOverflow = location.pathname.startsWith('/module-ops') || isProtocolPage || isControlPage || location.pathname.startsWith('/calc') || location.pathname.startsWith('/control-orchestrator') ? 'hidden' : 'auto';
 
   return (
-    <ConfigDraftContext.Provider value={{ store: draftStore, scope: draftScope ?? 'unavailable' }}>
+    <ConfigDraftContext.Provider value={{
+      store: draftStore, scope: draftScope ?? 'unavailable',
+      platformRemote: Boolean(needsOnlineTarget && targetVerified && target?.remote),
+    }}>
     <Layout style={{ height: '100%', minHeight: 0, overflow: 'hidden' }}>
       <Sider
         collapsible

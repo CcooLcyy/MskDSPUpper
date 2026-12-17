@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -35,6 +35,9 @@ import type {
 } from '../../adapters';
 import { CONTROL_VIEW_QUERY_KEY, normalizeControlView } from '../../components/control/control-view';
 import ControlGroupList from '../../components/control/ControlGroupList';
+import RemoteReadState from '../../components/RemoteReadState';
+import useControlGroups from '../../components/control/useControlGroups';
+import { createControlRuntimePoller, readControlPair } from '../../components/control/control-group-read';
 import ResizableSplit from '../../components/layout/ResizableSplit';
 import ControlEmptyState from '../../components/control/ControlEmptyState';
 import useControlMappings from '../../components/control/useControlMappings';
@@ -65,7 +68,7 @@ import {
   readRemoteOperation,
 } from '../../utils/control-runtime-values';
 import type { RemoteOperationReadback } from '../../utils/control-runtime-values';
-import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import {
   calculateControlAllocationShares,
   inferControlAllocationMode,
@@ -77,6 +80,7 @@ import '../../components/control/control-modal.css';
 const { Text } = Typography;
 
 const AVC_MODULE_NAME = 'AVC';
+const readAvcGroups = () => api.avcListGroups();
 
 type AvcCommandMode = 'voltage' | 'q_total';
 type AllocationMode = ControlAllocationMode;
@@ -619,13 +623,15 @@ const AVC: React.FC = () => {
   const { read: readGroupDraft, write: writeGroupDraft, clear: clearGroupDraft } = useConfigDraft<GroupDraft>('/control');
   const [groupDraftAvailable, setGroupDraftAvailable] = useState(() => Boolean(readGroupDraft('avc')));
   const [draftOriginal, setDraftOriginal] = useState<GroupDraft['original']>(null);
-  const [groups, setGroups] = useState<AvcGroupInfo[]>([]);
-  const connectionTarget = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
-  const [groupRevision, setGroupRevision] = useState<number | null>(null);
-  const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [messageApi, contextHolder] = message.useMessage();
+  const {
+    groups, selectedGroupName, selectGroup, setGroups, loading, groupRevision, connectionTarget,
+    refreshGroups, confirmGroupState, canOperate, assertTarget, view: groupView, readStatus,
+  } = useControlGroups(AVC_MODULE_NAME, readAvcGroups, messageApi);
+  const [runtimePoller] = useState(createControlRuntimePoller);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
-  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [runtimeQueryError, setRuntimeError] = useState<string | null>(null);
+  const runtimeError = runtimeQueryError ?? readStatus.error;
   const [groupOperation, setGroupOperation] = useState<GroupOperation | null>(null);
   const [remoteOperationReadback, setRemoteOperationReadback] = useState<RemoteOperationReadback | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -653,7 +659,6 @@ const AVC: React.FC = () => {
   const groupOperationRef = useRef<GroupOperation | null>(null);
   const runtimeRequestIdRef = useRef(0);
   const runtimeErrorToastRef = useRef<{ text: string; at: number } | null>(null);
-  const [messageApi, contextHolder] = message.useMessage();
   const [modalApi, modalContextHolder] = Modal.useModal();
   const [groupForm] = Form.useForm<AvcGroupFormValues>();
   const [renameForm] = Form.useForm<{ old_group_name: string; new_group_name: string }>();
@@ -732,17 +737,17 @@ const AVC: React.FC = () => {
   const remoteEnabled = selectedGroup && remoteTag
     ? readRemoteOperation(selectedGroup, remotePoint, remoteOperationReadback)
     : null;
-  const groupBusy = groupOperation !== null || groupSubmitting;
-  const remoteOperationDisabled = loading || groupBusy || !!connectionTarget.pending || selectedGroup?.state === 3;
+  const groupBusy = !groupView.ready || groupOperation !== null || groupSubmitting;
+  const remoteOperationDisabled = groupBusy || !!connectionTarget.pending || selectedGroup?.state === 3;
 
   const beginGroupOperation = useCallback((operation: GroupOperation) => {
-    if (groupOperationRef.current || groupSubmittingRef.current) {
+    if (!canOperate() || groupOperationRef.current || groupSubmittingRef.current) {
       return false;
     }
     groupOperationRef.current = operation;
     setGroupOperation(operation);
     return true;
-  }, []);
+  }, [canOperate]);
 
   const endGroupOperation = useCallback(() => {
     groupOperationRef.current = null;
@@ -753,28 +758,6 @@ const AVC: React.FC = () => {
     const group = await api.avcGetGroup(groupName);
     return group.state;
   }, []);
-
-  const refreshGroups = useCallback(async () => {
-    const device = getModuleOpsConnectionChange();
-    if (device.pending) return;
-    setLoading(true);
-    try {
-      const list = await api.avcListGroups();
-      if (device !== getModuleOpsConnectionChange()) return;
-      setGroupRevision(device.revision);
-      setGroups(list);
-      setSelectedGroupName((prev) => {
-        if (prev && list.some((item) => item.config?.group_name === prev)) {
-          return prev;
-        }
-        return list[0]?.config?.group_name ?? null;
-      });
-    } catch (error) {
-      messageApi.error(`刷新 AVC 控制组失败: ${error}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [messageApi]);
 
   const refreshRuntime = useCallback(async () => {
     const device = getModuleOpsConnectionChange();
@@ -790,10 +773,10 @@ const AVC: React.FC = () => {
 
     setRuntimeLoading(true);
     try {
-      const [destinationUpdates, sourceUpdates] = await Promise.all([
+      const [destinationUpdates, sourceUpdates] = await readControlPair(
         api.dcGetLatest(selectedGroup.conn_id, observedRuntimeTags),
         api.dcGetSourceLatest(selectedGroup.conn_id, observedRuntimeTags),
-      ]);
+      );
       if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) {
         return;
       }
@@ -809,7 +792,7 @@ const AVC: React.FC = () => {
         return;
       }
       const errorText = formatErrorText(error);
-      setRuntimeError(errorText);
+      setRuntimeError(errorText || '读取 AVC 运行数据失败');
       const now = Date.now();
       const previousToast = runtimeErrorToastRef.current;
       if (!previousToast || previousToast.text !== errorText || now - previousToast.at >= 30000) {
@@ -824,10 +807,6 @@ const AVC: React.FC = () => {
   }, [groupRevision, messageApi, observedRuntimeTags, selectedGroup?.conn_id]);
 
   useEffect(() => {
-    if (!connectionTarget.pending) void refreshGroups();
-  }, [connectionTarget, refreshGroups]);
-
-  useEffect(() => {
     if ((currentView !== 'strategy' && currentView !== 'default-points') || !selectedGroup?.conn_id) {
       runtimeRequestIdRef.current += 1;
       setRuntimeSnapshot(null);
@@ -836,13 +815,16 @@ const AVC: React.FC = () => {
       return;
     }
 
-    void refreshRuntime();
-    const timer = window.setInterval(() => {
-      void refreshRuntime();
-    }, 2000);
-
-    return () => window.clearInterval(timer);
-  }, [currentView, refreshRuntime, selectedGroup?.conn_id]);
+    if (groupRevision === null) {
+      setRuntimeLoading(false);
+      return;
+    }
+    const stop = runtimePoller.start(refreshRuntime);
+    return () => {
+      stop();
+      runtimeRequestIdRef.current += 1;
+    };
+  }, [currentView, groupRevision, refreshRuntime, runtimePoller, selectedGroup?.conn_id]);
 
   useEffect(() => {
     if (currentView === 'default-points') {
@@ -851,13 +833,13 @@ const AVC: React.FC = () => {
   }, [currentView, selectedGroupName]);
 
   const handleSelectGroup = useCallback((groupName: string) => {
-    if (groupOperationRef.current || groupSubmittingRef.current) {
+    if (!canOperate() || groupOperationRef.current || groupSubmittingRef.current || groupName === selectedGroupName) {
       return;
     }
     runtimeRequestIdRef.current += 1;
     setRuntimeError(null);
-    setSelectedGroupName(groupName);
-  }, []);
+    selectGroup(groupName);
+  }, [canOperate, selectGroup, selectedGroupName]);
 
   const handleSelectMemberEndpoint = (kind: AvcMemberPointKind, endpoints: DcEndpoint[]) => {
     setMemberDirty(true);
@@ -876,6 +858,7 @@ const AVC: React.FC = () => {
   };
 
   const openCreateGroup = useCallback(() => {
+    if (!canOperate()) return;
     if (readGroupDraft('avc')) { messageApi.info('请先继续编辑或放弃现有草稿'); return; }
     if (pendingRouteError) { messageApi.warning('请先完成待处理映射的重试，再修改控制组配置'); return; }
     setDraftOriginal(null);
@@ -892,10 +875,10 @@ const AVC: React.FC = () => {
     setGroupDraftBaseline(controlDraftFingerprint({ values: groupForm.getFieldsValue(true), members: [], allocation: 'equal' }));
     void mappings.open('', undefined);
     setGroupModalOpen(true);
-  }, [groupForm, mappings, messageApi, pendingRouteError, readGroupDraft]);
+  }, [canOperate, groupForm, mappings, messageApi, pendingRouteError, readGroupDraft]);
 
   const openEditGroup = useCallback(() => {
-    if (groupOperationRef.current || groupSubmittingRef.current) return;
+    if (!canOperate() || groupOperationRef.current || groupSubmittingRef.current) return;
     if (readGroupDraft('avc')) { messageApi.info('请先继续编辑或放弃现有草稿'); return; }
     if (pendingRouteError) { messageApi.warning('请先完成待处理映射的重试，再修改控制组配置'); return; }
     if (!selectedConfig || (selectedGroup?.state !== 1 && selectedGroup?.state !== 2)) {
@@ -916,9 +899,10 @@ const AVC: React.FC = () => {
     setGroupDraftBaseline(controlDraftFingerprint({ values: groupForm.getFieldsValue(true), members: selectedConfig.members.map(cloneMember), allocation: inferAllocationMode(selectedConfig.members) }));
     void mappings.open(selectedConfig.group_name, selectedGroup?.conn_id);
     setGroupModalOpen(true);
-  }, [groupForm, mappings, selectedConfig, selectedGroup, messageApi, pendingRouteError, readGroupDraft]);
+  }, [canOperate, groupForm, mappings, selectedConfig, selectedGroup, messageApi, pendingRouteError, readGroupDraft]);
 
   const openRenameGroup = useCallback(() => {
+    if (!canOperate()) return;
     if (pendingRouteError) { messageApi.warning('请先完成待处理映射的重试，再修改控制组配置'); return; }
     if (!selectedConfig) {
       return;
@@ -930,7 +914,7 @@ const AVC: React.FC = () => {
       new_group_name: '',
     });
     setRenameModalOpen(true);
-  }, [renameForm, selectedConfig, messageApi, pendingRouteError]);
+  }, [canOperate, renameForm, selectedConfig, messageApi, pendingRouteError]);
 
   const openCreateMember = () => {
     if (memberModalOpen || groupSubmitting || mappings.loading || mappings.error) return;
@@ -975,9 +959,6 @@ const AVC: React.FC = () => {
       try {
         await api.avcDeleteGroup(groupName);
         messageApi.success(`控制组 ${groupName} 已删除`);
-        if (selectedGroupName === groupName) {
-          setSelectedGroupName(null);
-        }
         await refreshGroups();
       } catch (error) {
         messageApi.error(`删除控制组失败: ${error}`);
@@ -986,7 +967,7 @@ const AVC: React.FC = () => {
         endGroupOperation();
       }
     },
-    [beginGroupOperation, endGroupOperation, messageApi, refreshGroups, selectedGroupName, pendingRouteError],
+    [beginGroupOperation, endGroupOperation, messageApi, refreshGroups, pendingRouteError],
   );
 
   const handleStartGroup = useCallback(async () => {
@@ -997,15 +978,14 @@ const AVC: React.FC = () => {
     try {
       await api.avcStartGroup(selectedGroupName);
       messageApi.success('启动控制组请求已发送，正在确认状态');
-      await refreshGroups();
-      window.setTimeout(() => void refreshGroups(), 1000);
+      await confirmGroupState();
     } catch (error) {
       messageApi.error(`启动控制组失败: ${error}`);
       await refreshGroups();
     } finally {
       endGroupOperation();
     }
-  }, [beginGroupOperation, endGroupOperation, messageApi, refreshGroups, selectedGroup, selectedGroupName]);
+  }, [beginGroupOperation, confirmGroupState, endGroupOperation, messageApi, refreshGroups, selectedGroup, selectedGroupName]);
 
   const handleRemoteOperation = async (nextRemoteEnabled: boolean) => {
     const groupName = selectedConfig?.group_name;
@@ -1038,15 +1018,14 @@ const AVC: React.FC = () => {
     try {
       await api.avcStopGroup(selectedGroupName);
       messageApi.success('停止控制组请求已发送，正在确认状态');
-      await refreshGroups();
-      window.setTimeout(() => void refreshGroups(), 1000);
+      await confirmGroupState();
     } catch (error) {
       messageApi.error(`停止控制组失败: ${error}`);
       await refreshGroups();
     } finally {
       endGroupOperation();
     }
-  }, [beginGroupOperation, endGroupOperation, messageApi, refreshGroups, selectedGroup, selectedGroupName]);
+  }, [beginGroupOperation, confirmGroupState, endGroupOperation, messageApi, refreshGroups, selectedGroup, selectedGroupName]);
 
   const draftChanged = Boolean(groupValues && controlDraftFingerprint({ values: groupValues, members: membersDraft, allocation: allocationMode }) !== groupDraftBaseline) || memberDirty || mappings.changed;
   const { changed: mappingsChanged, edited: editedMappings, routes: mappingRoutes, loading: mappingsLoading, error: mappingsError } = mappings;
@@ -1098,7 +1077,7 @@ const AVC: React.FC = () => {
   };
 
   const resumeGroupDraft = () => {
-    if (groupOperationRef.current || groupSubmittingRef.current || pendingRouteError) return;
+    if (!canOperate() || groupOperationRef.current || groupSubmittingRef.current || pendingRouteError) return;
     const draft = readGroupDraft('avc');
     if (!draft) return;
     setDraftOriginal(draft.original);
@@ -1128,7 +1107,7 @@ const AVC: React.FC = () => {
   };
 
   const handleGroupSubmit = useCallback(async () => {
-    if (groupSubmittingRef.current || groupOperationRef.current || memberModalOpen || memberSubmitting || mappings.loading || mappings.error || pendingRouteError) return;
+    if (!canOperate() || groupSubmittingRef.current || groupOperationRef.current || memberModalOpen || memberSubmitting || mappings.loading || mappings.error || pendingRouteError) return;
     groupSubmittingRef.current = true;
     setGroupSubmitting(true);
     let savedGroup: AvcGroupInfo | null = null;
@@ -1211,6 +1190,7 @@ const AVC: React.FC = () => {
       plannedRouteCount = plan.routes.length + plan.removedRoutes.length;
       const createRoutes = plannedRouteCount > 0;
       const createOnly = !editingGroup;
+      assertTarget();
       const currentGroup = editingGroup ? await api.avcGetGroup(editingGroup.group_name) : null;
       if (currentGroup && draftOriginal && (
         currentGroup.conn_id !== draftOriginal.connId || controlDraftFingerprint(currentGroup.config) !== draftOriginal.fingerprint
@@ -1226,6 +1206,7 @@ const AVC: React.FC = () => {
       let routesSubmitted = 0;
       const saveGroup = async () => {
         const result = await saveControlGroupWithOptionalRoutes({
+          assertTarget,
           createRoutes,
           routes: plan.routes,
           removedRoutes: plan.removedRoutes,
@@ -1239,10 +1220,10 @@ const AVC: React.FC = () => {
       };
       const restartResult = await runWithRuntimeRestart({
         initialState: currentGroup?.state ?? null,
-        loadState: currentGroup ? () => getGroupState(config.group_name) : undefined,
-        stop: () => api.avcStopGroup(config.group_name),
+        loadState: currentGroup ? () => { assertTarget(); return getGroupState(config.group_name); } : undefined,
+        stop: () => { assertTarget(); return api.avcStopGroup(config.group_name); },
         run: saveGroup,
-        start: () => api.avcStartGroup(config.group_name),
+        start: () => { assertTarget(); return api.avcStartGroup(config.group_name); },
         failOnRestartError: false,
       });
       console.info('AVC 控制组保存完成', {
@@ -1262,8 +1243,7 @@ const AVC: React.FC = () => {
         messageApi.success(`${createOnly ? 'AVC 控制组创建成功' : 'AVC 控制组更新成功'}${routeSummary}`);
       }
       dismissGroupDraft();
-      await refreshGroups();
-      setSelectedGroupName(config.group_name);
+      await refreshGroups(config.group_name);
     } catch (error) {
       const routeSaveError =
         error instanceof ControlGroupRoutesError
@@ -1287,7 +1267,7 @@ const AVC: React.FC = () => {
           });
         }
         dismissGroupDraft();
-        setSelectedGroupName(savedGroupName);
+        selectGroup(savedGroupName);
         console.error('AVC 控制组已保存，但创建 DataCenter 路由失败', {
           控制组: savedGroupName,
           计划路由数量: plannedRouteCount,
@@ -1297,8 +1277,7 @@ const AVC: React.FC = () => {
         if (error instanceof RuntimeRestartError) {
           messageApi.warning(`控制组恢复启动失败: ${formatErrorText(error.restartError)}`);
         }
-        await refreshGroups();
-        setSelectedGroupName(savedGroupName);
+        await refreshGroups(savedGroupName);
         return;
       }
       messageApi.error(`保存 AVC 控制组失败: ${error instanceof Error ? error.message : String(error)}`);
@@ -1309,6 +1288,8 @@ const AVC: React.FC = () => {
     }
   }, [
     allocationMode,
+    assertTarget,
+    canOperate,
     dismissGroupDraft,
     draftOriginal,
     editingGroup,
@@ -1322,29 +1303,31 @@ const AVC: React.FC = () => {
     refreshGroups,
     mappings,
     pendingRouteError,
+    selectGroup,
+    setGroups,
     setPendingRouteError,
   ]);
 
   const handleRenameGroup = useCallback(async () => {
-    if (renameSubmitting || pendingRouteError) return;
+    if (!canOperate() || renameSubmitting || pendingRouteError) return;
     setRenameSubmitting(true);
     try {
       const values = await renameForm.validateFields();
       const oldGroupName = values.old_group_name.trim();
       const newGroupName = values.new_group_name.trim();
+      assertTarget();
       const group = await api.avcRenameGroup(oldGroupName, newGroupName);
       const nextGroupName = group.config?.group_name ?? newGroupName;
       messageApi.success(`控制组已重命名为 ${nextGroupName}`);
       setRenameModalOpen(false);
-      await refreshGroups();
-      setSelectedGroupName(nextGroupName);
+      await refreshGroups(nextGroupName);
     } catch (error) {
       messageApi.error(`重命名控制组失败: ${error instanceof Error ? error.message : String(error)}`);
       await refreshGroups();
     } finally {
       setRenameSubmitting(false);
     }
-  }, [messageApi, refreshGroups, renameForm, renameSubmitting, pendingRouteError]);
+  }, [assertTarget, canOperate, messageApi, refreshGroups, renameForm, renameSubmitting, pendingRouteError]);
 
   const handleMemberSubmit = async () => {
     if (memberSubmitting || groupSubmitting || mappings.loading || mappings.error) return;
@@ -1494,7 +1477,7 @@ const AVC: React.FC = () => {
     <div className="protocol-page">
       {groupDraftAvailable && !groupModalOpen && (
         <Alert type="warning" showIcon title="未保存 · 草稿已暂存" action={<Space wrap>
-          <Button size="small" disabled={loading || groupBusy || !!pendingRouteError} onClick={resumeGroupDraft}>继续编辑</Button>
+          <Button size="small" disabled={groupBusy || !!pendingRouteError} onClick={resumeGroupDraft}>继续编辑</Button>
           <Popconfirm title="放弃控制组草稿？" onConfirm={dismissGroupDraft}>
             <Button size="small">放弃草稿</Button>
           </Popconfirm>
@@ -1502,7 +1485,13 @@ const AVC: React.FC = () => {
       )}
       {contextHolder}
       {modalContextHolder}
+      <RemoteReadState {...readStatus} />
+      {groupView.ready && currentView !== 'logs' && runtimeError && (
+        <RemoteReadState compact label="AVC 运行数据" loading={runtimeLoading} error={runtimeError}
+          stale={!!currentSnapshot} onRetry={runtimePoller.refresh} />
+      )}
 
+      {groupView.visible && <>
       {currentView === 'strategy' ? (
         <ResizableSplit
           className="control-strategy-split"
@@ -1514,6 +1503,7 @@ const AVC: React.FC = () => {
           <ControlGroupList
             items={controlGroupListItems}
             loading={loading}
+            ready={groupView.ready}
             selectedName={selectedGroupName}
             emptyText="暂无 AVC 控制组"
             onReload={() => void refreshGroups()}
@@ -1521,9 +1511,9 @@ const AVC: React.FC = () => {
             onCreate={openCreateGroup}
           />
 
-          {!selectedGroup?.config ? (
+          {groupView.empty ? (
             <ControlEmptyState moduleName="AVC" onCreate={openCreateGroup} />
-          ) : <AvcRuntimeOverview
+          ) : !selectedGroup?.config ? <Text type="secondary">请选择配置有效的控制组</Text> : <AvcRuntimeOverview
             key={selectedGroup.conn_id}
             group={selectedGroup}
             updates={runtimeUpdates}
@@ -1552,7 +1542,7 @@ const AVC: React.FC = () => {
             onDelete={() => void handleDeleteGroup(selectedGroup.config!.group_name)}
             onStart={() => void handleStartGroup()}
             onStop={() => void handleStopGroup()}
-            onRefresh={() => void refreshRuntime()}
+            onRefresh={runtimePoller.refresh}
             onRemoteOperation={(enabled) => void handleRemoteOperation(enabled)}
           />}
         </ResizableSplit>
@@ -1567,6 +1557,7 @@ const AVC: React.FC = () => {
           <ControlGroupList
             items={controlGroupListItems}
             loading={loading}
+            ready={groupView.ready}
             selectedName={selectedGroupName}
             emptyText="暂无 AVC 控制组"
             onReload={() => void refreshGroups()}
@@ -1587,7 +1578,6 @@ const AVC: React.FC = () => {
                 maxAgeMs={runtimeMaxAgeMs}
                 offline={!!runtimeError}
               />
-              {runtimeError ? <Text type="danger" style={{ display: 'block' }}>{runtimeError}</Text> : null}
             </div>
             <div className="protocol-table-scroll">
               <Table
@@ -1614,8 +1604,9 @@ const AVC: React.FC = () => {
           </div>
         </Card>
       )}
+      </>}
 
-      <ControlRouteRetry error={pendingRouteError} onComplete={() => setPendingRouteError(null)} onFailure={setPendingRouteError} />
+      <ControlRouteRetry error={pendingRouteError} disabled={!groupView.ready} assertTarget={assertTarget} onComplete={() => setPendingRouteError(null)} onFailure={setPendingRouteError} />
 
       <Modal
         title={editingGroup ? `编辑 AVC 控制组 · ${editingGroup.group_name}` : '新增 AVC 控制组'}
@@ -1625,7 +1616,7 @@ const AVC: React.FC = () => {
         okText="保存控制组并建立路由"
         cancelText="取消"
         confirmLoading={groupSubmitting}
-        okButtonProps={{ disabled: groupOperation !== null || memberModalOpen || memberSubmitting || mappings.loading || !!mappings.error || !!pendingRouteError }}
+        okButtonProps={{ disabled: !groupView.ready || groupOperation !== null || memberModalOpen || memberSubmitting || mappings.loading || !!mappings.error || !!pendingRouteError }}
         maskClosable={!groupSubmitting && !memberModalOpen}
         closable={!groupSubmitting && !memberModalOpen}
         keyboard={!groupSubmitting && !memberModalOpen}
@@ -1638,6 +1629,7 @@ const AVC: React.FC = () => {
           <Space><Button disabled={!draftChanged || groupSubmitting || memberSubmitting} onClick={minimizeGroupDraft}>暂存并收起</Button><CancelBtn /><OkBtn /></Space>
         </div>}
       >
+        <RemoteReadState {...readStatus} compact />
         <Form form={groupForm} component="div" layout="vertical" size="small" disabled={groupSubmitting}>
           {editingGroup && (
             <Alert
@@ -1932,6 +1924,7 @@ const AVC: React.FC = () => {
         okText="保存名称"
         cancelText="取消"
         confirmLoading={renameSubmitting}
+        okButtonProps={{ disabled: !groupView.ready }}
         maskClosable={!renameSubmitting}
         closable={!renameSubmitting}
         keyboard={!renameSubmitting}
@@ -1940,6 +1933,7 @@ const AVC: React.FC = () => {
         className="control-config-modal control-rename-modal"
         destroyOnClose
       >
+        <RemoteReadState {...readStatus} compact />
         <Form form={renameForm} layout="vertical" size="small">
           <Form.Item name="old_group_name" label="old_group_name">
             <Input disabled />

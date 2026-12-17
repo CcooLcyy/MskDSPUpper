@@ -57,7 +57,7 @@ const ControlRuntimeStatus = ({
   const timestampText = timestamp === null ? '未知'
     : Number.isFinite(new Date(timestamp).getTime()) ? new Date(timestamp).toLocaleString('zh-CN', { hour12: false }) : '异常';
   const issues = [
-    offline ? '连接异常，保留最后收到的点值' : '',
+    offline ? (Object.keys(updates).length ? '连接异常，保留最后收到的点值' : '连接异常，尚未收到点值') : '',
     summary.missingCount > 0 ? `缺少 ${summary.missingCount} 个点值` : '',
     summary.staleCount > 0 ? `${summary.staleCount} 个点值超时或时间异常` : '',
     summary.uncertainCount > 0 ? `${summary.uncertainCount} 个点值质量未指定、无效或不确定` : '',

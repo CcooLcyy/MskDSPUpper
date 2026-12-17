@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -44,6 +44,9 @@ import type {
 } from '../../adapters';
 import { CONTROL_VIEW_QUERY_KEY, normalizeControlView } from '../../components/control/control-view';
 import ControlGroupList from '../../components/control/ControlGroupList';
+import RemoteReadState from '../../components/RemoteReadState';
+import useControlGroups from '../../components/control/useControlGroups';
+import { createControlRuntimePoller, readControlPair } from '../../components/control/control-group-read';
 import ResizableSplit from '../../components/layout/ResizableSplit';
 import ControlEmptyState from '../../components/control/ControlEmptyState';
 import ControlMappingsEditor from '../../components/control/ControlMappingsEditor';
@@ -73,7 +76,7 @@ import {
   readRemoteOperation,
 } from '../../utils/control-runtime-values';
 import type { RemoteOperationReadback } from '../../utils/control-runtime-values';
-import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import { isGroupTuning } from '../../utils/agvc-setpoint';
 import {
   calculateControlAllocationShares,
@@ -101,6 +104,7 @@ import '../../components/control/control-modal.css';
 const { Text } = Typography;
 
 const AGC_MODULE_NAME = 'AGC';
+const readAgcGroups = () => api.agcListGroups();
 
 type AllocationMode = ControlAllocationMode;
 type AgcControlMode = 1 | 2;
@@ -468,19 +472,21 @@ const AGC: React.FC = () => {
   const { read: readGroupDraft, write: writeGroupDraft, clear: clearGroupDraft } = useConfigDraft<GroupDraft>('/control');
   const [groupDraftAvailable, setGroupDraftAvailable] = useState(() => Boolean(readGroupDraft('agc')));
   const [draftOriginal, setDraftOriginal] = useState<GroupDraft['original']>(null);
-  const [groups, setGroups] = useState<AgcGroupInfo[]>([]);
-  const connectionTarget = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
-  const [groupRevision, setGroupRevision] = useState<number | null>(null);
+  const [messageApi, contextHolder] = message.useMessage();
+  const {
+    groups, selectedGroupName, selectGroup, setGroups, loading, groupRevision, connectionTarget,
+    refreshGroups, confirmGroupState, canOperate, assertTarget, view: groupView, readStatus,
+  } = useControlGroups(AGC_MODULE_NAME, readAgcGroups, messageApi);
+  const [runtimePoller] = useState(createControlRuntimePoller);
   const [runtimeRevision, setRuntimeRevision] = useState<number | null>(null);
-  const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
   const [runtimeAction, setRuntimeAction] = useState<RuntimeAction | null>(null);
   const runtimeActionRef = useRef<RuntimeAction | null>(null);
   const [remoteOperationReadback, setRemoteOperationReadback] = useState<RemoteOperationReadback | null>(null);
   const [runtimeUpdates, setRuntimeUpdates] = useState<Record<string, DcPointUpdate>>({});
   const [runtimePublishedUpdates, setRuntimePublishedUpdates] = useState<Record<string, DcPointUpdate>>({});
-  const [runtimeOffline, setRuntimeOffline] = useState(false);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const runtimeOffline = !!runtimeError || !!readStatus.error;
   const runtimeRequestIdRef = useRef(0);
   const runtimeErrorToastRef = useRef<{ text: string; at: number } | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -488,6 +494,9 @@ const AGC: React.FC = () => {
   const [advancedCommandKeys, setAdvancedCommandKeys] = useState<string[]>([]);
   const [memberEditorOpen, setMemberEditorOpen] = useState(false);
   const [tuningModalOpen, setTuningModalOpen] = useState(false);
+  const tuningRequest = useRef(0);
+  const [tuningReading, setTuningReading] = useState(false);
+  const [tuningReadError, setTuningReadError] = useState<string | null>(null);
   const [tuningStatus, setTuningStatus] = useState<AgcTuningStatus | null>(null);
   const [tuningConfig, setTuningConfig] = useState<AgcTuningConfig | null>(null);
   const [tuningConfigGroupName, setTuningConfigGroupName] = useState<string | null>(null);
@@ -505,7 +514,6 @@ const AGC: React.FC = () => {
   const [memberEndpointChanges, setMemberEndpointChanges] = useState<AgcMemberEndpoints>({});
   const [memberInitialEndpoints, setMemberInitialEndpoints] = useState<AgcMemberEndpoints>({});
   const [removedMemberFields, setRemovedMemberFields] = useState<ControlMappingField[]>([]);
-  const [messageApi, contextHolder] = message.useMessage();
   const [modalApi, modalContextHolder] = Modal.useModal();
   const mappings = useControlMappings('AGC', memberEditorOpen);
   const [groupForm] = Form.useForm<AgcGroupConfig>();
@@ -585,43 +593,16 @@ const AGC: React.FC = () => {
       const originalGroupName = editingGroup?.group_name ?? groupName;
       return runWithRuntimeRestart({
         initialState: selectedGroup?.state ?? null,
-        loadState: () => getGroupState(originalGroupName),
-        stop: () => api.agcStopGroup(originalGroupName),
+        loadState: () => { assertTarget(); return getGroupState(originalGroupName); },
+        stop: () => { assertTarget(); return api.agcStopGroup(originalGroupName); },
         run: operation,
-        start: () => api.agcStartGroup(groupName),
-        restoreStart: () => api.agcStartGroup(originalGroupName),
+        start: () => { assertTarget(); return api.agcStartGroup(groupName); },
+        restoreStart: () => { assertTarget(); return api.agcStartGroup(originalGroupName); },
         failOnRestartError: false,
       });
     },
-    [editingGroup?.group_name, getGroupState, selectedGroup?.state, selectedGroupName],
+    [assertTarget, editingGroup?.group_name, getGroupState, selectedGroup?.state, selectedGroupName],
   );
-
-  const refreshGroups = useCallback(async () => {
-    const device = getModuleOpsConnectionChange();
-    if (device.pending) return;
-    setLoading(true);
-    try {
-      const list = await api.agcListGroups();
-      if (device !== getModuleOpsConnectionChange()) return;
-      setGroupRevision(device.revision);
-      setGroups(list);
-      setSelectedGroupName((prev) => {
-        if (prev && list.some((item) => item.config?.group_name === prev)) {
-          return prev;
-        }
-        return list[0]?.config?.group_name ?? null;
-      });
-      return list;
-    } catch (e) {
-      messageApi.error(`刷新控制组失败: ${e}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [messageApi]);
-
-  useEffect(() => {
-    if (!connectionTarget.pending) void refreshGroups();
-  }, [connectionTarget, refreshGroups]);
 
   const refreshRuntime = useCallback(async () => {
     const device = getModuleOpsConnectionChange();
@@ -637,26 +618,29 @@ const AGC: React.FC = () => {
     if (tags.length === 0) {
       setRuntimeUpdates({});
       setRuntimePublishedUpdates({});
+      setRuntimeLoading(false);
+      setRuntimeRevision(null);
+      setRuntimeError(null);
       return;
     }
 
     setRuntimeLoading(true);
     try {
-      const [destinationUpdates, sourceUpdates] = await Promise.all([
+      const [destinationUpdates, sourceUpdates] = await readControlPair(
         api.dcGetLatest(selectedGroup.conn_id, tags),
         api.dcGetSourceLatest(selectedGroup.conn_id, tags),
-      ]);
+      );
       const nextUpdates = mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates);
       if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) return;
       setRuntimeRevision(device.revision);
       setRuntimeUpdates(nextUpdates);
       setRuntimePublishedUpdates(mergeControlRuntimeUpdates([], sourceUpdates));
-      setRuntimeOffline(false);
+      setRuntimeError(null);
       runtimeErrorToastRef.current = null;
     } catch (e) {
       if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) return;
-      setRuntimeOffline(true);
       const errorText = formatErrorText(e);
+      setRuntimeError(errorText || '读取 AGC 运行数据失败');
       console.error('AGC 运行监视连接异常，保留最后点值', { 控制组: selectedGroup.config?.group_name, 错误: errorText });
       const now = Date.now();
       const previousToast = runtimeErrorToastRef.current;
@@ -669,12 +653,12 @@ const AGC: React.FC = () => {
     }
   }, [groupRevision, messageApi, selectedGroup]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     runtimeRequestIdRef.current += 1;
     setRuntimeRevision(null);
     setRuntimeUpdates({});
     setRuntimePublishedUpdates({});
-    setRuntimeOffline(false);
+    setRuntimeError(null);
     setRuntimeLoading(false);
     runtimeErrorToastRef.current = null;
   }, [connectionTarget, selectedGroupName, selectedGroup?.conn_id]);
@@ -683,19 +667,23 @@ const AGC: React.FC = () => {
     if ((currentView !== 'strategy' && currentView !== 'default-points') || !selectedGroup?.conn_id) {
       setRuntimeUpdates({});
       setRuntimePublishedUpdates({});
+      setRuntimeLoading(false);
+      setRuntimeRevision(null);
+      setRuntimeError(null);
       return;
     }
 
-    void refreshRuntime();
-    const timer = window.setInterval(() => {
-      void refreshRuntime();
-    }, 2000);
+    if (groupRevision === null) {
+      setRuntimeLoading(false);
+      return;
+    }
+    const stop = runtimePoller.start(refreshRuntime);
 
     return () => {
-      window.clearInterval(timer);
+      stop();
       runtimeRequestIdRef.current += 1;
     };
-  }, [currentView, refreshRuntime, selectedGroup?.conn_id]);
+  }, [currentView, groupRevision, refreshRuntime, runtimePoller, selectedGroup?.conn_id]);
 
   useEffect(() => {
     if (currentView === 'default-points') {
@@ -732,22 +720,27 @@ const AGC: React.FC = () => {
   };
 
   const handleSelectGroup = useCallback((groupName: string) => {
-    if (runtimeActionRef.current === 'setpoint') return;
+    if (!canOperate() || runtimeActionRef.current === 'setpoint' || groupName === selectedGroupName) return;
     runtimeRequestIdRef.current += 1;
     setRuntimeRevision(null);
     setRuntimeUpdates({});
     setRuntimePublishedUpdates({});
-    setRuntimeOffline(false);
-    setSelectedGroupName(groupName);
-  }, []);
+    setRuntimeError(null);
+    selectGroup(groupName);
+  }, [canOperate, selectGroup, selectedGroupName]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setTuningModalOpen(false);
+    setTuningReading(false);
+    setTuningReadError(null);
     setTuningStatus(null);
     setTuningConfig(null);
     setTuningConfigGroupName(null);
+    return () => { tuningRequest.current += 1; };
   }, [connectionTarget, selectedGroupName, selectedGroup?.conn_id]);
 
   const openCreateGroup = useCallback(() => {
+    if (!canOperate()) return;
     if (readGroupDraft('agc')) { messageApi.info('请先继续编辑或放弃现有草稿'); return; }
     if (pendingRouteError) {
       messageApi.warning('请先完成上次配置的映射重试，再新增或编辑控制组。');
@@ -768,9 +761,10 @@ const AGC: React.FC = () => {
     console.info('AGC 新建控制组，派生输出点使用系统默认配置');
     setGroupModalOpen(true);
     void mappings.open('', undefined);
-  }, [groupForm, mappings, messageApi, pendingRouteError, readGroupDraft]);
+  }, [canOperate, groupForm, mappings, messageApi, pendingRouteError, readGroupDraft]);
 
   const openEditGroup = useCallback(() => {
+    if (!canOperate()) return;
     if (readGroupDraft('agc')) { messageApi.info('请先继续编辑或放弃现有草稿'); return; }
     if (pendingRouteError) {
       messageApi.warning('请先完成上次配置的映射重试，再新增或编辑控制组。');
@@ -815,7 +809,7 @@ const AGC: React.FC = () => {
     console.info('AGC 编辑控制组，保留原有派生输出配置', { 控制组: config.group_name });
     setGroupModalOpen(true);
     void mappings.open(config.group_name, selectedGroup.conn_id);
-  }, [groupForm, mappings, messageApi, pendingRouteError, readGroupDraft, selectedGroup]);
+  }, [canOperate, groupForm, mappings, messageApi, pendingRouteError, readGroupDraft, selectedGroup]);
 
   const draftChanged = groupDirty || memberDirty || mappings.changed;
   const { changed: mappingsChanged, edited: editedMappings, routes: mappingRoutes, loading: mappingsLoading, error: mappingsError } = mappings;
@@ -864,7 +858,7 @@ const AGC: React.FC = () => {
   };
 
   const resumeGroupDraft = () => {
-    if (pendingRouteError) return;
+    if (!canOperate() || pendingRouteError) return;
     const draft = readGroupDraft('agc');
     if (!draft) return;
     setDraftOriginal(draft.original);
@@ -931,6 +925,7 @@ const AGC: React.FC = () => {
   };
 
   const handleDeleteGroup = useCallback(async (groupName: string) => {
+    if (!canOperate()) return;
     if (pendingRouteError) {
       messageApi.warning('请先完成外部映射重试，再删除控制组。');
       return;
@@ -941,9 +936,6 @@ const AGC: React.FC = () => {
     try {
       await api.agcDeleteGroup(groupName);
       messageApi.success(`控制组 ${groupName} 已删除`);
-      if (selectedGroupName === groupName) {
-        setSelectedGroupName(null);
-      }
       await refreshGroups();
     } catch (e) {
       messageApi.error(`删除控制组失败: ${e}`);
@@ -952,17 +944,16 @@ const AGC: React.FC = () => {
       runtimeActionRef.current = null;
       setRuntimeAction(null);
     }
-  }, [messageApi, pendingRouteError, refreshGroups, selectedGroupName]);
+  }, [canOperate, messageApi, pendingRouteError, refreshGroups]);
 
   const handleStartGroup = useCallback(async () => {
-    if (!selectedGroupName || runtimeActionRef.current) return;
+    if (!canOperate() || !selectedGroupName || runtimeActionRef.current) return;
     runtimeActionRef.current = 'start';
     setRuntimeAction('start');
     try {
       await api.agcStartGroup(selectedGroupName);
       messageApi.success('启动请求已发送');
-      await refreshGroups();
-      window.setTimeout(() => void refreshGroups(), 1000);
+      await confirmGroupState();
     } catch (e) {
       messageApi.error(`启动失败: ${e}`);
       await refreshGroups();
@@ -970,17 +961,16 @@ const AGC: React.FC = () => {
       runtimeActionRef.current = null;
       setRuntimeAction(null);
     }
-  }, [messageApi, refreshGroups, selectedGroupName]);
+  }, [canOperate, confirmGroupState, messageApi, refreshGroups, selectedGroupName]);
 
   const handleStopGroup = useCallback(async () => {
-    if (!selectedGroupName || runtimeActionRef.current) return;
+    if (!canOperate() || !selectedGroupName || runtimeActionRef.current) return;
     runtimeActionRef.current = 'stop';
     setRuntimeAction('stop');
     try {
       await api.agcStopGroup(selectedGroupName);
       messageApi.success('停止请求已发送');
-      await refreshGroups();
-      window.setTimeout(() => void refreshGroups(), 1000);
+      await confirmGroupState();
     } catch (e) {
       messageApi.error(`停止失败: ${e}`);
       await refreshGroups();
@@ -988,10 +978,30 @@ const AGC: React.FC = () => {
       runtimeActionRef.current = null;
       setRuntimeAction(null);
     }
-  }, [messageApi, refreshGroups, selectedGroupName]);
+  }, [canOperate, confirmGroupState, messageApi, refreshGroups, selectedGroupName]);
 
-  const openTuning = useCallback(async () => {
-    if (!selectedGroupName || selectedGroup?.state === 3) return;
+  const refreshTuning = useCallback(async () => {
+    if (!canOperate() || !selectedGroupName || tuningAction || tuningReading) return;
+    const request = ++tuningRequest.current;
+    const current = () => request === tuningRequest.current && connectionTarget === getModuleOpsConnectionChange();
+    setTuningReading(true);
+    try {
+      const status = normalizeAgcTuningStatusDecimalFields(await api.agcGetTuningStatus(selectedGroupName));
+      if (!current()) return;
+      setTuningReadError(null);
+      setTuningStatus(status.state !== 1 || status.started_at_ms > 0 ? status : null);
+    } catch (error) {
+      if (!current()) return;
+      const reason = formatErrorText(error) || '无法获取自动调试状态';
+      setTuningReadError(reason);
+      messageApi.error(`读取自动调试状态失败: ${reason}`);
+    } finally {
+      if (current()) setTuningReading(false);
+    }
+  }, [canOperate, connectionTarget, messageApi, selectedGroupName, tuningAction, tuningReading]);
+
+  const openTuning = useCallback(() => {
+    if (!canOperate() || !selectedGroupName || selectedGroup?.state === 3) return;
     const installed = selectedGroup?.config?.members.reduce((sum, member) => addAgcDecimalTexts(
       sum,
       resolveAgcDecimalText(member, 'capacity_kw', 'capacity_kw_decimal'),
@@ -1017,22 +1027,11 @@ const AGC: React.FC = () => {
     setTuningConfig(storedConfig ?? defaults);
     setTuningConfigGroupName(selectedGroupName);
     setTuningModalOpen(true);
-    try {
-      const status = normalizeAgcTuningStatusDecimalFields(
-        await api.agcGetTuningStatus(selectedGroupName),
-      );
-      if (status.state !== 1 || status.started_at_ms > 0) {
-        setTuningStatus(status);
-      } else {
-        setTuningStatus(null);
-      }
-    } catch (e) {
-      messageApi.error(`读取自动调试状态失败: ${e}`);
-    }
-  }, [messageApi, selectedGroup, selectedGroupName, tuningConfig, tuningConfigGroupName, tuningForm]);
+    void refreshTuning();
+  }, [canOperate, refreshTuning, selectedGroup, selectedGroupName, tuningConfig, tuningConfigGroupName, tuningForm]);
 
   const handleStartTuning = useCallback(async () => {
-    if (!selectedGroupName || tuningAction) return;
+    if (!canOperate() || !selectedGroupName || tuningAction || tuningReading || tuningReadError) return;
     setTuningAction('start');
     try {
       const values = await tuningForm.validateFields();
@@ -1040,6 +1039,7 @@ const AGC: React.FC = () => {
       if (compareAgcDecimalTexts(config.target_lower_kw_decimal, config.target_upper_kw_decimal) > 0) {
         throw new Error('目标下限不能大于目标上限');
       }
+      assertTarget();
       const status = await api.agcStartTuning(selectedGroupName, config);
       setTuningConfig(config);
       setTuningConfigGroupName(selectedGroupName);
@@ -1050,13 +1050,16 @@ const AGC: React.FC = () => {
     } finally {
       setTuningAction(null);
     }
-  }, [messageApi, selectedGroupName, tuningAction, tuningForm]);
+  }, [assertTarget, canOperate, messageApi, selectedGroupName, tuningAction, tuningForm, tuningReadError, tuningReading]);
 
   const handleStopTuning = useCallback(async () => {
-    if (!selectedGroupName || tuningAction) return;
+    if (!canOperate() || !selectedGroupName || tuningAction) return;
+    tuningRequest.current += 1;
+    setTuningReading(false);
     setTuningAction('stop');
     try {
       const status = await api.agcStopTuning(selectedGroupName);
+      setTuningReadError(null);
       setTuningStatus(normalizeAgcTuningStatusDecimalFields(status));
       messageApi.success('自动调试已停止');
       await refreshGroups();
@@ -1065,7 +1068,7 @@ const AGC: React.FC = () => {
     } finally {
       setTuningAction(null);
     }
-  }, [messageApi, refreshGroups, selectedGroupName, tuningAction]);
+  }, [canOperate, messageApi, refreshGroups, selectedGroupName, tuningAction]);
 
   const tuningProgress = useMemo(() => {
     if (!tuningStatus) return null;
@@ -1121,19 +1124,19 @@ const AGC: React.FC = () => {
 
   const handleConfirmTuningProfile = useCallback(async () => {
     const profile = tuningStatus?.candidate_profile;
-    if (!profile) return;
+    if (!canOperate() || !profile || tuningReadError || tuningReading) return;
     try {
       await api.agcConfirmControlProfile(profile);
       messageApi.success('调试参数已确认并保存');
     } catch (e) {
       messageApi.error(`确认调试参数失败: ${e}`);
     }
-  }, [messageApi, tuningStatus]);
+  }, [canOperate, messageApi, tuningReadError, tuningReading, tuningStatus]);
 
   const groupTuning = isGroupTuning(selectedGroupName, tuningStatus);
   useEffect(() => {
     // 离开调试窗口后仍跟踪当前组的在途任务，结束后解除调节限制。
-    if (!selectedGroupName || !groupTuning || groupRevision !== connectionTarget.revision) return undefined;
+    if (!selectedGroupName || !groupTuning || tuningReading || tuningAction || groupRevision !== connectionTarget.revision) return undefined;
     let cancelled = false;
     let reading = false;
     const timer = window.setInterval(() => {
@@ -1141,17 +1144,21 @@ const AGC: React.FC = () => {
       reading = true;
       void api.agcGetTuningStatus(selectedGroupName).then((status) => {
         if (cancelled || connectionTarget !== getModuleOpsConnectionChange()) return;
+        setTuningReadError(null);
         setTuningStatus(tuningModalOpen || status.state === 2 ? normalizeAgcTuningStatusDecimalFields(status) : null);
         if (status.state !== 2) void refreshGroups();
       }).catch((error) => {
-        if (!cancelled && tuningModalOpen) messageApi.error(`刷新自动调试状态失败: ${error}`);
+        if (!cancelled && tuningModalOpen && connectionTarget === getModuleOpsConnectionChange()) {
+          setTuningReadError(formatErrorText(error) || '无法获取自动调试状态');
+          messageApi.error(`刷新自动调试状态失败: ${error}`);
+        }
       }).finally(() => { reading = false; });
     }, tuningModalOpen ? 1000 : 2000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [connectionTarget, groupRevision, groupTuning, messageApi, refreshGroups, selectedGroupName, tuningModalOpen]);
+  }, [connectionTarget, groupRevision, groupTuning, messageApi, refreshGroups, selectedGroupName, tuningAction, tuningModalOpen, tuningReading]);
 
   useEffect(() => {
     if (!selectedGroupName || selectedGroup?.state !== 2 || tuningModalOpen || groupTuning
@@ -1340,7 +1347,7 @@ const AGC: React.FC = () => {
   };
 
   const handleGroupSubmit = async () => {
-    if (groupSubmitting) return;
+    if (!canOperate() || groupSubmitting) return;
     if (pendingRouteError) {
       messageApi.warning('请先重试上次已保存配置的外部映射，再保存控制组。');
       return;
@@ -1428,6 +1435,7 @@ const AGC: React.FC = () => {
       let routesSubmitted = 0;
       const saveGroup = async () => {
         const result = await saveControlGroupWithOptionalRoutes({
+          assertTarget,
           createRoutes: plan.routes.length > 0 || plan.removedRoutes.length > 0,
           routes: plan.routes,
           removedRoutes: plan.removedRoutes,
@@ -1440,9 +1448,9 @@ const AGC: React.FC = () => {
       const restartResult = createOnly
         ? await runWithRuntimeRestart({
           initialState: null,
-          stop: () => api.agcStopGroup(config.group_name),
+          stop: () => { assertTarget(); return api.agcStopGroup(config.group_name); },
           run: saveGroup,
-          start: () => api.agcStartGroup(config.group_name),
+          start: () => { assertTarget(); return api.agcStartGroup(config.group_name); },
           failOnRestartError: false,
         })
         : await runSelectedGroupStopped(saveGroup, config.group_name);
@@ -1471,13 +1479,12 @@ const AGC: React.FC = () => {
         );
       }
       dismissGroupDraft();
-      const refreshedGroups = await refreshGroups();
+      const refreshedGroups = await refreshGroups(config.group_name);
       const savedConfig = refreshedGroups?.find((group) => group.config?.group_name === config.group_name)?.config;
       if (config.upper_limit_policy === AgcUpperLimitPolicy.Clamp
         && savedConfig && savedConfig.upper_limit_policy !== AgcUpperLimitPolicy.Clamp) {
         messageApi.warning('设备未确认限幅执行，请核对设备版本和控制组配置。');
       }
-      setSelectedGroupName(config.group_name);
     } catch (e) {
       const routeSaveError = e instanceof ControlGroupRoutesError
         ? e
@@ -1507,8 +1514,7 @@ const AGC: React.FC = () => {
           )));
         }
         dismissGroupDraft();
-        await refreshGroups();
-        setSelectedGroupName(groupName);
+        await refreshGroups(groupName);
         return;
       }
       messageApi.error(`操作失败: ${e instanceof Error ? e.message : String(e)}`);
@@ -1565,12 +1571,12 @@ const AGC: React.FC = () => {
   const remoteEnabled = selectedGroup && remoteTag
     ? readRemoteOperation(selectedGroup, remotePoint, remoteOperationReadback)
     : null;
-  const remoteOperationDisabled = loading || runtimeAction !== null || !!connectionTarget.pending || selectedGroup?.state === 3;
+  const remoteOperationDisabled = !groupView.ready || runtimeAction !== null || !!connectionTarget.pending || selectedGroup?.state === 3;
   const tuning = !!tuningAction || groupTuning;
   const setpointOperation = {
     deviceRevision: runtimeRevision === groupRevision ? groupRevision : null,
     begin: () => {
-      if (runtimeActionRef.current || groupSubmitting || tuning) return false;
+      if (!canOperate() || runtimeActionRef.current || groupSubmitting || tuning) return false;
       runtimeActionRef.current = 'setpoint';
       setRuntimeAction('setpoint');
       return true;
@@ -1583,7 +1589,7 @@ const AGC: React.FC = () => {
   const handleRemoteOperation = async (nextRemoteEnabled: boolean) => {
     const groupName = selectedConfig?.group_name;
     const isCurrent = () => connectionTarget === getModuleOpsConnectionChange() && getAppMode() === 'online';
-    if (!groupName || !selectedGroup || remoteEnabled === null || remoteOperationDisabled || runtimeActionRef.current || !isCurrent()) return;
+    if (!canOperate() || !groupName || !selectedGroup || remoteEnabled === null || remoteOperationDisabled || runtimeActionRef.current || !isCurrent()) return;
 
     runtimeActionRef.current = 'remote-operation';
     setRuntimeAction('remote-operation');
@@ -1606,8 +1612,8 @@ const AGC: React.FC = () => {
     }
   };
 
-  const startDisabled = !selectedGroup || selectedGroup.state !== 1 || runtimeAction !== null;
-  const stopDisabled = !selectedGroup || selectedGroup.state !== 2 || runtimeAction !== null;
+  const startDisabled = !groupView.ready || !selectedGroup || selectedGroup.state !== 1 || runtimeAction !== null;
+  const stopDisabled = !groupView.ready || !selectedGroup || selectedGroup.state !== 2 || runtimeAction !== null;
   const controlGroupListItems = useMemo(
     () => groups.map((item) => ({
       name: item.config?.group_name ?? `group_${item.conn_id}`,
@@ -1626,7 +1632,7 @@ const AGC: React.FC = () => {
     <div className="protocol-page">
       {groupDraftAvailable && !groupModalOpen && (
         <Alert type="warning" showIcon title="未保存 · 草稿已暂存" action={<Space wrap>
-          <Button size="small" disabled={loading || !!pendingRouteError} onClick={resumeGroupDraft}>继续编辑</Button>
+          <Button size="small" disabled={!groupView.ready || !!pendingRouteError} onClick={resumeGroupDraft}>继续编辑</Button>
           <Popconfirm title="放弃控制组草稿？" onConfirm={dismissGroupDraft}>
             <Button size="small">放弃草稿</Button>
           </Popconfirm>
@@ -1634,8 +1640,14 @@ const AGC: React.FC = () => {
       )}
       {contextHolder}
       {modalContextHolder}
-      <ControlRouteRetry error={pendingRouteError} onComplete={() => setPendingRouteError(null)} onFailure={setPendingRouteError} />
+      <ControlRouteRetry error={pendingRouteError} disabled={!groupView.ready} assertTarget={assertTarget} onComplete={() => setPendingRouteError(null)} onFailure={setPendingRouteError} />
+      <RemoteReadState {...readStatus} />
+      {groupView.ready && currentView !== 'logs' && runtimeError && (
+        <RemoteReadState compact label="AGC 运行数据" loading={runtimeLoading} error={runtimeError}
+          stale={runtimeRevision !== null} onRetry={runtimePoller.refresh} />
+      )}
 
+      {groupView.visible && <>
       {currentView === 'strategy' ? (
         <ResizableSplit
           className="control-strategy-split"
@@ -1647,6 +1659,7 @@ const AGC: React.FC = () => {
           <ControlGroupList
             items={controlGroupListItems}
             loading={loading}
+            ready={groupView.ready}
             selectedName={selectedGroupName}
             emptyText="暂无控制组"
             onReload={() => void refreshGroups()}
@@ -1654,9 +1667,9 @@ const AGC: React.FC = () => {
             onCreate={openCreateGroup}
           />
 
-          {!selectedGroup?.config ? (
+          {groupView.empty ? (
             <ControlEmptyState moduleName="AGC" onCreate={openCreateGroup} />
-          ) : <AgcRuntimeOverview
+          ) : !selectedGroup?.config ? <Text type="secondary">请选择配置有效的控制组</Text> : <AgcRuntimeOverview
             key={selectedGroup.config.group_name}
             group={selectedGroup}
             updates={runtimeUpdates}
@@ -1668,11 +1681,12 @@ const AGC: React.FC = () => {
             allocationLabel={allocationModeLabel(selectedGroup.config.members)}
             commandModeLabel={VALUE_MODE_LABELS[selectedConfig?.p_cmd?.mode ?? 0] ?? '未指定'}
             runtimeAction={runtimeAction}
+            groupBusy={!groupView.ready || runtimeAction !== null}
             setpointOperation={setpointOperation}
             tuning={tuning}
             startDisabled={startDisabled}
             stopDisabled={stopDisabled}
-            tuningDisabled={selectedGroup.state === 3 || (selectedGroup.state === 2 && !groupTuning)}
+            tuningDisabled={!groupView.ready || selectedGroup.state === 3 || (selectedGroup.state === 2 && !groupTuning)}
             functionEnabled={functionEnabled}
             remoteEnabled={remoteEnabled}
             remoteOperationDisabled={remoteOperationDisabled}
@@ -1683,7 +1697,7 @@ const AGC: React.FC = () => {
             onStop={() => void handleStopGroup()}
             onRemoteOperation={(enabled) => void handleRemoteOperation(enabled)}
             onTuning={openTuning}
-            onRefresh={() => void refreshRuntime()}
+            onRefresh={runtimePoller.refresh}
           />}
         </ResizableSplit>
       ) : currentView === 'default-points' ? (
@@ -1697,6 +1711,7 @@ const AGC: React.FC = () => {
           <ControlGroupList
             items={controlGroupListItems}
             loading={loading}
+            ready={groupView.ready}
             selectedName={selectedGroupName}
             emptyText="暂无控制组"
             onReload={() => void refreshGroups()}
@@ -1746,15 +1761,23 @@ const AGC: React.FC = () => {
           </div>
         </Card>
       )}
+      </>}
 
       <Modal
         title="AGC 自动参数调试"
         open={tuningModalOpen}
-        onCancel={() => setTuningModalOpen(false)}
+        onCancel={() => {
+          tuningRequest.current += 1;
+          setTuningReading(false);
+          setTuningModalOpen(false);
+        }}
         footer={null}
         destroyOnClose
         width={620}
       >
+        <RemoteReadState {...readStatus} compact />
+        {groupView.ready && <RemoteReadState compact label="AGC 自动调试状态" loading={tuningReading}
+          error={tuningReadError} stale={!!tuningStatus} onRetry={refreshTuning} />}
         <Form form={tuningForm} layout="vertical" size="small" onFinish={() => void handleStartTuning()}>
           <Space wrap align="start" style={{ width: '100%' }}>
             <Form.Item
@@ -1802,13 +1825,13 @@ const AGC: React.FC = () => {
             </Form.Item>
           </Space>
           <Space>
-            <Button type="primary" htmlType="submit" loading={tuningAction === 'start'} disabled={tuningAction !== null || tuningStatus?.state === 2}>
+            <Button type="primary" htmlType="submit" loading={tuningAction === 'start'} disabled={!groupView.ready || tuningReading || !!tuningReadError || tuningAction !== null || tuningStatus?.state === 2}>
               启动调试
             </Button>
-            <Button danger onClick={() => void handleStopTuning()} loading={tuningAction === 'stop'} disabled={tuningAction !== null || !tuningStatus || tuningStatus.state === 1}>
+            <Button danger onClick={() => void handleStopTuning()} loading={tuningAction === 'stop'} disabled={!groupView.ready || tuningAction !== null || !tuningStatus || tuningStatus.state === 1}>
               停止调试
             </Button>
-            <Button onClick={() => void handleConfirmTuningProfile()} disabled={tuningStatus?.state !== 3 || !tuningStatus?.candidate_profile}>
+            <Button onClick={() => void handleConfirmTuningProfile()} disabled={!groupView.ready || tuningReading || !!tuningReadError || tuningStatus?.state !== 3 || !tuningStatus?.candidate_profile}>
               确认参数
             </Button>
           </Space>
@@ -1911,7 +1934,7 @@ const AGC: React.FC = () => {
         okText="保存控制组并建立路由"
         cancelText="取消"
         confirmLoading={groupSubmitting}
-        okButtonProps={{ disabled: memberEditorOpen || memberSubmitting || mappings.loading || !!mappings.error || !!pendingRouteError }}
+        okButtonProps={{ disabled: !groupView.ready || memberEditorOpen || memberSubmitting || mappings.loading || !!mappings.error || !!pendingRouteError }}
         maskClosable={!groupSubmitting && !memberEditorOpen}
         closable={!groupSubmitting && !memberEditorOpen}
         keyboard={!groupSubmitting && !memberEditorOpen}
@@ -1924,6 +1947,7 @@ const AGC: React.FC = () => {
           <Space><Button disabled={!draftChanged || groupSubmitting || memberSubmitting} onClick={minimizeGroupDraft}>暂存并收起</Button><CancelBtn /><OkBtn /></Space>
         </div>}
       >
+        <RemoteReadState {...readStatus} compact />
         <Form form={groupForm} component="div" layout="vertical" size="small" disabled={groupSubmitting} onValuesChange={() => setGroupDirty(true)}>
           {editingGroup && selectedGroup?.state === 2 ? (
             <Alert type="warning" showIcon message="控制组正在运行：保存时会先停止控制组，保存后恢复运行。" style={{ marginBottom: 12 }} />

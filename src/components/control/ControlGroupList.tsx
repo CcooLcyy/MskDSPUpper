@@ -18,6 +18,7 @@ export type ControlGroupListItem = {
 type ControlGroupListProps = {
   items: ControlGroupListItem[];
   loading: boolean;
+  ready: boolean;
   selectedName: string | null;
   emptyText: string;
   onReload: () => void;
@@ -28,6 +29,7 @@ type ControlGroupListProps = {
 const ControlGroupList: React.FC<ControlGroupListProps> = ({
   items,
   loading,
+  ready,
   selectedName,
   emptyText,
   onReload,
@@ -58,9 +60,10 @@ const ControlGroupList: React.FC<ControlGroupListProps> = ({
           const isActive = item.name === selectedName;
           return (
             <List.Item
-              onClick={() => onSelect(item.name)}
+              aria-disabled={!ready}
+              onClick={() => { if (ready) onSelect(item.name); }}
               style={{
-                cursor: 'pointer',
+                cursor: ready ? 'pointer' : 'default',
                 padding: '8px 16px',
                 background: isActive ? '#37373d' : 'transparent',
               }}
@@ -92,11 +95,11 @@ const ControlGroupList: React.FC<ControlGroupListProps> = ({
         }}
       />
     </div>
-    <div style={{ padding: '8px 12px', borderTop: '1px solid #3e3e42' }}>
+    {ready && <div style={{ padding: '8px 12px', borderTop: '1px solid #3e3e42' }}>
       <Button block icon={<PlusOutlined />} onClick={onCreate}>
         + 新增控制组
       </Button>
-    </div>
+    </div>}
   </Card>
 );
 

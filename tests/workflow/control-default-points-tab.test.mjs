@@ -42,3 +42,18 @@ test('策略页不重复渲染默认点卡片', () => {
     assert.doesNotMatch(strategySource, /<Card title="默认点"/);
   }
 });
+
+// 复用同一页面清单，确保三种视图和两处新增入口都接入已验证的控制组读取状态。
+test('AGC 与 AVC 在加载和失败时保护控制策略、默认点和日志，保留旧值时禁止业务操作', () => {
+  for (const source of [agcSource, avcSource]) {
+    assert.match(source, /<RemoteReadState \{\.\.\.readStatus\} \/>[\s\S]*?groupView\.visible && <>[\s\S]*?currentView === 'strategy'[\s\S]*?currentView === 'default-points'[\s\S]*?title="控制日志"[\s\S]*?<\/>\}/);
+    assert.match(source, /groupView\.empty \? \(\s*<ControlEmptyState/);
+    assert.equal([...source.matchAll(/<ControlGroupList\b[\s\S]*?ready=\{groupView\.ready\}/g)].length, 2);
+    assert.match(source, /<ControlRouteRetry error=\{pendingRouteError\} disabled=\{!groupView\.ready\}/);
+    assert.match(source, /const handleGroupSubmit =[\s\S]*?if \(!canOperate\(\)/);
+    assert.match(source, /runtimePoller\.start\(refreshRuntime\)/);
+    assert.match(source, /onRefresh=\{runtimePoller\.refresh\}/);
+  }
+  const list = read('src/components/control/ControlGroupList.tsx');
+  assert.match(list, /ready && <div[^>]*>\s*<Button[^\n]*onClick=\{onCreate\}/);
+});

@@ -34,3 +34,17 @@ test('待重试计划按模块隔离且重复读取保持快照稳定', () => {
   assert.equal(pendingControlRouteStore.getSnapshot('AVC'), avc);
   pendingControlRouteStore.update('AVC', null);
 });
+
+test('映射重试计划按配置目标及工作台隔离，旧目标的迟到完成不能清空新目标', () => {
+  const workspace = {};
+  const nextLogin = {};
+  const first = new ControlGroupRoutesError(new Error('设备甲的映射失败'));
+  const second = new ControlGroupRoutesError(new Error('设备乙的映射失败'));
+  pendingControlRouteStore.update('AGC', first, '设备甲', workspace);
+  assert.equal(pendingControlRouteStore.getSnapshot('AGC', '设备乙', workspace), null);
+  assert.equal(pendingControlRouteStore.getSnapshot('AGC', '设备甲', nextLogin), null);
+  pendingControlRouteStore.update('AGC', second, '设备乙', workspace);
+  assert.equal(pendingControlRouteStore.getSnapshot('AGC', '设备甲', workspace), first);
+  pendingControlRouteStore.update('AGC', null, '设备甲', workspace);
+  assert.equal(pendingControlRouteStore.getSnapshot('AGC', '设备乙', workspace), second);
+});

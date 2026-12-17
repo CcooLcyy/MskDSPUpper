@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert, Button, Collapse, Input, Modal, Space, Tag, Typography, theme } from 'antd';
 import { api } from '../../adapters';
 import type { AvcGroupInfo, AvcLocalVoltagePolicy, AvcLocalVoltagePolicyInfo } from '../../adapters';
 import { useAppMode } from '../../offline/app-mode-context';
+import { ConfigDraftContext } from '../../drafts/config-drafts';
 import { getAppMode } from '../../offline/mode';
 import { makeAvcLocalVoltagePolicy, validateAvcLocalVoltagePolicy } from '../../utils/avc-local-voltage-policy';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import { formatErrorText, isRunningState } from '../../utils/runtime-restart';
+import RemoteReadState from '../RemoteReadState';
+import { readControlPair } from './control-group-read';
 import AvcLocalVoltagePolicyChart, { AvcLocalVoltageBandRange } from './AvcLocalVoltagePolicyChart';
 
 const POLL_INTERVAL_MS = 2000;
@@ -87,8 +90,10 @@ function PolicyRuntime({ info, unit }: { info: AvcLocalVoltagePolicyInfo; unit: 
 
 function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVoltage, revision }: Props & { revision: number }) {
   const { token } = theme.useToken();
+  const { platformRemote } = useContext(ConfigDraftContext);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [readError, setReadError] = useState('');
+  const [reading, setReading] = useState(false);
   const [applyResult, setApplyResult] = useState<{ error: boolean; text: string } | null>(null);
   const [draft, setDraft] = useState<AvcLocalVoltagePolicy | null>(null);
   const [defaultPolicy] = useState(makeAvcLocalVoltagePolicy);
@@ -114,38 +119,42 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!canUseSession() || applyingRef.current) return;
+    if (!canUseSession() || applyingRef.current || groupBusy) return;
     const pending = readingRef.current;
     if (pending) {
-      if (!pending.expired && Date.now() - pending.startedAt >= READ_TIMEOUT_MS) {
+      // 远程由统一读取入口限制总时长，不能在重建通道期间丢弃有效响应。
+      if (!platformRemote && !pending.expired && Date.now() - pending.startedAt >= READ_TIMEOUT_MS) {
         pending.expired = true;
-        setSnapshot(null);
         setReadError('下位机策略查询超时，收到新的查询结果后可恢复。');
       }
       return;
     }
     const request = { startedAt: Date.now(), expired: false };
     readingRef.current = request;
+    setReading(true);
     const isCurrent = () => canUseSession() && readingRef.current === request && !request.expired;
     try {
-      const [group, info] = await Promise.all([
+      const [group, info] = await readControlPair(
         api.avcGetGroup(groupName),
         api.avcGetLocalVoltagePolicy(groupName),
-      ]);
+      );
       if (!isCurrent()) return;
       if (group.config?.group_name !== groupName || group.conn_id !== connId) {
+        setSnapshot(null);
         throw new Error('控制组已变更，请刷新控制组列表。');
       }
       setSnapshot({ group, info });
       setReadError('');
     } catch (error) {
       if (!isCurrent()) return;
-      setSnapshot(null);
-      setReadError(formatErrorText(error));
+      setReadError(formatErrorText(error) || '读取就地调节策略失败');
     } finally {
-      if (readingRef.current === request) readingRef.current = null;
+      if (readingRef.current === request) {
+        readingRef.current = null;
+        setReading(false);
+      }
     }
-  }, [canUseSession, connId, groupName]);
+  }, [canUseSession, connId, groupBusy, groupName, platformRemote]);
 
   useEffect(() => {
     void refresh();
@@ -156,7 +165,7 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
   const appliedInfo = snapshot?.info;
   const appliedPolicy = appliedInfo?.policy;
   const unit = snapshot?.group.config?.voltage_meas?.unit?.trim() ?? '';
-  const readOnlyReason = groupBusy ? '控制组正在执行操作，暂不可编辑。'
+  const readOnlyReason = groupBusy ? '控制组状态待确认，暂不可编辑。'
     : readError ? '无法确认下位机当前状态，暂不可编辑。'
     : !snapshot ? '正在读取下位机策略与状态…'
     : !isRunningState(snapshot.group.state) ? '控制组未运行，策略只读。'
@@ -213,9 +222,13 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
     setOpen(true);
   };
 
-  const showLocalRuntime = remoteEnabled === false;
+  const showLocalRuntime = remoteEnabled === false && snapshot?.group.remote_enabled === false;
+  const readStatus = <RemoteReadState compact label="AVC 就地调节策略" error={readError}
+    loading={readError ? reading : !snapshot && !groupBusy} stale={!!snapshot}
+    onRetry={groupBusy ? undefined : refresh} />;
   return <section aria-label="就地调节策略">
-    {showLocalRuntime && <LocalRuntimeCards info={snapshot?.group.remote_enabled === false ? appliedInfo : undefined} unit={unit} cachedVoltage={cachedVoltage} />}
+    {readStatus}
+    {showLocalRuntime && <LocalRuntimeCards info={appliedInfo} unit={unit} cachedVoltage={cachedVoltage} />}
     <Space orientation="vertical" size={6} style={{ width: '100%', paddingTop: 10, marginTop: showLocalRuntime ? 12 : 0, borderTop: `1px solid ${token.colorBorderSecondary}` }}>
       <Space wrap size={8}>
         <Typography.Text strong>就地调节策略</Typography.Text>
@@ -223,8 +236,7 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
         {saving && <Tag color="processing">正在应用</Tag>}
         {draft && <Tag color="warning">有未应用草稿</Tag>}
       </Space>
-      {readError && <Alert type="warning" showIcon title="读取就地调节策略失败" description={readError} />}
-      {readOnlyReason && <Typography.Text type="secondary">{readOnlyReason}</Typography.Text>}
+      {readOnlyReason && (snapshot || groupBusy) && <Typography.Text type="secondary">{readOnlyReason}</Typography.Text>}
     </Space>
     <Modal
       title={`就地分时电压上下限 · ${groupName}`}
@@ -258,7 +270,8 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
             {draft ? '返回草稿' : '编辑策略'}
           </Button>}
         </Space>
-        {readOnlyReason && <Alert type="info" showIcon title={readOnlyReason} description={readError || undefined} />}
+        {readStatus}
+        {readOnlyReason && !readError && <Alert type="info" showIcon title={readOnlyReason} />}
         {applyResult && <Alert type={applyResult.error ? 'error' : 'success'} showIcon title={applyResult.text} />}
         {policy ? <AvcLocalVoltagePolicyChart
           key={showDraft ? 'draft' : 'applied'}

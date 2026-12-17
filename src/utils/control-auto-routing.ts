@@ -79,14 +79,19 @@ export const buildControlDataBusRoutes = ({
   return [...uniqueRoutes.values()];
 };
 
-export const saveControlGroupWithOptionalRoutes = async (options: {
+type ControlRouteWriter = {
+  assertTarget?: () => void;
+  saveRoutes: (routes: DcRoute[]) => Promise<unknown>;
+  deleteRoutes?: (routes: DcRoute[]) => Promise<unknown>;
+};
+
+export const saveControlGroupWithOptionalRoutes = async (options: ControlRouteWriter & {
   createRoutes: boolean;
   routes: DcRoute[];
   saveGroup: () => Promise<unknown>;
-  saveRoutes: (routes: DcRoute[]) => Promise<unknown>;
   removedRoutes?: DcRoute[];
-  deleteRoutes?: (routes: DcRoute[]) => Promise<unknown>;
 }): Promise<{ routesSubmitted: number }> => {
+  options.assertTarget?.();
   await options.saveGroup();
 
   if (!options.createRoutes || (options.routes.length === 0 && !options.removedRoutes?.length)) {
@@ -98,19 +103,18 @@ export const saveControlGroupWithOptionalRoutes = async (options: {
   return { routesSubmitted: options.routes.length };
 };
 
-type ControlRouteWriter = {
-  saveRoutes: (routes: DcRoute[]) => Promise<unknown>;
-  deleteRoutes?: (routes: DcRoute[]) => Promise<unknown>;
-};
-
 /** 先新增后解除旧绑定；失败时保存完整计划，重试使用幂等路由接口。 */
 async function applyControlRoutePlan(routes: DcRoute[], removedRoutes: DcRoute[], writer: ControlRouteWriter): Promise<void> {
   let phase: ControlGroupRoutesError['phase'] = 'upsert';
   try {
-    if (routes.length > 0) await writer.saveRoutes(routes);
+    if (routes.length > 0) {
+      writer.assertTarget?.();
+      await writer.saveRoutes(routes);
+    }
     phase = 'delete';
     if (removedRoutes.length > 0) {
       if (!writer.deleteRoutes) throw new Error('缺少旧路由清理接口');
+      writer.assertTarget?.();
       await writer.deleteRoutes(removedRoutes);
     }
     console.info('控制组映射同步完成', { 新增数量: routes.length, 解除数量: removedRoutes.length });

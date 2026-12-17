@@ -36,7 +36,7 @@ export function createConfigDraftStore() {
   };
 }
 
-type DraftContext = { store: ReturnType<typeof createConfigDraftStore>; scope: string };
+type DraftContext = { store: ReturnType<typeof createConfigDraftStore>; scope: string; platformRemote?: boolean };
 // 独立页面预览和浏览器夹具也可以在当前窗口内恢复草稿。
 export const ConfigDraftContext = createContext<DraftContext>({
   store: createConfigDraftStore(),
