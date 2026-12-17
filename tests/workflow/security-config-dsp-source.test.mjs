@@ -92,7 +92,7 @@ async function fixture(t, options = {}) {
         return options.read ? options.read(args.target) : { state: 'missing' };
       }
       calls.push(['ipc', command]);
-      if (command === 'remote_list_devices') return moduleOps.devices;
+      if (command === 'remote_list_devices') return options.devices ? options.devices() : moduleOps.devices;
       throw new Error('未预期的模块运维命令 ' + command);
     } };
     if (name === 'react') return react;
@@ -298,6 +298,24 @@ for (const [message, read, description] of [
     assert.deepEqual(f.calls.at(-1), ['preview', scriptAddresses]);
   });
 }
+
+test('平台设备目录读取失败可以重读，恢复后只回读当前设备且不下发', async t => {
+  const moduleOps = platformConnection('fixture-a', '平台设备 A');
+  let failed = true;
+  const f = await fixture(t, { moduleOps, devices: () => {
+    if (failed) throw new Error('平台连接中断');
+    return moduleOps.devices;
+  } });
+  assert.equal(f.submitButton().props.disabled, true);
+  failed = false;
+  f.nodes().find(node => node.type === 'Button' && node.props.children === '重新读取连接').props.onClick();
+  await f.settle();
+  assert.equal(f.submitButton().props.disabled, false);
+  assert.deepEqual(f.calls, [
+    ['summary'], ['ipc', 'remote_list_devices'], ['summary'], ['ipc', 'remote_list_devices'],
+    ['read', moduleOps.target],
+  ]);
+});
 
 test('部署成功但状态没有运行步骤时仍显示正在执行', async t => {
   const f = await fixture(t, { status: () => snapshot({ steps: [] }) });

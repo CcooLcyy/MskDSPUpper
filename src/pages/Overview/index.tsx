@@ -24,9 +24,9 @@ import {
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../adapters';
-import type { DcConnectionInfo, DcPointValue, DcSourcePointUpdate, ModuleInfo, ModuleRunningInfo } from '../../adapters';
+import type { DcConnectionInfo, DcPointValue, DcSourcePointUpdate } from '../../adapters';
 import type { DataBusThroughputSample, DataBusThroughputSnapshot } from '../../adapters';
-import { loadDashboardAfterRunningModules } from '../../utils/dashboard-loading';
+import { dashboardCounts, loadDashboardAfterRunningModules } from '../../utils/dashboard-loading';
 import { startOverviewPolling } from '../../utils/overview-polling';
 import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-events';
 import { getStoredManagerAddress } from '../../utils/app-settings';
@@ -40,7 +40,7 @@ type SyncState = 'idle' | 'loading' | 'success' | 'partial' | 'error';
 
 type SummaryCard = {
   title: string;
-  value: number;
+  value: number | null;
   icon: React.ReactNode;
   path: string;
   hint: string;
@@ -48,13 +48,6 @@ type SummaryCard = {
   iconColor?: string;
 };
 
-type DashboardData = {
-  modules: ModuleInfo[];
-  runningModules: ModuleRunningInfo[];
-  protocolLinkCount: number;
-  agcGroupCount: number;
-  routeCount: number;
-};
 
 function formatSyncTime(timestamp: number | null) {
   if (!timestamp) {
@@ -225,18 +218,13 @@ function buildThroughputChartGeometry(samples: DataBusThroughputSample[]): Throu
 
 const Overview: React.FC = () => {
   const navigate = useNavigate();
-  const [dashboardData, setDashboardData] = useState<DashboardData>({
-    modules: [],
-    runningModules: [],
-    protocolLinkCount: 0,
-    agcGroupCount: 0,
-    routeCount: 0,
-  });
-  const [loading, setLoading] = useState(false);
+  const [dashboardData, setDashboardData] = useState(() => dashboardCounts());
+  const [loading, setLoading] = useState(true);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [failedSections, setFailedSections] = useState<string[]>([]);
   const [throughput, setThroughput] = useState<DataBusThroughputSnapshot | null>(null);
+  const [throughputError, setThroughputError] = useState('');
   const [deviceRuntime, setDeviceRuntime] = useState<DeviceRuntimeState>(emptyDeviceRuntimeState);
   const [runtimeRefreshKey, setRuntimeRefreshKey] = useState(0);
   const refreshGeneration = useRef(0);
@@ -247,6 +235,11 @@ const Overview: React.FC = () => {
     setRuntimeRefreshKey(0);
     setLoading(true);
     setSyncState('loading');
+    setFailedSections([]);
+    setDashboardData(dashboardCounts());
+    setDeviceRuntime({ ...emptyDeviceRuntimeState(), status: 'loading' });
+    setThroughput(null);
+    setThroughputError('');
 
     try {
       if (!preserveConnection) {
@@ -255,16 +248,7 @@ const Overview: React.FC = () => {
       }
       if (generation !== refreshGeneration.current) return;
 
-      const {
-        modules: modulesResult,
-        runningModules: runningModulesResult,
-        iec104Links: iec104LinksResult,
-        modbusLinks: modbusLinksResult,
-        modbusTcpLinks: modbusTcpLinksResult,
-        dlt645Links: dlt645LinksResult,
-        agcGroups: agcGroupsResult,
-        routes: routesResult,
-      } = await loadDashboardAfterRunningModules({
+      const result = await loadDashboardAfterRunningModules({
         getModuleInfo: api.getModuleInfo,
         getRunningModuleInfo: api.getRunningModuleInfo,
         listIec104Links: api.iec104ListLinks,
@@ -274,6 +258,16 @@ const Overview: React.FC = () => {
         listAgcGroups: api.agcListGroups,
         listRoutes: () => api.dcListRoutes(0, '', 0, ''),
       });
+      const {
+        modules: modulesResult,
+        runningModules: runningModulesResult,
+        iec104Links: iec104LinksResult,
+        modbusLinks: modbusLinksResult,
+        modbusTcpLinks: modbusTcpLinksResult,
+        dlt645Links: dlt645LinksResult,
+        agcGroups: agcGroupsResult,
+        routes: routesResult,
+      } = result;
 
       if (generation !== refreshGeneration.current) return;
       if (runningModulesResult.status === 'fulfilled') {
@@ -283,23 +277,7 @@ const Overview: React.FC = () => {
         console.warn('[系统总览] 运行模块地址刷新失败，已暂停指标读取', runningModulesResult.reason);
       }
 
-      const modules = modulesResult.status === 'fulfilled' ? modulesResult.value : [];
-      const runningModules = runningModulesResult.status === 'fulfilled' ? runningModulesResult.value : [];
-      const protocolLinkCount =
-        (iec104LinksResult.status === 'fulfilled' ? iec104LinksResult.value.length : 0) +
-        (modbusLinksResult.status === 'fulfilled' ? modbusLinksResult.value.length : 0) +
-        (modbusTcpLinksResult.status === 'fulfilled' ? modbusTcpLinksResult.value.length : 0) +
-        (dlt645LinksResult.status === 'fulfilled' ? dlt645LinksResult.value.length : 0);
-      const agcGroupCount = agcGroupsResult.status === 'fulfilled' ? agcGroupsResult.value.length : 0;
-      const routeCount = routesResult.status === 'fulfilled' ? routesResult.value.length : 0;
-
-      setDashboardData({
-        modules,
-        runningModules,
-        protocolLinkCount,
-        agcGroupCount,
-        routeCount,
-      });
+      setDashboardData(dashboardCounts(result));
 
       const failed = [
         modulesResult.status === 'rejected' ? '模块清单' : null,
@@ -313,12 +291,9 @@ const Overview: React.FC = () => {
       ].filter((item): item is string => item !== null);
 
       setFailedSections(failed);
-      setLastSyncedAt(Date.now());
-      setSyncState(failed.length > 0 ? 'partial' : 'success');
-
-      if (failed.length > 0) {
-        messageApi.warning(`部分首页数据加载失败: ${failed.join('、')}`);
-      }
+      const noneLoaded = Object.values(result).every((item) => item.status === 'rejected');
+      if (!noneLoaded) setLastSyncedAt(Date.now());
+      setSyncState(noneLoaded ? 'error' : failed.length > 0 ? 'partial' : 'success');
     } catch (error) {
       if (generation !== refreshGeneration.current) return;
       console.warn('[系统总览] 地址初始化失败，已暂停指标读取', error);
@@ -375,7 +350,7 @@ const Overview: React.FC = () => {
       onError: (error) => {
         if (!failed) console.warn('[系统总览] 设备运行指标读取失败，将继续重试', error);
         failed = true;
-        setDeviceRuntime((current) => ({ ...current, status: 'unavailable', error: String(error) }));
+        setDeviceRuntime({ ...emptyDeviceRuntimeState(), status: 'unavailable', error: String(error) });
       },
       intervalMs: 5000,
     });
@@ -390,17 +365,12 @@ const Overview: React.FC = () => {
       onValue: (value) => {
         if (failed) console.info('[系统总览] 吞吐量读取已恢复');
         failed = false;
+        setThroughputError('');
         setThroughput(value);
       },
       onError: (error) => {
-        setThroughput({
-          source: 'unavailable',
-          process_start_time_ms: null,
-          samples: [],
-          current_points_per_second: 0,
-          peak_points_per_second: 0,
-          updated_at_ms: null,
-        });
+        setThroughput(null);
+        setThroughputError(String(error) || '读取失败');
         if (!failed) {
           console.warn('[系统总览] 吞吐量读取失败，将继续重试', error);
           messageApi.warning(`吞吐量数据暂不可用: ${error}`);
@@ -415,7 +385,7 @@ const Overview: React.FC = () => {
     () => [
       {
         title: '发现模块',
-        value: dashboardData.modules.length,
+        value: dashboardData.moduleCount,
         icon: <AppstoreOutlined />,
         path: '/module-ops',
         hint: '进入模块运维',
@@ -423,7 +393,7 @@ const Overview: React.FC = () => {
       },
       {
         title: '运行模块',
-        value: dashboardData.runningModules.length,
+        value: dashboardData.runningModuleCount,
         icon: <PlayCircleOutlined />,
         path: '/module-ops',
         hint: '查看运行状态',
@@ -487,11 +457,16 @@ const Overview: React.FC = () => {
   const throughputValues = throughput?.samples.map((sample) => sample.routed_points_per_second) ?? [];
   const throughputChartGeometry = buildThroughputChartGeometry(throughput?.samples ?? []);
   const latestThroughputPoint = throughputChartGeometry.points.at(-1);
-  const throughputSourceLabel = throughput?.source === 'browser-demo'
-    ? '浏览器演示'
-    : throughput?.source === 'backend'
-      ? '真实数据'
-      : '接口待接入';
+  const runtimePaused = !loading && runtimeRefreshKey === 0;
+  const runtimeLoading = !runtimePaused && ['idle', 'loading'].includes(deviceRuntime.status);
+  const throughputSourceLabel = runtimePaused ? '读取已暂停'
+    : throughputError ? '读取失败，正在重试'
+    : !throughput ? '读取中'
+    : throughput.source === 'browser-demo' ? '浏览器演示'
+    : throughput.source === 'backend' ? '真实数据'
+    : '接口待接入';
+  const cardPlaceholder = loading ? '读取中' : '读取失败';
+  const rate = throughput?.source === 'unavailable' ? null : throughput;
 
   return (
     <div className="overview-page">
@@ -550,7 +525,7 @@ const Overview: React.FC = () => {
               className="overview-stat-card overview-stat-card--link"
               role="link"
               tabIndex={0}
-              aria-label={`${card.title} ${card.value}，${card.hint}`}
+              aria-label={`${card.title} ${card.value ?? cardPlaceholder}，${card.hint}`}
               onClick={() => navigateToCard(card.path)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
@@ -574,11 +549,11 @@ const Overview: React.FC = () => {
                 </span>
               </div>
               <Statistic
-                value={card.value}
+                value={card.value ?? (loading ? '…' : '—')}
                 valueStyle={{ color: card.color, fontSize: 28 }}
               />
               <div className="overview-stat-card-footer">
-                <Text type="secondary">{card.hint}</Text>
+                <Text type="secondary">{card.value === null ? cardPlaceholder : card.hint}</Text>
                 <ArrowRightOutlined />
               </div>
             </Card>
@@ -592,8 +567,8 @@ const Overview: React.FC = () => {
             <Text id="overview-device-runtime-title" strong>设备运行指标</Text>
             <Text type="secondary">来自 DeviceInfo / device-runtime</Text>
           </div>
-          <Tag color={deviceRuntime.status === 'ready' ? 'success' : deviceRuntime.status === 'loading' ? 'processing' : 'default'}>
-            {deviceRuntime.status === 'ready' ? '已连接' : deviceRuntime.status === 'loading' ? '读取中' : '暂不可用'}
+          <Tag color={deviceRuntime.status === 'ready' ? 'success' : runtimeLoading ? 'processing' : 'default'}>
+            {deviceRuntime.status === 'ready' ? '已连接' : runtimeLoading ? '读取中' : runtimePaused ? '读取已暂停' : '读取失败，正在重试'}
           </Tag>
         </div>
         <div className="overview-runtime-grid">
@@ -609,7 +584,7 @@ const Overview: React.FC = () => {
                   <Tag color={quality.color}>{quality.label}</Tag>
                 </div>
                 <Statistic value={metric.value === null ? '-' : metric.value} suffix={metric.value === null ? undefined : '%'} precision={metric.value === null ? undefined : 1} valueStyle={{ color, fontSize: 28 }} />
-                <Text type="secondary" className="overview-runtime-time">{metric.value === null ? (deviceRuntime.error || '暂无可用数据') : deviceMetricTime(metric.tsMs)}</Text>
+                <Text type="secondary" className="overview-runtime-time">{metric.value === null ? (runtimePaused ? '请刷新运行状态' : runtimeLoading ? '读取中' : deviceRuntime.error || '暂无可用数据') : deviceMetricTime(metric.tsMs)}</Text>
               </Card>
             );
           })}
@@ -631,14 +606,14 @@ const Overview: React.FC = () => {
         <div className="overview-throughput-summary">
           <Statistic
             title="当前速率"
-            value={throughput?.source === 'unavailable' ? '-' : throughput?.current_points_per_second ?? 0}
-            suffix={throughput?.source === 'unavailable' ? undefined : '点/s'}
+            value={rate?.current_points_per_second ?? '-'}
+            suffix={rate ? '点/s' : undefined}
             valueStyle={{ fontSize: 26, color: throughput?.source === 'backend' ? '#52c41a' : undefined }}
           />
           <Statistic
             title="窗口峰值"
-            value={throughput?.source === 'unavailable' ? '-' : throughput?.peak_points_per_second ?? 0}
-            suffix={throughput?.source === 'unavailable' ? undefined : '点/s'}
+            value={rate?.peak_points_per_second ?? '-'}
+            suffix={rate ? '点/s' : undefined}
             valueStyle={{ fontSize: 20 }}
           />
           <Text type="secondary" className="overview-throughput-note">
@@ -646,7 +621,7 @@ const Overview: React.FC = () => {
               ? '仅用于验证界面，数据不代表真实下位机吞吐量。'
               : throughput?.source === 'backend'
                 ? '统计口径：按路由生成的目的端点更新数量。'
-                : 'DataCenter 吞吐量统计接口尚未接入。'}
+                : runtimePaused ? '请刷新运行状态' : throughputError || throughputSourceLabel}
           </Text>
         </div>
         <div className="overview-throughput-chart" aria-label="最近转发速率趋势">
@@ -725,7 +700,7 @@ const Overview: React.FC = () => {
             </div>
           ) : (
             <Text type="secondary">
-              {throughput?.source === 'backend' ? '等待 DataCenter 产生路由数据' : '接口待接入'}
+              {throughput?.source === 'backend' ? '等待 DataCenter 产生路由数据' : throughputSourceLabel}
             </Text>
           )}
         </div>

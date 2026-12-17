@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { startOverviewPolling } from '../../src/utils/overview-polling.ts';
+import { startReadPolling } from '../../src/utils/read-polling.ts';
 
 const deferred = () => {
   let resolve;
@@ -12,6 +13,35 @@ const deferred = () => {
   });
   return { promise, resolve, reject };
 };
+
+test('设备手动重读与定时读取共用在途请求，退出后不再调度', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = deferred();
+  const values = [];
+  let calls = 0;
+  const poll = startReadPolling({
+    isCurrent: () => true,
+    read: async () => ++calls === 1 ? pending.promise : calls,
+    onValue: value => values.push(value),
+    onError: () => assert.fail('不应失败'),
+    intervalMs: 3000,
+  });
+  t.after(poll.stop);
+  poll.refresh();
+  t.mock.timers.tick(10000);
+  assert.equal(calls, 1);
+  pending.resolve(1);
+  await setImmediate();
+  t.mock.timers.tick(2000);
+  poll.refresh();
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(values, [1, 2]);
+  poll.stop();
+  poll.refresh();
+  t.mock.timers.tick(10000);
+  assert.equal(calls, 2);
+});
 
 // 验证地址尚未就绪或刷新代次已失效时，不发出指标请求。
 test('总览轮询在当前地址尚未就绪时不发请求', async (t) => {

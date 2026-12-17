@@ -180,6 +180,7 @@ const SecurityConfig: React.FC = () => {
   const desktop = isPlatformDesktop();
   const targetChange = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
   const [connectionView, setConnectionView] = useState<ModuleOpsConnectionView>();
+  const [readAttempt, setReadAttempt] = useState(0);
   const currentView = !targetChange.pending && connectionView?.revision === targetChange.revision
     ? connectionView : undefined;
   const maintenance = currentView?.maintenance;
@@ -240,7 +241,13 @@ const SecurityConfig: React.FC = () => {
     }
     void loadConnection();
     return () => { current = false; };
-  }, [desktop, targetChange]);
+  }, [desktop, targetChange, readAttempt]);
+
+  function retryRead() {
+    setConnectionView(undefined);
+    setNetworkRead(undefined);
+    setReadAttempt(value => value + 1);
+  }
 
   useEffect(() => {
     if (!target || !targetKey) return;
@@ -549,6 +556,7 @@ const SecurityConfig: React.FC = () => {
               : connectionHint ? '当前连接未知' : desktop ? '正在确认当前连接' : '桌面版支持应用配置'}</span>
             <span>连接和设备维护凭据跟随「模块运维」</span>
           </div>
+          {connectionHint && <Button size="small" onClick={retryRead}>重新读取连接</Button>}
           </div>
           {(connectionHint || (maintenance && !maintenance.profile)) && (
             <Alert
@@ -571,6 +579,7 @@ const SecurityConfig: React.FC = () => {
               showIcon
               icon={networkReadState === 'loading' ? <LoadingOutlined /> : undefined}
               description={currentNetworkRead?.description}
+              action={networkReadState === 'failed' && <Button size="small" onClick={retryRead}>重新读取地址</Button>}
             />
           )}
           <div className="security-config-address-columns">

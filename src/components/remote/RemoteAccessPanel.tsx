@@ -5,6 +5,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { changeModuleOpsConnection } from '../../utils/module-ops-connection';
+import RemoteReadState from '../RemoteReadState';
+import { usePolledRead } from './usePolledRead';
 
 interface Device {
   device_id: string;
@@ -13,6 +15,7 @@ interface Device {
   allow_grpc: boolean;
 }
 interface ConnectionStatus { remote: boolean; device_id: string | null; active: boolean }
+const readDevices = () => invoke<Device[]>('remote_list_devices');
 
 export default function RemoteAccessPanel({ directAddress, onModeChange, onConnected, onConnectionIntent, directControls, actions }: {
   directAddress: string; onModeChange: (remote: boolean) => void; onConnected: () => Promise<void>;
@@ -20,22 +23,26 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
   directControls?: ReactNode; actions?: ReactNode;
 }) {
   const { snapshot } = usePlatformAuth();
+  const desktop = isPlatformDesktop();
+  const [hasStatus, setHasStatus] = useState(!desktop);
   const [connectionView, setConnectionView] = useState<'direct' | 'remote' | null>(null);
-  const [devices, setDevices] = useState<Device[]>([]);
-  const [deviceError, setDeviceError] = useState('');
+  const [statusError, setStatusError] = useState('');
   const [selected, setSelected] = useState<string>();
   const [status, setStatus] = useState<ConnectionStatus>({ remote: false, device_id: null, active: false });
   const [busy, setBusy] = useState(false);
   const [messages, contextHolder] = message.useMessage();
   const statusGeneration = useRef(0);
-  const deviceGeneration = useRef(0);
+  const previousStatus = useRef<ConnectionStatus>(undefined);
   const mounted = useRef(false);
-  const desktop = isPlatformDesktop();
   const platformAuthenticated = snapshot.phase === 'authenticated';
+  const showRemote = (connectionView ?? (status.remote ? 'remote' : 'direct')) === 'remote';
+  const list = usePolledRead(desktop && platformAuthenticated && showRemote ? readDevices : null,
+    snapshot.settings?.grpc_endpoint ?? '');
+  const devices = list.data ?? [];
   const device = devices.find(d => d.device_id === selected);
   const connectedDevice = devices.find(d => d.device_id === status.device_id);
-  const remoteStatusValid = status.active && connectedDevice?.online !== false;
-  const showRemote = (connectionView ?? (status.remote ? 'remote' : 'direct')) === 'remote';
+  const remoteStatusValid = status.active && (!list.data || Boolean(connectedDevice?.online));
+  const listUncertain = Boolean(list.error || list.loading);
 
   useEffect(() => {
     mounted.current = true;
@@ -45,12 +52,25 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
   const loadStatus = useCallback(async () => {
     if (!desktop) return;
     const generation = ++statusGeneration.current;
-    const current = await invoke<ConnectionStatus>('remote_connection_status');
-    if (!mounted.current || generation !== statusGeneration.current) return;
-    setStatus(current);
-    onModeChange(current.remote);
-    if (current.device_id) setSelected(value => value ?? current.device_id ?? undefined);
-  }, [desktop, onModeChange]);
+    try {
+      const current = await invoke<ConnectionStatus>('remote_connection_status');
+      if (!mounted.current || generation !== statusGeneration.current) return;
+      const previous = previousStatus.current;
+      if (previous && (previous.device_id !== current.device_id || (previous.active && !current.active))) {
+        onConnectionIntent?.();
+      }
+      previousStatus.current = current;
+      setStatus(current);
+      setHasStatus(true);
+      setStatusError('');
+      onModeChange(current.remote);
+      if (current.device_id) setSelected(value => value ?? current.device_id ?? undefined);
+    } catch (error) {
+      if (!mounted.current || generation !== statusGeneration.current) return;
+      setStatusError(String(error) || '无法确认当前连接');
+      throw error;
+    }
+  }, [desktop, onConnectionIntent, onModeChange]);
 
   useEffect(() => {
     void loadStatus().catch(() => {});
@@ -58,30 +78,8 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
     return () => { statusGeneration.current += 1; window.clearInterval(timer); };
   }, [loadStatus]);
 
-  const loadDevices = useCallback(async () => {
-    if (!desktop || !platformAuthenticated) return;
-    const generation = ++deviceGeneration.current;
-    try {
-      const list = await invoke<Device[]>('remote_list_devices');
-      if (!mounted.current || generation !== deviceGeneration.current) return;
-      setDevices(list);
-      setDeviceError('');
-    } catch (error) {
-      if (!mounted.current || generation !== deviceGeneration.current) return;
-      setDevices([]);
-      setDeviceError(`读取平台设备失败：${error}`);
-    }
-  }, [desktop, platformAuthenticated]);
-
-  useEffect(() => {
-    if (!showRemote || !platformAuthenticated) return;
-    void loadDevices();
-    const timer = window.setInterval(() => { void loadDevices(); }, 10000);
-    return () => { deviceGeneration.current += 1; window.clearInterval(timer); };
-  }, [loadDevices, platformAuthenticated, showRemote]);
-
   async function connectDevice() {
-    if (!selected) return;
+    if (!selected || !device?.online || listUncertain || busy) return;
     onConnectionIntent?.();
     setBusy(true);
     try {
@@ -129,7 +127,8 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
           {directControls}
         </> : !desktop ? <Typography.Text type="secondary">平台远程设备需要桌面版上位机</Typography.Text>
           : !platformAuthenticated ? <Typography.Text type="secondary">登录平台后可选择远程设备</Typography.Text> : <>
-            <Select className="module-ops-device-select" aria-label="平台远程设备" placeholder="选择授权设备" value={selected} disabled={busy}
+            <Select className="module-ops-device-select" aria-label="平台远程设备" placeholder="选择授权设备" value={selected} disabled={busy || !list.data || Boolean(list.error)} loading={list.loading}
+              notFoundContent={list.error ? '设备列表读取失败' : list.loading ? '正在读取设备' : '暂无授权设备'}
               onChange={value => { onConnectionIntent?.(); setSelected(value); }}
               options={devices.map(d => ({
                 value: d.device_id,
@@ -139,18 +138,28 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.display_name || d.device_id}</span>
                 </span>,
               }))} />
-            <Button disabled={busy} onClick={() => void loadDevices()}>刷新设备</Button>
-            <Button type="primary" loading={busy} disabled={!device?.online} onClick={() => void connectDevice()}>连接所选设备</Button>
+            <Button disabled={busy} loading={list.loading} onClick={list.retry}>刷新设备</Button>
+            <Button type="primary" loading={busy} disabled={!device?.online || listUncertain} onClick={() => void connectDevice()}>连接所选设备</Button>
           </>}
       </div>
       <div className="module-ops-connection-actions">
-        <Tag color={status.remote ? (remoteStatusValid ? 'blue' : 'red') : 'default'}>
-          {status.remote ? `当前：${status.device_id}${remoteStatusValid ? '' : '（离线或连接失效）'}` : '当前：直连'}
+        <Tag color={statusError || (status.remote && list.error) ? 'warning' : status.remote ? (remoteStatusValid ? 'blue' : 'red') : 'default'}>
+          {statusError ? '连接状态未知' : !hasStatus ? '正在确认连接方式' : status.remote
+            ? `当前：${status.device_id}${list.error ? '（设备状态未知）' : remoteStatusValid ? '' : '（离线或连接失效）'}`
+            : '当前：直连'}
         </Tag>
         {actions}
       </div>
     </div>
-    {showRemote && platformAuthenticated && deviceError && <Alert type="warning" showIcon title={deviceError} style={{ marginTop: 8 }} />}
-    {status.remote && <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 8 }}>管理与模块操作通过平台隧道发送到所选设备。断线后需重新连接。</Typography.Paragraph>}
+    {statusError && <RemoteReadState compact label="连接状态" loading={false} error={statusError}
+      onRetry={() => { void loadStatus().catch(() => {}); }} />}
+    {showRemote && platformAuthenticated && (
+      <RemoteReadState compact label="平台设备列表" loading={list.loading && (!list.data || Boolean(list.error))}
+        error={list.error} stale={Boolean(list.data)} onRetry={list.retry} />
+    )}
+    {showRemote && list.data && !list.error && !list.loading && devices.length === 0 && (
+      <Alert type="info" showIcon title="当前账号暂无授权设备" />
+    )}
+    {status.remote && <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 8 }}>模块通过平台隧道访问。读取断流会自动重连一次，设备离线或授权失效时请重新连接。</Typography.Paragraph>}
   </Card>;
 }

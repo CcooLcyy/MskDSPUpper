@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
+import RemoteReadState from '../../components/RemoteReadState';
+import { usePolledRead } from '../../components/remote/usePolledRead';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import {
   AutoComplete,
   Alert,
@@ -396,31 +399,29 @@ function formatLowerUpdateCheckError(channel: LowerUpdateChannel, error: unknown
 const AdvancedConfigPage: React.FC = () => {
   const { modal } = App.useApp();
   const { snapshot: platformAuth } = usePlatformAuth();
-  const [remoteSelection, setRemoteSelection] = useState<{ endpoint: string; device_id: string; displayName: string } | null>(null);
-  const [remoteSelectionReady, setRemoteSelectionReady] = useState(!('__TAURI_INTERNALS__' in window));
   const [remoteSshUser, setRemoteSshUser] = useState('megsky');
-  React.useEffect(() => {
-    if (!('__TAURI_INTERNALS__' in window)) return;
-    let active = true;
-    const refresh = async () => {
-      try {
-        const status = await invoke<{ remote: boolean; device_id: string | null }>('remote_connection_status');
-        const endpoint = platformAuth.settings?.grpc_endpoint;
-        if (!active) return;
-        if (status.remote) {
-          if (!status.device_id || !endpoint) { setRemoteSelectionReady(false); return; }
-          const devices = await invoke<Array<{ device_id: string; display_name: string }>>('remote_list_devices');
-          if (!active) return;
-          const selection = { endpoint, device_id: status.device_id, displayName: devices.find(item => item.device_id === status.device_id)?.display_name || status.device_id };
-          setRemoteSelection(previous => previous?.endpoint === selection.endpoint && previous.device_id === selection.device_id && previous.displayName === selection.displayName ? previous : selection);
-        } else setRemoteSelection(null);
-        setRemoteSelectionReady(true);
-      } catch { if (active) setRemoteSelectionReady(false); }
-    };
-    void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 3000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [platformAuth.settings?.grpc_endpoint]);
+  const desktop = '__TAURI_INTERNALS__' in window;
+  const connection = React.useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
+  const endpoint = platformAuth.settings?.grpc_endpoint;
+  const readSelection = React.useCallback(async () => {
+    const status = await invoke<{
+      remote: boolean; active: boolean; device_id: string | null; endpoint: string | null;
+    }>('remote_connection_status');
+    if (!status.remote) return null;
+    if (!status.active || !status.device_id || !endpoint || status.endpoint !== endpoint) {
+      throw new Error('平台设备连接已失效，请在模块运维重新连接');
+    }
+    const devices = await invoke<Array<{
+      device_id: string; display_name: string; online: boolean; allow_ssh: boolean;
+    }>>('remote_list_devices');
+    const device = devices.find(item => item.device_id === status.device_id);
+    if (!device?.allow_ssh) throw new Error('当前平台设备不可访问或未授权 SSH');
+    if (!device.online) throw new Error('当前平台设备离线');
+    return { endpoint, device_id: status.device_id, displayName: device.display_name || status.device_id };
+  }, [endpoint]);
+  const selection = usePolledRead(desktop && !connection.pending ? readSelection : null, connection.revision, 3000);
+  const remoteSelection = selection.data ?? null;
+  const remoteSelectionReady = !desktop || (selection.data !== undefined && !selection.error);
   const [connectionHistory, setConnectionHistory] = useState(() => readLowerUpdateConnectionHistory(
     getAppSetting(LOWER_UPDATE_CONNECTION_HISTORY_SETTING_KEY),
     getAppSetting(LOWER_UPDATE_CONNECTION_SETTING_KEY),
@@ -1266,12 +1267,13 @@ const AdvancedConfigPage: React.FC = () => {
           <div className="advanced-config-parameter-grid">
             <div className="advanced-config-section">
               <div className="advanced-config-section-title">目标下位机</div>
-              {!remoteSelectionReady ? <Text type="danger">正在确认设备连接方式，暂不能下发</Text> : null}
+              {!remoteSelectionReady && <RemoteReadState compact label="更新目标" loading={Boolean(connection.pending) || selection.loading}
+                stale={Boolean(remoteSelection)} error={selection.error} onRetry={selection.retry} />}
               {remoteSelection ? <Paragraph>
                 <Tag color="blue">平台远程设备：{remoteSelection.displayName}（{remoteSelection.device_id}）</Tag>
                 <Text type="secondary">通过平台隧道更新，仅支持密码认证。首次更新前请在「模块运维」选择该平台设备，再打开「远程运维」连接 SSH 并记录设备指纹。</Text>
               </Paragraph> : null}
-              <Form layout="vertical" size="small">
+              <Form layout="vertical" size="small" disabled={!remoteSelectionReady}>
                 {remoteSelection ? <Form.Item label="远程设备 SSH 用户" validateStatus={targetUploadAccountValidation.ok ? undefined : 'error'} help={targetUploadAccountValidation.ok ? '目标由平台设备固定，无需填写现场 IP 或隧道端口' : targetUploadAccountValidation.error}>
                   <Input aria-label="远程设备 SSH 用户" value={remoteSshUser} disabled={isDeployingLowerUpdate || isClearingSavedCredentials} onChange={event => { credentialReadGuardRef.current.invalidate(); setTargetSshPassword(''); setTargetSudoPassword(''); setRemoteSshUser(event.target.value); invalidateRuntimeCheck(); }} />
                 </Form.Item> : <Form.Item

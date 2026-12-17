@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Alert,
   Button,
   Card,
   Descriptions,
@@ -23,6 +22,7 @@ import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-ev
 import { validateManagerAddress } from '../../utils/network';
 import { getStoredManagerAddress, saveManagerAddress } from '../../utils/app-settings';
 import './index.css';
+import RemoteReadState from '../../components/RemoteReadState';
 import RemoteAccessPanel from '../../components/remote/RemoteAccessPanel';
 import DevicePlatformAccessCard from '../../components/remote/DevicePlatformAccessCard';
 import ModuleOpsMaintenance from '../../components/remote/ModuleOpsMaintenance';
@@ -51,7 +51,7 @@ const ModuleOps: React.FC = () => {
   const [requests] = useState(createModuleOpsRequestScope);
   const [modules, setModules] = useState<ModuleInfo[]>([]);
   const [runningModules, setRunningModules] = useState<ModuleRunningInfo[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [connected, setConnected] = useState(false);
   const [hasSnapshot, setHasSnapshot] = useState(false);
@@ -86,6 +86,9 @@ const ModuleOps: React.FC = () => {
   const abandonRequest = useCallback(() => {
     requestEpoch.current += 1;
     requests.cancel();
+    setModules([]);
+    setRunningModules([]);
+    setHasSnapshot(false);
     setLoading(false);
     setConnecting(false);
     setConnected(false);
@@ -130,7 +133,7 @@ const ModuleOps: React.FC = () => {
       if (options.connecting) messageApi.success('ModuleManager 已连接');
     } catch (error) {
       if (epoch !== requestEpoch.current) return;
-      const detail = `无法连接或读取模块列表：${error}`;
+      const detail = String(error) || '无法连接或读取模块列表';
       setConnectionError(detail);
       console.warn('[模块运维] 连接或读取失败', { error: String(error) });
     } finally {
@@ -141,32 +144,33 @@ const ModuleOps: React.FC = () => {
     }
   }, [messageApi, normalizeManagerAddr, requests]);
 
+  const readInitialConnection = useCallback(async () => {
+    const epoch = requestEpoch.current;
+    try {
+      // 远程目标不依赖保存在本机的直连地址，也不能套用直连超时。
+      const remote = desktop
+        ? (await invoke<{ remote: boolean }>('remote_connection_status')).remote : false;
+      if (!mounted.current || epoch !== requestEpoch.current) return;
+      connectionInitialized.current = true;
+      remoteModeRef.current = remote;
+      setRemoteMode(remote);
+      await refresh({ address: remote ? undefined : initialManagerAddrRef.current, direct: !remote });
+    } catch (error) {
+      if (!mounted.current || epoch !== requestEpoch.current) return;
+      setLoading(false);
+      setConnectionError(`读取连接状态失败：${error}`);
+    }
+  }, [desktop, refresh]);
+
   useEffect(() => {
     mounted.current = true;
-    let disposed = false;
-    const epoch = requestEpoch.current;
-    const enter = async () => {
-      try {
-        // 先识别已存在的平台通道，避免把现场短超时应用到远程连接。
-        const remote = desktop
-          ? (await invoke<{ remote: boolean }>('remote_connection_status')).remote : false;
-        if (disposed || epoch !== requestEpoch.current) return;
-        connectionInitialized.current = true;
-        remoteModeRef.current = remote;
-        setRemoteMode(remote);
-        await refresh({ address: initialManagerAddrRef.current, direct: !remote });
-      } catch (error) {
-        if (!disposed && epoch === requestEpoch.current) setConnectionError(`读取连接状态失败：${error}`);
-      }
-    };
-    void enter();
+    void readInitialConnection();
     return () => {
-      disposed = true;
       mounted.current = false;
       requestEpoch.current += 1;
       requests.cancel();
     };
-  }, [desktop, refresh, requests]);
+  }, [readInitialConnection, requests]);
 
   useEffect(() => subscribeManagerRuntimeRefreshed(() => {
     void refresh();
@@ -367,10 +371,16 @@ const ModuleOps: React.FC = () => {
 
       {!remoteMode && <DevicePlatformAccessCard connectionKey={platformConnectionKey} ready={platformConfigReady} />}
 
-      {connectionError && <Alert type="error" showIcon title={connectionError} />}
+      <RemoteReadState label="模块列表" loading={loading} error={connectionError} stale={hasSnapshot}
+        onRetry={() => {
+          if (connectionInitialized.current) void refresh();
+          else { setLoading(true); void readInitialConnection(); }
+        }} />
       <Card title={<Space>模块列表{hasSnapshot && !connected && <Tag color="warning">上次读取，当前未连接</Tag>}</Space>} size="small" bordered className="module-ops-list-card">
         <div className="module-ops-table-scroll">
-          <Table
+          {!hasSnapshot && !loading && !connectionError && <Text type="secondary">请选择设备并连接，或刷新当前连接的模块列表。</Text>}
+          {hasSnapshot && <Table
+            locale={{ emptyText: '当前设备暂无模块' }}
             rowKey="module_name"
             columns={columns}
             dataSource={modules}
@@ -401,7 +411,7 @@ const ModuleOps: React.FC = () => {
                 );
               },
             }}
-          />
+          />}
         </div>
       </Card>
     </div>

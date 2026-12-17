@@ -105,3 +105,18 @@ export async function loadDashboardAfterRunningModules<
     routes,
   };
 }
+
+// 只有整组接口都读成功才有总数，避免把某个协议的失败当作零条连接。
+export function dashboardCounts(result?: Awaited<ReturnType<typeof loadDashboardAfterRunningModules>>) {
+  const count = (item?: SettledResult<unknown[]>) => item?.status === 'fulfilled' ? item.value.length : null;
+  const protocols = [result?.iec104Links, result?.modbusLinks, result?.modbusTcpLinks, result?.dlt645Links].map(count);
+  return {
+    moduleCount: count(result?.modules),
+    runningModuleCount: count(result?.runningModules),
+    protocolLinkCount: protocols.every((value): value is number => value !== null)
+      ? protocols.reduce((total, value) => total + value, 0)
+      : null,
+    agcGroupCount: count(result?.agcGroups),
+    routeCount: count(result?.routes),
+  };
+}

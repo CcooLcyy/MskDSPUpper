@@ -1,53 +1,24 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import { Alert, Card, Tag, Typography } from 'antd';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
-import { getModuleOpsMaintenance, type ModuleOpsMaintenanceState } from '../../utils/module-ops-maintenance';
+import { getModuleOpsMaintenance } from '../../utils/module-ops-maintenance';
+import RemoteReadState from '../../components/RemoteReadState';
+import { usePolledRead } from '../../components/remote/usePolledRead';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
 import SshWorkspace from './SshWorkspace';
 import './index.css';
 
-interface MaintenanceRead {
-  revision: number;
-  settings: ModuleOpsMaintenanceState | null;
-  error: string;
-}
 
 function RemoteOpsView({ platformAvailable, visible }: { platformAvailable: boolean; visible: boolean }) {
   const { pending, revision } = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
-  const [maintenance, setMaintenance] = useState<MaintenanceRead | null>(null);
-
-  useEffect(() => {
-    if (pending) return;
-    let current = true;
-    let reading = false;
-    async function loadMaintenance() {
-      if (reading) return;
-      reading = true;
-      try {
-        const settings = await getModuleOpsMaintenance();
-        if (current) setMaintenance({ revision, settings, error: '' });
-      } catch (error) {
-        if (current) setMaintenance({ revision, settings: null, error: sshUiError(error) });
-      } finally {
-        reading = false;
-      }
-    }
-
-    queueMicrotask(() => { if (current) void loadMaintenance(); });
-    const interval = window.setInterval(() => { void loadMaintenance(); }, 10000);
-    return () => {
-      current = false;
-      window.clearInterval(interval);
-    };
-  }, [pending, revision]);
-
-  // 模块运维正在切换时，或新连接还未读到时，立即作废旧 SSH 目标。
-  const selected = !pending && maintenance?.revision === revision ? maintenance : null;
-  const target = selected?.settings?.target ?? null;
-  const profile = selected?.settings?.profile ?? null;
-  const defaultAccount = selected?.settings?.platform_default_ssh_account;
+  const maintenance = usePolledRead(pending ? null : getModuleOpsMaintenance, revision);
+  // 切换设备或无法核实维护凭据时禁止沿用旧目标。
+  const settings = maintenance.error ? undefined : maintenance.data;
+  const target = settings?.target ?? null;
+  const profile = settings?.profile ?? null;
+  const defaultAccount = settings?.platform_default_ssh_account;
   const sshAccount = profile?.ssh_account ?? defaultAccount;
   const targetKey = JSON.stringify([revision, target, sshAccount, profile?.auth_method]);
   const hasPassword = profile ? profile.auth_method === 'password' : Boolean(defaultAccount);
@@ -55,8 +26,9 @@ function RemoteOpsView({ platformAvailable, visible }: { platformAvailable: bool
 
   return <div className="remote-ops-page">
     <Card size="small">
-      {!selected && <Typography.Text type="secondary">正在读取模块运维的设备维护凭据</Typography.Text>}
-      {selected?.error && <Alert type="error" showIcon title={`读取模块运维设备维护凭据失败：${selected.error}`} />}
+      <RemoteReadState label="模块运维设备维护凭据" compact
+        loading={Boolean(pending) || (maintenance.loading && !settings)}
+        error={maintenance.error && sshUiError(maintenance.error)} onRetry={maintenance.retry} />
       {target && <div className="remote-ops-controls">
         <Typography.Text type="secondary">模块运维当前连接</Typography.Text>
         <Tag>{target.mode === 'remote' ? '平台远程' : '直连'}</Tag>
@@ -64,7 +36,7 @@ function RemoteOpsView({ platformAvailable, visible }: { platformAvailable: bool
         {sshAccount && <>
           <Typography.Text type="secondary">SSH 账号</Typography.Text>
           <Typography.Text className="remote-ops-identity">{sshAccount}</Typography.Text>
-          {defaultAccount && !profile && <Tag>{selected?.settings?.uses_packaged_default_ssh
+          {defaultAccount && !profile && <Tag>{settings?.uses_packaged_default_ssh
             ? '随包默认凭据' : target.mode === 'remote' ? '平台默认凭据' : '默认 SSH 凭据'}</Tag>}
         </>}
       </div>}
