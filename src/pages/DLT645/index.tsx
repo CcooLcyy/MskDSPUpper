@@ -24,7 +24,10 @@ import RemoteReadState from '../../components/RemoteReadState';
 import { usePointTableOwner, usePointTableRead, usePointTableState } from '../../components/protocol/point-table-owner';
 import { useVisiblePointRows } from '../../components/protocol/visible-point-rows';
 import {
+  dlt645BoolFormValues,
   findDlt645PointConflict,
+  isDlt645EnumValid,
+  resolveDlt645BoolFields,
 } from './dlt645-form-rules';
 import {
   createDlt645EngineeringFields,
@@ -196,6 +199,8 @@ const DLT645: React.FC = () => {
   const pointTag = Form.useWatch('tag', pointForm);
   const pointDataType = Form.useWatch('data_type', pointForm);
   const isPointBool = pointDataType === 1;
+  const pointBoolMode = Form.useWatch('bool_mode', pointForm);
+  const isPointEnum = isPointBool && pointBoolMode === 'enum';
   const pointTagTrimmed = typeof pointTag === 'string' ? pointTag.trim() : '';
   const pointTagDuplicate = pointTagTrimmed.length > 0 && points.some(
     (point, index) => index !== editingPointIndex && point.tag.trim() === pointTagTrimmed,
@@ -549,8 +554,7 @@ const DLT645: React.FC = () => {
       scale: '1',
       offset: '0',
       deadband: '0',
-      byte_index: null,
-      bit_index: null,
+      ...dlt645BoolFormValues(),
     });
     setPointModalOpen(true);
   }, [setPointModalOpen, beginPointDraft, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
@@ -570,8 +574,7 @@ const DLT645: React.FC = () => {
       scale: resolveDlt645EngineeringDecimalText(point, 'scale'),
       offset: resolveDlt645EngineeringDecimalText(point, 'offset'),
       deadband: resolveDlt645EngineeringDecimalText(point, 'deadband'),
-      byte_index: point.byte_index ?? null,
-      bit_index: point.bit_index ?? null,
+      ...dlt645BoolFormValues(point),
     });
     setPointModalOpen(true);
   }, [setPointModalOpen, beginPointDraft, points, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
@@ -594,8 +597,7 @@ const DLT645: React.FC = () => {
       scale: resolveDlt645EngineeringDecimalText(point, 'scale'),
       offset: resolveDlt645EngineeringDecimalText(point, 'offset'),
       deadband: resolveDlt645EngineeringDecimalText(point, 'deadband'),
-      byte_index: point.byte_index ?? null,
-      bit_index: point.bit_index ?? null,
+      ...dlt645BoolFormValues(point),
     });
     setPointModalOpen(true);
   }, [setPointModalOpen, beginPointDraft, points, selectedConn, selectedLink?.config?.protocol_variant, selectedLink?.conn_id]);
@@ -629,19 +631,19 @@ const DLT645: React.FC = () => {
     const clearSubmittedDraft = submitPointDraft();
     setPointSubmitting(true);
     try {
+      const boolFields = resolveDlt645BoolFields(values);
       const newPoint: Dlt645Point = {
         tag: values.tag.trim(),
         di: values.di.trim(),
-        data_len: values.data_len ?? 4,
+        data_len: boolFields.enum_mask != null ? 2 : (values.data_len ?? 4),
         data_type: values.data_type ?? 6,
-        access: isPointBool && values.bit_index != null ? 1 : (values.access ?? 1),
+        access: boolFields.bit_index != null || boolFields.enum_mask != null ? 1 : (values.access ?? 1),
         ...createDlt645EngineeringFields({
           scale: toDecimalInputText(values.scale) || '1',
           offset: toDecimalInputText(values.offset) || '0',
           deadband: toDecimalInputText(values.deadband) || '0',
         }),
-        byte_index: isPointBool ? (values.byte_index ?? null) : null,
-        bit_index: isPointBool ? (values.bit_index ?? null) : null,
+        ...boolFields,
       };
       const conflict = findDlt645PointConflict(newPoint, points, editingPointIndex ?? -1);
       if (conflict === 'tag') {
@@ -654,6 +656,10 @@ const DLT645: React.FC = () => {
       }
       if (conflict === 'di_bit') {
         messageApi.error(`DI ${newPoint.di} 的字节/位已存在`);
+        return;
+      }
+      if (conflict === 'di_enum') {
+        messageApi.error(`DI ${newPoint.di} 的掩码和匹配值已存在`);
         return;
       }
       if (conflict === 'di_length') {
@@ -678,7 +684,7 @@ const DLT645: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPointModalOpen, pointWriteBlocked, setPoints, blocks, editingPointIndex, isPointBool, messageApi, pointDraft.stale, pointForm, pointSubmitting, points, selectedConn, runSelectedLinkStopped, submitPointDraft]);
+  }, [setPointModalOpen, pointWriteBlocked, setPoints, blocks, editingPointIndex, messageApi, pointDraft.stale, pointForm, pointSubmitting, points, selectedConn, runSelectedLinkStopped, submitPointDraft]);
 
   const handleDeletePoint = useCallback(async (index: number) => {
     if (!selectedConn || pointSubmitting) {
@@ -1064,14 +1070,14 @@ const DLT645: React.FC = () => {
               label="数据标识 (DI)"
               tooltip={PARAMETER_HELP.dlt645.dataIdentifier}
               name="di"
-              dependencies={['tag', 'data_len', 'data_type', 'byte_index', 'bit_index']}
+              dependencies={['tag', 'data_len', 'data_type', 'bool_mode', 'byte_index', 'bit_index', 'enum_mask', 'enum_value']}
               rules={[
                 { required: true, message: '请输入数据标识' },
                 {
                   validator: async (_, value: string) => {
                     const candidate = pointForm.getFieldsValue();
                     const conflict = findDlt645PointConflict(
-                      { ...candidate, di: value?.trim() ?? '' },
+                      { ...candidate, ...resolveDlt645BoolFields(candidate), di: value?.trim() ?? '' },
                       points,
                       editingPointIndex ?? -1,
                     );
@@ -1080,6 +1086,9 @@ const DLT645: React.FC = () => {
                     }
                     if (conflict === 'di_bit') {
                       throw new Error('DI 的字节/位已存在');
+                    }
+                    if (conflict === 'di_enum') {
+                      throw new Error('DI 的掩码和匹配值已存在');
                     }
                     if (conflict === 'di_length') {
                       throw new Error('相同 DI 下 BOOL 点的 data_len 必须一致');
@@ -1093,7 +1102,7 @@ const DLT645: React.FC = () => {
           </Col>
           <Col xs={24} sm={12} lg={8}>
             <Form.Item label="数据长度" tooltip={PARAMETER_HELP.dlt645.dataLength} name="data_len" rules={[{ required: true, message: '请输入数据长度' }]}>
-              <InputNumber min={0} style={{ width: '100%' }} />
+              <InputNumber min={0} disabled={pointSubmitting || isPointEnum} style={{ width: '100%' }} />
             </Form.Item>
           </Col>
           </Row>
@@ -1103,12 +1112,12 @@ const DLT645: React.FC = () => {
           <Row gutter={[16, 0]}>
           <Col xs={24} sm={12} lg={6}>
             <Form.Item label="数据类型" tooltip={PARAMETER_HELP.common.dataType} name="data_type" rules={[{ required: true, message: '请选择数据类型' }]}>
-              <Select options={DATA_TYPE_OPTIONS} />
+              <Select options={DATA_TYPE_OPTIONS} onChange={() => pointForm.setFieldsValue(dlt645BoolFormValues())} />
             </Form.Item>
           </Col>
           <Col xs={24} sm={12} lg={6}>
             <Form.Item label="读写属性" tooltip={PARAMETER_HELP.dlt645.access} name="access" rules={[{ required: true, message: '请选择读写属性' }]}>
-              <Select options={ACCESS_MODE_OPTIONS} />
+              <Select options={ACCESS_MODE_OPTIONS} disabled={pointSubmitting || isPointEnum} />
             </Form.Item>
           </Col>
           <Col xs={24} sm={12} lg={6}>
@@ -1145,18 +1154,50 @@ const DLT645: React.FC = () => {
         </div>
         {isPointBool ? (
           <div className="dlt645-form-section">
-            <div className="dlt645-form-section-title">位解析</div>
+            <div className="dlt645-form-section-title">遥信解析</div>
             <Row gutter={[16, 0]}>
-            <Col xs={24} sm={12} lg={8}>
-              <Form.Item label="字节索引" tooltip={PARAMETER_HELP.dlt645.byteIndex} name="byte_index">
-                <InputNumber min={0} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} sm={12} lg={8}>
-              <Form.Item label="位索引" tooltip={PARAMETER_HELP.dlt645.bitIndex} name="bit_index">
-                <InputNumber min={0} max={7} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
+              <Col xs={24} sm={12} lg={8}>
+                <Form.Item label="解析方式" name="bool_mode">
+                  <Select
+                    options={[{ value: 'bit', label: '整字节或单个位' }, { value: 'enum', label: '掩码匹配' }]}
+                    onChange={(mode) => pointForm.setFieldsValue(mode === 'enum'
+                      ? { data_len: 2, access: 1, byte_index: null, bit_index: null, enum_mask: 15, enum_value: 0 }
+                      : { data_len: 1, enum_mask: null, enum_value: null })}
+                  />
+                </Form.Item>
+              </Col>
+              {isPointEnum ? <>
+                <Col xs={24} sm={12} lg={8}>
+                  <Form.Item label="掩码" name="enum_mask" tooltip={PARAMETER_HELP.dlt645.enumMask}
+                    rules={[{ type: 'integer', required: true, min: 1, max: 65535, message: '请输入 1 至 65535 的整数' }]}>
+                    <InputNumber min={1} max={65535} precision={0} style={{ width: '100%' }} />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} sm={12} lg={8}>
+                  <Form.Item label="匹配值" name="enum_value" dependencies={['enum_mask']}
+                    tooltip={PARAMETER_HELP.dlt645.enumValue}
+                    rules={[{
+                      validator: async (_, value) => {
+                        if (!isDlt645EnumValid(pointForm.getFieldValue('enum_mask'), value)) {
+                          throw new Error('请输入仅包含掩码所选位的非负整数');
+                        }
+                      },
+                    }]}>
+                    <InputNumber min={0} max={65535} precision={0} style={{ width: '100%' }} />
+                  </Form.Item>
+                </Col>
+              </> : <>
+                <Col xs={24} sm={12} lg={8}>
+                  <Form.Item label="字节索引" tooltip={PARAMETER_HELP.dlt645.byteIndex} name="byte_index">
+                    <InputNumber min={0} style={{ width: '100%' }} />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} sm={12} lg={8}>
+                  <Form.Item label="位索引" tooltip={PARAMETER_HELP.dlt645.bitIndex} name="bit_index">
+                    <InputNumber min={0} max={7} style={{ width: '100%' }} />
+                  </Form.Item>
+                </Col>
+              </>}
             </Row>
           </div>
         ) : null}

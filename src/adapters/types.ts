@@ -1033,6 +1033,9 @@ export interface Dlt645Point {
   deadband_decimal: string;
   byte_index: number | null;
   bit_index: number | null;
+  /** 只读 BOOL 按 (原始值 & enum_mask) === enum_value 匹配，和字节、位索引互斥。 */
+  enum_mask?: number | null;
+  enum_value?: number | null;
 }
 
 export interface Dlt645BlockItem {

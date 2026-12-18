@@ -42,6 +42,8 @@ export const PARAMETER_HELP = Object.freeze({
     access: '限制该点位可执行的操作。只读点不能下发写命令，只写点不参与轮询读取。',
     byteIndex: 'BOOL 位解析所在的字节序号，0 表示数据域的第一个字节。',
     bitIndex: 'BOOL 位解析所在的位序号，0 表示当前字节的最低有效位。',
+    enumMask: '填写十进制掩码，指定参与比较的位。例如 15 表示只比较状态字的低四位。',
+    enumValue: '状态字与掩码按位与后，结果等于匹配值时遥信为真。并网箱运行状态的匹配值 0 表示正常发电，15 表示关机。',
     trimRightSpace: '开启后会移除 ASCII 字符串右侧的填充空格；关闭时保留原始空格。',
   }),
   iec104: Object.freeze({

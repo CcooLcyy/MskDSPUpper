@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { Dlt645BlockItem, Dlt645Point } from '../../../adapters';
 import type { PlatformTemplateRecord, PlatformTemplateSummary } from '../../../features/modbus-templates/catalog-core';
 import '../../../features/modbus-templates/templates.css';
+import { describeDlt645Bool } from '../dlt645-form-rules';
 import {
   buildPcdPreview, parsePcdTemplate,
   type PcdPreviewRow, type PcdTemplate, type PcdTemplateContext, type PcdTemplateSelection,
@@ -18,7 +19,7 @@ function describePoint(point: Dlt645Point | Dlt645BlockItem, dataType: string, u
   return [
     dataType, `${point.data_len} 字节`, accessLabels[point.access],
     `×${point.scale_decimal}${unit ? ` ${unit}` : ''}`,
-    point.bit_index == null ? null : `B${point.byte_index ?? 0}.b${point.bit_index}`,
+    describeDlt645Bool(point),
     point.offset ? `偏移 ${point.offset_decimal}` : null,
     point.deadband ? `死区 ${point.deadband_decimal}` : null,
   ].filter(Boolean).join(' · ');
@@ -167,6 +168,10 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
         <Button size="small" onClick={refresh} disabled={isBusy}>刷新目录和点表</Button>
       </div>
       {readOnly && <Alert type="warning" showIcon title="当前连接或点表尚未确认，暂不能应用模板" />}
+      {batch.points.some(point => point.enum_mask != null) && (
+        <Alert type="info" showIcon style={{ marginBottom: 10 }}
+          title="所选运行状态需要下位机支持 DLT645 掩码匹配。旧版下位机会拒绝本次整批追加。" />
+      )}
       {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 10 }}
         description={!context && summaries.length > 0 ? '目录显示的是上次读取结果，请重新刷新目录和点表。' : undefined} />}
       <div className="mt-layout" style={{ height: 'min(52vh, 530px)' }}>
@@ -179,7 +184,10 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
             {filtered.map((item) => (
               <button key={item.id} className={`mt-template-item${item.id === selection?.id ? ' selected' : ''}`}
                 onClick={() => selectTemplate(item)} disabled={isBusy || !context}>
-                <strong>{item.name}</strong><small>版本 {item.revision} · {item.point_count} 个点位</small>
+                <strong>{item.name}</strong>
+                <small>版本 {item.revision} · {item.id === selection?.id && entry && entry.pointCount !== item.point_count
+                  ? `平台 ${item.point_count} 点 · 展开后 ${entry.pointCount} 点`
+                  : `${item.point_count} 个点位`}</small>
               </button>
             ))}
           </div>

@@ -68,6 +68,8 @@ pub struct Dlt645PointDto {
     pub deadband_decimal: String,
     pub byte_index: Option<u32>,
     pub bit_index: Option<u32>,
+    pub enum_mask: Option<u32>,
+    pub enum_value: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -214,6 +216,8 @@ impl From<Point> for Dlt645PointDto {
             deadband_decimal: point.deadband_decimal,
             byte_index: point.byte_index,
             bit_index: point.bit_index,
+            enum_mask: point.enum_mask,
+            enum_value: point.enum_value,
         }
     }
 }
@@ -322,6 +326,8 @@ impl Dlt645PointDto {
             deadband_decimal: self.deadband_decimal.clone(),
             byte_index: self.byte_index,
             bit_index: self.bit_index,
+            enum_mask: self.enum_mask,
+            enum_value: self.enum_value,
         }
     }
 }
@@ -711,4 +717,34 @@ pub async fn dlt645_apply_pcd_template(
         restart_error,
         target_changed: !manager.runtime_refresh_is_current(&snapshot),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dlt645PointDto, Point};
+
+    // 验证枚举值 0 在点表读写和配置导出后仍然存在，旧配置缺省字段时仍可读取。
+    #[test]
+    fn masked_enum_roundtrips_and_old_json_remains_compatible() {
+        let point = Point {
+            tag: "正常发电".into(),
+            di: "02F10005".into(),
+            data_len: 2,
+            r#type: 1,
+            access: 1,
+            enum_mask: Some(15),
+            enum_value: Some(0),
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(Dlt645PointDto::from(point.clone())).unwrap();
+        let saved: Dlt645PointDto = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(saved.to_proto(), point);
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("enum_mask");
+        fields.remove("enum_value");
+        fields.insert("data_type".into(), serde_json::json!(2));
+        let old: Dlt645PointDto = serde_json::from_value(json).unwrap();
+        assert_eq!(old.to_proto().enum_mask, None);
+        assert_eq!(old.to_proto().enum_value, None);
+    }
 }

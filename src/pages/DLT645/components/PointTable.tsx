@@ -25,6 +25,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import type { DcSourcePointUpdate, Dlt645Point, Dlt645Block, Dlt645BlockItem } from '../../../adapters';
 import { resolveDlt645EngineeringDecimalText } from '../dlt645-decimal';
+import { describeDlt645Bool } from '../dlt645-form-rules';
 import { formatDecimalDisplay } from '../../../utils/realtime-value';
 import {
   type ProtocolRealtimeCellRevision,
@@ -53,13 +54,6 @@ const ACCESS_MODE_LABELS: Record<number, string> = {
 };
 
 type PointTableView = 'config' | 'runtime';
-
-function renderBitPosition(record: { byte_index?: number | null; bit_index?: number | null }): React.ReactNode {
-  if (record.bit_index == null) {
-    return '-';
-  }
-  return `B${record.byte_index ?? 0}.b${record.bit_index}`;
-}
 
 interface Props {
   points: Dlt645Point[];
@@ -183,10 +177,10 @@ const PointTable: React.FC<Props> = ({
     const diColumn = { title: 'DI', dataIndex: 'di', key: 'di', width: 120, fixed: 'left' as const };
     const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80 };
     const bitPositionColumn = {
-      title: '位解析',
+      title: '遥信解析',
       key: 'bit_position',
-      width: 90,
-      render: (_value: unknown, record: Dlt645Point) => renderBitPosition(record),
+      width: 175,
+      render: (_value: unknown, record: Dlt645Point) => describeDlt645Bool(record) ?? '-',
     };
     const dataTypeColumn = {
       title: '数据类型',
@@ -329,7 +323,7 @@ const PointTable: React.FC<Props> = ({
       title: '位解析',
       key: 'bit_position',
       width: 90,
-      render: (_value: unknown, record: Dlt645BlockItem) => renderBitPosition(record),
+      render: (_value: unknown, record: Dlt645BlockItem) => describeDlt645Bool(record) ?? '-',
     };
     const dataTypeColumn = {
       title: '数据类型',

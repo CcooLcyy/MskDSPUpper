@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { findDlt645PointConflict } from '../../src/pages/DLT645/dlt645-form-rules.ts';
+import {
+  describeDlt645Bool, dlt645BoolFormValues, findDlt645PointConflict, resolveDlt645BoolFields,
+} from '../../src/pages/DLT645/dlt645-form-rules.ts';
 import { buildPcdPreview, parsePcdTemplate } from '../../src/pages/DLT645/pcd-template.ts';
 import {
   createDlt645EngineeringFields,
@@ -147,6 +149,7 @@ test('PCD 模板识别已有单点和原有数据块，拒绝子项冲突或块�
     }],
   };
   const template = parsePcdTemplate(JSON.stringify(source));
+  assert.equal(template.pointCount, 4);
   const point = { ...template.points[0].point, scale_decimal: '0.00100' };
   const block = template.blocks[0].block;
   assert.deepEqual(
@@ -167,4 +170,57 @@ test('PCD 模板识别已有单点和原有数据块，拒绝子项冲突或块�
   assert.throws(() => parsePcdTemplate(JSON.stringify({
     ...source, blocks: [{ ...source.blocks[0], block_data_len: 8 }],
   })), /子项长度之和/);
+});
+
+const running = {
+  tag: '正常发电', di: '02F10005', data_len: 2, data_type: 'BOOL', access: 'read', enum_mask: 15, enum_value: 0,
+};
+const parseStatus = (points, blocks = []) => parsePcdTemplate(JSON.stringify({
+  schema_version: 1, protocol: 'DLT645', protocol_variant: 'PCD', points, blocks,
+}));
+
+test('PCD 状态字允许不同枚举和取位共存，预览识别旧整字及重复定义', () => {
+  const online = { tag: '通信在线', di: running.di, data_len: 2, data_type: 'BOOL', access: 'read', bit_index: 4 };
+  const template = parseStatus([running, { ...running, tag: '关机', enum_value: 15 }, online]);
+  assert.equal(template.pointCount, 3);
+  const [normal, , bit] = template.points.map(({ point }) => point);
+  const preview = (...points) => buildPcdPreview(template, { conn_name: 'PCD', points, blocks: [] });
+  assert.deepEqual(preview(bit, normal).map((row) => row.status), ['existing', 'add', 'existing']);
+  assert.equal(preview({ ...normal, enum_value: 1 })[0].status, 'conflict');
+  assert.equal(preview({ ...normal, enum_mask: 7 })[0].status, 'conflict');
+  assert.equal(preview({ ...normal, tag: '不同掩码', enum_mask: 7 })[0].status, 'add');
+  assert.equal(preview({ ...normal, tag: '重复定义' })[0].status, 'conflict');
+  assert.equal(preview({ ...bit, data_len: 4 })[0].status, 'conflict');
+  const old = { ...normal, tag: '运行状态字', data_type: 2, enum_mask: null, enum_value: null };
+  assert.ok(preview(old).every((row) => row.status === 'conflict' && row.reason.includes('运行状态字')));
+  assert.throws(() => parseStatus([running, { ...running, tag: '重复' }]), /冲突/);
+});
+
+test('DLT645 掩码匹配只允许 2 字节只读 BOOL 单点，且值不能超出掩码', () => {
+  for (const patch of [
+    { enum_mask: null }, { enum_value: undefined }, { enum_mask: 0 }, { enum_mask: 65536 },
+    { enum_mask: 3.5 }, { enum_value: -1 }, { enum_value: 65536 }, { enum_value: 1.5 },
+    { enum_mask: 5, enum_value: 2 }, { byte_index: 0 }, { bit_index: 0 },
+    { data_len: 1 }, { data_len: 4 }, { data_type: 'UINT16' }, { access: 'readwrite' },
+  ]) {
+    assert.throws(() => parseStatus([{ ...running, ...patch }]), /掩码|枚举/, JSON.stringify(patch));
+  }
+  assert.throws(() => parseStatus([], [{
+    name: '块', block_di: '02F1FF00', block_data_len: 2, items: [running],
+  }]), /掩码|枚举/);
+  assert.equal(parseStatus([{ ...running, enum_mask: 65535, enum_value: 65535 }]).points[0].point.enum_value, 65535);
+});
+
+test('DLT645 枚举点编辑和复制保留零值，切换解析方式清除互斥字段', () => {
+  const point = parseStatus([running]).points[0].point;
+  const form = { data_type: 1, ...dlt645BoolFormValues(point) };
+  assert.equal(form.bool_mode, 'enum');
+  assert.deepEqual(resolveDlt645BoolFields({ ...form, bit_index: 2 }), {
+    enum_mask: 15, enum_value: 0, byte_index: null, bit_index: null,
+  });
+  assert.match(describeDlt645Bool(point), /掩码 15.*值 0/);
+  const bit = resolveDlt645BoolFields({ ...form, bool_mode: 'bit', byte_index: 1, bit_index: 4 });
+  assert.deepEqual(bit, { byte_index: 1, bit_index: 4, enum_mask: null, enum_value: null });
+  assert.equal(describeDlt645Bool(bit), 'B1.b4');
+  assert.equal(describeDlt645Bool(resolveDlt645BoolFields({ ...form, data_type: 2 })), null);
 });

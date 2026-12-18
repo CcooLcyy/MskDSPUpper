@@ -1,7 +1,8 @@
 import type { Dlt645Block, Dlt645BlockItem, Dlt645LinkInfo, Dlt645Point, Dlt645PointTable } from '../../adapters';
 import { formatDecimal20Units, parseDecimal20Units } from '../../utils/decimal-input.ts';
 import { createDlt645EngineeringFields, resolveDlt645EngineeringDecimalText } from './dlt645-decimal.ts';
-import { findDlt645PointConflict } from './dlt645-form-rules.ts';
+import { findDlt645PointConflict, isDlt645EnumValid } from './dlt645-form-rules.ts';
+import { expandPcdStatusCodes } from './pcd-status-codes.ts';
 
 const dataTypes = new Map([
   ['BOOL', 1], ['UINT16', 2], ['UINT32', 3], ['FLOAT', 4], ['STRING', 5], ['BCD', 6],
@@ -25,6 +26,7 @@ export interface PcdTemplateBlock {
 }
 
 export interface PcdTemplate {
+  pointCount: number;
   notes: string[];
   points: PcdTemplatePoint[];
   blocks: PcdTemplateBlock[];
@@ -70,7 +72,9 @@ function di(value: unknown): string {
   return normalized;
 }
 
-function readItem(raw: Record<string, unknown>): { item: Omit<Dlt645BlockItem, 'trim_right_space'>; details: PointDetails } {
+function readItem(raw: Record<string, unknown>, kind: 'point' | 'block'): {
+  item: Omit<Dlt645Point, 'di'>; details: PointDetails;
+} {
   const tag = text(raw.tag, 'Tag');
   const dataType = text(raw.data_type, '数据类型');
   const data_type = dataTypes.get(dataType);
@@ -78,8 +82,15 @@ function readItem(raw: Record<string, unknown>): { item: Omit<Dlt645BlockItem, '
   const data_len = integer(raw.data_len, '字节数', 1, 250);
   const bit_index = raw.bit_index == null ? null : integer(raw.bit_index, '位下标', 0, 7);
   const byte_index = raw.byte_index == null ? null : integer(raw.byte_index, '字节下标', 0, data_len - 1);
+  const enum_mask = raw.enum_mask == null ? null : integer(raw.enum_mask, '枚举掩码', 1, 65535);
+  const enum_value = raw.enum_value == null ? null : integer(raw.enum_value, '枚举值', 0, 65535);
+  const useEnum = enum_mask != null || enum_value != null;
+  if (useEnum && (kind !== 'point' || data_type !== 1 || access !== 1 || data_len !== 2
+    || bit_index != null || byte_index != null || !isDlt645EnumValid(enum_mask, enum_value))) {
+    throw Error(`PCD 模板点位 ${tag} 的枚举匹配无效，请检查掩码、匹配值及只读 BOOL 单点配置`);
+  }
   if (!data_type || !access
-    || (data_type === 1 && (bit_index === null ? data_len !== 1 || byte_index !== null : access !== 1))
+    || (data_type === 1 && !useEnum && (bit_index === null ? data_len !== 1 || byte_index !== null : access !== 1))
     || (data_type !== 1 && (bit_index !== null || byte_index !== null))
     || (data_type === 2 && data_len !== 2)
     || ((data_type === 3 || data_type === 4) && data_len !== 4)) {
@@ -95,7 +106,10 @@ function readItem(raw: Record<string, unknown>): { item: Omit<Dlt645BlockItem, '
     deadband: decimal('deadband_decimal', '0'),
   });
   return {
-    item: { tag, data_type, data_len, access, bit_index, byte_index, ...engineering },
+    item: {
+      tag, data_type, data_len, access, bit_index, byte_index,
+      ...(useEnum ? { enum_mask, enum_value } : {}), ...engineering,
+    },
     details: {
       dataType,
       unit: typeof raw.unit === 'string' ? raw.unit : '',
@@ -108,9 +122,9 @@ export function parsePcdTemplate(json: string): PcdTemplate {
   const raw = object(JSON.parse(json));
   if (raw.schema_version !== 1 || raw.protocol !== 'DLT645' || raw.protocol_variant !== 'PCD'
     || !Array.isArray(raw.points) || !Array.isArray(raw.blocks)) throw Error('平台返回了不支持的 PCD 点表');
-  const points = raw.points.map((entry: unknown): PcdTemplatePoint => {
+  const points = expandPcdStatusCodes(raw.protocol_version, raw.points).map((entry: unknown): PcdTemplatePoint => {
     const source = object(entry);
-    const { item, details } = readItem(source);
+    const { item, details } = readItem(source, 'point');
     return { point: { ...item, di: di(source.di) }, ...details };
   });
   const blocks = raw.blocks.map((entry: unknown): PcdTemplateBlock => {
@@ -121,7 +135,7 @@ export function parsePcdTemplate(json: string): PcdTemplate {
     const details: PointDetails[] = [];
     const items = source.items.map((entry: unknown): Dlt645BlockItem => {
       const child = object(entry);
-      const parsed = readItem(child);
+      const parsed = readItem(child, 'block');
       if (parsed.item.access !== 1 || (child.trim_right_space !== undefined && typeof child.trim_right_space !== 'boolean')) {
         throw Error(`PCD 模板数据块 ${block_di} 的子项必须可按块读取`);
       }
@@ -136,7 +150,7 @@ export function parsePcdTemplate(json: string): PcdTemplate {
   const size = points.length + blocks.reduce((total, value) => total + value.block.items.length, 0);
   if (!size || size > 10000) throw Error('PCD 模板点位数量无效');
   const notes = Array.isArray(raw.notes) ? raw.notes.filter((note): note is string => typeof note === 'string') : [];
-  const template = { points, blocks, notes };
+  const template = { points, blocks, notes, pointCount: size };
   const invalid = buildPcdPreview(template, { conn_name: '', points: [], blocks: [] })
     .find((row) => row.status !== 'add');
   if (invalid) throw Error(`PCD 模板内部冲突：${invalid.reason || '配置重复'}`);
@@ -151,6 +165,7 @@ function itemSignature(item: Dlt645Point | Dlt645BlockItem) {
     (decimal('scale') || 10n ** 20n).toString(),
     decimal('offset').toString(), decimal('deadband').toString(),
     item.bit_index ?? null, item.bit_index == null ? null : item.byte_index ?? 0,
+    'di' in item ? item.enum_mask ?? null : null, 'di' in item ? item.enum_value ?? null : null,
     'trim_right_space' in item && item.data_type === 5 ? item.trim_right_space !== false : null,
   ]);
 }
@@ -185,11 +200,15 @@ export function buildPcdPreview(template: PcdTemplate, table: Dlt645PointTable):
     const existing = pointsByTag.get(point.tag);
     const identical = existing?.di === point.di && itemSignature(existing) === itemSignature(point);
     const owner = blockByTag.get(point.tag);
-    const diConflict = findDlt645PointConflict(point, pointsByDi.get(point.di) ?? []);
+    const aliases = pointsByDi.get(point.di) ?? [];
+    const diConflict = findDlt645PointConflict(point, aliases);
     const reason = identical ? '' : existing ? `Tag ${point.tag} 已有不同定义`
       : owner ? `Tag ${point.tag} 已由数据块 ${owner} 发布`
       : blocksByDi.has(point.di) ? `DI ${point.di} 已用于数据块`
-      : diConflict === 'di_length' ? '同 DI 的位点数据长度不同'
+      : diConflict === 'di' && (point.bit_index != null || point.enum_mask != null)
+        ? `DI ${point.di} 已由「${aliases[0].tag}」整体读取，请先处理原点位及其路由`
+      : diConflict === 'di_length' ? '同 DI 的遥信数据长度不同'
+      : diConflict === 'di_enum' ? '相同 DI、掩码和匹配值的遥信已存在'
       : diConflict ? 'DI 或位位置已被其他点位使用' : '';
     rows.push({ key: `point:${point.tag}`, kind: 'point', value, status: identical ? 'existing' : reason ? 'conflict' : 'add', reason });
     if (!identical && !reason) addPoint(point);
