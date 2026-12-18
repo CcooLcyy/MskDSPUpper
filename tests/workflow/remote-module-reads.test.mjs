@@ -6,6 +6,7 @@ import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import * as views from '../../src/components/data-bus/data-bus-view.ts';
+import * as batchRoutes from '../../src/pages/DataBus/iec104-batch-routes.ts';
 import * as routeDraft from '../../src/pages/DataBus/route-draft.ts';
 import * as tags from '../../src/pages/DataBus/tag-directory.ts';
 import * as pointValue from '../../src/utils/control-point-value.ts';
@@ -76,6 +77,7 @@ function fixture(t, page, reads, search = '') {
     '../../components/RemoteReadState': { default: 'RemoteReadState' },
     '../../components/interaction/use-pointer-reorder': { usePointerReorder: () => ({}) },
     '../../components/data-bus/data-bus-view': views, './route-draft': routeDraft, './tag-directory': tags,
+    './iec104-batch-routes': batchRoutes, './Iec104BatchRouteModal': { Iec104BatchRouteModal: 'Iec104BatchRouteModal' },
     '../../utils/control-point-value': pointValue, '../../utils/module-ops-connection': target,
     '../../utils/data-center-reads': connectionReads,
     '../../utils/read-confirmations': confirmations,
@@ -394,6 +396,94 @@ test('恢复多组路由只核对所需标签，非当前组读取失败阻止�
   assert.equal(writes.length, 1);
   assert.equal(writes[0].length, 2);
 });
+
+for (const pending of ['无', '同组自定义映射', '其他组', '样板缺源点']) {
+  test(`104 样板沿用手动配对，成功后按剩余草稿决定是否关闭（${pending}）`, async (t) => {
+    const destination = { conn_id: 3, module_name: 'IEC104', conn_name: '调度' };
+    const devices = connections.slice(0, 2);
+    const directory = [...devices, destination];
+    let points = [
+      { tag: 'U1', ioa: 16385 }, { tag: 'P1', ioa: 16387 },
+      { tag: 'U2', ioa: 16395 }, { tag: 'P2', ioa: 16397 },
+    ];
+    const sample = { ...routeDraft.createRouteDirectionDraft(1, 1, 3),
+      sourceTags: ['功率', '电压'], destinationTags: ['P1', 'U1'] };
+    const directions = [sample];
+    if (pending === '同组自定义映射') sample.customMappings = [{ id: 1, sourceTag: '电压' }];
+    if (pending === '其他组') directions.push({ ...routeDraft.createRouteDirectionDraft(2, 2, 3), destinationTags: ['U2'] });
+    const missing = pending === '样板缺源点';
+    const tagsFor = (id) => missing && id === 1 ? ['电压'] : sample.sourceTags;
+    let saved = [];
+    const methods = {
+      dcListConnections: async () => directory,
+      dcListRoutes: async () => saved,
+      dcGetConnTags: async (id) => ({ conn_id: id, tags: id === 3 ? points.map(p => p.tag) : tagsFor(id) }),
+      iec104GetPointTable: async () => ({ conn_name: destination.conn_name, points }),
+      dcUpsertRoutes: async (routes) => { saved = routes; },
+    };
+    const ui = fixture(t, 'DataBus', methods);
+    ui.drafts.set('routes', { activeId: 1, directions, initial: '[]', connections: directory });
+    await ui.settle();
+    ui.find('Button', '继续编辑路由草稿').onClick();
+    await ui.settle();
+    const openBatch = async () => {
+      ui.find('Button', '按样板批量映射').onClick();
+      await ui.settle();
+      return ui.find('Iec104BatchRouteModal');
+    };
+    if (pending === '无') {
+      (await openBatch()).onCancel();
+      await ui.settle();
+      assert.ok(ui.find('Modal'));
+      assert.deepEqual(ui.drafts.get('routes').directions, directions);
+      assert.equal(ui.calls.includes('dcUpsertRoutes'), false);
+    }
+    await openBatch();
+    const submit = () => {
+      const batch = ui.find('Iec104BatchRouteModal');
+      const { firstIoa, offsets } = batch.template;
+      const stride = 10;
+      const previewRows = batchRoutes.planIec104BatchRoutes({
+        sourceTags: batch.sourceTags, offsets, destination, points: batch.points, firstIoa, stride,
+        existingRoutes: batch.existingRoutes,
+        devices: devices.map(connection => ({ connection, tags: tagsFor(connection.conn_id) })),
+      });
+      return batch.onCreate({ deviceIds: [1, 2], firstIoa, stride, startIoas: new Map(), previewRows });
+    };
+    if (pending === '无') {
+      // 预览后样板与下一台设备的功率地址均变化，须按原目标重算并再次确认。
+      points = points.map(point => point.tag.startsWith('P') ? { ...point, ioa: point.ioa + 1 } : point);
+      await assert.rejects(submit(), /核对更新后的预览/);
+      await ui.settle();
+      assert.deepEqual(ui.find('Iec104BatchRouteModal').template.offsets, [3, 0]);
+      assert.equal(ui.calls.includes('dcUpsertRoutes'), false);
+      const save = methods.dcUpsertRoutes;
+      methods.dcUpsertRoutes = async () => { throw new Error('写入失败'); };
+      await assert.rejects(submit(), /写入失败/);
+      await ui.settle();
+      assert.ok(ui.find('Iec104BatchRouteModal'));
+      assert.deepEqual(ui.drafts.get('routes').directions, directions);
+      methods.dcUpsertRoutes = save;
+    }
+    await submit();
+    await ui.settle();
+    const expected = [
+      [1, '功率', 'P1'], [1, '电压', 'U1'], [2, '功率', 'P2'], [2, '电压', 'U2'],
+    ];
+    assert.deepEqual(ui.find('RouteTable').routes.map(({ src, dst }) => [src.conn_id, src.tag, dst.tag]),
+      missing ? expected.slice(1) : expected);
+    assert.equal(ui.find('Iec104BatchRouteModal'), undefined);
+    if (pending === '无') {
+      assert.equal(ui.find('Modal'), undefined);
+      assert.equal(ui.drafts.has('routes'), false);
+    } else {
+      assert.ok(ui.find('Modal'));
+      assert.deepEqual(ui.drafts.get('routes').directions, [
+        { ...sample, sourceTags: missing ? ['功率'] : [], destinationTags: missing ? ['P1'] : [] }, ...directions.slice(1),
+      ]);
+    }
+  });
+}
 
 test('已成功读取但标签消失时保留原草稿并阻止误写', async (t) => {
   const ui = fixture(t, 'DataBus', {

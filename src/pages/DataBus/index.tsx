@@ -650,10 +650,18 @@ const DataBus: React.FC = () => {
         throw new Error(`创建结果未确认，请核对刷新后的路由：${error}`);
       }
       messageApi.success(`已创建 ${newRoutes.length} 条 IEC104 路由`);
-      const remaining = routeDirections.map((draft) =>
-        draft.id === iec104Batch.groupId && !draft.destinationTags.length
-          ? { ...draft, sourceTags: [] }
-          : draft);
+      // 仅保留样板本身因缺源点跳过的手工配对，按同一序号筛选两侧。
+      const skipped = new Set(rows
+        .filter((row) => template && row.connId === iec104Batch.source.conn_id && row.status === 'missing-source')
+        .map((row) => row.sourceTag));
+      const remaining = routeDirections.map((draft) => {
+        if (draft.id !== iec104Batch.groupId) return draft;
+        return {
+          ...draft,
+          sourceTags: draft.sourceTags.filter((tag) => skipped.has(tag)),
+          destinationTags: draft.destinationTags.filter((_, index) => skipped.has(draft.sourceTags[index])),
+        };
+      });
       setRouteDirections(remaining);
       setIec104Batch(null);
       if (!remaining.some(hasDraftSelection)) {
