@@ -7,7 +7,7 @@ import {
   filterTags, sortRouteTags, selectFilteredTags, matchSameNameTags,
   findInvalidConnectionGroups,
 } from '../../src/pages/DataBus/route-draft.ts';
-import { planIec104BatchRoutes } from '../../src/pages/DataBus/iec104-batch-routes.ts';
+import { planIec104BatchRoutes, resolveIec104BatchTemplate } from '../../src/pages/DataBus/iec104-batch-routes.ts';
 import { MAX_IOA } from '../../src/pages/IEC104/ioa-category.ts';
 
 const connections = [1, 2, 3, 4].map((id) => ({ conn_id: id, module_name: 'ModbusTCP', conn_name: `设备${id}` }));
@@ -185,6 +185,42 @@ const batchOptions = (overrides = {}) => ({
   stride: 16,
   existingRoutes: [],
   ...overrides,
+});
+
+test('104 样板沿用逐行配对，乱序和跳号随步长或单台起始地址平移', () => {
+  const { sourceTags } = batchOptions();
+  const devices = connections.slice(0, 3).map((connection) => ({ connection, tags: sourceTags }));
+  devices[2].startIoa = baseIoa + 40;
+  const points = [0, 10, 40].flatMap((offset, index) => [
+    { tag: `U${index + 1}`, ioa: baseIoa + offset },
+    { tag: `其他${index + 1}`, ioa: baseIoa + offset + 1 },
+    { tag: `P${index + 1}`, ioa: baseIoa + offset + 2 },
+  ]);
+  const template = resolveIec104BatchTemplate(sourceTags, ['P1', 'U1'], points);
+  assert.equal(template.firstIoa, baseIoa);
+  assert.equal(template.defaultStride, 3);
+  const rows = planIec104BatchRoutes(batchOptions({
+    devices, points, firstIoa: template.firstIoa, offsets: template.offsets, stride: 10,
+  }));
+  assert.deepEqual(rows.map(({ route, ioa }) => [route.src.tag, route.dst.tag, ioa]), [
+    ['功率', 'P1', baseIoa + 2], ['电压', 'U1', baseIoa],
+    ['功率', 'P2', baseIoa + 12], ['电压', 'U2', baseIoa + 10],
+    ['功率', 'P3', baseIoa + 42], ['电压', 'U3', baseIoa + 40],
+  ]);
+});
+
+test('104 样板仅在未选目标时使用连续地址，部分配对和无法唯一定位的目标须阻止创建', () => {
+  const { sourceTags, points } = batchOptions();
+  const targets = ['P1', 'U1'];
+  const resolve = (table) => resolveIec104BatchTemplate(sourceTags, targets, table);
+  assert.equal(resolveIec104BatchTemplate(sourceTags, [], points), null);
+  for (const partial of [['P1'], [...targets, '其他']]) {
+    assert.throws(() => resolveIec104BatchTemplate(sourceTags, partial, points), /配对/);
+  }
+  assert.throws(() => resolve(points.slice(1)), /P1/);
+  assert.throws(() => resolve([...points, { tag: 'P1', ioa: baseIoa + 2 }]), /P1/);
+  assert.throws(() => resolve([...points, { tag: '其他', ioa: baseIoa }]), /P1/);
+  assert.throws(() => resolve([{ tag: 'P1', ioa: 0 }, points[1]]), /P1/);
 });
 
 test('104 批量按设备顺序和固定步长映射每台 11 个点位', () => {

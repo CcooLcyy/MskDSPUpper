@@ -54,7 +54,7 @@ import {
 import type { RouteBatchMode, RouteDirectionDraft } from './route-draft';
 import { Iec104BatchRouteModal } from './Iec104BatchRouteModal';
 import type { Iec104BatchCreateRequest } from './Iec104BatchRouteModal';
-import { planIec104BatchRoutes } from './iec104-batch-routes';
+import { planIec104BatchRoutes, resolveIec104BatchTemplate, type Iec104BatchTemplate } from './iec104-batch-routes';
 import RouteTable from './RouteTable';
 import { createTagDirectory, describeTagCount } from './tag-directory';
 import './index.css';
@@ -111,6 +111,7 @@ type Iec104BatchDraft = {
   source: DcConnectionInfo;
   destination: DcConnectionInfo;
   sourceTags: string[];
+  template: Iec104BatchTemplate | null;
   points: Iec104Point[];
 };
 
@@ -550,6 +551,13 @@ const DataBus: React.FC = () => {
         messageApi.warning('目标 IEC104 连接尚未配置点表');
         return;
       }
+      let template: Iec104BatchTemplate | null;
+      try {
+        template = resolveIec104BatchTemplate(selectedSourceTags, selectedDestinationTags, table.points);
+      } catch (error) {
+        messageApi.warning(formatErrorText(error));
+        return;
+      }
       // 不允许更早发起的页面刷新覆盖本次核对结果。
       ++routeRequest.current;
       setRoutes(currentRoutes);
@@ -558,6 +566,7 @@ const DataBus: React.FC = () => {
         source: routeSourceConn,
         destination: routeDestinationConn,
         sourceTags: selectedSourceTags,
+        template,
         points: table.points,
       });
     } catch (error) {
@@ -601,12 +610,15 @@ const DataBus: React.FC = () => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
       });
+      // 提交前按原目标标签重新定位，避免点表变化后沿用旧地址绑定到其他点。
+      const template = resolveIec104BatchTemplate(iec104Batch.sourceTags, iec104Batch.template?.destinationTags ?? [], table.points);
       const rows = planIec104BatchRoutes({
         sourceTags: iec104Batch.sourceTags,
+        offsets: template?.offsets,
         devices,
         destination,
         points: table.points,
-        firstIoa: request.firstIoa,
+        firstIoa: template?.firstIoa ?? request.firstIoa,
         stride: request.stride,
         existingRoutes: currentRoutes,
       });
@@ -619,7 +631,7 @@ const DataBus: React.FC = () => {
       });
       tagDirectory.update(devices);
       if (previewChanged) {
-        setIec104Batch({ ...iec104Batch, points: table.points });
+        setIec104Batch({ ...iec104Batch, template, points: table.points });
         throw new Error('点表或路由已变化，请核对更新后的预览再创建');
       }
       const newRoutes = rows.flatMap(({ status, route }) => status === 'ready' && route ? [route] : []);
@@ -1422,6 +1434,7 @@ const DataBus: React.FC = () => {
       <Iec104BatchRouteModal
         source={iec104Batch.source}
         sourceTags={iec104Batch.sourceTags}
+        template={iec104Batch.template}
         destination={iec104Batch.destination}
         connections={selectableConnections}
         points={iec104Batch.points}

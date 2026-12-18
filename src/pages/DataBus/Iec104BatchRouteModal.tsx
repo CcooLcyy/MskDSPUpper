@@ -5,7 +5,7 @@ import { Alert, Button, Checkbox, Flex, InputNumber, Modal, Select, Space, Table
 import type { ColumnsType } from 'antd/es/table';
 import type { DcConnectionInfo, DcRoute, Iec104Point } from '../../adapters';
 import { MAX_IOA } from '../IEC104/ioa-category';
-import { planIec104BatchRoutes, type Iec104BatchRow } from './iec104-batch-routes';
+import { planIec104BatchRoutes, type Iec104BatchRow, type Iec104BatchTemplate } from './iec104-batch-routes';
 
 export type Iec104BatchCreateRequest = {
   deviceIds: number[];
@@ -18,6 +18,7 @@ export type Iec104BatchCreateRequest = {
 type Props = {
   source: DcConnectionInfo;
   sourceTags: readonly string[];
+  template: Iec104BatchTemplate | null;
   destination: DcConnectionInfo;
   connections: readonly DcConnectionInfo[];
   points: readonly Pick<Iec104Point, 'tag' | 'ioa'>[];
@@ -58,11 +59,12 @@ const validIoa = (value: number | null): value is number =>
   value !== null && Number.isInteger(value) && value >= 1 && value <= MAX_IOA;
 
 export function Iec104BatchRouteModal({
-  source, sourceTags, destination, connections, points, existingRoutes, routeReadState, allConnTags, failedTagIds, loadTags, onCancel, onCreate,
+  source, sourceTags, template, destination, connections, points, existingRoutes, routeReadState, allConnTags, failedTagIds, loadTags, onCancel, onCreate,
 }: Props) {
   const [otherIds, setOtherIds] = useState<number[]>([]);
-  const [firstIoa, setFirstIoa] = useState<number | null>(null);
-  const [stride, setStride] = useState<number | null>(sourceTags.length);
+  const [selectedIoa, setSelectedIoa] = useState<number | null>(null);
+  const firstIoa = template?.firstIoa ?? selectedIoa;
+  const [stride, setStride] = useState<number | null>(template?.defaultStride ?? sourceTags.length);
   const [startIoas, setStartIoas] = useState<ReadonlyMap<number, number>>(() => new Map());
   const [connectionSearch, setConnectionSearch] = useState('');
   const [skipMissing, setSkipMissing] = useState(false);
@@ -89,11 +91,11 @@ export function Iec104BatchRouteModal({
   const matchedOptions = connectionOptions.filter((option) => option.label.toLowerCase().includes(normalizedSearch));
   const matchedIds = new Set(matchedOptions.map((option) => option.value));
   const selectedOtherIds = new Set(otherIds);
-  const ioaOptions = useMemo(() => [...points]
+  const ioaOptions = useMemo(() => template ? [] : [...points]
     .filter((point) => validIoa(point.ioa))
     .sort((left, right) => left.ioa - right.ioa)
-    .map((point) => ({ label: `${formatIoa(point.ioa)} · ${point.tag}`, value: point.ioa })), [points]);
-  const firstIoaAvailable = ioaOptions.some(({ value }) => value === firstIoa);
+    .map((point) => ({ label: `${formatIoa(point.ioa)} · ${point.tag}`, value: point.ioa })), [points, template]);
+  const firstIoaAvailable = !!template || ioaOptions.some(({ value }) => value === firstIoa);
 
   const deviceIds = useMemo(() => [source.conn_id, ...otherIds], [source.conn_id, otherIds]);
   useEffect(() => { void loadTags(deviceIds); }, [deviceIds, loadTags]);
@@ -106,7 +108,7 @@ export function Iec104BatchRouteModal({
   }), [allConnTags, connectionsById, deviceIds, startIoas]);
   const { rows, totals, countsByDevice } = useMemo(() => {
     const planned = tagsReady && firstIoaAvailable && validIoa(firstIoa) && validIoa(stride)
-      ? planIec104BatchRoutes({ sourceTags, devices, destination, points, firstIoa, stride, existingRoutes })
+      ? planIec104BatchRoutes({ sourceTags, offsets: template?.offsets, devices, destination, points, firstIoa, stride, existingRoutes })
       : [];
     const totals = emptyCounts();
     const countsByDevice = new Map<number, Counts>();
@@ -117,7 +119,7 @@ export function Iec104BatchRouteModal({
       countsByDevice.set(row.connId, counts);
     }
     return { rows: planned, totals, countsByDevice };
-  }, [destination, devices, existingRoutes, firstIoa, firstIoaAvailable, points, sourceTags, stride, tagsReady]);
+  }, [destination, devices, existingRoutes, firstIoa, firstIoaAvailable, points, sourceTags, stride, tagsReady, template]);
   const missingCount = totals['missing-source'] + totals['missing-target'];
   const canSubmit = !routeReadState && rows.length > 0 && totals.ready > 0 && totals.conflict === 0 && (missingCount === 0 || skipMissing);
 
@@ -292,8 +294,8 @@ export function Iec104BatchRouteModal({
           />
         </Flex>
         <Flex vertical gap={4} flex="1 1 230px">
-          <Text strong>104 起始点</Text>
-          <Select<number>
+          <Text strong>{template ? '样板起始 IOA（最小地址）' : '104 起始点'}</Text>
+          {template ? <Text>{formatIoa(template.firstIoa)}</Text> : <Select<number>
             aria-label="104 起始点"
             showSearch={{ optionFilterProp: 'label' }}
             value={firstIoa ?? undefined}
@@ -301,8 +303,8 @@ export function Iec104BatchRouteModal({
             disabled={submitting}
             placeholder="选择点表中的已有点"
             status={firstIoa !== null && !firstIoaAvailable ? 'error' : undefined}
-            onChange={(value) => { setFirstIoa(value); resetPreviewDecision(); }}
-          />
+            onChange={(value) => { setSelectedIoa(value); resetPreviewDecision(); }}
+          />}
         </Flex>
         <Flex vertical gap={4}>
           <Text strong>设备 IOA 步长</Text>
@@ -317,7 +319,10 @@ export function Iec104BatchRouteModal({
         action={<Button size="small" onClick={() => void loadTags(failedIds)}>重试</Button>} />}
       {firstIoa !== null && !firstIoaAvailable && <Alert type="error" showIcon title="起始点已从 104 点表移除，请重新选择。" />}
       {error && <div ref={errorMessage} tabIndex={-1}><Alert type="error" showIcon title={error} /></div>}
-      <Text type="secondary">按表中顺序分配地址。每台设备内部沿用样板点位顺序，单台起始 IOA 留空时按步长计算。</Text>
+      <Text type="secondary">
+        {template ? '沿用样板配对，保留各目标点相对最小 IOA 的地址偏移。' : '按源点顺序连续分配地址。'}
+        单台起始 IOA 留空时按设备顺序和步长计算。
+      </Text>
       <Tabs size="small" items={[
         {
           key: 'devices', label: `设备顺序（${deviceRows.length}）`,
@@ -328,7 +333,7 @@ export function Iec104BatchRouteModal({
           key: 'details', label: `映射明细（${rows.length}）`,
           children: <Table size="small" rowKey={(row) => `${row.connId}:${row.sourceTag}`}
             columns={detailColumns} dataSource={rows} scroll={{ x: 680 }} pagination={pageOptions}
-            locale={{ emptyText: tagsReady ? '请选择 104 起始点并填写设备 IOA 步长' : '等待获取设备标签' }} />,
+            locale={{ emptyText: !tagsReady ? '等待获取设备标签' : template ? '请填写设备 IOA 步长' : '请选择 104 起始点并填写设备 IOA 步长' }} />,
         },
       ]} />
       {totals.conflict > 0 && <Alert type="error" showIcon
