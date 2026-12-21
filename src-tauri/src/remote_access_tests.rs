@@ -64,6 +64,10 @@ impl RemoteAccessService for Platform {
                 let _ = tx.send(Err(Status::unavailable("设备当前离线"))).await;
                 return;
             }
+            if mode == 16 {
+                let _ = tx.send(Err(Status::not_found("设备未开放指定服务"))).await;
+                return;
+            }
             if mode == 4 {
                 tx.send(Ok(frame(Payload::Data(vec![1])))).await.unwrap();
                 return;
@@ -198,12 +202,20 @@ pub(crate) async fn interruptible_remote_device(
     address: String,
     mode: u8,
 ) -> (Arc<RemoteConnection>, impl Fn() -> usize, Arc<Notify>, impl Drop) {
+    let (remote, opens, interrupt, server) = recorded_remote_device(address, mode).await;
+    (remote, move || opens.lock().len(), interrupt, server)
+}
+
+pub(crate) async fn recorded_remote_device(
+    address: String,
+    mode: u8,
+) -> (Arc<RemoteConnection>, Arc<parking_lot::Mutex<Vec<TunnelOpen>>>, Arc<Notify>, impl Drop) {
     let (endpoint, platform, server) =
         serve_platform(Platform { relay: Some(address), ..Platform::default() }, mode).await;
     let auth = Arc::new(PlatformAuthManager::test_session(endpoint));
     let remote = RemoteConnection::new(device(), auth).unwrap();
     let interrupt = platform.revoke.clone();
-    (remote, move || platform.opens.lock().len(), interrupt, server)
+    (remote, platform.opens, interrupt, server)
 }
 
 #[tokio::test]

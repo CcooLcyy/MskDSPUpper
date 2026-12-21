@@ -1,8 +1,13 @@
 import { isValidIpv4Address } from '../../utils/network.ts';
 
-export interface DirectCellularTarget {
-  manager_addr: string;
-  revision: string;
+export type CellularTarget =
+  | { mode: 'direct'; manager_addr: string; revision: string }
+  | { mode: 'remote'; endpoint: string; device_id: string; display_name: string; revision: string };
+
+export function cellularDraftScope(target: CellularTarget): string {
+  return target.mode === 'remote'
+    ? JSON.stringify(['remote', target.endpoint, target.device_id])
+    : JSON.stringify(['direct', target.manager_addr]);
 }
 
 export interface CellularConfigValues {
@@ -45,7 +50,8 @@ export function prepareCellularSave(
 ): { request: CellularSaveRequest } | { error: string } {
   if (draft.baseRevision !== config.revision) return { error: '配置已变化，请核对设备配置后保留或放弃草稿' };
 
-  const values = { ...draft.values, apn: draft.values.apn.trim(), probe_address: draft.values.probe_address.trim() };
+  const { enabled, apn, probe_address, probe_port } = draft.values;
+  const values = { enabled, apn: apn.trim(), probe_address: probe_address.trim(), probe_port };
   if (values.enabled && !values.apn) return { error: '启用拨号前请输入 APN' };
   if (values.apn && !/^[a-zA-Z0-9](?:[a-zA-Z0-9._-]{0,97}[a-zA-Z0-9])?$/.test(values.apn)) {
     return { error: 'APN 最长 99 个字符，须以英文字母或数字开头和结尾，可包含点、连字符和下划线' };
@@ -65,11 +71,11 @@ export function prepareCellularSave(
 }
 
 export function isCurrentCellularResult(
-  issued: DirectCellularTarget,
-  current: DirectCellularTarget | null,
+  issued: CellularTarget,
+  current: CellularTarget | null,
   issuedOperation: number,
   currentOperation: number,
 ): boolean {
   return current !== null && issuedOperation === currentOperation
-    && issued.manager_addr === current.manager_addr && issued.revision === current.revision;
+    && issued.revision === current.revision && cellularDraftScope(issued) === cellularDraftScope(current);
 }

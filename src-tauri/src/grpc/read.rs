@@ -94,7 +94,7 @@ impl Service<http::Request<Body>> for ReadChannel {
     }
 }
 
-pub(super) struct ReadSession<'a> {
+pub(crate) struct ReadSession<'a> {
     manager: &'a ConnectionManager,
     module: &'static str,
     generation: u64,
@@ -159,22 +159,37 @@ impl<'a> ReadSession<'a> {
 
     pub(super) async fn open(manager: &'a ConnectionManager, module: &'static str) -> Result<Self> {
         let generation = manager.runtime_generation();
-        let (direct_addr, channel) = if manager.is_remote() {
-            let remote = manager.remote_service(generation, module).await?;
-            (None, ReadTarget::Remote(remote))
-        } else {
-            let addr = direct_address(manager, module).ok_or_else(|| {
-                anyhow::anyhow!("模块 {module} 地址未知，请先刷新运行信息")
-            })?;
-            let channel = manager.get_channel(&addr).await?;
-            (Some(addr), ReadTarget::Direct(channel))
-        };
+        if manager.is_remote() {
+            return Self::open_remote(manager, module, generation).await;
+        }
+        let addr = direct_address(manager, module).ok_or_else(|| {
+            anyhow::anyhow!("模块 {module} 地址未知，请先刷新运行信息")
+        })?;
+        let channel = manager.get_channel(&addr).await?;
         let session = Self {
             manager,
             module,
             generation,
-            direct_addr,
-            channel: Arc::new(Mutex::new(channel)),
+            direct_addr: Some(addr),
+            channel: Arc::new(Mutex::new(ReadTarget::Direct(channel))),
+        };
+        session.ensure_current()?;
+        Ok(session)
+    }
+
+    /// 只接受已核对设备的远程代次，切换到其他设备或直连时禁止重新选路。
+    pub(crate) async fn open_remote(
+        manager: &'a ConnectionManager,
+        module: &'static str,
+        generation: u64,
+    ) -> Result<Self> {
+        let remote = manager.remote_service(generation, module).await?;
+        let session = Self {
+            manager,
+            module,
+            generation,
+            direct_addr: None,
+            channel: Arc::new(Mutex::new(ReadTarget::Remote(remote))),
         };
         session.ensure_current()?;
         Ok(session)
@@ -198,6 +213,19 @@ impl<'a> ReadSession<'a> {
                 Ok(remote.channel.clone())
             }
         }
+    }
+
+    /// 仅用于无副作用的单响应查询，允许同一会话的并发查询复用远程通道。
+    pub(crate) async fn read_only<Q: Clone, R, F>(
+        &self,
+        method: &'static str,
+        request: Q,
+        call: impl Fn(Channel, Q) -> F,
+    ) -> Result<R>
+    where
+        F: Future<Output = Result<Response<R>, Status>>,
+    {
+        Ok(self.invoke(method, request, None, call).await?.into_inner())
     }
 
     fn entry<T>(&self, method: &'static str, f: impl FnOnce(&mut Entry) -> T) -> Result<T> {
@@ -301,7 +329,7 @@ where
     F: Future<Output = Result<Response<R>, Status>>,
 {
     let session = ReadSession::open(manager, module).await?;
-    Ok(session.invoke(method, request, None, call).await?.into_inner())
+    session.read_only(method, request, call).await
 }
 
 macro_rules! read_rpc {

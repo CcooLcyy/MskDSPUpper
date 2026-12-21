@@ -87,6 +87,7 @@ fn main() {
                 proto_dir.join("DataCenter.proto"),
                 proto_dir.join("ModbusRTU.proto"),
                 proto_dir.join("AGC.proto"),
+                proto_dir.join("CellularDialer.proto"),
             ],
             &[&proto_dir],
         )

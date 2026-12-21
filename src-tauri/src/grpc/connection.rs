@@ -36,6 +36,8 @@ pub(crate) struct ConnectionTarget {
     pub manager_addr: String,
     pub remote: Option<Arc<RemoteConnection>>,
     pub revision: u64,
+    /// 在设备选择锁内获取，供后续远程通道获取和重读固定本次请求的设备。
+    pub generation: u64,
     pub changes: watch::Receiver<u64>,
 }
 
@@ -101,6 +103,7 @@ impl ConnectionManager {
             manager_addr: manager_addr.clone(),
             remote: remote.clone(),
             revision,
+            generation: self.runtime_generation(),
             changes,
         }
     }
@@ -381,7 +384,7 @@ impl ConnectionManager {
         Ok(channel.channel.clone())
     }
 
-    pub(super) async fn remote_service(
+    pub(crate) async fn remote_service(
         &self,
         generation: u64,
         service: &str,

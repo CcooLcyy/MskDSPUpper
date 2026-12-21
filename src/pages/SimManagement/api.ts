@@ -1,7 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { CellularConfig, CellularSaveRequest, DirectCellularTarget } from './model';
-
-export type CellularTarget = { mode: 'direct'; target: DirectCellularTarget } | { mode: 'remote' };
+import type { CellularConfig, CellularSaveRequest, CellularTarget } from './model';
 
 export interface CellularStatus {
   phase: number;
@@ -39,9 +37,9 @@ export interface CellularRead {
 }
 
 export const getCellularTarget = () => invoke<CellularTarget>('get_cellular_target');
-export const readCellularDialer = (target: DirectCellularTarget) =>
+export const readCellularDialer = (target: CellularTarget) =>
   invoke<CellularRead>('read_cellular_dialer', { target });
-export const saveCellularDialer = (target: DirectCellularTarget, request: CellularSaveRequest) =>
+export const saveCellularDialer = (target: CellularTarget, request: CellularSaveRequest) =>
   invoke<CellularConfig>('save_cellular_dialer', { target, request });
 
 export function asCellularError(error: unknown): CellularError {

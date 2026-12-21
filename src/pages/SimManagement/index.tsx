@@ -1,19 +1,19 @@
-import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Alert, Button, Card, Descriptions, Flex, Form, Input, InputNumber, Space, Spin, Switch, Tag, Typography } from 'antd';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Alert, App, Button, Card, Descriptions, Flex, Form, Input, InputNumber, Space, Spin, Switch, Tag, Typography } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
-import { Link } from 'react-router-dom';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { ConfigDraftContext } from '../../drafts/config-drafts';
 import { useAppMode } from '../../offline/app-mode-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { createReadConfirmations } from '../../utils/read-confirmations';
 import {
   asCellularError, getCellularTarget, readCellularDialer, saveCellularDialer,
-  type CellularError, type CellularRead, type CellularTarget,
+  type CellularError, type CellularRead,
 } from './api';
 import CellularStatusCard from './CellularStatusCard';
 import {
-  createCellularDraft, isCurrentCellularResult, matchesCellularConfig, prepareCellularSave,
-  type CellularConfigValues, type CellularDraft, type DirectCellularTarget,
+  cellularDraftScope, createCellularDraft, isCurrentCellularResult, matchesCellularConfig, prepareCellularSave,
+  type CellularConfigValues, type CellularDraft, type CellularSaveRequest, type CellularTarget,
 } from './model';
 
 const PAGE = '/sim-management';
@@ -21,7 +21,7 @@ const DRAFT_KEY = 'cellular-config';
 const POLL_INTERVAL_MS = 4000;
 
 function CellularConnectionError({ error }: { error: CellularError }) {
-  const warning = ['unsupported', 'not_running', 'no_endpoint'].includes(error.code);
+  const warning = ['unsupported', 'not_running', 'no_endpoint', 'service_unavailable', 'save_uncertain'].includes(error.code);
   return <Alert type={warning ? 'warning' : 'error'} showIcon title={error.message} />;
 }
 
@@ -30,12 +30,14 @@ function CellularDevice({
   connection,
   onTargetChanged,
 }: {
-  target: DirectCellularTarget;
+  target: CellularTarget;
   connection: ReturnType<typeof getModuleOpsConnectionChange>;
   onTargetChanged: () => void;
 }) {
+  const { modal: appModal } = App.useApp();
+  const modal = useMemo(() => createReadConfirmations(appModal), [appModal]);
   const { store } = useContext(ConfigDraftContext);
-  const draftScope = JSON.stringify(['direct', target.manager_addr]);
+  const draftScope = cellularDraftScope(target);
   const [draft, setDraft] = useState(() => store.read<CellularDraft>(draftScope, PAGE, DRAFT_KEY));
   const [snapshot, setSnapshot] = useState<CellularRead | null>(null);
   const [readError, setReadError] = useState<CellularError | null>(null);
@@ -43,11 +45,12 @@ function CellularDevice({
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const active = useRef(false);
-  const reading = useRef(false);
+  const reading = useRef<number | null>(null);
   const writing = useRef(false);
   const operation = useRef(0);
   const config = snapshot?.config && 'Ok' in snapshot.config ? snapshot.config.Ok : null;
   const status = snapshot?.status && 'Ok' in snapshot.status ? snapshot.status.Ok : null;
+  useLayoutEffect(() => modal.invalidate, [modal, config?.revision, draft]);
 
   const current = useCallback((issued: number) => {
     const selected = active.current && connection === getModuleOpsConnectionChange() ? target : null;
@@ -61,13 +64,17 @@ function CellularDevice({
 
   const refresh = useCallback(async () => {
     const issued = operation.current;
-    if (reading.current || writing.current || !current(issued)) return;
-    reading.current = true;
+    // 保存前的慢查询不能阻塞保存后的读回，也不能解锁新查询。
+    if (reading.current === issued || writing.current || !current(issued)) return;
+    reading.current = issued;
     try {
       const result = await readCellularDialer(target);
       if (!current(issued)) return;
       const retained = store.read<CellularDraft>(draftScope, PAGE, DRAFT_KEY);
-      if (retained && 'Ok' in result.config && matchesCellularConfig(result.config.Ok, retained.values)) clearDraft();
+      if (retained && 'Ok' in result.config && matchesCellularConfig(result.config.Ok, retained.values)) {
+        clearDraft();
+        setSaveError(previous => previous?.code === 'save_uncertain' ? null : previous);
+      }
       setReadError(null);
       setSnapshot(result);
     } catch (error) {
@@ -77,7 +84,7 @@ function CellularDevice({
       setSnapshot(null);
       setReadError(failure);
     } finally {
-      reading.current = false;
+      if (reading.current === issued) reading.current = null;
     }
   }, [clearDraft, current, draftScope, onTargetChanged, store, target]);
 
@@ -105,7 +112,7 @@ function CellularDevice({
     setDraft(next);
   }
 
-  async function submit() {
+  function submit() {
     if (!config || !draft || writing.current || !current(operation.current)) return;
     const result = prepareCellularSave(config, draft);
     if ('error' in result) {
@@ -113,13 +120,38 @@ function CellularDevice({
       return;
     }
 
+    if (target.mode === 'direct') {
+      void save(result.request);
+      return;
+    }
+    const next = result.request.config;
+    const impact = config.enabled
+      ? next.enabled ? '保存后将重拨，专网业务可能短暂中断。' : '停用拨号会断开专网，相关业务将中断。'
+      : next.enabled ? '保存后将启用蜂窝拨号。' : '仅保存配置，蜂窝拨号保持停用。';
+    modal.confirm({
+      title: '确认远程保存拨号配置',
+      content: <Flex vertical gap={8}>
+        <Typography.Text strong>{target.display_name}（{target.device_id}）</Typography.Text>
+        <div>专网 APN：{next.apn || '未配置'}</div>
+        <div>探测目标：{next.probe_address ? `${next.probe_address}:${next.probe_port}` : '未配置'}</div>
+        <Typography.Text type={config.enabled ? 'warning' : undefined}>{impact}</Typography.Text>
+      </Flex>,
+      okText: '保存并应用',
+      cancelText: '取消',
+      okButtonProps: { danger: config.enabled && !next.enabled },
+      onOk: () => save(result.request),
+    });
+  }
+
+  async function save(request: CellularSaveRequest) {
+    if (writing.current || !current(operation.current)) return;
     const issued = ++operation.current;
     writing.current = true;
     setSaving(true);
     setSaved(false);
     setSaveError(null);
     try {
-      const savedConfig = await saveCellularDialer(target, result.request);
+      const savedConfig = await saveCellularDialer(target, request);
       if (!current(issued)) return;
       clearDraft();
       setSnapshot(previous => previous && ({ ...previous, config: { Ok: savedConfig } }));
@@ -127,7 +159,11 @@ function CellularDevice({
     } catch (error) {
       if (!current(issued)) return;
       const failure = asCellularError(error);
-      if (failure.code === 'target_changed') onTargetChanged();
+      if (failure.code === 'target_changed') {
+        active.current = false;
+        onTargetChanged();
+        return;
+      }
       setSaveError(failure);
     } finally {
       writing.current = false;
@@ -147,10 +183,14 @@ function CellularDevice({
   return <>
     <Card size="small">
       <Flex justify="space-between" align="center" gap={12} wrap>
-        <Space wrap><Tag color="blue">直连</Tag><Typography.Text copyable>{target.manager_addr}</Typography.Text></Space>
+        {target.mode === 'remote'
+          ? <Space wrap><Tag color="blue">平台远程</Tag><Typography.Text strong>{target.display_name}</Typography.Text>
+            <Typography.Text copyable>{target.device_id}</Typography.Text></Space>
+          : <Space wrap><Tag color="blue">直连</Tag><Typography.Text copyable>{target.manager_addr}</Typography.Text></Space>}
         <Button icon={<ReloadOutlined />} onClick={() => void refresh()} disabled={saving}>刷新</Button>
       </Flex>
     </Card>
+    {!config && saveError && <CellularConnectionError error={saveError} />}
     {readError && <CellularConnectionError error={readError} />}
     {!snapshot && !readError && <Card size="small"><Spin /> 正在读取下位机拨号配置与状态</Card>}
     {statusError && <CellularConnectionError error={statusError} />}
@@ -172,7 +212,7 @@ function CellularDevice({
           { key: 'apn', label: '已保存 APN', children: config.apn || '未配置' },
           { key: 'probe', label: '已保存探测目标', children: config.probe_address ? `${config.probe_address}:${config.probe_port}` : '未配置' },
         ]} />
-        <Form layout="vertical" onFinish={() => void submit()} disabled={saving} style={{ maxWidth: 600 }}>
+        <Form layout="vertical" onFinish={submit} disabled={saving} style={{ maxWidth: 600 }}>
           <Form.Item label="启用蜂窝拨号" htmlFor="cellular-enabled">
             <Switch id="cellular-enabled" checked={values.enabled} onChange={enabled => changeDraft({ ...values, enabled })} />
           </Form.Item>
@@ -224,11 +264,9 @@ function SimManagementView() {
     {!selected && <Card size="small"><Spin /> 正在确认当前下位机连接</Card>}
     {selected?.error && <Alert type="error" showIcon title={selected.error.message}
       action={<Button size="small" onClick={reloadTarget}>重试</Button>} />}
-    {selected?.target?.mode === 'remote' && <Alert type="info" showIcon
-      title="SIM卡管理需要直连下位机" action={<Link to="/module-ops">前往模块运维</Link>} />}
-    {selected?.target?.mode === 'direct' && <CellularDevice
-      key={JSON.stringify([connection.revision, reload, selected.target.target])}
-      target={selected.target.target} connection={connection} onTargetChanged={reloadTarget} />}
+    {selected?.target && <CellularDevice
+      key={JSON.stringify([connection.revision, reload, selected.target])}
+      target={selected.target} connection={connection} onTargetChanged={reloadTarget} />}
   </Flex>;
 }
 
