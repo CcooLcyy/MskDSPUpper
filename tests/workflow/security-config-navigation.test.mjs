@@ -98,14 +98,16 @@ test('纵密配置可以从侧边栏切换到独立页面', () => {
   assert.match(scriptText, /begin_step 'ppp0_wait' 'PPP 链路'/);
   assert.match(scriptText, /write_step_status 'waiting' '等待 ppp0 IPv4 地址'/);
   assert.match(scriptText, /begin_step 'save_config' '配置保存'/);
-  assert.match(scriptText, /local interval_seconds=5/);
+  assert.match(scriptText, /WATCH_PPP=0\s+PPP_POLL_SECONDS=5/);
+  assert.match(scriptText, /WATCH_PPP=1\s+PPP_POLL_SECONDS=1/);
+  assert.equal(scriptText.match(/sleep "\\\$\{PPP_POLL_SECONDS\}"/g)?.length, 2, '初始等待和重拨共用观察间隔');
   assert.match(scriptText, /while true/);
   assert.match(scriptText, /iptables -t nat -I PREROUTING 1 -i ppp0/);
   assert.match(scriptText, /remove_managed_dnat_rule/);
   assert.match(scriptText, /--to-destination "\\\$\{LOCAL_SECURITY_ADDRESS\}"/);
   assert.doesNotMatch(scriptText, /-m comment|DNAT_COMMENT/);
   assert.match(scriptText, /net\.netfilter\.nf_conntrack_generic_timeout=3/);
-  assert.match(scriptText, /sleep 30/);
+  assert.match(scriptText, /if \[\[ "\\\$\{WATCH_PPP\}" == '0' \]\]; then\s+sleep 30/, '只有手工运行才同步等待 30 秒');
   assert.match(scriptText, /net\.netfilter\.nf_conntrack_generic_timeout=600/);
   assert.match(scriptText, /LOCAL_RTU_ADDRESS=\\\$\{LOCAL_RTU_ADDRESS\}/);
   assert.match(scriptText, /REMOTE_GATEWAY_ADDRESS=\\\$\{REMOTE_GATEWAY_ADDRESS\}/);

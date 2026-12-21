@@ -89,14 +89,17 @@ readonly STATUS_LOG="\${STATUS_DIR}/steps.log"
 readonly STATUS_CURRENT="\${STATUS_DIR}/current"
 
 WATCH_PPP=0
+PPP_POLL_SECONDS=5
 if [[ "$#" -gt 1 || ( "$#" -eq 1 && "\${1:-}" != '--watch-ppp' ) ]]; then
   echo '参数无效：仅支持 --watch-ppp' >&2
   exit 2
 fi
 if [[ "\${1:-}" == '--watch-ppp' ]]; then
   WATCH_PPP=1
+  PPP_POLL_SECONDS=1
 fi
 CONNTRACK_TIMEOUT_PENDING_RESTORE=0
+CONNTRACK_RESTORE_AT_CS=0
 
 write_step_status() {
   local status="$1"
@@ -212,32 +215,31 @@ ip addr replace "\${LOCAL_RTU_ADDRESS}/32" dev eth0.108
 ip route replace "\${REMOTE_RTU_ADDRESS}/32" via 192.168.8.220 dev eth0.108 src "\${LOCAL_RTU_ADDRESS}" onlink
 complete_step '108 本地 RTU 链路配置完成'
 
-get_ppp0_ipv4() {
-  local details
-  if ip link show dev ppp0 >/dev/null 2>&1; then
-    details="$(ip -4 -o addr show dev ppp0 2>/dev/null)" || return 0
-    printf '%s\\n' "\${details}" | awk 'NR == 1 { split($4, fields, "/"); print fields[1]; exit }'
+# 从同一条地址记录读取接口编号和 IPv4，避免把旧地址与刚重建的接口拼在一起。
+read_ppp0_snapshot() {
+  local details link device family address
+  next_link_key=''
+  next_address=''
+  details="$(ip -4 -o addr show dev ppp0 2>/dev/null)" || return 0
+  read -r link device family address _ <<< "\${details}"
+  if [[ "$link" =~ ^[0-9]+:$ && "$device" == 'ppp0' && "$family" == 'inet' && -n "$address" ]]; then
+    next_link_key="\${link%:}"
+    next_address="\${address%%/*}"
   fi
-  return 0
-}
-
-get_ppp0_link_key() {
-  ip -o link show dev ppp0 2>/dev/null | awk 'NR == 1 { sub(/:$/, "", $1); print $1; exit }' || true
 }
 
 # 首次应用等待 PPP；服务模式完成后继续观察重拨。
 wait_for_ppp0_ipv4() {
-  local interval_seconds=5
   write_step_status 'waiting' '等待 ppp0 IPv4 地址'
 
   while true; do
-    local address
-    address="$(get_ppp0_ipv4)"
-    if [[ -n "\${address}" ]]; then
-      printf '%s\\n' "\${address}"
+    read_ppp0_snapshot
+    if [[ -n "\${next_address}" ]]; then
+      PPP0_ADDRESS="\${next_address}"
+      PPP0_LINK_KEY="\${next_link_key}"
       return 0
     fi
-    sleep "\${interval_seconds}"
+    sleep "\${PPP_POLL_SECONDS}"
   done
 }
 
@@ -306,14 +308,15 @@ EOF
 }
 
 apply_ppp_business_network() {
-  recover_pending_nat
-  record_pending_nat
   begin_step 'remote_security_route' '远程纵密路由' '配置远程纵密经 ppp0 的路由'
   ip route replace "\${REMOTE_SECURITY_ADDRESS}/32" dev ppp0
   ip route replace default dev ppp0 table 18685 metric 10
   complete_step '远程纵密路由配置完成'
 
   begin_step 'dnat' 'DNAT 规则' '清理旧规则并插入 ppp0 入站 DNAT'
+  # 路由就绪后再清理，避免重拨中路由更新失败时丢失上轮仍有效的 NAT 和恢复记录。
+  recover_pending_nat
+  record_pending_nat
   remove_managed_dnat_rule "\${PREVIOUS_PPP0_ADDRESS}" "\${PREVIOUS_LOCAL_SECURITY_ADDRESS}"
   remove_managed_dnat_rule "\${PPP0_ADDRESS}" "\${LOCAL_SECURITY_ADDRESS}"
   iptables -t nat -I PREROUTING 1 -i ppp0 -d "\${PPP0_ADDRESS}" -j DNAT --to-destination "\${LOCAL_SECURITY_ADDRESS}"
@@ -326,13 +329,22 @@ apply_ppp_business_network() {
   complete_step "SNAT 规则配置完成，当前 PPP 地址：\${PPP0_ADDRESS}，不限制协议和端口"
 }
 
-refresh_conntrack_timeout() {
+# Linux 启动时长精确到百分之一秒，避免设备校时或命令耗时改变恢复窗口。
+read_uptime_cs() {
+  local seconds hundredths
+  IFS='. ' read -r seconds hundredths _ < '/proc/uptime'
+  UPTIME_CS=$((10#$seconds * 100 + 10#$hundredths))
+}
+
+start_ppp_update() {
+  apply_ppp_business_network
   begin_step 'conntrack' '连接跟踪超时' '设置 3 秒并在 30 秒后恢复 600 秒'
   CONNTRACK_TIMEOUT_PENDING_RESTORE=1
   sysctl -w net.netfilter.nf_conntrack_generic_timeout=3
-  sleep 30
-  restore_conntrack_timeout
-  complete_step '连接跟踪超时已恢复为 600 秒'
+  if [[ "\${WATCH_PPP}" == '1' ]]; then
+    read_uptime_cs
+    CONNTRACK_RESTORE_AT_CS=$((UPTIME_CS + 3000))
+  fi
 }
 
 # 保存表单字段和本次 PPP 地址；后续重拨按这些地址精确替换旧业务规则。
@@ -358,45 +370,64 @@ EOF
   complete_step '纵密配置文件保存完成'
 }
 
+finish_ppp_update() {
+  # 窗口内掉线会将进度切到等待 PPP，恢复结果仍应记在连接跟踪步骤。
+  if [[ "\${CURRENT_STEP_ID}" != 'conntrack' ]]; then
+    begin_step 'conntrack' '连接跟踪超时' '恢复连接跟踪超时为 600 秒'
+  fi
+  restore_conntrack_timeout
+  complete_step '连接跟踪超时已恢复为 600 秒'
+  save_configuration
+}
+
+report_ppp_wait() {
+  begin_step 'ppp0_wait' 'PPP 链路' 'PPP 链路断开，等待重新取得 IPv4 地址'
+  write_step_status 'waiting' 'PPP 链路断开，保留现有业务规则并等待恢复'
+}
+
 begin_step 'ppp0_wait' 'PPP 链路' '等待 ppp0 获取 IPv4 地址'
-PPP0_ADDRESS="$(wait_for_ppp0_ipv4)"
-PPP0_LINK_KEY="$(get_ppp0_link_key)"
+wait_for_ppp0_ipv4
 complete_step '已获取 ppp0 IPv4 地址'
-apply_ppp_business_network
-refresh_conntrack_timeout
-save_configuration
-
-echo "纵密业务网络配置已完成，目标设备：\${TARGET_DEVICE}"
-
-if [[ "\${WATCH_PPP}" == '1' ]]; then
-  echo '已启用 PPP 重拨监控，地址或接口恢复后同步更新业务路由与双向 NAT'
-  PPP0_WAS_DOWN=0
-  while true; do
-    sleep 5
-    next_address="$(get_ppp0_ipv4)"
-    next_link_key="$(get_ppp0_link_key)"
-    if [[ -z "\${next_address}" || -z "\${next_link_key}" ]]; then
-      if [[ "\${PPP0_WAS_DOWN}" == '0' ]]; then
-        begin_step 'ppp0_wait' 'PPP 链路' 'PPP 链路断开，等待重新取得 IPv4 地址'
-        write_step_status 'waiting' 'PPP 链路断开，保留现有业务规则并等待恢复'
-        echo 'PPP 链路断开，等待恢复'
-      fi
-      PPP0_WAS_DOWN=1
-      continue
-    fi
-    if [[ "\${PPP0_WAS_DOWN}" == '1' || "\${next_address}" != "\${PPP0_ADDRESS}" || "\${next_link_key}" != "\${PPP0_LINK_KEY}" ]]; then
-      begin_step 'ppp0_wait' 'PPP 链路' 'PPP 链路已恢复或地址发生变化，更新业务规则'
-      PPP0_ADDRESS="\${next_address}"
-      PPP0_LINK_KEY="\${next_link_key}"
-      complete_step "已获取 ppp0 IPv4 地址：\${PPP0_ADDRESS}"
-      apply_ppp_business_network
-      refresh_conntrack_timeout
-      save_configuration
-      PPP0_WAS_DOWN=0
-      echo "PPP 业务规则已更新，当前地址：\${PPP0_ADDRESS}"
-    fi
-  done
+start_ppp_update
+if [[ "\${WATCH_PPP}" == '0' ]]; then
+  sleep 30
+  finish_ppp_update
+  echo "纵密业务网络配置已完成，目标设备：\${TARGET_DEVICE}"
+  exit 0
 fi
+
+echo '已启用 PPP 重拨监控，每秒观察地址和接口，变化后立即更新业务路由与双向 NAT'
+PPP0_WAS_DOWN=0
+while true; do
+  sleep "\${PPP_POLL_SECONDS}"
+  read_ppp0_snapshot
+  if [[ -z "\${next_address}" || -z "\${next_link_key}" ]]; then
+    if [[ "\${PPP0_WAS_DOWN}" == '0' ]]; then
+      report_ppp_wait
+      echo 'PPP 链路断开，等待恢复'
+    fi
+    PPP0_WAS_DOWN=1
+  elif [[ "\${PPP0_WAS_DOWN}" == '1' || "\${next_address}" != "\${PPP0_ADDRESS}" || "\${next_link_key}" != "\${PPP0_LINK_KEY}" ]]; then
+    begin_step 'ppp0_wait' 'PPP 链路' 'PPP 链路已恢复或地址发生变化，更新业务规则'
+    PPP0_ADDRESS="\${next_address}"
+    PPP0_LINK_KEY="\${next_link_key}"
+    complete_step "已获取 ppp0 IPv4 地址：\${PPP0_ADDRESS}"
+    start_ppp_update
+    PPP0_WAS_DOWN=0
+    echo "PPP 业务规则已更新，当前地址：\${PPP0_ADDRESS}"
+  fi
+
+  # 先处理本轮变化以顺延截止时间。断线等待期间也要按时恢复系统参数。
+  if [[ "\${CONNTRACK_TIMEOUT_PENDING_RESTORE}" == '1' ]]; then
+    read_uptime_cs
+    if (( UPTIME_CS >= CONNTRACK_RESTORE_AT_CS )); then
+      finish_ppp_update
+      if [[ "\${PPP0_WAS_DOWN}" == '1' ]]; then
+        report_ppp_wait
+      fi
+    fi
+  fi
+done
 `;
 }
 
