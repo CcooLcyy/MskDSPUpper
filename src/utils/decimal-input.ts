@@ -40,6 +40,16 @@ export const isDecimalTextZero = (value: string): boolean => {
   return digits.length > 0 && [...digits].every((digit) => digit === '0');
 };
 
+/** 指令中超出 Decimal20 精度的非零数字不能在确认前被悄悄舍入。先用 getDecimalTextError 校验格式。 */
+export const isExactDecimal20 = (value: string): boolean => {
+  const match = DECIMAL_TEXT_PATTERN.exec(value);
+  if (!match) return false;
+  const fraction = match[3] ?? match[4] ?? '';
+  const digits = (match[2] ?? '') + fraction;
+  const exponent = Number((match[5] ?? '') + (match[6] ?? '0'));
+  return !/[1-9]/.test(digits.slice(Math.max(0, digits.length - fraction.length + exponent + 20)));
+};
+
 export const toLegacyDecimalNumber = (value: string): number => Number(value);
 
 export const roundDecimalUnitsHalfAway = (magnitude: bigint, divisor: bigint): bigint => {

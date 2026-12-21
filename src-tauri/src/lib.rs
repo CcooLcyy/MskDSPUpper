@@ -181,6 +181,7 @@ pub fn run() {
                 commands::modbus_rtu::modbus_rtu_stop_link,
                 commands::modbus_rtu::modbus_rtu_upsert_point_table,
                 commands::modbus_rtu::modbus_rtu_get_point_table,
+                commands::modbus_rtu_write::modbus_rtu_write_point,
                 commands::modbus_tcp::modbus_tcp_upsert_link,
                 commands::modbus_tcp::modbus_tcp_rename_link,
                 commands::modbus_tcp::modbus_tcp_get_link,

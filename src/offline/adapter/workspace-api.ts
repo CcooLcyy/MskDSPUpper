@@ -299,6 +299,7 @@ const UNSUPPORTED_METHODS = [
   'agcSetRemoteOperation',
   'avcSetRemoteOperation',
   'executeAgvcSetpoint',
+  'modbusRtuWritePoint',
   'reconnectLowerUpdateRuntime',
   'iec61850ImportScl',
   'iec61850ListModels',

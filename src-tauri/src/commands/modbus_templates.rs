@@ -57,7 +57,7 @@ struct Point {
 fn valid_text(value: &str, max: usize, empty: bool) -> bool {
     value.chars().count() <= max && !value.contains('\0') && (empty || !value.trim().is_empty())
 }
-fn valid_decimal(value: &str) -> bool {
+pub(super) fn valid_decimal(value: &str, require_exact: bool) -> bool {
     if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_whitespace) {
         return false;
     }
@@ -88,6 +88,13 @@ fn valid_decimal(value: &str) -> bool {
     let fractional = parts.get(1).map(|part| part.len()).unwrap_or(0);
     if !significant.is_empty() && significant.len() as i64 + exponent - fractional as i64 > 100 {
         return false;
+    }
+    // 模板允许按 Decimal20 规则舍入，手动写入则必须能精确表示已确认的工程量。
+    if require_exact && !significant.is_empty() {
+        let trailing_zeros = significant.len() - significant.trim_end_matches('0').len();
+        if fractional as i64 - exponent - trailing_zeros as i64 > 20 {
+            return false;
+        }
     }
     value
         .parse::<f64>()
@@ -197,7 +204,7 @@ pub(crate) fn validate_template(value: &Value) -> Result<(), String> {
             || point.source_page > 100000
             || ![&point.scale, &point.offset, &point.deadband]
                 .iter()
-                .all(|v| valid_decimal(v))
+                .all(|v| valid_decimal(v, false))
         {
             return Err(format!("Modbus 模板点位参数不合法：{}", point.tag));
         }

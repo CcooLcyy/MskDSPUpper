@@ -11,13 +11,16 @@ import * as routeDraft from '../../src/pages/DataBus/route-draft.ts';
 import * as tags from '../../src/pages/DataBus/tag-directory.ts';
 import * as pointValue from '../../src/utils/control-point-value.ts';
 import * as target from '../../src/utils/module-ops-connection.ts';
-import { formatErrorText } from '../../src/utils/runtime-restart.ts';
+import { formatErrorText, RUNNING_STATE } from '../../src/utils/runtime-restart.ts';
 import * as connectionReads from '../../src/utils/data-center-reads.ts';
 import * as confirmations from '../../src/utils/read-confirmations.ts';
+import * as writePoint from '../../src/pages/ModbusRTU/write-point.ts';
+import * as modbusRules from '../../src/pages/ModbusRTU/modbus-form-rules.ts';
+import { createModbusEngineeringFields } from '../../src/pages/ModbusRTU/modbus-decimal.ts';
 
 // 复用配置页及协议轮询用例的内存 TSX 夹具做法。保留页面真实处理器，只替换外部读取、组件和时钟。
-function fixture(t, page, reads, search = '') {
-  const filename = fileURLToPath(new URL('../../src/pages/' + page + '/index.tsx', import.meta.url));
+function fixture(t, page, reads, search = '', component = {}) {
+  const filename = fileURLToPath(new URL('../../src/pages/' + page + '/' + (component.file ?? 'index.tsx'), import.meta.url));
   const calls = [];
   const timers = new Set();
   const drafts = new Map();
@@ -71,7 +74,8 @@ function fixture(t, page, reads, search = '') {
   const modules = {
     react: hooks, 'react/jsx-runtime': { jsx, jsxs: jsx }, antd: widgets,
     'react-router-dom': { useSearchParams: () => [new URLSearchParams(search)] },
-    '../../adapters': { api }, '../../offline/app-mode-context': { useAppMode: () => ({ can: () => true }) },
+    '../../adapters': { api }, '../../../adapters': { api },
+    '../../offline/app-mode-context': { useAppMode: () => ({ can: () => true }) },
     '../../auth/platform-auth-api': { isPlatformDesktop: () => true },
     '../../drafts/config-drafts': { useConfigDraft: () => draft, useHasConfigDraft: () => drafts.size > 0 },
     '../../components/RemoteReadState': { default: 'RemoteReadState' },
@@ -86,6 +90,7 @@ function fixture(t, page, reads, search = '') {
       setTimeout: (fn) => { timers.add(fn); return fn; }, clearTimeout: (fn) => timers.delete(fn),
       addEventListener() {}, removeEventListener() {},
     },
+    ...component.modules,
   };
   const loaded = new Module(filename);
   loaded.require = (name) => modules[name] ?? {};
@@ -106,7 +111,7 @@ function fixture(t, page, reads, search = '') {
   const render = () => {
     cursor = 0;
     nodes = [];
-    const tree = loaded.exports.default();
+    const tree = loaded.exports.default(component.props);
     walk(page === 'AlertsLogs' ? tree.type() : tree);
     effects.splice(0).forEach((run) => run());
   };
@@ -129,6 +134,74 @@ function fixture(t, page, reads, search = '') {
 const connections = Array.from({ length: 60 }, (_, index) => ({
   conn_id: index + 1, module_name: 'ModbusRTU', conn_name: '逆变器' + (index + 1),
 }));
+
+// 让真实弹窗处理输入、批量选择、二次确认和重试，替换平台访问和设备写入。
+test('RTU 核对不下发，重复确认只发送一次，重试只发送所选失败项', async (t) => {
+  const point = {
+    ...modbusRules.createDefaultModbusPoint(1), tag: '加载速率', address: 20, function: 4,
+    ...createModbusEngineeringFields({ scale: '0.1', offset: '0', deadband: '0' }),
+  };
+  const links = connections.slice(0, 3).map(({ conn_id, conn_name }) => ({
+    conn_id, state: RUNNING_STATE, communication_state: 1,
+    config: { conn_name, device_id: conn_id, serial_port: 'RS485-1', transport_type: 2, address_base: 1 },
+  }));
+  const owner = { connName: links[0].config.conn_name, isCurrent: () => true };
+  const writes = [];
+  const ui = fixture(t, 'ModbusRTU', {
+    getModbusRtuTemplateContext: async conn_name => ({
+      link: links.find(row => row.config.conn_name === conn_name),
+      table: { conn_name, points: [point], revision: '1' }, runtime_generation: '9',
+    }),
+    modbusRtuWritePoint: async ({ conn_id, engineering_value }) => {
+      writes.push([conn_id, engineering_value]);
+      return { status: ['accepted', 'rejected', 'unknown', 'accepted'][writes.length - 1], reason: '', request_id: '' };
+    },
+  }, '', {
+    file: 'components/WritePointModal.tsx',
+    props: { links, link: links[0], point, owner, ready: true, revision: target.getModuleOpsConnectionChange().revision },
+    modules: {
+      '../../../offline/app-mode-context': { useAppMode: () => ({ desktopRuntime: false }) },
+      '../../../auth/platform-auth-context': { usePlatformAuth: () => ({ snapshot: {} }) },
+      '../../../offline/mode': { getAppMode: () => 'online' },
+      '../../../utils/data-center-reads': connectionReads, '../../../utils/module-ops-connection': target,
+      '../../../utils/runtime-restart': { formatErrorText, RUNNING_STATE },
+      '../modbus-form-rules': modbusRules, '../write-point': writePoint,
+    },
+  });
+  await ui.settle();
+  const action = () => ui.find('Modal').footer.props.children.at(-1).props;
+  assert.equal(action().disabled, true);
+  ui.find('Input').onChange({ target: { value: '100' } });
+  ui.find('Segmented').onChange('批量设置');
+  await ui.settle();
+  const selection = ui.find('Table').rowSelection;
+  assert.deepEqual(selection.selectedRowKeys, [1]);
+  selection.onChange([1, 2, 3]);
+  await ui.settle();
+  assert.equal(action().disabled, false);
+  action().onClick();
+  await ui.settle();
+  assert.equal(ui.find('Modal').title, '核对写入');
+  assert.deepEqual(writes, []);
+  const confirm = action();
+  confirm.onClick();
+  confirm.onClick();
+  await ui.settle();
+  assert.deepEqual(writes, [[1, '100'], [2, '100'], [3, '100']]);
+  const table = ui.find('Table');
+  const retry = table.dataSource.map(row => table.columns.at(-1).render(null, row).props.children
+    .find(child => child?.type === 'Button')?.props);
+  assert.deepEqual(retry.map(Boolean), [false, true, false]);
+  retry[1].onClick();
+  await ui.settle();
+  assert.equal(ui.find('Modal').title, '核对重试设备');
+  assert.deepEqual(ui.find('Table').dataSource.map(row => row.link.conn_id), [2]);
+  assert.equal(writes.length, 3);
+  action().onClick();
+  await ui.settle();
+  assert.deepEqual(writes, [[1, '100'], [2, '100'], [3, '100'], [2, '100']]);
+  assert.equal(ui.find('Table').dataSource.length, 3);
+});
 
 test('大站单次读取限制并发、保持顺序及部分失败，离开页面后停止派发后续连接', async () => {
   const pending = Promise.withResolvers();

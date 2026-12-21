@@ -47,6 +47,7 @@ import {
   readPlanDraftKey,
 } from '../modbus-form-rules';
 import { resolveModbusPointDecimalText } from '../modbus-decimal';
+import { isWritePoint } from '../write-point';
 
 const { Text } = Typography;
 
@@ -101,6 +102,7 @@ interface Props {
   onReadPlanSave: (readPlan: ModbusReadPlan) => Promise<boolean>;
   onAdd: () => void;
   onApplyTemplate?: () => void;
+  onWrite?: (point: ModbusPoint) => void;
   onEdit: (index: number) => void;
   onCopy: (index: number) => void;
   onDelete: (index: number) => void;
@@ -181,6 +183,7 @@ const PointTable: React.FC<Props> = ({
   onReadPlanSave,
   onAdd,
   onApplyTemplate,
+  onWrite,
   onEdit,
   onCopy,
   onDelete,
@@ -470,10 +473,16 @@ const PointTable: React.FC<Props> = ({
       render: (_value: string, record: ModbusPoint) =>
         formatDecimalDisplay(resolveModbusPointDecimalText(record, 'deadband')),
     };
+    const writeButton = (point: ModbusPoint) => onWrite && isWritePoint(point) ? (
+      <Tooltip title={runtimeRunning ? '设置当前或多台设备的写点' : '请先启动连接轮询'}>
+        <span><Button type="link" size="small" aria-label={`设置写点 ${point.tag}`}
+          disabled={actionsDisabled || !runtimeRunning} onClick={() => onWrite(point)}>设置</Button></span>
+      </Tooltip>
+    ) : null;
     const actionColumn = {
       title: '操作',
       key: 'action',
-      width: 112,
+      width: onWrite ? 166 : 112,
       fixed: 'right' as const,
       render: (_value: unknown, record: ModbusPoint) => {
         const originalIndex = points.indexOf(record);
@@ -482,6 +491,7 @@ const PointTable: React.FC<Props> = ({
         }
         return (
           <Space size={4}>
+            {writeButton(record)}
             <Tooltip title="编辑点位">
               <Button
                 type="text"
@@ -528,6 +538,10 @@ const PointTable: React.FC<Props> = ({
         realtimeValueColumn,
         realtimeTimestampColumn,
         realtimeQualityColumn,
+        ...(onWrite ? [{
+          title: '操作', key: 'write', width: 76, fixed: 'right' as const,
+          render: (_: unknown, record: ModbusPoint) => writeButton(record),
+        }] : []),
       ];
     }
 
@@ -545,6 +559,8 @@ const PointTable: React.FC<Props> = ({
     ];
   }, [
     actionsDisabled,
+    runtimeRunning,
+    onWrite,
     observeTag,
     points,
     realtimeByTag,

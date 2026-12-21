@@ -109,6 +109,7 @@ import type {
   ModbusMqttConfigStatus,
   ModbusPoint,
   ModbusPointTable,
+  ModbusRtuWriteResult,
   ModbusUpdateConfigResponse,
   ModbusTcpLinkConfig,
   ModbusTcpLinkInfo,
@@ -1740,6 +1741,11 @@ export const browserApi: typeof tauriApi = {
   },
   modbusRtuGetPointTable: async (connName: string) =>
     clone({ revision: '1', template_bindings_json: '', ...(modbusTables.get(connName) ?? { conn_name: connName, points: [] }) }),
+  modbusRtuWritePoint: async (): Promise<ModbusRtuWriteResult> => ({
+    status: 'not_sent',
+    reason: '浏览器开发模式未连接下位机，未发送写点命令。请在桌面上位机中执行。',
+    request_id: '',
+  }),
 
   modbusTcpUpsertLink: async (config: ModbusTcpLinkConfig, createOnly: boolean) =>
     upsertByName(modbusTcpLinks, config.conn_name, createOnly, (connId, previous) => ({

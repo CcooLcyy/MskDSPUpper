@@ -110,6 +110,8 @@ import type {
   ModbusMqttConfigStatus,
   ModbusPoint,
   ModbusPointTable,
+  ModbusRtuWriteInput,
+  ModbusRtuWriteResult,
   ModbusUpdateConfigResponse,
   WorkspaceSummary,
   ModbusTcpLinkConfig,
@@ -471,6 +473,8 @@ export const api = {
     invoke<void>('modbus_rtu_upsert_point_table', { connName, points, replace, expectedRevision: options?.expected_revision, templateBindingsJson: options?.template_bindings_json }),
   modbusRtuGetPointTable: (connName: string) =>
     invoke<ModbusPointTable>('modbus_rtu_get_point_table', { connName }),
+  modbusRtuWritePoint: (input: ModbusRtuWriteInput) =>
+    invoke<ModbusRtuWriteResult>('modbus_rtu_write_point', { input }),
 
   modbusTcpUpsertLink: (config: ModbusTcpLinkConfig, createOnly: boolean) =>
     invoke<ModbusTcpLinkInfo>('modbus_tcp_upsert_link', { config, createOnly }),

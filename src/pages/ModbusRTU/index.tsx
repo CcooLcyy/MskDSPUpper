@@ -18,6 +18,9 @@ import {
 import { formatErrorText, runWithRuntimeRestart } from '../../utils/runtime-restart';
 import ConnectionConfig from './components/ConnectionConfig';
 import PointTable from './components/PointTable';
+import WritePointModal from './components/WritePointModal';
+import { useAppMode } from '../../offline/app-mode-context';
+import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import { useConfigDraft } from '../../drafts/config-drafts';
 import { useFormDraft } from '../../drafts/use-form-draft';
 import TemplateModal from '../../features/modbus-templates/TemplateModal';
@@ -155,6 +158,7 @@ interface LinkFormValues {
 const readLinkChanges = (cursor: string) => api.modbusRtuListLinkChanges(cursor);
 
 const ModbusRTU: React.FC = () => {
+  const { can, switching } = useAppMode();
   const { clear: clearReadPlanDraft } = useConfigDraft('/protocol/modbus-rtu');
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
@@ -181,6 +185,10 @@ const ModbusRTU: React.FC = () => {
   const pointTableOwner = usePointTableOwner(selectedConn, selectedLink?.conn_id, linkGeneration, pointLoadRequestRef);
   const [pointModalOpen, setPointModalOpen] = usePointTableState(pointTableOwner, false);
   const [points, setPoints] = usePointTableState<ModbusPoint[]>(pointTableOwner, []);
+  const [writeSession, setWriteSession] = usePointTableState<{
+    point: ModbusPoint; link: ModbusLinkInfo; links: ModbusLinkInfo[]; revision: number;
+  } | null>(pointTableOwner, null);
+  const writeEnabled = can('runtime.control') && !switching;
   const readPoints = useCallback(async (connName: string, requestId: number) => {
     const table = await api.modbusRtuGetPointTable(connName);
     if (requestId !== pointLoadRequestRef.current) return;
@@ -231,7 +239,7 @@ const ModbusRTU: React.FC = () => {
   const pointTagDuplicate = pointTagTrimmed.length > 0 && points.some(
     (point, index) => index !== editingPointIndex && point.tag.trim() === pointTagTrimmed,
   );
-  const modalOpen = linkModalOpen || pointModalOpen || templateModalOpen;
+  const modalOpen = linkModalOpen || pointModalOpen || templateModalOpen || !!writeSession;
   const actionsDisabled = !linksReady || pointsLoading
     || pointSubmitting
     || linkSubmitting
@@ -894,6 +902,12 @@ const ModbusRTU: React.FC = () => {
     setSelectedConn(connName);
   }, [actionsDisabled, selectedConn]);
 
+  const openWritePoint = (point: ModbusPoint) => {
+    const device = getModuleOpsConnectionChange();
+    if (!writeEnabled || device.pending || actionsDisabled || pointWriteBlocked || selectedLink?.state !== 2) return;
+    setWriteSession({ point, link: selectedLink, links, revision: device.revision });
+  };
+
   useEffect(() => {
     if (selectedConn && pointTableOwner) {
       void loadPoints(selectedConn);
@@ -1404,6 +1418,7 @@ const ModbusRTU: React.FC = () => {
               onReadPlanSave={handleReadPlanSave}
               onAdd={openCreatePoint}
               onApplyTemplate={() => void openTemplateModal()}
+              onWrite={writeEnabled ? openWritePoint : undefined}
               onEdit={(index) => openEditPoint(index)}
               onCopy={(index) => openCopyPoint(index)}
               onDelete={(index) => void handleDeletePoint(index)}
@@ -1429,6 +1444,10 @@ const ModbusRTU: React.FC = () => {
 
       {renderLinkModal()}
       {renderPointModal()}
+      {writeSession && pointTableOwner && writeEnabled && (
+        <WritePointModal {...writeSession} owner={pointTableOwner} ready={!pointWriteBlocked}
+          onClose={() => setWriteSession(null)} />
+      )}
       {selectedConn && <TemplateModal key={selectedConn} open={templateModalOpen} connectionName={selectedConn} protocol="RTU"
         addressBase={templateContext?.link.config?.address_base ?? MODBUS_ADDRESS_BASE.ZERO} table={templateContext?.table ?? null} busy={pointSubmitting}
         onClose={() => setTemplateModalOpen(false)} onApply={handleTemplateApply} />}

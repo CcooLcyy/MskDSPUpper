@@ -104,7 +104,7 @@ test('runtime control and unsupported methods are overridden', () => {
   const overrides = extractStringArray(adapterSource, 'WORKSPACE_OVERRIDE_METHODS');
   const unsupported = extractStringArray(adapterSource, 'UNSUPPORTED_METHODS');
   assert.ok(unsupported.has('reconnectLowerUpdateRuntime'), '离线工作区必须明确拒绝业务连接恢复，避免连接真实下位机');
-  for (const method of ['agcSetRemoteOperation', 'avcSetRemoteOperation', 'executeAgvcSetpoint', 'listAlarms', 'acknowledgeAlarm']) {
+  for (const method of ['agcSetRemoteOperation', 'avcSetRemoteOperation', 'executeAgvcSetpoint', 'modbusRtuWritePoint', 'listAlarms', 'acknowledgeAlarm']) {
     assert.ok(unsupported.has(method), `离线工作区必须明确拒绝 ${method}`);
   }
   const required = [

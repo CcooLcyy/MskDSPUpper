@@ -3,9 +3,9 @@ import type { DcConnectionInfo } from '../adapters';
 // 多个连接共用 DataCenter 通道。限制同时在途的读取，慢连接不阻塞其余空闲槽位。
 const MAX_CONCURRENT_READS = 8;
 
-export async function readDataCenterConnections<T>(
-  connections: readonly DcConnectionInfo[],
-  read: (connection: DcConnectionInfo) => Promise<T>,
+export async function readDataCenterConnections<T, C = DcConnectionInfo>(
+  connections: readonly C[],
+  read: (connection: C) => Promise<T>,
   isCurrent: () => boolean,
 ): Promise<PromiseSettledResult<T>[] | null> {
   const results: PromiseSettledResult<T>[] = [];

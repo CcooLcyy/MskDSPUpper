@@ -123,6 +123,8 @@ export type {
   ModbusPointTable,
   ModbusReadBlock,
   ModbusReadPlan,
+  ModbusRtuWriteInput,
+  ModbusRtuWriteResult,
   ModbusSerialConfig,
   ModbusUpdateConfigResponse,
   ModbusTcpConfig,

@@ -53,6 +53,7 @@ fn native_ipc_rejects_configuration_before_login_and_after_revocation() {
         "iec104_upsert_link",
         "agc_start_group",
         "execute_agvc_setpoint",
+        "modbus_rtu_write_point",
         "load_workspace",
     ] {
         assert!(invoke(command).is_err(), "匿名命令必须拒绝：{command}");

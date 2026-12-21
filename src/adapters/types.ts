@@ -931,6 +931,25 @@ export interface ModbusPointTable {
   revision?: string;
   template_bindings_json?: string | null;
 }
+
+/** 用户确认时的设备、链路和写点快照。下发前由桌面端与现场配置核对。 */
+export interface ModbusRtuWriteInput {
+  runtime_generation: string;
+  conn_id: number;
+  expected_config: ModbusLinkConfig;
+  expected_revision: string;
+  point: ModbusPoint;
+  /** 数值用十进制工程量原文，BOOL 用 "true" 或 "false"。 */
+  engineering_value: string;
+}
+
+/** accepted 仅表示写命令已获确认。unknown 需要先核实现场结果。 */
+export interface ModbusRtuWriteResult {
+  status: 'accepted' | 'rejected' | 'unknown' | 'not_sent';
+  reason: string;
+  request_id: string;
+}
+
 export interface ModbusPointTableSaveOptions {
   expected_revision: string;
   template_bindings_json: string;
