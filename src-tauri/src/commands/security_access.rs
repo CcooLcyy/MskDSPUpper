@@ -538,6 +538,7 @@ mod tests {
             allow_grpc: true,
             allow_ssh: true,
             services: vec!["vertical-security".into()],
+            device_sn: String::new(),
             agent_version: "test".into(),
         };
         assert!(prepare_remote_connection(
@@ -561,6 +562,7 @@ mod tests {
             allow_grpc: true,
             allow_ssh: true,
             services: vec!["vertical-security".into()],
+            device_sn: String::new(),
             agent_version: "test".into(),
         };
         assert!(device.validate_vertical_security().is_ok());

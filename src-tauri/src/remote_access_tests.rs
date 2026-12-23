@@ -229,6 +229,22 @@ async fn device_list_reconnects_once_for_transport_only() {
     }
 }
 
+// 铭牌编号按字符串传到上位机，老设备缺省编号时仍保留用于连接的设备 ID。
+#[tokio::test]
+async fn device_list_keeps_nameplate_separate_from_connection_identity() {
+    let devices = vec![
+        Device { device_id: "field-a".into(), device_sn: "00042-X".into(), ..Default::default() },
+        Device { device_id: "field-b".into(), ..Default::default() },
+    ];
+    let (endpoint, _, _server) = platform_with_devices(0, devices).await;
+    let auth = PlatformAuthManager::test_session(endpoint);
+    let values = serde_json::to_value(list_devices(&auth).await.unwrap()).unwrap();
+    assert_eq!(values[0]["device_id"], "field-a");
+    assert_eq!(values[0]["device_sn"], "00042-X");
+    assert_eq!(values[1]["device_id"], "field-b");
+    assert_eq!(values[1]["device_sn"], "");
+}
+
 #[test]
 fn business_errors_are_not_transport_failures() {
     for status in [
@@ -263,6 +279,7 @@ fn device() -> RemoteDevice {
         allow_grpc: true,
         allow_ssh: true,
         services: vec!["ModuleManager".into(), "ssh".into()],
+        device_sn: String::new(),
         agent_version: "test".into(),
     }
 }
@@ -275,6 +292,7 @@ fn vertical_device(id: &str) -> Device {
         allow_grpc: true,
         allow_ssh: true,
         services: vec!["ModuleManager".into(), "vertical-security".into()],
+        device_sn: String::new(),
         agent_version: "test".into(),
     }
 }

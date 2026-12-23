@@ -131,6 +131,7 @@ pub(crate) async fn wait_canceled(mut canceled: watch::Receiver<bool>) {
 #[derive(Clone, Serialize)]
 pub struct RemoteDevice {
     pub device_id: String,
+    pub device_sn: String,
     pub display_name: String,
     pub online: bool,
     pub allow_grpc: bool,
@@ -165,6 +166,7 @@ impl From<Device> for RemoteDevice {
     fn from(d: Device) -> Self {
         Self {
             device_id: d.device_id,
+            device_sn: d.device_sn,
             display_name: d.display_name,
             online: d.online,
             allow_grpc: d.allow_grpc,

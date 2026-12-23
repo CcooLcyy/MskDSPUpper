@@ -370,6 +370,7 @@ async fn security_login_flow_activation_revokes_inflight_import() {
                     allow_grpc: false,
                     allow_ssh: true,
                     services: vec!["vertical-security".into()],
+                    device_sn: String::new(),
                     agent_version: "fixture".into(),
                 },
                 auth,

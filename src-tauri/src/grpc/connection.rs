@@ -475,6 +475,7 @@ mod tests {
                 allow_grpc: true,
                 allow_ssh: true,
                 services: vec!["ModuleManager".into()],
+                device_sn: String::new(),
                 agent_version: "test".into(),
             },
             Arc::new(PlatformAuthManager::test_session(

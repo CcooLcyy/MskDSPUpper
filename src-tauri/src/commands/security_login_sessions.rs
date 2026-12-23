@@ -579,6 +579,7 @@ mod tests {
             allow_grpc: false,
             allow_ssh: true,
             services: vec!["vertical-security".into()],
+            device_sn: String::new(),
             agent_version: "fixture".into(),
         }, auth).unwrap();
         let bound_device = Arc::downgrade(&remote);

@@ -2,7 +2,10 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Alert, Button, Card, Checkbox, Descriptions, Drawer, Form, Input, InputNumber, Space, Switch, Tag, Typography } from 'antd';
 import { SettingOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
+import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { useCapability } from '../../offline/use-capability';
+import { platformDeviceLabel, sameDevicePlatform } from '../../utils/platform-device-identity';
+import { usePlatformDevices } from './usePlatformDevices';
 import { createPlatformAccessController, FACTORY_PLATFORM_TARGET, isOrdinaryNetworkApplied, normalizeDeviceArchitecture, ordinaryNetworkPreset, type PlatformAccessRequest, type PlatformAccessStatus } from '../../utils/lower-platform-access';
 import './DevicePlatformAccessCard.css';
 
@@ -10,6 +13,21 @@ const api = {
   read: () => invoke<PlatformAccessStatus>('get_lower_platform_access_config'),
   save: (request: PlatformAccessRequest) => invoke<PlatformAccessStatus>('set_lower_platform_access_config', { request }),
 };
+
+function DirectDeviceIdentity({ status, connectionKey }: { status: PlatformAccessStatus; connectionKey: number }) {
+  const { snapshot } = usePlatformAuth();
+  const samePlatform = sameDevicePlatform(snapshot.settings?.grpc_endpoint, status.platform_target);
+  const scope = JSON.stringify([connectionKey, status.connection_generation, status.manager_address, status.device_id]);
+  const list = usePlatformDevices(samePlatform && Boolean(status.device_id), scope);
+  if (!status.device_id) return <Typography.Text type="secondary">未配置设备 ID</Typography.Text>;
+  const device = list.data?.find(item => item.device_id === status.device_id);
+  const label = !samePlatform ? '登录平台与设备接入平台不同'
+    : device ? platformDeviceLabel(device)
+      : list.error ? '平台设备身份未核实' : list.loading ? '正在识别设备' : '未找到授权设备';
+  return <Typography.Text type={device ? undefined : 'secondary'} title={`设备 ID：${status.device_id}`}>
+    {label}
+  </Typography.Text>;
+}
 
 export default function DevicePlatformAccessCard({ connectionKey, ready }: { connectionKey: number; ready: boolean }) {
   const canRead = useCapability('module.ops');
@@ -47,6 +65,7 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
       <div className="device-platform-access-summary-row">
         <Space size={8} wrap>
           <Typography.Text strong>平台接入</Typography.Text>
+          {ready && status && state.statusCurrent && <DirectDeviceIdentity status={status} connectionKey={connectionKey} />}
           <Typography.Text type="secondary">{status ? status.enabled ? '已启用' : '已停用' : '启用状态未读取'}</Typography.Text>
           <Tag color={connectionColor}>{connectionStatus}</Tag>
         </Space>

@@ -22,6 +22,7 @@ async fn logout_clears_selected_device_and_runtime_cache_without_resetting_direc
             allow_grpc: true,
             allow_ssh: true,
             services: vec!["ModuleManager".into()],
+            device_sn: String::new(),
             agent_version: "test".into(),
         },
         state.platform_auth.clone(),

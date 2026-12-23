@@ -67,6 +67,39 @@ test('runtime refresh never overwrites an edited credential or applies a stale r
   assert.equal(controller.getSnapshot().needsReload, true);
 });
 
+test('直连身份只取设备回读，同地址同修订换机时不沿用旧草稿', async () => {
+  let current = status();
+  const controller = createPlatformAccessController({ read: async () => current });
+  await controller.read();
+  controller.update({ device_id: 'draft', device_token: 'draft-secret' });
+  await controller.refreshRuntime();
+  assert.equal(controller.getSnapshot().status.device_id, 'field-1');
+  assert.equal(controller.getSnapshot().form.device_id, 'draft');
+  current = status({ device_id: 'replacement' });
+  await controller.refreshRuntime();
+  assert.equal(controller.getSnapshot().status.device_id, 'replacement');
+  assert.equal(controller.getSnapshot().form.device_id, 'replacement');
+  assert.equal(controller.getSnapshot().form.device_token, '');
+  assert.equal(controller.getSnapshot().saved, false);
+});
+
+test('设备接入状态读取失败时不再确认上一次的身份，恢复后重新识别', async () => {
+  let available = true;
+  const controller = createPlatformAccessController({ read: async () => {
+    if (!available) throw { kind: 'unavailable', message: '无法连接' };
+    return status();
+  } });
+  await controller.read();
+  assert.equal(controller.getSnapshot().statusCurrent, true);
+  available = false;
+  await controller.refreshRuntime();
+  assert.equal(controller.getSnapshot().statusCurrent, false);
+  available = true;
+  await controller.refreshRuntime();
+  assert.equal(controller.getSnapshot().statusCurrent, true);
+  assert.equal(controller.getSnapshot().error, null);
+});
+
 const preset = () => ({ interface_name: 'eth0.102', gateway: '192.168.2.1', dns_servers: [] });
 const legacyNetwork = () => ({ interface_name: 'eth0.105', gateway: '192.168.5.1', dns_servers: ['8.8.8.8'] });
 

@@ -133,6 +133,7 @@ mod tests {
                 allow_grpc: true,
                 allow_ssh: true,
                 services: vec![],
+                device_sn: String::new(),
                 agent_version: "test".into(),
             },
             auth,

@@ -109,6 +109,7 @@ const formFrom = (status: PlatformAccessStatus): PlatformAccessForm => ({ enable
   device_token: '', clear_device_token: false, ssh_enabled: status.ssh_enabled, ssh_port: status.ssh_port || 10022 });
 interface Snapshot {
   status: PlatformAccessStatus | null;
+  statusCurrent: boolean;
   form: PlatformAccessForm;
   loading: boolean;
   saving: boolean;
@@ -116,7 +117,7 @@ interface Snapshot {
   needsReload: boolean;
   error: string | null;
 }
-const initial = (): Snapshot => ({ status: null, form: emptyForm(), loading: false, saving: false, saved: false, needsReload: false, error: null });
+const initial = (): Snapshot => ({ status: null, statusCurrent: false, form: emptyForm(), loading: false, saving: false, saved: false, needsReload: false, error: null });
 function failure(error: unknown) {
   if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
     return { message: error.message, kind: 'kind' in error ? error.kind : '' };
@@ -133,7 +134,7 @@ export function createPlatformAccessController(api: PlatformAccessApi) {
   const listeners = new Set<() => void>();
   const update = (patch: Partial<Snapshot>) => { snapshot = { ...snapshot, ...patch }; listeners.forEach(fn => fn()); };
   function apply(status: PlatformAccessStatus, saved: boolean) {
-    update({ status, form: formFrom(status), saved, needsReload: false, error: null });
+    update({ status, statusCurrent: true, form: formFrom(status), saved, needsReload: false, error: null });
   }
   return {
     getSnapshot: () => snapshot,
@@ -143,7 +144,7 @@ export function createPlatformAccessController(api: PlatformAccessApi) {
     async read() {
       if (snapshot.saving) return;
       const current = epoch; const requestId = ++operation;
-      update({ loading: true, error: null });
+      update({ loading: true, statusCurrent: false, error: null });
       try { const status = await api.read(); if (current === epoch && requestId === operation) apply(status, false); }
       catch (error) { if (current === epoch && requestId === operation) update({ error: failure(error).message, needsReload: true }); }
       finally { if (current === epoch && requestId === operation) update({ loading: false }); }
@@ -155,7 +156,7 @@ export function createPlatformAccessController(api: PlatformAccessApi) {
       catch (error) { update({ error: failure(error).message }); return; }
       const current = epoch; const requestId = ++operation;
       const architecture = architectureIdentity(snapshot.status);
-      update({ saving: true, saved: false, error: null });
+      update({ saving: true, statusCurrent: false, saved: false, error: null });
       try {
         const status = await api.save(request);
         if (current === epoch && requestId === operation) {
@@ -182,16 +183,21 @@ export function createPlatformAccessController(api: PlatformAccessApi) {
         const status = await api.read();
         if (current !== epoch || requestId !== operation || !snapshot.status) return;
         if (status.connection_generation !== snapshot.status.connection_generation || status.manager_address !== snapshot.status.manager_address) {
-          update({ saved: false, needsReload: true, error: '现场连接已切换，请重新读取当前下位机配置' });
+          update({ saved: false, statusCurrent: false, needsReload: true, error: '现场连接已切换，请重新读取当前下位机配置' });
+        } else if (status.device_id !== snapshot.status.device_id || status.platform_target !== snapshot.status.platform_target) {
+          // 同一现场地址可能已接入另一台设备，旧草稿和待写令牌不能跨设备沿用。
+          console.info('[模块运维] 直连设备平台标识已变化，按本次回读重新识别');
+          apply(status, false);
         } else if (architectureIdentity(status) !== architectureIdentity(snapshot.status)) {
-          update({ status, saved: false, needsReload: true, error: '设备架构已变化，请重新读取后再保存' });
+          update({ status, statusCurrent: false, saved: false, needsReload: true, error: '设备架构已变化，请重新读取后再保存' });
         } else if (status.revision !== snapshot.status.revision) {
-          update({ status, saved: false, needsReload: true, error: '下位机配置已变化，请重新读取后再保存' });
-        } else update({ status, ...(networkForDevice(snapshot.status) && !isOrdinaryNetworkApplied(status) ? { saved: false } : {}) });
+          update({ status, statusCurrent: false, saved: false, needsReload: true, error: '下位机配置已变化，请重新读取后再保存' });
+        } else update({ status, statusCurrent: true, ...(!snapshot.statusCurrent ? { error: null } : {}),
+          ...(networkForDevice(snapshot.status) && !isOrdinaryNetworkApplied(status) ? { saved: false } : {}) });
       } catch (error) {
         if (current === epoch && requestId === operation) {
           const problem = failure(error);
-          update({ error: problem.message, needsReload: ['revision_conflict', 'connection_changed', 'unsupported', 'direct_only'].includes(String(problem.kind)) });
+          update({ statusCurrent: false, error: problem.message, needsReload: ['revision_conflict', 'connection_changed', 'unsupported', 'direct_only'].includes(String(problem.kind)) });
         }
       }
       finally { if (current === epoch) polling = false; }

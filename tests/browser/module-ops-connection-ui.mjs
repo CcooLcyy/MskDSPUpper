@@ -37,10 +37,20 @@ import {MemoryRouter} from 'react-router-dom';
 import ModuleOps from ${JSON.stringify('/@fs/' + component)};
 import {AppModeContext} from ${JSON.stringify('/@fs/' + root + '/src/offline/app-mode-context.ts')};
 import {PlatformAuthContext} from ${JSON.stringify('/@fs/' + root + '/src/auth/platform-auth-context.ts')};
-const context={can:()=>false};
-const platformAuth = { snapshot: { phase: 'authenticated' } };
-function Fixture(){const [shown,setShown]=useState(true);return <AppModeContext.Provider value={context as any}><button onClick={()=>setShown(false)}>卸载测试页面</button>{shown&&<ModuleOps/>}</AppModeContext.Provider>}
-createRoot(document.getElementById('root')!).render(<React.StrictMode><MemoryRouter><PlatformAuthContext.Provider value={platformAuth as any}><Fixture/></PlatformAuthContext.Provider></MemoryRouter></React.StrictMode>);
+const context={can:(capability:string)=>['module.ops','runtime.control'].includes(capability)};
+function Fixture(){
+  const [shown,setShown]=useState(true);
+  const [owner,setOwner]=useState('fixture');
+  const [endpoint,setEndpoint]=useState('http://60.208.15.90:50000');
+  const platformAuth = { snapshot: { phase: 'authenticated', owner, settings: { grpc_endpoint: endpoint }, status: {username:owner, connection_state:'online'} } };
+  return <PlatformAuthContext.Provider value={platformAuth as any}><AppModeContext.Provider value={context as any}>
+    <button onClick={()=>setShown(false)}>卸载测试页面</button>
+    <button onClick={()=>setOwner(value=>value==='fixture'?'another':'fixture')}>测试切换账号</button>
+    <button onClick={()=>setEndpoint('http://other:50000')}>测试切换平台</button>
+    {shown&&<ModuleOps/>}
+  </AppModeContext.Provider></PlatformAuthContext.Provider>;
+}
+createRoot(document.getElementById('root')!).render(<React.StrictMode><MemoryRouter><Fixture/></MemoryRouter></React.StrictMode>);
 `);
 const aliases = {};
 for (const name of ['react-dom', 'react', 'react-router-dom', 'antd', '@tauri-apps/api', '@xterm/xterm', '@xterm/addon-fit']) aliases[name] = root + '/node_modules/' + name;
@@ -68,7 +78,13 @@ try {
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.addInitScript(() => {
-    const state = window.__moduleOpsMock = { mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false };
+    const state = window.__moduleOpsMock = {
+      mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false, directId: '',
+      devices: [
+        { device_id: 'fixture-device', display_name: '测试远程设备', device_sn: '00042-X', online: true, allow_grpc: true, allow_ssh: false, services: ['ModuleManager'] },
+        { device_id: 'fixture-offline', display_name: '离线设备', device_sn: '', online: false, allow_grpc: true, allow_ssh: false, services: [] },
+      ],
+    };
     const info = () => ({ module_name: state.name, version: { version: '0.0.1' }, lib_name: 'fixture.so', dependencies: [], outer_grpc_server: '192.0.2.1:17001', inner_grpc_server: '' });
     let next = 0;
     window.__TAURI_INTERNALS__ = {
@@ -76,13 +92,26 @@ try {
       invoke: async (command, args) => {
         state.calls.push(command);
         if (command === 'remote_connection_status') return {
-          remote: state.remote, device_id: state.remote ? 'fixture-device' : null, active: state.remote,
+          remote: state.remote, device_id: state.remote ? state.selected : null, active: state.remote,
+          endpoint: state.remote ? 'http://60.208.15.90:50000' : null,
           manager_addr: state.addresses.at(-1) ?? '127.0.0.1:17000',
         };
-        if (command === 'remote_select_device') state.remote = true;
+        if (command === 'remote_select_device') { state.remote = true; state.selected = args.deviceId; }
         if (command === 'remote_use_direct') state.remote = false;
         if (command === 'set_manager_addr') state.addresses.push(args.addr);
-        if (command === 'remote_list_devices') return [{ device_id: 'fixture-device', display_name: '测试远程设备', online: true, allow_grpc: true, allow_ssh: false, services: ['ModuleManager'] }];
+        if (command === 'remote_list_devices') {
+          if (state.delayDirectory) {
+            const previous = state.devices;
+            return new Promise(resolve => { state.finishDirectory = () => resolve(previous); });
+          }
+          if (state.failDirectory) throw new Error('无设备列表权限');
+          return state.devices;
+        }
+        if (command === 'get_lower_platform_access_config') return {
+          device_id: state.directId, platform_target: '60.208.15.90:50000', enabled: true, online: false,
+          manager_address: state.addresses.at(-1), connection_generation: '1', revision: '1',
+          token_configured: true, ssh_enabled: true, ssh_port: 10022, last_error: '',
+        };
         if (command === 'get_running_module_info') {
           if (state.mode === 'pending') return new Promise((resolve, reject) => state.pending.push({ resolve, reject, value: [info()] }));
           return [info()];
@@ -167,11 +196,56 @@ try {
   results.push('手动刷新应用当前输入地址');
 
   await open();
+  const directSummary = page.locator('.device-platform-access-summary');
+  await directSummary.getByText('未配置设备 ID', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.includes('remote_list_devices')), false);
+  await page.evaluate(() => { window.__moduleOpsMock.directId = 'fixture-offline'; });
+  await directSummary.getByText('离线设备 · 编号待补录', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '平台配置', exact: true }).click();
+  await page.getByLabel('平台设备 ID', { exact: true }).fill('fixture-device');
+  await page.keyboard.press('Escape');
+  await page.getByLabel('平台设备 ID', { exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(await directSummary.getByText('离线设备 · 编号待补录', { exact: true }).count(), 1);
+  await page.evaluate(() => { window.__moduleOpsMock.directId = 'fixture-device'; });
+  await directSummary.getByText('测试远程设备 · 00042-X', { exact: true }).waitFor();
+  await page.evaluate(() => { window.__moduleOpsMock.devices = []; });
+  await page.getByRole('button', { name: '刷新模块', exact: true }).click();
+  await directSummary.getByText('未找到授权设备', { exact: true }).waitFor();
+  assert.equal(await directSummary.getByText(/00042-X/).count(), 0);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.some(name => ['remote_select_device', 'set_lower_platform_access_config'].includes(name))), false);
+  results.push('直连依照设备回读自动识别，支持离线设备和同地址换机，不按草稿匹配或切换连接');
+
+  await open();
+  await directSummary.getByText('未配置设备 ID', { exact: true }).waitFor();
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { directId: 'fixture-device', delayDirectory: true }); });
+  await page.waitForFunction(() => Boolean(window.__moduleOpsMock.finishDirectory));
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { delayDirectory: false, failDirectory: true }); });
+  await page.getByRole('button', { name: '测试切换账号' }).click();
+  await directSummary.getByText('平台设备身份未核实', { exact: true }).waitFor();
+  await page.evaluate(async () => { window.__moduleOpsMock.finishDirectory(); await new Promise(requestAnimationFrame); });
+  assert.equal(await directSummary.getByText(/00042-X/).count(), 0);
+  const directoryReads = () => page.evaluate(() => window.__moduleOpsMock.calls.filter(name => name === 'remote_list_devices').length);
+  const beforeSwitch = await directoryReads();
+  await page.getByRole('button', { name: '测试切换平台' }).click();
+  await directSummary.getByText('登录平台与设备接入平台不同', { exact: true }).waitFor();
+  assert.equal(await directoryReads(), beforeSwitch);
+  results.push('直连切换账号丢弃旧授权列表，跨平台不查询他方目录');
+
+  await open();
   await page.getByText('平台远程', { exact: true }).click();
   await page.getByLabel('平台远程设备', { exact: true }).click();
+  const search = page.locator('.module-ops-device-select input');
+  for (const term of ['测试远程', 'fixture-device', '00042-x']) {
+    await search.fill(term);
+    await page.locator('.ant-select-item-option').filter({ hasText: '00042-X' }).waitFor();
+    assert.equal(await page.locator('.ant-select-item-option').filter({ hasText: '离线设备' }).count(), 0);
+  }
   await page.getByText('测试远程设备', { exact: true }).click();
   await page.getByRole('button', { name: '连接所选设备', exact: true }).click();
   await page.waitForFunction(() => window.__moduleOpsMock.calls.includes('remote_select_device'));
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.selected), 'fixture-device');
+  await page.locator('.module-ops-connection-actions').getByText(/测试远程设备 · 00042-X/).waitFor();
+  results.push('按名称、铭牌编号和完整 ID 搜索，连接仍使用原设备 ID');
   await page.getByText('直连', { exact: true }).click();
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'pending'; });
   await page.getByRole('button', { name: '切换至直连', exact: true }).click();

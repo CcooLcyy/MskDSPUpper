@@ -236,6 +236,7 @@ async fn remote_mode_is_rejected_without_contacting_lower_manager() {
             allow_grpc: true,
             allow_ssh: false,
             services: vec!["ModuleManager".into()],
+            device_sn: String::new(),
             agent_version: "test".into(),
         },
         auth,
