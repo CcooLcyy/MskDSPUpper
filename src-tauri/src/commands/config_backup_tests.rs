@@ -312,7 +312,7 @@ impl BackupRelayService for Fixture {
 async fn fixture() -> (
     AppState,
     Fixture,
-    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     tempfile::TempDir,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
