@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
+import { test } from 'node:test';
+import { restoreBlocked, watchRestoreReceipt } from '../../src/utils/config-restore-receipt.ts';
+
+const requestId = 'e'.repeat(32);
+const reply = state => ({ request_id: requestId, state });
+
+function observe(t, read, options = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const results = [];
+  const reads = [];
+  const stop = watchRestoreReceipt({
+    requestId, origin: 'current', initial: 'pending', ...options,
+    read: id => { reads.push(id); return read(reads.length); },
+    publish: result => results.push(result),
+  });
+  t.after(stop);
+  return {
+    reads, results, stop,
+    async tick(ms = 5000) { t.mock.timers.tick(ms); await setImmediate(); },
+  };
+}
+
+test('本次恢复只读查询原请求，跨过重启暂时断线，终态后停止', async t => {
+  const poll = observe(t, async n => {
+    if (n === 1) throw '正在重连下位机';
+    return reply(n === 2 ? 'pending' : 'applied');
+  }, { initial: 'uncertain' });
+  await poll.tick(1999);
+  assert.equal(poll.reads.length, 0);
+  await poll.tick(1);
+  assert.equal(poll.results.at(-1).error, '正在重连下位机');
+  await poll.tick();
+  assert.equal(poll.results.at(-1).state, 'pending');
+  assert.equal(poll.results.at(-1).error, undefined);
+  await poll.tick();
+  await poll.tick(60000);
+  assert.deepEqual(poll.reads, Array(3).fill(requestId));
+  assert.equal(poll.results.at(-1).state, 'applied');
+  assert.equal(poll.results.at(-1).polling, false);
+});
+
+test('再次打开时只查询一次不存在的旧记录，标明历史来源并释放预演', async t => {
+  const poll = observe(t, async () => reply('not_found'), { origin: 'previous', initial: undefined });
+  await poll.tick(0);
+  await poll.tick(60000);
+  assert.deepEqual(poll.reads, [requestId]);
+  const result = poll.results.at(-1);
+  assert.equal(result.origin, 'previous');
+  assert.equal(result.state, 'not_found');
+  assert.equal(result.polling, false);
+  assert.equal(result.pendingSeen, false);
+  assert.equal(restoreBlocked(result), false);
+});
+
+test('旧记录连续无法读取会停止等待，不把通信错误误判成查无记录', async t => {
+  const poll = observe(t, async () => { throw '平台暂不可用'; }, { origin: 'previous', initial: undefined });
+  for (let i = 0; i < 5; i++) await poll.tick();
+  assert.equal(poll.reads.length, 3);
+  const result = poll.results.at(-1);
+  assert.equal(result.state, undefined);
+  assert.equal(result.polling, false);
+  assert.equal(result.error, '平台暂不可用');
+});
+
+test('已收到待应用后查无记录只能提示核实，连续三次查无记录结束自动等待', async t => {
+  const poll = observe(t, async () => reply('not_found'));
+  for (let i = 0; i < 4; i++) await poll.tick();
+  assert.equal(poll.reads.length, 3);
+  assert.equal(poll.results.at(-1).state, 'not_found');
+  assert.equal(poll.results.at(-1).pendingSeen, true);
+  assert.equal(poll.results.at(-1).polling, false);
+  assert.equal(restoreBlocked(poll.results.at(-1)), true);
+});
+
+test('手动复查原请求仍找不到记录时不能覆盖曾经受理的事实', async t => {
+  const poll = observe(t, async () => reply('not_found'),
+    { origin: 'manual', initial: 'not_found', pendingSeen: true });
+  await poll.tick(1);
+  assert.equal(poll.reads.length, 1);
+  assert.equal(restoreBlocked(poll.results.at(-1)), true);
+});
+
+test('待应用期间不并发请求，最多十二次，保留原请求供手工复查', async t => {
+  let resolve;
+  const poll = observe(t, async n => n === 1 ? new Promise(done => { resolve = done; }) : reply('pending'));
+  await poll.tick(2000);
+  await poll.tick(60000);
+  assert.equal(poll.reads.length, 1);
+  resolve(reply('pending'));
+  await setImmediate();
+  for (let i = 0; i < 14; i++) await poll.tick();
+  assert.equal(poll.reads.length, 12);
+  const result = poll.results.at(-1);
+  assert.equal(result.state, 'pending');
+  assert.equal(result.polling, false);
+  assert.equal(result.requestId, requestId);
+});
+
+test('切换设备、账号或卸载后丢弃在途的旧结果，不再调度', async t => {
+  let resolve;
+  const poll = observe(t, () => new Promise(done => { resolve = done; }));
+  await poll.tick(2000);
+  const before = poll.results.length;
+  poll.stop();
+  resolve(reply('applied'));
+  await setImmediate();
+  await poll.tick(60000);
+  assert.equal(poll.results.length, before);
+  assert.equal(poll.reads.length, 1);
+});
+
+test('明确未受理不自动查找记录，也不重发', async t => {
+  const poll = observe(t, async () => reply('applied'), { initial: 'not_accepted' });
+  await poll.tick(60000);
+  assert.equal(poll.reads.length, 0);
+  assert.equal(poll.results.at(-1).state, 'not_accepted');
+  assert.equal(poll.results.at(-1).polling, false);
+});
+
+test('手工查询不接受其他请求的成功回执', async t => {
+  const poll = observe(t, async () => ({ ...reply('applied'), request_id: 'd'.repeat(32) }),
+    { origin: 'manual', initial: undefined });
+  await poll.tick(0);
+  await poll.tick(60000);
+  assert.equal(poll.reads.length, 1);
+  assert.equal(poll.results.at(-1).state, undefined);
+  assert.match(poll.results.at(-1).error, /请求/);
+});
+
+test('已受理的同一请求手动复查失败仍保留待应用，不能解锁重复恢复', async t => {
+  const poll = observe(t, async () => { throw '设备重启中'; }, { origin: 'manual', initial: 'pending' });
+  await poll.tick(0);
+  await poll.tick(60000);
+  assert.equal(poll.reads.length, 1);
+  const result = poll.results.at(-1);
+  assert.equal(result.state, 'pending');
+  assert.equal(result.pendingSeen, true);
+  assert.equal(result.polling, false);
+  assert.equal(result.error, '设备重启中');
+});

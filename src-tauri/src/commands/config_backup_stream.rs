@@ -75,27 +75,40 @@ pub(super) async fn forward<T, F>(
 where
     F: Future<Output = Outcome<T>>,
 {
-    let first = source.message().await.map_err(rpc)?.ok_or(INVALID)?;
+    let step = match &transfer {
+        Transfer::Upload(..) => Step::Export,
+        Transfer::Restore(_) => Step::Prepare,
+    };
+    let read_error = move |error| step.error(error);
+    let first = source.message().await.map_err(read_error)?.ok_or(INVALID)?;
     let header = read_header(&first, &transfer)?;
     context.verify()?;
     let (sender, receiver) = mpsc::channel(2);
     let mut left = header.byte_count + 16;
     let pump = async move {
-        sender.send(first).await.map_err(|_| INVALID)?;
+        // 接收端提前关闭时等它返回真实拒绝原因，避免把下位机繁忙误报成协议损坏。
+        if sender.send(first).await.is_err() {
+            return Ok(false);
+        }
         loop {
-            let frame = source.message().await.map_err(rpc)?.ok_or(INVALID)?;
+            let frame = source.message().await.map_err(read_error)?.ok_or(INVALID)?;
             left = remaining(&frame, left)?;
-            if left == 0 && source.message().await.map_err(rpc)?.is_some() {
+            if left == 0 && source.message().await.map_err(read_error)?.is_some() {
                 return Err(INVALID);
             }
             context.verify()?;
-            sender.send(frame).await.map_err(|_| INVALID)?;
+            if sender.send(frame).await.is_err() {
+                return Ok(false);
+            }
             if left == 0 {
-                return Ok(());
+                return Ok(true);
             }
         }
     };
-    let (_, response) = tokio::try_join!(pump, consume(ReceiverStream::new(receiver)))?;
+    let (complete, response) = tokio::try_join!(pump, consume(ReceiverStream::new(receiver)))?;
+    if !complete {
+        return Err(INVALID);
+    }
     context.verify()?;
     Ok((header, response))
 }

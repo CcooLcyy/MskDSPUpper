@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert, Button, Checkbox, Drawer, Input, Space, Table, Tag, Typography } from 'antd';
 import { HistoryOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
@@ -6,6 +6,9 @@ import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { useAppMode } from '../../offline/app-mode-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import { platformDeviceLabel, type PlatformDeviceIdentity } from '../../utils/platform-device-identity';
+import { startReadPolling } from '../../utils/read-polling';
+import { backupError, restoreBlocked, watchRestoreReceipt, type RestoreReceipt, type RestoreResult } from '../../utils/config-restore-receipt';
+import RestoreStatus from './RestoreStatus';
 import { usePlatformDevices } from './usePlatformDevices';
 
 interface TargetKey {
@@ -20,7 +23,9 @@ interface Target {
   key: TargetKey;
   has_backup: boolean;
   synchronized: boolean;
-  last_request_id?: string;
+  last_request_id?: string | null;
+  last_backup_at_ms: number | null;
+  last_via: RecordRow['via'] | null;
 }
 
 interface RecordRow extends PlatformDeviceIdentity {
@@ -45,55 +50,93 @@ interface Preview {
   network_changed: boolean;
 }
 
-const outcomes = {
-  uncertain: '回执未确认，请重连同一设备并查询结果，切勿重复恢复。',
-  pending: '恢复待应用，设备可能正在重启。重连后请查询结果。',
-  applied: '配置已应用并回读校验，请刷新模块并核对运行状态。',
-  rolled_back: '恢复未完成，下位机已回滚，请核对原配置。',
-  failed: '恢复失败，请核对设备状态和当前配置。',
-  rollback_failed: '回滚失败，请停止配置操作并现场排查。',
-};
-interface RestoreResult { state: keyof typeof outcomes; request_id: string }
+const viaLabel = (via: RecordRow['via']) => via === 'direct' ? '下位机直传' : '上位机代传';
 
-const showError = (error: unknown) => typeof error === 'string' && error.length < 256
-  ? error : '操作未完成，请重新核实设备连接、登录权限及版本。';
+function sameTarget(current: TargetKey, next: TargetKey, afterRestore: boolean) {
+  return current.session === next.session && current.device_id === next.device_id
+    && current.remote === next.remote && current.revision === next.revision
+    && (afterRestore || current.generation === next.generation);
+}
 
 function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolean) => void }) {
   const [target, setTarget] = useState<Target>();
   const devices = usePlatformDevices(Boolean(target), target?.key.device_id);
   const identity = devices.data?.find(device => device.device_id === target?.key.device_id);
-  const [targetError, setTargetError] = useState('');
+  const [targetError, setTargetError] = useState<{ message: string; retrying: boolean }>();
   const [revision, setRevision] = useState(0);
   const [query, setQuery] = useState({ all: false, search: '', offset: 0 });
   const [history, setHistory] = useState<History>();
   const [historyError, setHistoryError] = useState('');
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState<'preview' | 'apply' | 'lookup'>();
+  const [busy, setBusy] = useState<'preview' | 'apply'>();
   const [preview, setPreview] = useState<{ row: RecordRow; detail: Preview }>();
   const [replace, setReplace] = useState(false);
   const [network, setNetwork] = useState(false);
-  const [requestId, setRequestId] = useState('');
-  const [result, setResult] = useState<RestoreResult>();
+  const [receipt, setReceipt] = useState<RestoreReceipt>();
+  const stopLookup = useRef<() => void>(undefined);
+  const [refreshAfterApply, setRefreshAfterApply] = useState(false);
   const mounted = useRef(false);
   const running = useRef(false);
 
+  const observe = useCallback((key: TargetKey, requestId: string, origin: RestoreReceipt['origin'],
+    initial?: RestoreResult['state'], pendingSeen = false) => {
+    stopLookup.current?.();
+    stopLookup.current = watchRestoreReceipt({
+      requestId, origin, initial, pendingSeen,
+      read: id => invoke<RestoreResult>('get_config_restore_result', { target: key, requestId: id }),
+      publish: next => {
+        setReceipt(next);
+        if (!next.polling && !next.error && (next.state === 'applied' || next.state === 'rolled_back'
+          || next.state === 'failed' || next.state === 'rollback_failed')) {
+          setRefreshAfterApply(true);
+        }
+      },
+    });
+  }, []);
+
+  const clearReceipt = () => {
+    stopLookup.current?.();
+    setReceipt(undefined);
+    setRefreshAfterApply(false);
+  };
+
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; onBusy(false); };
+    return () => {
+      mounted.current = false;
+      stopLookup.current?.();
+      onBusy(false);
+    };
   }, [onBusy]);
 
+  // 模块页仍显示已连接时，下位机可能正在重启。重新确认身份后才读取该目标保存的请求。
   useEffect(() => {
     if (!ready) return;
     let current = true;
-    void invoke<Target>('get_config_backup_target').then(value => {
+    let remaining = 6;
+    let stop: (() => void) | undefined;
+    queueMicrotask(() => {
       if (!current) return;
-      setTarget(value);
-      setRequestId(value.last_request_id ?? '');
-    }).catch((reason: unknown) => { if (current) setTargetError(showError(reason)); });
-    return () => { current = false; };
-  }, [ready, revision]);
+      stop = startReadPolling({
+        intervalMs: 5000,
+        isCurrent: () => current,
+        read: () => invoke<Target>('get_config_backup_target'),
+        onValue: value => {
+          current = false;
+          setTargetError(undefined);
+          setTarget(value);
+          if (value.last_request_id) observe(value.key, value.last_request_id, 'previous');
+        },
+        onError: reason => {
+          current = --remaining > 0;
+          setTargetError({ message: backupError(reason), retrying: current });
+        },
+      }).stop;
+    });
+    return () => { current = false; stop?.(); };
+  }, [ready, revision, observe]);
 
-  const identifying = ready && !target && !targetError;
+  const identifying = ready && !target && (!targetError || targetError.retrying);
   const scopeId = !query.all && target ? target.key.device_id : '';
   useEffect(() => {
     if (identifying) return;
@@ -101,36 +144,48 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
     const filter = { device_id: scopeId, search: query.search, offset: query.offset };
     void invoke<History>('list_config_backups', { query: filter }).then(value => {
       if (current) setHistory(value);
-    }).catch((reason: unknown) => { if (current) setHistoryError(showError(reason)); });
+    }).catch((reason: unknown) => { if (current) setHistoryError(backupError(reason)); });
     return () => { current = false; };
   }, [identifying, scopeId, query, revision]);
 
-  // 首备在后台完成。打开抽屉时可能还没有历史，只刷新观察结果，不另起写请求。
+  // 观察首备和恢复后产生的新版本。只在确认结果后接纳同一目标重启产生的新代次。
   useEffect(() => {
-    if (!target || target.synchronized || busy || preview || result) return;
+    if (!target || (target.synchronized && !refreshAfterApply) || busy || preview || receipt?.polling) return;
     let current = true;
     let pending = false;
-    const timer = window.setInterval(async () => {
+    const update = async () => {
       if (pending || running.current) return;
       pending = true;
       try {
         const next = await invoke<Target>('get_config_backup_target');
         if (!current || running.current) return;
-        if (JSON.stringify(next.key) !== JSON.stringify(target.key)) {
+        if (!sameTarget(target.key, next.key, refreshAfterApply)) {
           setTarget(undefined);
-          setTargetError('设备已切换，请刷新状态和历史。');
-          setRequestId('');
+          setTargetError({ message: '设备已切换，请重新确认恢复目标。', retrying: false });
+          setReceipt(undefined);
           setHistory(undefined);
-        } else if (next.synchronized || next.has_backup !== target.has_backup) {
+          setHistoryError('');
+          setQuery({ all: false, search: '', offset: 0 });
+        } else if (refreshAfterApply || next.synchronized || next.has_backup !== target.has_backup
+          || next.last_backup_at_ms !== target.last_backup_at_ms || next.last_via !== target.last_via) {
           setTarget(next);
           setHistoryError('');
           setQuery(previous => ({ ...previous, offset: 0 }));
         }
-      } catch { /* 后台同步时设备可能正忙，下次轮询再核对。 */ }
-      finally { pending = false; }
-    }, 10000);
-    return () => { current = false; window.clearInterval(timer); };
-  }, [target, busy, preview, result]);
+      } catch (reason) {
+        if (current && refreshAfterApply) setError(backupError(reason));
+      } finally {
+        pending = false;
+        if (current && refreshAfterApply) setRefreshAfterApply(false);
+      }
+    };
+    const timer = refreshAfterApply ? window.setTimeout(update, 0) : window.setInterval(update, 10000);
+    return () => {
+      current = false;
+      if (refreshAfterApply) window.clearTimeout(timer);
+      else window.clearInterval(timer);
+    };
+  }, [target, busy, preview, receipt?.polling, refreshAfterApply]);
 
   const updateQuery = (change: Partial<typeof query>) => {
     setHistory(undefined);
@@ -158,19 +213,20 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
     try {
       await work();
     } catch (reason) {
-      if (mounted.current) setError(showError(reason));
+      if (mounted.current) setError(backupError(reason));
     } finally {
       running.current = false;
       if (mounted.current) { setBusy(undefined); onBusy(false); }
     }
   };
 
+  const waiting = restoreBlocked(receipt);
   const prepare = (row: RecordRow) => {
-    if (!target) return;
+    if (!target || waiting || refreshAfterApply) return;
     void run('preview', async () => {
       setReplace(false);
       setNetwork(false);
-      setResult(undefined);
+      clearReceipt();
       const detail = await invoke<Preview>('preview_config_restore', { selection: {
         target: target.key, source_device_id: row.device_id, snapshot_id: row.snapshot_id,
       } });
@@ -183,50 +239,50 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
     if (!preview || !target || (replacement && !replace)) return;
     void run('apply', async () => {
       const request_id = preview.detail.request_id;
-      setRequestId(request_id);
       try {
         const response = await invoke<RestoreResult>('apply_config_restore', { confirmation: {
           request_id, confirmed: true, confirm_replacement: replacement && replace,
           include_network: !target.key.remote && preview.detail.network_changed && network,
         } });
-        if (mounted.current) setResult(response);
+        if (!mounted.current) return;
+        // 仅采信与预演相同的请求，回执错配时也只复查原请求。
+        observe(target.key, request_id, 'current', response.request_id === request_id ? response.state : 'uncertain');
       } finally {
         if (mounted.current) setPreview(undefined);
       }
     });
   };
 
-  const lookup = () => {
-    if (!target) return;
-    void run('lookup', async () => {
-      const response = await invoke<RestoreResult>('get_config_restore_result', {
-        target: target.key, requestId: requestId.trim(),
-      });
-      if (mounted.current) setResult(response);
-    });
-  };
-  const waiting = result?.state === 'pending' || result?.state === 'uncertain';
-  const disabled = Boolean(busy);
+  const retryPreview = receipt?.state === 'not_found' || receipt?.state === 'not_accepted'
+    || receipt?.state === 'uncertain' || receipt?.error;
+  const disabled = Boolean(busy) || refreshAfterApply;
   return <Space orientation="vertical" size="middle" style={{ width: '100%', overflowWrap: 'anywhere' }}>
     <Space wrap>
       <Typography.Text strong>恢复目标</Typography.Text>
-      {!ready ? '请先连接目标设备，仍可浏览备份历史。' : target ? <>
+      {!ready ? '请在模块运维连接目标设备。恢复后请重连同一台下位机，再打开配置备份自动查询结果。' : target ? <>
         <Tag>{target.key.remote ? '平台远程' : '现场直连'}</Tag>
-        {!preview && identity && <Typography.Text strong>{platformDeviceLabel(identity)}</Typography.Text>}
+        {identity && <Typography.Text strong>{platformDeviceLabel(identity)}</Typography.Text>}
         <Typography.Text copyable>{target.key.device_id}</Typography.Text>
-        {!result && <Tag color={target.synchronized ? 'success' : 'warning'}>
+        {!target.key.remote && identity?.online === false && <Tag color="processing">下位机未连平台 · 上位机自动代传</Tag>}
+        {!target.key.remote && identity?.online === true && <Tag>下位机已连接平台</Tag>}
+        {!receipt?.polling && <Tag color={target.synchronized ? 'success' : 'warning'}>
           {target.synchronized ? '当前配置已备份' : target.has_backup ? '当前配置待同步' : '尚无首份备份'}
         </Tag>}
-      </> : targetError || '正在核对设备身份与备份状态…'}
-      {!preview && <Button size="small" disabled={disabled} onClick={() => {
+      </> : targetError ? <Typography.Text type="warning">
+        {targetError.message} {targetError.retrying ? '正在重试读取目标。' : '请重连同一台下位机后刷新。'}
+      </Typography.Text> : '正在核对设备身份与备份状态…'}
+      {!preview && <Button size="small" disabled={disabled || waiting} onClick={() => {
         setRevision(value => value + 1);
         setTarget(undefined);
-        setTargetError('');
+        setTargetError(undefined);
         updateQuery({ all: false, offset: 0 });
-        setResult(undefined);
+        clearReceipt();
         setError('');
       }}>刷新状态和历史</Button>}
     </Space>
+    {target?.last_backup_at_ms != null && <Typography.Text type="secondary">
+      最近备份 {new Date(target.last_backup_at_ms).toLocaleString()}{target.last_via ? ' · ' + viaLabel(target.last_via) : ''}
+    </Typography.Text>}
     {error && <Alert showIcon type="error" title={error} />}
     {preview && target ? <>
       <Alert type="warning" showIcon title={replacement ? '换机恢复预演' : '原机恢复预演'} description={
@@ -237,7 +293,7 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           <strong>确认后先备份目标当前配置，再重启下位机应用进程。采集、调节和远程连接将短时中断，请先确认现场允许停运。</strong>
         </Space>
       } />
-      <Typography.Text strong>配置差异</Typography.Text>
+      <Typography.Text strong>目标机业务配置的变化</Typography.Text>
       {preview.detail.changes.length
         ? <ul style={{ margin: 0 }}>{preview.detail.changes.map((change, index) => <li key={index}>{change}</li>)}</ul>
         : <Typography.Text type="secondary">未发现业务配置差异。</Typography.Text>}
@@ -252,7 +308,7 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
       {!target.key.remote && preview.detail.network_changed && <Checkbox checked={network} disabled={disabled}
         onChange={event => setNetwork(event.target.checked)}>同时恢复网络设置，可能导致现场连接中断</Checkbox>}
       <Typography.Text type="danger">
-        确认后将先备份目标当前配置，再覆盖所选范围并重启下位机。请先核对双方铭牌，预演十分钟内有效。
+        请核对来源版本和目标铭牌。预演十分钟内有效，仅在确认后覆盖所选范围。
       </Typography.Text>
       {replacement && <Checkbox checked={replace} disabled={disabled}
         onChange={event => setReplace(event.target.checked)}>已核对两台设备铭牌，确认换机恢复</Checkbox>}
@@ -262,18 +318,17 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
         <Button disabled={disabled} onClick={() => setPreview(undefined)}>取消预演</Button>
       </Space>
       {busy === 'apply' && <Typography.Text type="secondary">
-        正在核实目标当前配置备份和恢复许可，请勿重复操作。请求 ID {preview.detail.request_id}
+        正在核实目标当前配置备份和恢复许可，请勿重复操作。
       </Typography.Text>}
     </> : <>
-      {result && <Alert showIcon type={result.state === 'applied' ? 'success' : waiting ? 'warning' : 'error'}
-        title={outcomes[result.state]} description={<Typography.Text copyable>{result.request_id}</Typography.Text>} />}
-      {target && <Space wrap>
-        <Typography.Text>恢复请求 ID</Typography.Text>
-        <Input aria-label="恢复请求 ID" style={{ width: 330 }} value={requestId} disabled={disabled}
-          placeholder="可粘贴原请求 ID" onChange={event => { setRequestId(event.target.value); setResult(undefined); }} />
-        <Button disabled={disabled || !/^[0-9a-f]{32}$/.test(requestId.trim())}
-          loading={busy === 'lookup'} onClick={lookup}>查询结果</Button>
-      </Space>}
+      {target && <RestoreStatus key={receipt?.requestId ?? target.last_request_id ?? ''}
+        receipt={receipt} savedId={target.last_request_id} disabled={disabled}
+        onLookup={id => {
+          if (running.current || refreshAfterApply || receipt?.polling || (waiting && id !== receipt?.requestId)) return;
+          setError('');
+          const previous = waiting && receipt?.requestId === id ? receipt : undefined;
+          observe(target.key, id, 'manual', previous?.state, previous?.pendingSeen);
+        }} />}
       <Space wrap>
         <Typography.Text strong>备份历史</Typography.Text>
         <Input.Search allowClear maxLength={128} placeholder="搜索名称、铭牌编号或设备 ID"
@@ -282,6 +337,7 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           }} />
         {target && <Checkbox disabled={disabled} checked={query.all}
           onChange={event => updateQuery({ all: event.target.checked, offset: 0 })}>查看全部授权设备（换机）</Checkbox>}
+        {query.all && <Typography.Text type="secondary">选择原设备的备份，恢复到上方目标机。</Typography.Text>}
       </Space>
       {target && !target.has_backup && !query.all && <Alert type="info" showIcon
         title="设备连接平台或上位机现场直连后会自动上传首份配置。上传完成前，本机没有可恢复的版本。" />}
@@ -295,19 +351,19 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           </> },
           { title: '备份时间', width: 205, render: (_, row) => <>
             <div title={row.snapshot_id}>{new Date(row.created_at_ms).toLocaleString()}</div>
-            <Typography.Text type="secondary">{row.via === 'direct' ? '下位机直传' : '上位机代传'}</Typography.Text>
+            <Typography.Text type="secondary">{viaLabel(row.via)}</Typography.Text>
           </> },
           { title: '内容', width: 106, render: (_, row) =>
             <span>{row.section_count} 项<br />{(row.byte_count / 1024).toFixed(1)} KiB</span> },
-          { title: '恢复', width: 88, render: (_, row) => <Button size="small" disabled={!target || disabled || waiting}
-            onClick={() => prepare(row)}>预演</Button> },
+          { title: '恢复', width: 104, render: (_, row) => <Button size="small" disabled={!target || disabled || waiting}
+            onClick={() => prepare(row)}>{retryPreview ? '重新预演' : '预演'}</Button> },
         ]} />}
       <Space>
         <Button disabled={!query.offset || disabled} onClick={() => updateQuery({ offset: Math.max(0, query.offset - 20) })}>上一页</Button>
         <span>第 {query.offset / 20 + 1} 页</span>
         <Button disabled={!history?.has_more || disabled} onClick={() => updateQuery({ offset: query.offset + 20 })}>下一页</Button>
       </Space>
-      <Typography.Text type="secondary">现场直连时自动代传。未补录编号仍能备份，恢复前需在平台补齐来源与目标铭牌编号。</Typography.Text>
+      <Typography.Text type="secondary">预演只比较配置，不会写入设备。备份不要求铭牌编号，恢复前请在平台补齐来源和目标的编号。</Typography.Text>
     </>}
   </Space>;
 }
@@ -320,7 +376,7 @@ export default function ConfigBackup({ ready, connectionKey }: { ready: boolean;
   const [busy, setBusy] = useState(false);
   if (mode !== 'online' || switching || snapshot.phase !== 'authenticated' || snapshot.endingSession) return null;
   const scope = JSON.stringify([snapshot.settings?.grpc_endpoint, snapshot.owner, snapshot.status?.expires_at,
-    connection.revision, connectionKey, ready]);
+    snapshot.status?.username, snapshot.status?.role, connection.revision, connectionKey, ready]);
   return <>
     <Button aria-label="配置备份" icon={<HistoryOutlined />} disabled={connection.pending > 0} onClick={() => setOpen(true)}>配置备份</Button>
     <Drawer title="配置备份与恢复" size="min(900px, 100vw)" open={open} onClose={() => setOpen(false)}

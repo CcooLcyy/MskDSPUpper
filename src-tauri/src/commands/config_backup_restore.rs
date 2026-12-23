@@ -11,6 +11,8 @@ pub struct TargetDto {
     pub(super) key: TargetKey,
     pub(super) has_backup: bool,
     synchronized: bool,
+    pub(super) last_backup_at_ms: Option<i64>,
+    pub(super) last_via: Option<String>,
     pub(super) last_request_id: Option<String>,
 }
 
@@ -80,8 +82,23 @@ pub(super) fn remember(path: &Path, id: &str) -> Outcome<()> {
     crate::commands::app_storage::atomic_replace(temporary.as_ref(), path).map_err(|_| ERROR)
 }
 
+// 只在确定未写入时撤销本次占位。保留上一条可能仍待查询的记录，避免覆盖其他会话。
+fn undo_receipt(path: &Path, id: &str, previous: Option<&str>) {
+    if previous == Some(id) || recall(path).as_deref() != Some(id) {
+        return;
+    }
+    let restored = match previous {
+        Some(old) => remember(path, old).is_ok(),
+        None => fs::remove_file(path).is_ok(),
+    };
+    if !restored {
+        tracing::warn!("恢复请求未下发或被拒绝，上位机未能还原此前的查询记录");
+    }
+}
+
 pub(super) async fn inspect(state: &AppState) -> Outcome<TargetDto> {
     let context = Context::capture(&state.conn_manager, &state.platform_auth)?;
+    let _lock = state.backups.foreground(&context).await?;
     let mut job = context.job().await?;
     let status = job.probe("", false).await?;
     let latest = job.head(&status.device_id).await?;
@@ -95,6 +112,8 @@ pub(super) async fn inspect(state: &AppState) -> Outcome<TargetDto> {
         key: context.key(&status.device_id),
         has_backup: latest.is_some(),
         synchronized: synchronized(latest.as_ref(), &status)?,
+        last_backup_at_ms: latest.as_ref().map(|record| record.created_at_ms),
+        last_via: latest.map(|record| record.via),
         last_request_id,
     })
 }
@@ -108,7 +127,7 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<Pre
     {
         return Err("请选择有效的来源设备和备份版本");
     }
-    let _lock = state.backups.transfer.try_lock().map_err(|_| BUSY)?;
+    let _lock = state.backups.foreground(&context).await?;
     state.backups.prepared.lock().take();
     let mut job = context.job().await?;
     let started = Instant::now();
@@ -124,7 +143,7 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<Pre
         .platform
         .prepare_restore(context.session.request(selection.clone())?)
         .await
-        .map_err(rpc)?
+        .map_err(|err| Step::Prepare.error(err))?
         .into_inner();
     let (header, preview) = forward(
         &context,
@@ -135,7 +154,7 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<Pre
                 .relay
                 .preview_restore(stream)
                 .await
-                .map_err(rpc)?
+                .map_err(|err| Step::Preview.error(err))?
                 .into_inner())
         },
     )
@@ -149,6 +168,13 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<Pre
     {
         return Err(INVALID);
     }
+    tracing::info!(
+        request = %&status.request_id[..8],
+        remote = request.target.remote,
+        bytes = header.byte_count,
+        changes = preview.changes.len(),
+        "下位机已完成恢复预演，等待人工确认"
+    );
     *state.backups.prepared.lock() = Some(Prepared {
         target: request.target,
         selection,
@@ -212,7 +238,7 @@ impl Prepared {
             .platform
             .authorize_restore(request)
             .await
-            .map_err(rpc)?
+            .map_err(|err| Step::Authorize.error(err))?
             .into_inner();
         if permit.mac.len() != 32
             || permit.confirmation.len() > 4096
@@ -247,7 +273,7 @@ fn checked_result(result: RestoreResult, key: &TargetKey, request_id: &str) -> O
 
 pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultDto> {
     let context = Context::capture(&state.conn_manager, &state.platform_auth)?;
-    let _lock = state.backups.transfer.try_lock().map_err(|_| BUSY)?;
+    let _lock = state.backups.foreground(&context).await?;
     let prepared = {
         let mut slot = state.backups.prepared.lock();
         if slot
@@ -263,18 +289,28 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
     let mut job = timeout(RPC_BUDGET, context.job())
         .await
         .map_err(|_| TIMEOUT)??;
+    // 预演生成的请求 ID 已严格检查为 32 位十六进制，只记录前缀以关联下位机日志。
+    let prefix = &prepared.selection.request_id[..8];
     let permit = timeout(TRANSFER_BUDGET, prepared.authorize(&mut job, &request))
         .await
-        .map_err(|_| TIMEOUT)??;
+        .unwrap_or(Err("恢复前备份或平台授权超时，未下发恢复，请重新预演"))
+        .inspect_err(|reason| {
+            tracing::warn!(request = %prefix, reason = %reason, "恢复前检查未通过，未下发恢复");
+        })?;
     context.require(&prepared.target)?;
     let receipt = state.backups.receipt(
         &context.session.endpoint,
         &context.session.account_id,
         &prepared.target.device_id,
     );
+    let previous = recall(&receipt);
     remember(&receipt, &request.request_id)?;
-    context.require(&prepared.target)?;
+    if let Err(reason) = context.require(&prepared.target) {
+        undo_receipt(&receipt, &request.request_id, previous.as_deref());
+        return Err(reason);
+    }
     // 从此处起 RPC 可能已生效。保留查询句柄，不能借普通读取的自动重连逻辑重发。
+    tracing::info!(request = %prefix, "目标配置已备份且平台已授权，开始向下位机提交恢复");
     let reply = timeout(RPC_BUDGET, job.relay.apply_restore(permit)).await;
     if context.verify().is_ok() {
         match reply {
@@ -282,8 +318,18 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
                 if let Ok(result) =
                     checked_result(response.into_inner(), &prepared.target, &request.request_id)
                 {
+                    tracing::info!(request = %prefix, state = %result.state, "已收到下位机恢复回执");
                     return Ok(result);
                 }
+                tracing::warn!(request = %prefix, "下位机恢复回执与原请求不符");
+            }
+            Ok(Err(status)) if busy_before_write(&status) => {
+                undo_receipt(&receipt, &request.request_id, previous.as_deref());
+                tracing::warn!(request = %prefix, "下位机忙，本次恢复未受理");
+                return Ok(ResultDto {
+                    request_id: request.request_id,
+                    state: "not_accepted".into(),
+                });
             }
             // 这些拒绝只会发生在下位机持久化请求前。断线、超时、已有任务和存储错误仍须查询。
             Ok(Err(status))
@@ -297,10 +343,17 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
                         | Code::Unimplemented
                 ) =>
             {
+                undo_receipt(&receipt, &request.request_id, previous.as_deref());
+                tracing::warn!(request = %prefix, code = ?status.code(), "下位机明确拒绝恢复");
                 return Err("恢复请求已被拒绝，请核对目标配置、权限和设备版本后重新预演");
             }
-            _ => {}
+            Ok(Err(status)) => {
+                tracing::warn!(request = %prefix, code = ?status.code(), "恢复回执未确认，保留查询记录");
+            }
+            Err(_) => tracing::warn!(request = %prefix, "恢复回执超时，保留查询记录"),
         }
+    } else {
+        tracing::warn!(request = %prefix, "提交恢复后连接已变化，保留查询记录");
     }
     Ok(ResultDto {
         request_id: request.request_id,
@@ -310,16 +363,20 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
 
 pub(super) async fn lookup(
     state: &AppState,
-    target: TargetKey,
+    mut target: TargetKey,
     request_id: String,
 ) -> Outcome<ResultDto> {
     if !valid_hex(&request_id, 32) {
         return Err("请输入原恢复请求 ID");
     }
     let context = Context::capture(&state.conn_manager, &state.platform_auth)?;
+    // 仅查询允许同一目标在两次调用之间重建通道。会话、地址修订、连接模式必须一致，
+    // 本次调用开始后再发生任何变化仍按旧连接失效处理。
+    target.generation = context.target.generation.to_string();
     context.require(&target)?;
+    let _lock = state.backups.foreground(&context).await?;
     let mut job = context.job().await?;
-    // 允许重启后的新代次，但必须重新确认同一设备及账号当前授权。
+    // 同地址可能换机，重新读取实际设备 ID 并核对该账号当前授权。
     job.probe(&target.device_id, false).await?;
     job.head(&target.device_id).await?;
     let result = job
@@ -328,9 +385,17 @@ pub(super) async fn lookup(
             device_id: target.device_id.clone(),
             request_id: request_id.clone(),
         })
-        .await
-        .map_err(rpc)?
-        .into_inner();
+        .await;
     context.require(&target)?;
-    checked_result(result, &target, &request_id)
+    let result = match result {
+        Ok(response) => checked_result(response.into_inner(), &target, &request_id)?,
+        // 仅目标下位机对这次查询返回的 NOT_FOUND 表示暂无记录，不据此推断写入失败。
+        Err(status) if status.code() == Code::NotFound => ResultDto {
+            request_id,
+            state: "not_found".into(),
+        },
+        Err(status) => return Err(Step::Lookup.error(status)),
+    };
+    tracing::info!(request = %&result.request_id[..8], state = %result.state, "已查询下位机恢复结果");
+    Ok(result)
 }

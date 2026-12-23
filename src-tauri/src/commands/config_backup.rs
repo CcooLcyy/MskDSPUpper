@@ -25,6 +25,9 @@ use tauri::State;
 use tokio::{sync::watch, time::timeout};
 use tonic::{transport::Channel, Code, Request, Status};
 
+#[path = "config_backup_error.rs"]
+mod error;
+use error::{busy_before_write, Step};
 #[path = "config_backup_stream.rs"]
 mod stream;
 use stream::{forward, valid_content, valid_hex, Transfer};
@@ -44,22 +47,6 @@ const BUSY: &str = "正在传输配置备份，请稍后重试";
 const RPC_BUDGET: Duration = Duration::from_secs(30);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(180);
 type Outcome<T> = Result<T, &'static str>;
-
-fn rpc(error: Status) -> &'static str {
-    // 不使用服务器提供的 message、details 或传输层调试文本。
-    match error.code() {
-        Code::Unimplemented => "当前平台或下位机不支持配置备份，请升级后重试",
-        Code::Unauthenticated => "平台登录或设备接入凭据已失效，请重新核实",
-        Code::PermissionDenied => "没有备份或恢复权限，请核对来源和目标设备的授权",
-        Code::Aborted => "配置或备份版本已变化，请重新读取并预演",
-        Code::FailedPrecondition => "请核实设备接入、双方铭牌编号、当前配置备份及预演有效期",
-        Code::NotFound => "未找到设备、备份版本或恢复请求，请核对后重试",
-        Code::DeadlineExceeded => TIMEOUT,
-        Code::Unavailable => "无法连接备份服务，请检查平台和下位机连接",
-        Code::ResourceExhausted => "配置超出备份限制或服务繁忙",
-        _ => "配置备份请求失败，请核对连接、设备状态及版本",
-    }
-}
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -230,7 +217,7 @@ impl Job<'_> {
                 prepare_restore,
             })
             .await
-            .map_err(rpc)?
+            .map_err(|err| Step::Probe.error(err))?
             .into_inner();
         self.context.verify()?;
         if status.device_id.is_empty() {
@@ -261,7 +248,7 @@ impl Job<'_> {
             .platform
             .get_backup_head(request)
             .await
-            .map_err(rpc)?
+            .map_err(|err| Step::Head.error(err))?
             .into_inner();
         self.context.verify()?;
         if latest
@@ -288,7 +275,7 @@ impl Job<'_> {
                 expected_sha256: status.sha256.clone(),
             })
             .await
-            .map_err(rpc)?
+            .map_err(|err| Step::Export.error(err))?
             .into_inner();
         let context = self.context;
         let platform = &mut self.platform;
@@ -301,7 +288,7 @@ impl Job<'_> {
                 Ok(platform
                     .upload_backup(request)
                     .await
-                    .map_err(rpc)?
+                    .map_err(|err| Step::Upload.error(err))?
                     .into_inner())
             },
         )
@@ -313,6 +300,11 @@ impl Job<'_> {
         {
             return Err(INVALID);
         }
+        tracing::info!(
+            bytes = record.byte_count,
+            sections = record.section_count,
+            "上位机已完成配置代传，平台已确认备份"
+        );
         Ok(())
     }
 }
@@ -359,6 +351,16 @@ impl BackupTasks {
             prepared: Default::default(),
             receipts,
         }
+    }
+
+    // 人工操作在同一传输队列里等候短暂的后台同步。等待期间切换账号或设备时，
+    // 不允许把原操作移交给新连接。后台任务只在队列空闲时发起同步。
+    async fn foreground(&self, context: &Context<'_>) -> Outcome<tokio::sync::MutexGuard<'_, ()>> {
+        let lock = timeout(Duration::from_secs(15), self.transfer.lock())
+            .await
+            .map_err(|_| BUSY)?;
+        context.verify()?;
+        Ok(lock)
     }
 
     fn receipt(&self, endpoint: &str, account_id: &str, device_id: &str) -> PathBuf {
@@ -422,6 +424,7 @@ pub(crate) async fn run_monitor(
             let current = job.probe("", false).await?;
             job.sync(&current).await
         };
+        let mut interval = Duration::from_secs(30);
         tokio::select! {
             biased;
             _ = updates.changed() => continue,
@@ -431,6 +434,10 @@ pub(crate) async fn run_monitor(
             }
             result = timeout(TRANSFER_BUDGET, sync) => {
                 if let Err(reason) = result.unwrap_or(Err(TIMEOUT)) {
+                    // 打开备份页时可能恰好在读取设备身份，尽快补上让出的首备机会。
+                    if reason == BUSY {
+                        interval = Duration::from_secs(1);
+                    }
                     tracing::debug!(reason, "现场备份暂未完成，等待下一轮同步");
                 }
             }
@@ -438,7 +445,7 @@ pub(crate) async fn run_monitor(
         tokio::select! {
             _ = updates.changed() => {},
             _ = target_changes.changed() => {},
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+            _ = tokio::time::sleep(interval) => {},
         }
     }
 }
@@ -485,7 +492,7 @@ async fn history(auth: &PlatformAuthManager, query: Query) -> Outcome<HistoryDto
     let result = client
         .list_backups(request)
         .await
-        .map_err(rpc)?
+        .map_err(|err| Step::History.error(err))?
         .into_inner();
     session.verify()?;
     if result.records.len() > 20

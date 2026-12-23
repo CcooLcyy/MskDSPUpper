@@ -35,16 +35,47 @@ fn header() -> BackupHeader {
 }
 
 fn frames(header: BackupHeader) -> Vec<BackupFrame> {
-    vec![
-        BackupFrame {
-            header: header.encode_to_vec(),
-            data: vec![],
-        },
-        BackupFrame {
+    let mut output = vec![BackupFrame {
+        header: header.encode_to_vec(),
+        data: vec![],
+    }];
+    let mut left = header.byte_count as usize + 16;
+    while left > 0 {
+        let size = left.min(262_144);
+        output.push(BackupFrame {
             header: vec![],
-            data: vec![5; 19],
-        },
-    ]
+            data: vec![5; size],
+        });
+        left -= size;
+    }
+    output
+}
+
+#[test]
+fn rpc_errors_identify_the_failing_peer_without_exposing_the_response() {
+    for step in [
+        Step::Head,
+        Step::History,
+        Step::Prepare,
+        Step::Upload,
+        Step::Authorize,
+    ] {
+        let reason = step.error(Status::unavailable("hidden-credentials"));
+        assert!(reason.contains("平台"));
+        assert!(!reason.contains("hidden-credentials"));
+    }
+    for step in [Step::Probe, Step::Preview, Step::Export, Step::Lookup] {
+        let reason = step.error(Status::unavailable("hidden-credentials"));
+        assert!(reason.contains("下位机"));
+        assert!(!reason.contains("hidden-credentials"));
+    }
+    let mut wrong_code = Status::unavailable("hidden-credentials");
+    wrong_code
+        .metadata_mut()
+        .insert("x-mskdsp-backup-reason", "busy".parse().unwrap());
+    assert!(!busy_before_write(&wrong_code));
+    let restart = Step::Probe.error(Status::already_exists("hidden-credentials"));
+    assert!(restart.contains("重启"));
 }
 
 #[test]
@@ -115,6 +146,16 @@ fn reject_tampered_headers_and_frame_boundaries_before_relaying() {
     assert!(!valid_content(&"A".repeat(64), 1, 1));
 }
 
+#[derive(Clone, Copy, Default)]
+enum ApplyReply {
+    #[default]
+    Lost,
+    Rejected,
+    Busy,
+    UnmarkedLimit,
+    Pending,
+}
+
 #[derive(Default, Clone)]
 struct Fixture {
     status: Arc<Mutex<BackupStatus>>,
@@ -125,7 +166,10 @@ struct Fixture {
     probe_started: Arc<tokio::sync::Notify>,
     denied: Arc<Mutex<bool>>,
     corrupt: Arc<Mutex<bool>>,
-    reject_apply: Arc<Mutex<bool>>,
+    apply_reply: Arc<Mutex<ApplyReply>>,
+    missing_head: Arc<AtomicBool>,
+    missing_result: Arc<AtomicBool>,
+    large_restore: Arc<AtomicBool>,
 }
 
 impl Fixture {
@@ -177,6 +221,9 @@ impl BackupService for Fixture {
         if *self.denied.lock() {
             return Err(Status::permission_denied("hidden-credentials"));
         }
+        if self.missing_head.load(Ordering::SeqCst) {
+            return Err(Status::not_found("hidden-credentials"));
+        }
         assert_eq!(request.into_inner().device_id, "field");
         Ok(Response::new(BackupHead {
             latest: self.latest.lock().clone(),
@@ -215,6 +262,11 @@ impl BackupService for Fixture {
         bearer(&request);
         Ok(Response::new(stream(BackupHeader {
             purpose: "restore".into(),
+            byte_count: if self.large_restore.load(Ordering::SeqCst) {
+                4_053_875
+            } else {
+                status().byte_count
+            },
             restore: Some(request.into_inner()),
             source_sn: "001".into(),
             target_sn: "002".into(),
@@ -274,7 +326,13 @@ impl BackupRelayService for Fixture {
         let mut input = request.into_inner();
         let first = input.message().await?.unwrap();
         let restore = BackupHeader::decode(first.header.as_slice()).unwrap();
-        assert_eq!(input.message().await?.unwrap().data.len(), 19);
+        let expected = frames(restore.clone());
+        if self.large_restore.load(Ordering::SeqCst) {
+            assert_eq!(expected.len(), 17);
+        }
+        for frame in expected.into_iter().skip(1) {
+            assert_eq!(input.message().await?, Some(frame));
+        }
         assert_eq!(input.message().await?, None);
         Ok(Response::new(RestorePreview {
             selection: restore.restore,
@@ -286,13 +344,34 @@ impl BackupRelayService for Fixture {
     }
     async fn apply_restore(
         &self,
-        _: Request<RestorePermit>,
+        request: Request<RestorePermit>,
     ) -> Result<Response<RestoreResult>, Status> {
         self.writes.fetch_add(1, Ordering::SeqCst);
-        if *self.reject_apply.lock() {
-            return Err(Status::aborted("hidden-credentials"));
+        match *self.apply_reply.lock() {
+            ApplyReply::Lost => Err(Status::unavailable("hidden-credentials")),
+            ApplyReply::Rejected => Err(Status::aborted("hidden-credentials")),
+            ApplyReply::Busy => {
+                let mut error = Status::resource_exhausted("hidden-credentials");
+                error
+                    .metadata_mut()
+                    .insert("x-mskdsp-backup-reason", "busy".parse().unwrap());
+                Err(error)
+            }
+            ApplyReply::UnmarkedLimit => Err(Status::resource_exhausted("hidden-credentials")),
+            ApplyReply::Pending => {
+                let permit = request.into_inner();
+                let selection = RestoreConfirmation::decode(permit.confirmation.as_slice())
+                    .unwrap()
+                    .selection
+                    .unwrap();
+                Ok(Response::new(RestoreResult {
+                    device_id: selection.target_device_id,
+                    request_id: selection.request_id,
+                    state: "pending".into(),
+                    message: "hidden-credentials".into(),
+                }))
+            }
         }
-        Err(Status::unavailable("hidden-credentials"))
     }
     async fn get_restore_result(
         &self,
@@ -300,6 +379,9 @@ impl BackupRelayService for Fixture {
     ) -> Result<Response<RestoreResult>, Status> {
         let request = request.into_inner();
         assert_eq!(request.request_id, "f".repeat(32));
+        if self.missing_result.load(Ordering::SeqCst) {
+            return Err(Status::not_found("hidden-credentials"));
+        }
         Ok(Response::new(RestoreResult {
             device_id: request.device_id,
             request_id: request.request_id,
@@ -369,6 +451,35 @@ async fn global_monitor_needs_live_direct_runtime_and_foreground_session_but_no_
     service.status.lock().platform_target = "other:50000".into();
     assert!(job.probe("", false).await.is_err());
     monitor.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn opening_the_drawer_at_connect_does_not_delay_first_upload_by_a_full_interval() {
+    let (state, service, server, _temporary) = fixture().await;
+    let reading = state.backups.transfer.lock().await;
+    state.backups.ready(state.conn_manager.runtime_generation());
+    state
+        .backups
+        .enable(Some(state.platform_auth.remote_credentials().unwrap().2));
+    let monitor = run_monitor(
+        state.backups.clone(),
+        state.conn_manager.clone(),
+        state.platform_auth.clone(),
+    );
+    tokio::pin!(monitor);
+    tokio::select! {
+        biased;
+        _ = &mut monitor => panic!("监控应保持运行"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
+    drop(reading);
+    tokio::select! {
+        _ = monitor => panic!("监控应继续自动同步"),
+        _ = service.wait_for_upload() => {}
+    }
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 1);
     server.abort();
 }
 
@@ -480,12 +591,125 @@ async fn same_digest_with_inconsistent_metadata_cannot_satisfy_the_safety_backup
 async fn refused_apply_reports_rejection_and_requires_a_new_preview() {
     let (state, service, server, _temporary) = fixture().await;
     preview(&state).await;
-    *service.reject_apply.lock() = true;
+    *service.apply_reply.lock() = ApplyReply::Rejected;
     let error = apply(&state, confirmation()).await.err().unwrap();
     assert!(error.contains("重新预演"));
     assert!(!error.contains("hidden-credentials"));
+    assert!(inspect(&state).await.unwrap().last_request_id.is_none());
     assert!(apply(&state, confirmation()).await.is_err());
     assert_eq!(service.writes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn direct_replacement_waits_for_transfer_and_needs_only_upper_platform_access() {
+    // 直连夹具只有目标管理服务和平台账号，没有下位机的平台长连接或远程隧道。
+    let (state, service, server, _temporary) = fixture().await;
+    service.large_restore.store(true, Ordering::SeqCst);
+    *service.apply_reply.lock() = ApplyReply::Pending;
+    let original = inspect(&state).await.unwrap();
+    assert!(!original.has_backup);
+    assert_eq!(original.last_backup_at_ms, None);
+    assert_eq!(original.last_via, None);
+    preview(&state).await;
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
+
+    let background = state.backups.transfer.lock().await;
+    let submission = apply(&state, confirmation());
+    tokio::pin!(submission);
+    tokio::select! {
+        biased;
+        _ = &mut submission => panic!("等待代传时不能立即拒绝或写入"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    drop(background);
+    let pending = submission.await.unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 1);
+    assert!(apply(&state, confirmation()).await.is_err());
+    state.conn_manager.clear_runtime_cache();
+    // 自动查询可跨越同一连接的缓存重建，但不能跟随账号、地址或物理设备变化。
+    let query = |key| lookup(&state, key, confirmation().request_id);
+    assert_eq!(query(original.key.clone()).await.unwrap().state, "applied");
+    for changed in [
+        TargetKey {
+            revision: "other".into(),
+            ..original.key.clone()
+        },
+        TargetKey {
+            session: "other".into(),
+            ..original.key.clone()
+        },
+        TargetKey {
+            remote: true,
+            ..original.key.clone()
+        },
+    ] {
+        assert!(matches!(query(changed).await, Err(CHANGED)));
+    }
+    service.status.lock().device_id = "other".into();
+    assert!(matches!(query(original.key).await, Err(CHANGED)));
+    service.status.lock().device_id = "field".into();
+    let target = inspect(&state).await.unwrap();
+    assert_eq!(target.last_backup_at_ms, Some(1234));
+    assert_eq!(target.last_via.as_deref(), Some("relay"));
+    let id = target.last_request_id.unwrap();
+    assert_eq!(id, confirmation().request_id);
+    assert_eq!(
+        lookup(&state, target.key, id).await.unwrap().state,
+        "applied"
+    );
+    assert_eq!(service.writes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn changing_generation_while_queued_cancels_confirmation_before_the_first_write() {
+    let (state, service, server, _temporary) = fixture().await;
+    preview(&state).await;
+    let background = state.backups.transfer.lock().await;
+    let submission = apply(&state, confirmation());
+    tokio::pin!(submission);
+    tokio::select! {
+        biased;
+        _ = &mut submission => panic!("确认应先等待后台操作结束"),
+        _ = tokio::task::yield_now() => {}
+    }
+    state.conn_manager.clear_runtime_cache();
+    drop(background);
+    assert!(matches!(submission.await, Err(CHANGED)));
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    assert!(inspect(&state).await.unwrap().last_request_id.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicitly_busy_before_write_preserves_the_previous_receipt_and_never_replays() {
+    let (state, service, server, _temporary) = fixture().await;
+    let session = Session::capture(&state.platform_auth).unwrap();
+    let receipt = state
+        .backups
+        .receipt(&session.endpoint, &session.account_id, "field");
+    restore::remember(&receipt, &"a".repeat(32)).unwrap();
+    preview(&state).await;
+    *service.apply_reply.lock() = ApplyReply::Busy;
+    let result = apply(&state, confirmation()).await.unwrap();
+    assert_eq!(result.state, "not_accepted");
+    assert_eq!(restore::recall(&receipt), Some("a".repeat(32)));
+    assert!(apply(&state, confirmation()).await.is_err());
+    assert_eq!(service.writes.load(Ordering::SeqCst), 1);
+
+    // 同样的状态码缺少写入前标记时不能推断为未受理。
+    preview(&state).await;
+    *service.apply_reply.lock() = ApplyReply::UnmarkedLimit;
+    assert_eq!(
+        apply(&state, confirmation()).await.unwrap().state,
+        "uncertain"
+    );
+    assert_eq!(restore::recall(&receipt), Some(confirmation().request_id));
+    assert_eq!(service.writes.load(Ordering::SeqCst), 2);
     server.abort();
 }
 
@@ -527,6 +751,21 @@ async fn lost_apply_ack_cannot_be_replayed_and_result_survives_reconnection() {
         target.last_request_id.as_deref(),
         Some("ffffffffffffffffffffffffffffffff")
     );
+    service.missing_head.store(true, Ordering::SeqCst);
+    let error = lookup(&state, target.key.clone(), confirmation().request_id)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.contains("平台"));
+    assert!(!error.contains("hidden-credentials"));
+    service.missing_head.store(false, Ordering::SeqCst);
+    service.missing_result.store(true, Ordering::SeqCst);
+    let missing = lookup(&state, target.key.clone(), confirmation().request_id)
+        .await
+        .unwrap();
+    assert_eq!(missing.state, "not_found");
+    assert_eq!(restore::recall(&files[0]), Some(confirmation().request_id));
+    service.missing_result.store(false, Ordering::SeqCst);
     let result = lookup(&state, target.key, confirmation().request_id)
         .await
         .unwrap();
