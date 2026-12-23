@@ -344,11 +344,19 @@ macro_rules! read_rpc {
 pub(super) use read_rpc;
 
 #[derive(serde::Serialize)]
+pub struct LinkRestoreProgress {
+    pub processed: u32,
+    pub total: u32,
+}
+
+#[derive(serde::Serialize)]
 pub struct LinkChanges<T> {
     pub cursor: String,
     pub full: bool,
     pub links: Vec<T>,
     pub removed_conn_ids: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_progress: Option<LinkRestoreProgress>,
 }
 
 impl<T> LinkChanges<T> {
@@ -358,21 +366,33 @@ impl<T> LinkChanges<T> {
             full: self.full,
             links: self.links.into_iter().map(U::from).collect(),
             removed_conn_ids: self.removed_conn_ids,
+            restore_progress: self.restore_progress,
         }
     }
 }
 
 // 四个服务各有独立的 protobuf 类型，统一只读协商与降级行为，保留原点表大小限制。
 macro_rules! protocol_reads {
+    // 仅 RTU 有恢复进度。即使增量没有连接行，也要按本次响应替换进度。
+    (@progress modbus_rtu_proto, $response:ident) => {
+        $response.restore_progress.map(|progress| $crate::grpc::read::LinkRestoreProgress {
+            processed: progress.processed,
+            total: progress.total,
+        })
+    };
+    (@progress $proto:ident, $response:ident) => { None };
     ($module:literal, $proto:ident, $client:ident, $table_limit:expr) => {
         pub async fn list_links(&self) -> anyhow::Result<Vec<LinkInfo>> {
             let read = $crate::grpc::read::ReadSession::open(self.conn, $module).await?;
-            Self::read_links(&read).await
+            let snapshot = Self::read_links(&read).await?;
+            // 总览和配置导出只接受完整列表，不能将恢复中的空快照当成零条。
+            anyhow::ensure!(snapshot.restore_progress.is_none(), "{} 正在恢复连接，请稍后重试", $module);
+            Ok(snapshot.links)
         }
 
         async fn read_links(
             read: &$crate::grpc::read::ReadSession<'_>,
-        ) -> anyhow::Result<Vec<LinkInfo>> {
+        ) -> anyhow::Result<$crate::grpc::read::LinkChanges<LinkInfo>> {
             let response = read.unary("ListLinks", Empty {}, |channel, request| async move {
                 $client::new(channel)
                     .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
@@ -380,7 +400,13 @@ macro_rules! protocol_reads {
                     .await
             })
             .await?;
-            Ok(response.links)
+            Ok($crate::grpc::read::LinkChanges {
+                cursor: String::new(),
+                full: true,
+                links: response.links,
+                removed_conn_ids: Vec::new(),
+                restore_progress: $crate::grpc::read::protocol_reads!(@progress $proto, response),
+            })
         }
 
         pub(crate) async fn list_link_changes(
@@ -403,13 +429,9 @@ macro_rules! protocol_reads {
                         full: response.full,
                         links: response.links,
                         removed_conn_ids: response.removed_conn_ids,
+                        restore_progress: $crate::grpc::read::protocol_reads!(@progress $proto, response),
                     },
-                    None => LinkChanges {
-                        cursor: String::new(),
-                        full: true,
-                        links: Self::read_links(&read).await?,
-                        removed_conn_ids: Vec::new(),
-                    },
+                    None => Self::read_links(&read).await?,
                 })
             })
             .await

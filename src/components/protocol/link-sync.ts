@@ -1,4 +1,4 @@
-import type { LinkChanges } from '../../adapters/types';
+import type { LinkChanges, LinkRestoreProgress } from '../../adapters/types';
 
 export interface ProtocolLink {
   conn_id: number;
@@ -56,7 +56,7 @@ export function refreshDelay(intervalMs: number, failures: number) {
  */
 export function createLinkReader<T extends ProtocolLink>(
   read: (cursor: string) => Promise<LinkChanges<T>>,
-  onSuccess: (links: T[]) => void,
+  onSuccess: (links: T[], progress: LinkRestoreProgress | null) => void,
   onFailure: (error: unknown) => void,
 ) {
   let baseline: T[] = [];
@@ -82,7 +82,8 @@ export function createLinkReader<T extends ProtocolLink>(
       if (!cursor && !response.full) throw new Error('连接列表缺少初始快照');
       baseline = mergeLinkChanges(baseline, response);
       cursor = response.cursor;
-      onSuccess(baseline);
+      // 游标只描述连接列表，恢复进度可能随空增量更新或结束。
+      onSuccess(baseline, response.restore_progress ?? null);
     } catch (error) {
       if (ticket !== version) return;
       cursor = '';

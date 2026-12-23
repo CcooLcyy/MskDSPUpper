@@ -40,8 +40,8 @@ test('未确认时不挂载空表或新增引导，有上次结果时显示重�
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2023 },
   }).outputText, context);
   const retry = () => {};
-  const render = (loading, error, hasData) => {
-    const node = context.exports.default({ label: '点表', loading, error, hasData, onRetry: retry, children: '表格' });
+  const render = (loading, error, hasData, loadingText) => {
+    const node = context.exports.default({ label: '点表', loading, loadingText, error, hasData, onRetry: retry, children: '表格' });
     return [node?.type === 'fragment' ? node.props.children : node].flat().filter(Boolean);
   };
   for (const [loading, error] of [[true, null], [false, '读取失败'], [true, '读取失败']]) {
@@ -51,6 +51,10 @@ test('未确认时不挂载空表或新增引导，有上次结果时显示重�
     assert.equal(output[0].props.onRetry, retry);
   }
   assert.deepEqual(render(false, null, false), ['表格']);
+  const recovering = render(true, null, false, '正在恢复连接 101/134');
+  assert.equal(recovering.length, 1);
+  assert.equal(recovering[0].props.loadingText, '正在恢复连接 101/134');
+  assert.match(modbusSource, /<ProtocolReadBoundary\s+label="Modbus RTU 连接列表"[^>]*loadingText=\{restoreMessage\}/);
   const stale = render(false, '刷新失败', true);
   assert.equal(stale[0].props.stale, true);
   assert.equal(stale[0].props.onRetry, retry);

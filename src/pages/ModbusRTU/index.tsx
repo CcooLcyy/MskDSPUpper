@@ -170,7 +170,7 @@ const ModbusRTU: React.FC = () => {
   const [runtimeAction, setRuntimeAction] = useState<'start' | 'stop' | null>(null);
   const [linkMutation, setLinkMutation] = useState<'copy' | 'delete' | null>(null);
   const writing = linkSubmitting || pointSubmitting || readPlanSaving || runtimeAction !== null || linkMutation !== null;
-  const { links, loading, linksReady, refreshLinks, refreshError, lastRefreshAt, linkGeneration, markPointTableFailure } = useProtocolLinks(
+  const { links, loading, linksReady, restoreMessage, refreshLinks, refreshError, lastRefreshAt, linkGeneration, markPointTableFailure } = useProtocolLinks(
     readLinkChanges, 3000, setSelectedConn, writing,
   );
   const [messageApi, contextHolder] = message.useMessage();
@@ -915,7 +915,7 @@ const ModbusRTU: React.FC = () => {
   }, [selectedConn, pointTableOwner, loadPoints]);
 
   const listReadError = !linksReady && (
-    <RemoteReadState label="Modbus RTU 连接列表" compact loading={loading} error={refreshError}
+    <RemoteReadState label="Modbus RTU 连接列表" compact loading={loading} loadingText={restoreMessage} error={refreshError}
       stale={links.length > 0} onRetry={writing ? undefined : () => void refreshLinks()} />
   );
 
@@ -1322,7 +1322,7 @@ const ModbusRTU: React.FC = () => {
       {contextHolder}
 
       <ProtocolReadBoundary
-        label="Modbus RTU 连接列表" loading={loading} error={refreshError} hasData={links.length > 0}
+        label="Modbus RTU 连接列表" loading={loading} loadingText={restoreMessage} error={refreshError} hasData={links.length > 0}
         lastRefreshAt={lastRefreshAt} onRetry={writing ? undefined : () => void refreshLinks()}
       >
       {realtimeError && (

@@ -230,14 +230,22 @@ impl ModbusRtuService for Device {
         if cursor == "慢旧设备" {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        if cursor == "旧" || cursor == "慢旧设备" {
+        if cursor == "旧" || cursor == "慢旧设备" || cursor == "全量恢复" {
             return Err(Status::unimplemented("旧设备"));
+        }
+        if cursor == "恢复中" {
+            return Ok(Response::new(rtu::ListLinkChangesResponse {
+                cursor,
+                restore_progress: Some(rtu::LinkRestoreProgress { processed: 101, total: 134 }),
+                ..Default::default()
+            }));
         }
         Ok(Response::new(rtu::ListLinkChangesResponse {
             cursor: "状态".into(),
             full: false,
             links: vec![rtu::LinkInfo { conn_id: 8, state: 2, ..Default::default() }],
             removed_conn_ids: vec![6],
+            restore_progress: None,
         }))
     }
 
@@ -251,8 +259,15 @@ impl ModbusRtuService for Device {
             self.links.lock().push("已回退".into());
             std::future::pending::<()>().await;
         }
+        if self.links.lock().last().is_some_and(|cursor| cursor == "全量恢复") {
+            return Ok(Response::new(rtu::ListLinksResponse {
+                restore_progress: Some(rtu::LinkRestoreProgress::default()),
+                ..Default::default()
+            }));
+        }
         Ok(Response::new(rtu::ListLinksResponse {
             links: vec![rtu::LinkInfo { conn_id: 8, ..Default::default() }],
+            restore_progress: None,
         }))
     }
 }
@@ -509,6 +524,29 @@ async fn points_keep_order_and_measure_received_bytes() {
     }
 }
 
+// RTU 行没有变化时保留恢复进度，完成后不再输出字段。回退全量读取也保留未知总数。
+#[tokio::test]
+async fn rtu_restore_progress_reaches_dto_without_link_changes() {
+    let (manager, _) = device(false).await;
+    let client = ModbusRtuClient::new(&manager);
+    let read = |cursor: &str| client.list_link_changes(cursor.to_owned());
+    let changes = read("恢复中").await.unwrap();
+    assert_eq!(changes.cursor, "恢复中");
+    assert!(!changes.full && changes.links.is_empty());
+    let dto = changes.into_dto::<crate::commands::modbus_rtu::ModbusLinkInfoDto>();
+    assert_eq!(serde_json::to_value(dto).unwrap()["restore_progress"],
+               serde_json::json!({"processed": 101, "total": 134}));
+    let ready = serde_json::to_value(read("状态").await.unwrap()
+        .into_dto::<crate::commands::modbus_rtu::ModbusLinkInfoDto>()).unwrap();
+    assert!(ready.get("restore_progress").is_none());
+    let fallback = read("全量恢复").await.unwrap();
+    assert!(fallback.full && fallback.links.is_empty());
+    assert_eq!(fallback.restore_progress.unwrap().total, 0);
+    // 总览及导入导出只接收完整列表，不能把暂时没有连接行当作有效空配置。
+    let error = client.list_links().await.unwrap_err();
+    assert!(error.to_string().contains("正在恢复连接"));
+}
+
 // 只有明确不支持时切回带标签的原请求。缓存按模块隔离，重连后重新探测。
 #[tokio::test]
 async fn fallback_is_scoped_to_method_and_generation() {
@@ -538,6 +576,7 @@ async fn fallback_is_scoped_to_method_and_generation() {
     for _ in 0..2 {
         let full = rtu.list_link_changes("旧".into()).await.unwrap();
         assert!(full.full && full.cursor.is_empty());
+        assert!(full.restore_progress.is_none());
         assert_eq!(full.links[0].conn_id, 8);
     }
     assert_eq!(device.links.lock().len(), 2);

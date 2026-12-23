@@ -477,11 +477,18 @@ pub async fn modbus_rtu_list_link_changes(
     state: State<'_, AppState>,
     cursor: String,
 ) -> Result<crate::grpc::read::LinkChanges<ModbusLinkInfoDto>, String> {
-    ModbusRtuClient::new(&state.conn_manager)
+    let changes = ModbusRtuClient::new(&state.conn_manager)
         .list_link_changes(cursor)
         .await
-        .map(|changes| changes.into_dto())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if let Some(progress) = &changes.restore_progress {
+        tracing::info!(
+            processed = progress.processed,
+            total = progress.total,
+            "Modbus RTU 正在恢复连接"
+        );
+    }
+    Ok(changes.into_dto())
 }
 
 #[tauri::command]

@@ -26,6 +26,9 @@ for (const compact of [false, true]) {
     const pending = render({ loading: true });
     assert.match(pending, /正在读取控制组/);
     assert.doesNotMatch(pending, /暂无|新增|重试/);
+    const restoring = render({ loading: true, loadingText: '正在恢复连接 101/134' });
+    assert.match(restoring, /正在恢复连接 101\/134/);
+    assert.doesNotMatch(restoring, /正在读取|暂无|新增|<button/);
     const failed = render({ error: '连接中断', onRetry() {} });
     assert.match(failed, /控制组读取失败/);
     assert.match(failed, /连接中断/);

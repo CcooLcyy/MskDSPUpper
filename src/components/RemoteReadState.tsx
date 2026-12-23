@@ -4,6 +4,7 @@ import { ReloadOutlined } from '@ant-design/icons';
 interface RemoteReadStateProps {
   label: string;
   loading: boolean;
+  loadingText?: string;
   error?: string | null;
   onRetry?: () => void;
   compact?: boolean;
@@ -12,7 +13,7 @@ interface RemoteReadStateProps {
 
 /** 数据为空的业务提示只应在读取成功后由页面渲染。重试按钮只绑定只读操作。 */
 export default function RemoteReadState({
-  label, loading, error, onRetry, compact = false, stale = false,
+  label, loading, loadingText, error, onRetry, compact = false, stale = false,
 }: RemoteReadStateProps) {
   if (!error && !loading) return null;
   const style = { padding: compact ? '6px 8px' : '16px', minWidth: 0, overflowWrap: 'anywhere' as const };
@@ -22,7 +23,7 @@ export default function RemoteReadState({
       <div role="status" style={style}>
         <Space size={8}>
           <Spin size="small" />
-          <Typography.Text type="secondary">正在读取{label}…{hint}</Typography.Text>
+          <Typography.Text type="secondary">{loadingText ?? `正在读取${label}…`}{hint}</Typography.Text>
         </Space>
       </div>
     );

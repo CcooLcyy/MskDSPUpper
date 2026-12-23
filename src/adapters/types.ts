@@ -585,11 +585,19 @@ export interface Iec104LinkConfig {
   soe_replay_enabled?: boolean;
 }
 
+/** 下位机已处理的连接记录数。读取持久化配置期间总数暂为 0。 */
+export interface LinkRestoreProgress {
+  processed: number;
+  total: number;
+}
+
 export interface LinkChanges<T> {
   cursor: string;
   full: boolean;
   links: T[];
   removed_conn_ids: number[];
+  /** 仅 Modbus RTU 恢复中携带，旧设备及离线列表省略。 */
+  restore_progress?: LinkRestoreProgress | null;
 }
 
 export interface Iec104LinkInfo {

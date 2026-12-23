@@ -144,8 +144,8 @@ function pollingFixture({ incremental = false } = {}) {
   };
 }
 
-// 复用实时查询的 Hook 和时钟，检查真实列表调度在写入、失焦及重连时的行为。
-test('列表单次在途，写入时暂停，失败时仅恢复读取失败的点表，重连必换代', async () => {
+// 复用实时查询的 Hook 和时钟，按实际协议的选择规则推进连接列表读取。
+function linkPollingFixture(iec104 = false) {
   const { react, runHook, advance, clock, unmount } = pollingFixture();
   const window = Object.assign(new EventTarget(), clock);
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
@@ -169,7 +169,17 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   const fetch = cursor => new Promise((resolve, reject) => pending.push({ cursor, resolve, reject }));
   let selected = null;
   const select = updater => { selected = updater(selected); };
-  const render = (writing = false) => runHook(() => context.exports.useProtocolLinks(fetch, 3000, select, writing, true));
+  const render = (writing = false) => runHook(() => context.exports.useProtocolLinks(fetch, 3000, select, writing, iec104));
+  return {
+    render, pending, document, window, advance, unmount,
+    get selected() { return selected; },
+    get reconnect() { return reconnect; },
+  };
+}
+
+test('列表单次在途，写入时暂停，失败时仅恢复读取失败的点表，重连必换代', async () => {
+  const fixture = linkPollingFixture(true);
+  const { render, pending, document, window, advance, unmount } = fixture;
   const snapshot = { cursor: 'a', full: true, removed_conn_ids: [], links: [
     { conn_id: 7, config: { conn_name: 'A' }, state: 2, connection_state: 3 },
   ] };
@@ -181,7 +191,7 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   assert.equal(pending.length, 1);
   pending[0].resolve(snapshot);
   await setImmediate();
-  assert.equal(selected, 'A');
+  assert.equal(fixture.selected, 'A');
   const first = render();
   assert.equal(first.linksReady, true);
   assert.equal(first.loading, false);
@@ -218,7 +228,7 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   pending[4].resolve(snapshot);
   await setImmediate();
   assert.equal(render().linkGeneration, 1);
-  reconnect();
+  fixture.reconnect();
   assert.equal(render().links.length, 0);
   assert.equal(render().linksReady, false);
   assert.equal(render().loading, true);
@@ -226,7 +236,7 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   pending[5].resolve(snapshot);
   await setImmediate();
   assert.equal(render().linkGeneration, 2);
-  reconnect();
+  fixture.reconnect();
   assert.equal(render().linksReady, false);
   assert.equal(pending[6].cursor, '');
   pending[6].reject(new Error('重连首读失败'));
@@ -247,13 +257,83 @@ test('列表单次在途，写入时暂停，失败时仅恢复读取失败的�
   assert.equal(render().links.length, 0);
   pending[8].resolve({ cursor: 'b', full: false, removed_conn_ids: [7], links: [] });
   await removed;
-  assert.equal(selected, null);
+  assert.equal(fixture.selected, null);
   assert.equal(render().linksReady, true);
   assert.equal(render().links.length, 0);
   unmount();
   advance(10000);
-  assert.equal(reconnect, undefined);
+  assert.equal(fixture.reconnect, undefined);
   assert.equal(pending.length, 9);
+});
+
+test('RTU 恢复时不开放空表编辑，列表游标未变化也显示新进度，完成后接收增量', async () => {
+  const fixture = linkPollingFixture();
+  const { render, pending, advance, unmount } = fixture;
+  const empty = { cursor: 'base', full: true, removed_conn_ids: [], links: [] };
+  render();
+  await setImmediate();
+  pending[0].resolve({ ...empty, restore_progress: { processed: 0, total: 0 } });
+  await setImmediate();
+  assert.equal(render().restoreMessage, '正在恢复连接…');
+  for (const processed of [0, 101, 134]) {
+    advance(3000);
+    assert.equal(pending.at(-1).cursor, 'base');
+    pending.at(-1).resolve({ ...empty, full: false, restore_progress: { processed, total: 134 } });
+    await setImmediate();
+    const restoring = render();
+    assert.equal(restoring.restoreMessage, `正在恢复连接 ${processed}/134`);
+    assert.equal(restoring.loading, true);
+    assert.equal(restoring.linksReady, false);
+    assert.equal(restoring.refreshError, null);
+  }
+  assert.equal(pending.length, 4);
+  advance(3000);
+  const link = { conn_id: 1, config: { conn_name: '逆变器#01' }, state: 2 };
+  pending[4].resolve({ ...empty, full: false, cursor: 'ready', links: [link], restore_progress: null });
+  await setImmediate();
+  const ready = render();
+  assert.equal(ready.restoreMessage, undefined);
+  assert.equal(ready.loading, false);
+  assert.equal(ready.linksReady, true);
+  assert.equal(ready.links[0], link);
+  assert.equal(fixture.selected, '逆变器#01');
+  unmount();
+});
+
+test('RTU 恢复中断显示读取失败，重连清除进度并忽略旧设备迟到响应，旧版空表仍可用', async () => {
+  const fixture = linkPollingFixture();
+  const { render, pending, advance, unmount } = fixture;
+  const empty = { cursor: 'base', full: true, removed_conn_ids: [], links: [] };
+  const restoring = { ...empty, restore_progress: { processed: 9, total: 12 } };
+  render();
+  await setImmediate();
+  pending[0].resolve(restoring);
+  await setImmediate();
+  advance(3000);
+  pending[1].reject(new Error('连接中断'));
+  await setImmediate();
+  assert.match(render().refreshError, /连接中断/);
+  assert.equal(render().restoreMessage, undefined);
+  assert.equal(render().linksReady, false);
+  advance(6000);
+  assert.equal(pending[2].cursor, '');
+  pending[2].resolve(restoring);
+  await setImmediate();
+  assert.equal(render().restoreMessage, '正在恢复连接 9/12');
+  advance(3000);
+  fixture.reconnect();
+  assert.equal(render().restoreMessage, undefined);
+  pending[3].resolve(restoring);
+  await setImmediate();
+  assert.equal(render().restoreMessage, undefined);
+  assert.equal(render().linksReady, false);
+  assert.equal(pending[4].cursor, '');
+  pending[4].resolve(empty);
+  await setImmediate();
+  assert.equal(render().links.length, 0);
+  assert.equal(render().linksReady, true);
+  assert.equal(render().loading, false);
+  unmount();
 });
 
 test('点表按名称、ID 和重连代次隔离，普通状态刷新保持原表，旧读取和保存不能覆盖新表', () => {
