@@ -35,16 +35,20 @@ await fs.writeFile(entry, `import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {MemoryRouter} from 'react-router-dom';
 import ModuleOps from ${JSON.stringify('/@fs/' + component)};
+import {ConfigBackupMonitor} from ${JSON.stringify('/@fs/' + root + '/src/components/remote/ConfigBackupMonitor.tsx')};
 import {AppModeContext} from ${JSON.stringify('/@fs/' + root + '/src/offline/app-mode-context.ts')};
 import {PlatformAuthContext} from ${JSON.stringify('/@fs/' + root + '/src/auth/platform-auth-context.ts')};
-const context={can:(capability:string)=>['module.ops','runtime.control'].includes(capability)};
+const context={mode:'online',desktopRuntime:true,can:(capability:string)=>['module.ops','runtime.control'].includes(capability)};
 function Fixture(){
   const [shown,setShown]=useState(true);
   const [owner,setOwner]=useState('fixture');
+  const [mode,setMode]=useState('online');
   const [endpoint,setEndpoint]=useState('http://60.208.15.90:50000');
   const platformAuth = { snapshot: { phase: 'authenticated', owner, settings: { grpc_endpoint: endpoint }, status: {username:owner, connection_state:'online'} } };
-  return <PlatformAuthContext.Provider value={platformAuth as any}><AppModeContext.Provider value={context as any}>
+  return <PlatformAuthContext.Provider value={platformAuth as any}><AppModeContext.Provider value={{...context,mode} as any}>
+    <ConfigBackupMonitor />
     <button onClick={()=>setShown(false)}>卸载测试页面</button>
+    <button onClick={()=>setMode('offline')}>测试进入离线工作区</button>
     <button onClick={()=>setOwner(value=>value==='fixture'?'another':'fixture')}>测试切换账号</button>
     <button onClick={()=>setEndpoint('http://other:50000')}>测试切换平台</button>
     {shown&&<ModuleOps/>}
@@ -91,6 +95,7 @@ try {
       transformCallback: () => ++next, unregisterCallback: () => {},
       invoke: async (command, args) => {
         state.calls.push(command);
+        if (command === 'set_config_backup_monitor') state.monitor = args.enabled;
         if (command === 'remote_connection_status') return {
           remote: state.remote, device_id: state.remote ? state.selected : null, active: state.remote,
           endpoint: state.remote ? 'http://60.208.15.90:50000' : null,
@@ -99,6 +104,27 @@ try {
         if (command === 'remote_select_device') { state.remote = true; state.selected = args.deviceId; }
         if (command === 'remote_use_direct') state.remote = false;
         if (command === 'set_manager_addr') state.addresses.push(args.addr);
+        if (command === 'list_config_backups') {
+          state.backupQuery = args.query;
+          if (args.query.device_id) return { records: [], has_more: false };
+          return { records: [{ device_id: 'retired', device_sn: '001', display_name: '原机',
+            snapshot_id: 'before', created_at_ms: 1730000000000, via: 'relay',
+            byte_count: 2345, section_count: 6, retired: true }], has_more: false };
+        }
+        if (command === 'get_config_backup_target') return {
+          key: { device_id: 'fixture-device', generation: '12', remote: state.remote, revision: '1', session: '2' },
+          has_backup: Boolean(state.confirmation), synchronized: Boolean(state.confirmation), last_request_id: state.confirmation?.request_id,
+        };
+        if (command === 'preview_config_restore') {
+          state.preview = args.selection;
+          return { request_id: 'e'.repeat(32), source_sn: '001', target_sn: '00042-X',
+            changes: ['控制组已变更'], network_changed: true };
+        }
+        if (command === 'apply_config_restore') {
+          state.confirmation = args.confirmation;
+          return { request_id: state.confirmation.request_id, state: 'uncertain' };
+        }
+        if (command === 'get_config_restore_result') return { request_id: args.requestId, state: 'applied' };
         if (command === 'remote_list_devices') {
           if (state.delayDirectory) {
             const previous = state.devices;
@@ -246,6 +272,42 @@ try {
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.selected), 'fixture-device');
   await page.locator('.module-ops-connection-actions').getByText(/测试远程设备 · 00042-X/).waitFor();
   results.push('按名称、铭牌编号和完整 ID 搜索，连接仍使用原设备 ID');
+  await page.getByRole('button', { name: '配置备份', exact: true }).click();
+  const drawer = page.locator('.config-backup-drawer');
+  await drawer.getByText(/尚无首份备份/).first().waitFor();
+  await page.waitForFunction(() => window.__moduleOpsMock.backupQuery?.device_id === 'fixture-device');
+  assert.equal(await drawer.getByRole('button', { name: /预\s*演/ }).count(), 0);
+  await drawer.getByRole('checkbox', { name: /查看全部授权设备/ }).check();
+  await page.waitForFunction(() => window.__moduleOpsMock.backupQuery?.device_id === '');
+  await drawer.getByText(/原机/).first().waitFor();
+  await drawer.getByPlaceholder('搜索名称、铭牌编号或设备 ID').fill('001');
+  await drawer.getByPlaceholder('搜索名称、铭牌编号或设备 ID').press('Enter');
+  await page.waitForFunction(() => window.__moduleOpsMock.backupQuery.search === '001');
+  await drawer.getByRole('button', { name: /预\s*演/ }).click();
+  await drawer.getByText('控制组已变更', { exact: true }).waitFor();
+  await drawer.getByText(/采集、调节和远程连接将短时中断/).waitFor();
+  const apply = drawer.getByRole('button', { name: '确认恢复', exact: true });
+  assert.equal(await apply.isDisabled(), true);
+  assert.equal(await drawer.getByRole('checkbox', { name: /恢复网络/ }).count(), 0);
+  await drawer.getByRole('checkbox', { name: /确认换机/ }).check();
+  await apply.click();
+  await page.waitForFunction(() => !!window.__moduleOpsMock.confirmation);
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
+    request_id: 'e'.repeat(32), confirmed: true, confirm_replacement: true, include_network: false,
+  });
+  await drawer.getByText(/回执未确认/).first().waitFor();
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '配置备份', exact: true }).click();
+  const requestId = drawer.getByLabel('恢复请求 ID', { exact: true });
+  await requestId.waitFor();
+  await drawer.getByRole('button', { name: '查询结果' }).click();
+  assert.equal(await requestId.inputValue(), 'e'.repeat(32));
+  await drawer.getByText(/已应用/).first().waitFor();
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.filter(c => c === 'apply_config_restore').length), 1);
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  results.push('备份历史按编号查询，换机需要额外确认，远程禁止网络写入，回执未知时仅查结果');
   await page.getByText('直连', { exact: true }).click();
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'pending'; });
   await page.getByRole('button', { name: '切换至直连', exact: true }).click();
@@ -261,6 +323,9 @@ try {
   await page.getByRole('button', { name: '卸载测试页面', exact: true }).click();
   await settle(true);
   assert.equal(await page.locator('.module-ops-page').count(), 0);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.monitor), true);
+  await page.getByRole('button', { name: '测试进入离线工作区' }).click();
+  await page.waitForFunction(() => window.__moduleOpsMock.monitor === false);
   assert.equal(await page.locator('.ant-message').count(), 0);
   assert.deepEqual(pageErrors, [], '页面不应存在未捕获异常');
   results.push('离开页面结束等待，迟到失败不弹消息或抛异常');

@@ -11,6 +11,7 @@ import { router } from './router';
 import { PlatformAuthProvider } from './auth/PlatformAuthProvider';
 import { PlatformAuthGate } from './auth/PlatformAuthGate';
 import { PlatformTemplateMonitor } from './features/modbus-templates/PlatformTemplateMonitor';
+import { ConfigBackupMonitor } from './components/remote/ConfigBackupMonitor';
 
 function App() {
   return (
@@ -20,6 +21,7 @@ function App() {
           <PlatformTemplateMonitor />
           <PlatformAuthGate>
             <AppModeProvider>
+              <ConfigBackupMonitor />
               <AppUpdateProvider>
                 <LowerUpdateAutoProvider>
                   <LowerUpdateDeploymentProvider>

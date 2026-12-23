@@ -54,6 +54,11 @@ pub fn run() {
     }
     let app_state = AppState::new("127.0.0.1:17000".to_string(), runtime_paths);
     let gate_auth = app_state.platform_auth.clone();
+    let backup_monitor = commands::config_backup::run_monitor(
+        app_state.backups.clone(),
+        app_state.conn_manager.clone(),
+        app_state.platform_auth.clone(),
+    );
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -62,6 +67,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .setup(move |_| {
+            tauri::async_runtime::spawn(backup_monitor);
             let cache_root = startup_cache_root.clone();
             tauri::async_runtime::spawn(async move {
                 match commands::lower_update::cleanup_lower_update_cache_startup(&cache_root).await
@@ -109,6 +115,12 @@ pub fn run() {
                 commands::lower_update_reconnect::reconnect_lower_update_runtime,
                 commands::platform_access::get_lower_platform_access_config,
                 commands::platform_access::set_lower_platform_access_config,
+                commands::config_backup::set_config_backup_monitor,
+                commands::config_backup::get_config_backup_target,
+                commands::config_backup::list_config_backups,
+                commands::config_backup::preview_config_restore,
+                commands::config_backup::apply_config_restore,
+                commands::config_backup::get_config_restore_result,
                 commands::remote::remote_list_devices,
                 commands::remote::remote_connection_status,
                 commands::remote::remote_select_device,

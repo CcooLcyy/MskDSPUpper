@@ -26,6 +26,7 @@ import RemoteReadState from '../../components/RemoteReadState';
 import RemoteAccessPanel from '../../components/remote/RemoteAccessPanel';
 import DevicePlatformAccessCard from '../../components/remote/DevicePlatformAccessCard';
 import ModuleOpsMaintenance from '../../components/remote/ModuleOpsMaintenance';
+import ConfigBackup from '../../components/remote/ConfigBackup';
 
 const { Text } = Typography;
 
@@ -345,6 +346,7 @@ const ModuleOps: React.FC = () => {
       <RemoteAccessPanel directAddress={managerAddr} onModeChange={handleModeChange}
         onConnectionIntent={abandonRequest} onConnected={async () => { await refresh(); }} actions={<>
         {desktop && <ModuleOpsMaintenance />}
+        {desktop && <ConfigBackup ready={connected && !loading} connectionKey={platformConnectionKey} />}
         <Button icon={<ReloadOutlined />} disabled={!remoteMode && Boolean(managerAddrError)}
           onClick={() => void refresh({ address: remoteMode ? undefined : managerAddr })} loading={loading}>刷新模块</Button>
       </>} directControls={<>

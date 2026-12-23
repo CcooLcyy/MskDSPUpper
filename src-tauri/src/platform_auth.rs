@@ -123,6 +123,15 @@ impl PlatformAuthManager {
         self.status().authenticated && self.inner.lock().generation == generation
     }
 
+    /// 用平台的稳定账号 ID 隔离设备操作记录，避免同名账号重建后继承原记录。
+    pub(crate) fn account_id_for_session(&self, generation: u64) -> Option<String> {
+        let state = self.inner.lock();
+        if state.generation != generation {
+            return None;
+        }
+        state.session.as_ref().map(|session| session.account_id.clone())
+    }
+
     pub fn new(settings_file: PathBuf) -> Self {
         Self::with_store(settings_file, Arc::new(WindowsCredentials))
     }

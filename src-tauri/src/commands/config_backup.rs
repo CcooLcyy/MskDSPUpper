@@ -1,0 +1,570 @@
+//! 备份正文只在下位机与平台之间中转。Tauri 边界只传递历史元数据和用户选择。
+use crate::{
+    grpc::connection::{ConnectionManager, ConnectionTarget},
+    platform_auth::PlatformAuthManager,
+    remote_access::{
+        authorized, platform_channel,
+        protocol::{
+            backup_relay_service_client::BackupRelayServiceClient,
+            backup_service_client::BackupServiceClient, BackupExport, BackupFrame, BackupHead,
+            BackupHeader, BackupProbe, BackupQuery, BackupRecord, BackupStatus, BackupTarget,
+            RestoreConfirmation, RestoreLookup, RestoreResult, RestoreSelection,
+        },
+    },
+    state::AppState,
+};
+use parking_lot::Mutex;
+use prost::Message;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tauri::State;
+use tokio::{sync::watch, time::timeout};
+use tonic::{transport::Channel, Code, Request, Status};
+
+#[path = "config_backup_stream.rs"]
+mod stream;
+use stream::{forward, valid_content, valid_hex, Transfer};
+#[path = "config_backup_restore.rs"]
+mod restore;
+use restore::{apply, inspect, lookup, prepare, Prepared};
+pub use restore::{Confirm, PreviewDto, ResultDto, Selection, TargetDto};
+
+#[cfg(test)]
+#[path = "config_backup_tests.rs"]
+mod tests;
+
+const CHANGED: &str = "连接、登录或目标设备已变化，请重新读取当前设备";
+const INVALID: &str = "配置备份协议响应无效，已停止操作";
+const TIMEOUT: &str = "备份服务响应超时，请检查连接";
+const BUSY: &str = "正在传输配置备份，请稍后重试";
+const RPC_BUDGET: Duration = Duration::from_secs(30);
+const TRANSFER_BUDGET: Duration = Duration::from_secs(180);
+type Outcome<T> = Result<T, &'static str>;
+
+fn rpc(error: Status) -> &'static str {
+    // 不使用服务器提供的 message、details 或传输层调试文本。
+    match error.code() {
+        Code::Unimplemented => "当前平台或下位机不支持配置备份，请升级后重试",
+        Code::Unauthenticated => "平台登录或设备接入凭据已失效，请重新核实",
+        Code::PermissionDenied => "没有备份或恢复权限，请核对来源和目标设备的授权",
+        Code::Aborted => "配置或备份版本已变化，请重新读取并预演",
+        Code::FailedPrecondition => "请核实设备接入、双方铭牌编号、当前配置备份及预演有效期",
+        Code::NotFound => "未找到设备、备份版本或恢复请求，请核对后重试",
+        Code::DeadlineExceeded => TIMEOUT,
+        Code::Unavailable => "无法连接备份服务，请检查平台和下位机连接",
+        Code::ResourceExhausted => "配置超出备份限制或服务繁忙",
+        _ => "配置备份请求失败，请核对连接、设备状态及版本",
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || b"._-".contains(&v))
+}
+
+fn text(value: &str, limit: usize) -> bool {
+    value.len() <= limit && !value.chars().any(char::is_control)
+}
+
+struct Session<'a> {
+    auth: &'a PlatformAuthManager,
+    endpoint: String,
+    generation: u64,
+    token: String,
+    account_id: String,
+}
+
+impl<'a> Session<'a> {
+    fn capture(auth: &'a PlatformAuthManager) -> Outcome<Self> {
+        let (endpoint, token, generation) = auth.remote_credentials().map_err(|_| CHANGED)?;
+        let account_id = auth.account_id_for_session(generation).ok_or(CHANGED)?;
+        let session = Self {
+            auth,
+            endpoint,
+            generation,
+            token,
+            account_id,
+        };
+        session.verify()?;
+        Ok(session)
+    }
+
+    fn verify(&self) -> Outcome<()> {
+        self.auth
+            .remote_generation_valid(self.generation)
+            .then_some(())
+            .ok_or(CHANGED)
+    }
+
+    fn request<T>(&self, body: T) -> Outcome<Request<T>> {
+        self.verify()?;
+        authorized(body, &self.token).map_err(|_| CHANGED)
+    }
+
+    async fn platform(&self) -> Outcome<BackupServiceClient<Channel>> {
+        self.verify()?;
+        let channel = platform_channel(&self.endpoint)
+            .await
+            .map_err(|_| "无法连接平台备份服务")?;
+        self.verify()?;
+        Ok(BackupServiceClient::new(channel))
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct TargetKey {
+    device_id: String,
+    session: String,
+    generation: String,
+    revision: String,
+    remote: bool,
+}
+
+struct Context<'a> {
+    manager: &'a ConnectionManager,
+    session: Session<'a>,
+    target: ConnectionTarget,
+}
+
+impl<'a> Context<'a> {
+    fn capture(manager: &'a ConnectionManager, auth: &'a PlatformAuthManager) -> Outcome<Self> {
+        let session = Session::capture(auth)?;
+        let target = manager.connection_target();
+        let context = Self {
+            manager,
+            session,
+            target,
+        };
+        context.verify()?;
+        Ok(context)
+    }
+
+    fn verify(&self) -> Outcome<()> {
+        self.session.verify()?;
+        if self.manager.runtime_generation() != self.target.generation
+            || !matches!(self.target.changes.has_changed(), Ok(false))
+            || self
+                .target
+                .remote
+                .as_ref()
+                .is_some_and(|remote| !remote.active() || remote.endpoint != self.session.endpoint)
+        {
+            return Err(CHANGED);
+        }
+        Ok(())
+    }
+
+    fn key(&self, device_id: &str) -> TargetKey {
+        TargetKey {
+            session: self.session.generation.to_string(),
+            revision: self.target.revision.to_string(),
+            generation: self.target.generation.to_string(),
+            remote: self.target.remote.is_some(),
+            device_id: device_id.into(),
+        }
+    }
+
+    fn require(&self, expected: &TargetKey) -> Outcome<()> {
+        self.verify()?;
+        if !valid_id(&expected.device_id) || self.key(&expected.device_id) != *expected {
+            return Err(CHANGED);
+        }
+        Ok(())
+    }
+
+    async fn job(&self) -> Outcome<Job<'_>> {
+        self.verify()?;
+        let channel = if self.target.remote.is_some() {
+            self.manager
+                .remote_service(self.target.generation, "ModuleManager")
+                .await
+                .map_err(|_| "无法连接目标设备的远程管理服务")?
+                .channel
+                .clone()
+        } else {
+            self.manager
+                .get_channel(&self.target.manager_addr)
+                .await
+                .map_err(|_| "无法连接现场下位机")?
+        };
+        self.verify()?;
+        Ok(Job {
+            context: self,
+            relay: BackupRelayServiceClient::new(channel),
+            platform: self.session.platform().await?,
+        })
+    }
+}
+
+struct Job<'a> {
+    context: &'a Context<'a>,
+    relay: BackupRelayServiceClient<Channel>,
+    platform: BackupServiceClient<Channel>,
+}
+
+impl Job<'_> {
+    async fn probe(&mut self, expected: &str, prepare_restore: bool) -> Outcome<BackupStatus> {
+        self.context.verify()?;
+        let remote = self
+            .context
+            .target
+            .remote
+            .as_ref()
+            .map(|remote| remote.device.device_id.as_str());
+        if remote.is_some_and(|id| !expected.is_empty() && expected != id) {
+            return Err(CHANGED);
+        }
+        let id = remote.unwrap_or(expected);
+        let status = self
+            .relay
+            .get_backup_status(BackupProbe {
+                device_id: id.into(),
+                prepare_restore,
+            })
+            .await
+            .map_err(rpc)?
+            .into_inner();
+        self.context.verify()?;
+        if status.device_id.is_empty() {
+            return Err("请先为下位机配置平台接入和设备 ID");
+        }
+        if !valid_id(&status.device_id) || (!id.is_empty() && status.device_id != id) {
+            return Err(CHANGED);
+        }
+        if self.context.session.endpoint.trim_end_matches('/')
+            != format!("http://{}", status.platform_target)
+        {
+            return Err("登录平台与下位机接入平台不同，已停止备份");
+        }
+        if !valid_content(&status.sha256, status.byte_count, status.schema_version)
+            || (prepare_restore && !valid_hex(&status.request_id, 32))
+        {
+            return Err(INVALID);
+        }
+        Ok(status)
+    }
+
+    async fn head(&mut self, device_id: &str) -> Outcome<Option<BackupRecord>> {
+        self.context.verify()?;
+        let request = self.context.session.request(BackupTarget {
+            device_id: device_id.into(),
+        })?;
+        let BackupHead { latest } = self
+            .platform
+            .get_backup_head(request)
+            .await
+            .map_err(rpc)?
+            .into_inner();
+        self.context.verify()?;
+        if latest
+            .as_ref()
+            .is_some_and(|record| record.device_id != device_id || !valid_record(record))
+        {
+            return Err(INVALID);
+        }
+        Ok(latest)
+    }
+
+    // 头查询同时核对当前账号的权限。失败、过期基线和真正的空历史必须区分。
+    async fn sync(&mut self, status: &BackupStatus) -> Outcome<()> {
+        let latest = self.head(&status.device_id).await?;
+        if synchronized(latest.as_ref(), status)? {
+            return Ok(());
+        }
+        let base_id = latest.map(|record| record.snapshot_id).unwrap_or_default();
+        let frames = self
+            .relay
+            .export_backup(BackupExport {
+                device_id: status.device_id.clone(),
+                base_id: base_id.clone(),
+                expected_sha256: status.sha256.clone(),
+            })
+            .await
+            .map_err(rpc)?
+            .into_inner();
+        let context = self.context;
+        let platform = &mut self.platform;
+        let (_, record) = forward(
+            context,
+            frames,
+            Transfer::Upload(status, &base_id),
+            |stream| async move {
+                let request = context.session.request(stream)?;
+                Ok(platform
+                    .upload_backup(request)
+                    .await
+                    .map_err(rpc)?
+                    .into_inner())
+            },
+        )
+        .await?;
+        context.verify()?;
+        if !valid_record(&record)
+            || record.device_id != status.device_id
+            || !synchronized(Some(&record), status)?
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
+fn synchronized(latest: Option<&BackupRecord>, status: &BackupStatus) -> Outcome<bool> {
+    let Some(record) = latest.filter(|record| record.sha256 == status.sha256) else {
+        return Ok(false);
+    };
+    if record.byte_count != status.byte_count || record.section_count != status.section_count {
+        return Err(INVALID);
+    }
+    Ok(true)
+}
+
+fn valid_record(value: &BackupRecord) -> bool {
+    valid_id(&value.device_id)
+        && !value.snapshot_id.is_empty()
+        && text(&value.snapshot_id, 256)
+        && text(&value.display_name, 1024)
+        && text(&value.device_sn, 256)
+        && valid_content(&value.sha256, value.byte_count, value.schema_version)
+        && matches!(value.via.as_str(), "direct" | "relay")
+}
+
+#[derive(Default, Clone, Copy)]
+struct Monitor {
+    login: Option<u64>,
+    runtime: Option<u64>,
+}
+
+pub(crate) struct BackupTasks {
+    monitor: watch::Sender<Monitor>,
+    transfer: tokio::sync::Mutex<()>,
+    prepared: Mutex<Option<Prepared>>,
+    // 仅保存查询句柄，按平台、账号和设备隔离，允许下位机重启后更换连接。
+    receipts: PathBuf,
+}
+
+impl BackupTasks {
+    pub(crate) fn new(receipts: PathBuf) -> Self {
+        Self {
+            monitor: watch::Sender::new(Monitor::default()),
+            transfer: Default::default(),
+            prepared: Default::default(),
+            receipts,
+        }
+    }
+
+    fn receipt(&self, endpoint: &str, account_id: &str, device_id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut key = Sha256::new();
+        for part in [endpoint.trim_end_matches('/'), account_id, device_id] {
+            key.update((part.len() as u64).to_be_bytes());
+            key.update(part.as_bytes());
+        }
+        self.receipts.join(format!("{:x}.id", key.finalize()))
+    }
+
+    pub(super) fn enable(&self, login: Option<u64>) {
+        self.monitor.send_if_modified(|state| {
+            let changed = state.login != login;
+            state.login = login;
+            changed
+        });
+        if login.is_none() {
+            self.prepared.lock().take();
+        }
+    }
+
+    pub(super) fn ready(&self, generation: u64) {
+        self.monitor.send_if_modified(|state| {
+            let changed = state.runtime != Some(generation);
+            state.runtime = Some(generation);
+            changed
+        });
+    }
+}
+
+pub(crate) async fn run_monitor(
+    tasks: Arc<BackupTasks>,
+    manager: Arc<ConnectionManager>,
+    auth: Arc<PlatformAuthManager>,
+) {
+    let mut updates = tasks.monitor.subscribe();
+    loop {
+        let gate = *updates.borrow_and_update();
+        let context = match Context::capture(&manager, &auth) {
+            Ok(current)
+                if current.target.remote.is_none()
+                    && gate.login == Some(current.session.generation)
+                    && gate.runtime == Some(current.target.generation) =>
+            {
+                current
+            }
+            _ => {
+                if updates.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        // 复用本次连接快照的订阅，避免核对代次和开始等待之间漏掉地址或连接模式变化。
+        let mut target_changes = context.target.changes.clone();
+        let sync = async {
+            let _lock = tasks.transfer.try_lock().map_err(|_| BUSY)?;
+            let mut job = context.job().await?;
+            let current = job.probe("", false).await?;
+            job.sync(&current).await
+        };
+        tokio::select! {
+            biased;
+            _ = updates.changed() => continue,
+            _ = target_changes.changed() => {
+                tracing::debug!("连接目标已切换，取消旧现场连接的后台备份");
+                continue;
+            }
+            result = timeout(TRANSFER_BUDGET, sync) => {
+                if let Err(reason) = result.unwrap_or(Err(TIMEOUT)) {
+                    tracing::debug!(reason, "现场备份暂未完成，等待下一轮同步");
+                }
+            }
+        }
+        tokio::select! {
+            _ = updates.changed() => {},
+            _ = target_changes.changed() => {},
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
+    device_id: String,
+    search: String,
+    offset: u32,
+}
+
+#[derive(Serialize)]
+pub struct RecordDto {
+    snapshot_id: String,
+    device_id: String,
+    device_sn: String,
+    display_name: String,
+    byte_count: u64,
+    section_count: u32,
+    via: String,
+    created_at_ms: i64,
+    retired: bool,
+}
+
+#[derive(Serialize)]
+pub struct HistoryDto {
+    records: Vec<RecordDto>,
+    has_more: bool,
+}
+
+async fn history(auth: &PlatformAuthManager, query: Query) -> Outcome<HistoryDto> {
+    if !text(&query.search, 512) || (!query.device_id.is_empty() && !valid_id(&query.device_id)) {
+        return Err("请输入有效的名称、编号或设备 ID");
+    }
+    let session = Session::capture(auth)?;
+    let mut client = session.platform().await?;
+    let request = session.request(BackupQuery {
+        device_id: query.device_id.clone(),
+        search: query.search.trim().into(),
+        limit: 20,
+        offset: query.offset,
+    })?;
+    let result = client
+        .list_backups(request)
+        .await
+        .map_err(rpc)?
+        .into_inner();
+    session.verify()?;
+    if result.records.len() > 20
+        || result.records.iter().any(|v| {
+            !valid_record(v) || (!query.device_id.is_empty() && v.device_id != query.device_id)
+        })
+    {
+        return Err(INVALID);
+    }
+    Ok(HistoryDto {
+        records: result
+            .records
+            .into_iter()
+            .map(|value| RecordDto {
+                snapshot_id: value.snapshot_id,
+                device_id: value.device_id,
+                device_sn: value.device_sn,
+                display_name: value.display_name,
+                byte_count: value.byte_count,
+                section_count: value.section_count,
+                created_at_ms: value.created_at_ms,
+                via: value.via,
+                retired: value.retired,
+            })
+            .collect(),
+        has_more: result.has_more,
+    })
+}
+
+#[tauri::command]
+pub fn set_config_backup_monitor(state: State<'_, AppState>, enabled: bool) -> Outcome<()> {
+    let login = if enabled {
+        Some(Session::capture(&state.platform_auth)?.generation)
+    } else {
+        None
+    };
+    state.backups.enable(login);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_config_backups(state: State<'_, AppState>, query: Query) -> Outcome<HistoryDto> {
+    timeout(RPC_BUDGET, history(&state.platform_auth, query))
+        .await
+        .map_err(|_| TIMEOUT)?
+}
+
+#[tauri::command]
+pub async fn get_config_backup_target(state: State<'_, AppState>) -> Outcome<TargetDto> {
+    timeout(RPC_BUDGET, inspect(&state))
+        .await
+        .map_err(|_| TIMEOUT)?
+}
+
+#[tauri::command]
+pub async fn preview_config_restore(
+    state: State<'_, AppState>,
+    selection: Selection,
+) -> Outcome<PreviewDto> {
+    timeout(TRANSFER_BUDGET, prepare(&state, selection))
+        .await
+        .map_err(|_| TIMEOUT)?
+}
+
+#[tauri::command]
+pub async fn apply_config_restore(
+    state: State<'_, AppState>,
+    confirmation: Confirm,
+) -> Outcome<ResultDto> {
+    apply(&state, confirmation).await
+}
+
+#[tauri::command]
+pub async fn get_config_restore_result(
+    state: State<'_, AppState>,
+    target: TargetKey,
+    request_id: String,
+) -> Outcome<ResultDto> {
+    timeout(RPC_BUDGET, lookup(&state, target, request_id))
+        .await
+        .map_err(|_| TIMEOUT)?
+}

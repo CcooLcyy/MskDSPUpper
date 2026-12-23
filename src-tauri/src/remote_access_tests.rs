@@ -7,13 +7,18 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Response, Status};
 
 #[derive(Clone, Default)]
-struct Platform {
+pub(crate) struct Platform {
     mode: Arc<AtomicU8>,
     revoke: Arc<Notify>,
     devices: Vec<Device>,
     lists: Arc<AtomicUsize>,
     opens: Arc<parking_lot::Mutex<Vec<TunnelOpen>>>,
     relay: Option<String>,
+}
+
+// 供同一平台端口同时提供业务测试服务和现有模块隧道。
+pub(crate) fn module_relay(address: String) -> RemoteAccessServiceServer<Platform> {
+    RemoteAccessServiceServer::new(Platform { relay: Some(address), ..Default::default() })
 }
 #[tonic::async_trait]
 impl RemoteAccessService for Platform {
@@ -271,7 +276,7 @@ async fn pair() -> (TcpStream, TcpStream) {
         .unwrap();
     (local, listener.accept().await.unwrap().0)
 }
-fn device() -> RemoteDevice {
+pub(crate) fn device() -> RemoteDevice {
     RemoteDevice {
         device_id: "field".into(),
         display_name: "现场".into(),

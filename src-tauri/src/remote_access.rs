@@ -187,6 +187,10 @@ fn validate_remote_endpoint(endpoint: &str) -> Result<()> {
 }
 
 pub(crate) async fn client(endpoint: &str) -> Result<RemoteAccessServiceClient<Channel>> {
+    Ok(RemoteAccessServiceClient::new(platform_channel(endpoint).await?))
+}
+
+pub(crate) async fn platform_channel(endpoint: &str) -> Result<Channel> {
     validate_remote_endpoint(endpoint)?;
     // 在上位机到平台这一段发 HTTP/2 PING。业务隧道本身不注入探测字节。
     let endpoint_builder = Endpoint::from_shared(endpoint.to_string())?
@@ -194,9 +198,7 @@ pub(crate) async fn client(endpoint: &str) -> Result<RemoteAccessServiceClient<C
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(true);
-    Ok(RemoteAccessServiceClient::new(
-        endpoint_builder.connect().await?,
-    ))
+    Ok(endpoint_builder.connect().await?)
 }
 pub(crate) fn authorized<T>(body: T, token: &str) -> Result<Request<T>> {
     let mut request = Request::new(body);

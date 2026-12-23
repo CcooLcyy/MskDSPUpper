@@ -74,7 +74,13 @@ pub async fn reconnect_lower_update_runtime(
         .map(|remote| format!("{} / {}", remote.endpoint, remote.device_id))
         .unwrap_or_else(|| request.upload_account.clone());
     tracing::info!(target, "下位机更新完成，开始自动刷新业务连接");
+    let generation = state.conn_manager.runtime_generation();
     let result = reconnect_runtime(&state.conn_manager, request).await;
+    if matches!(result, Ok(true)) && !state.conn_manager.is_remote()
+        && state.conn_manager.runtime_generation() == generation.wrapping_add(1)
+    {
+        state.backups.ready(generation.wrapping_add(1));
+    }
     match &result {
         Ok(true) => tracing::info!(target, "下位机业务连接自动刷新完成"),
         Ok(false) => tracing::info!(target, "当前连接目标已切换，跳过原下位机的自动刷新"),

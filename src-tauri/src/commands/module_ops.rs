@@ -250,11 +250,15 @@ pub async fn get_module_info(state: State<'_, AppState>) -> Result<Vec<ModuleInf
 pub async fn get_running_module_info(
     state: State<'_, AppState>,
 ) -> Result<Vec<ModuleRunningInfoDto>, String> {
+    let generation = state.conn_manager.runtime_generation();
     let client = ModuleManagerClient::new(&state.conn_manager);
     let infos = client.get_running_module_info().await.map_err(|error| {
         tracing::error!(error = %error, "获取运行中模块信息失败");
         error.to_string()
     })?;
+    if !state.conn_manager.is_remote() && generation == state.conn_manager.runtime_generation() {
+        state.backups.ready(generation);
+    }
     let filtered = infos
         .into_iter()
         .map(ModuleRunningInfoDto::from)
