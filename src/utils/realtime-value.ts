@@ -1,4 +1,4 @@
-const MAX_AUTO_DECIMALS = 2;
+const MAX_AUTO_DECIMALS = 3;
 
 const DECIMAL_TEXT_PATTERN = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?)(\d+))?$/;
 const MAX_DISPLAY_EXPONENT = 100000n;

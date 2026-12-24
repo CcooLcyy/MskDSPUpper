@@ -15,15 +15,17 @@ const modbusPointTableSource = read('../../src/pages/ModbusRTU/components/PointT
 const dlt645PointTableSource = read('../../src/pages/DLT645/components/PointTable.tsx');
 const controlValueSource = read('../../src/utils/control-point-value.ts');
 
-// 验证 Decimal 文本在展示层精确四舍五入到两位，不经过 JavaScript number。
-test('Decimal 展示使用精确两位小数规则', () => {
-  assert.equal(formatDecimalDisplay('1'), '1.00');
-  assert.equal(formatDecimalDisplay('1.235'), '1.24');
-  assert.equal(formatDecimalDisplay('-1.235'), '-1.24');
-  assert.equal(formatDecimalDisplay('0.12345678901234567890'), '0.12');
-  assert.equal(formatDecimalDisplay('1e-20'), '0.00');
-  assert.equal(formatDecimalDisplay('-0.004'), '0.00');
-  assert.equal(formatDecimalDisplay('1.2e2'), '120.00');
+// 验证 Decimal 文本在展示层精确四舍五入到三位，不经过 JavaScript number。
+test('Decimal 展示固定三位小数', () => {
+  assert.equal(formatDecimalDisplay('1'), '1.000');
+  assert.equal(formatDecimalDisplay('0.001'), '0.001');
+  assert.equal(formatDecimalDisplay('1.2345'), '1.235');
+  assert.equal(formatDecimalDisplay('-1.2345'), '-1.235');
+  assert.equal(formatDecimalDisplay('0.12345678901234567890'), '0.123');
+  assert.equal(formatDecimalDisplay('1e-20'), '0.000');
+  assert.equal(formatDecimalDisplay('-0.004'), '-0.004');
+  assert.equal(formatDecimalDisplay('-0.0004'), '0.000');
+  assert.equal(formatDecimalDisplay('1.2e2'), '120.000');
 });
 
 // 验证非法文本不会在只读展示层被静默转换或丢失。
@@ -32,15 +34,16 @@ test('非法 Decimal 展示保留原文', () => {
   assert.equal(formatDecimalDisplay(''), '');
 });
 
-// 验证旧 Double 实时值展示统一为两位小数，同时处理负零。
-test('Double 实时值展示固定两位小数', () => {
-  assert.equal(formatAutoRealtimeNumber(1), '1.00');
-  assert.equal(formatAutoRealtimeNumber(1.235), '1.24');
-  assert.equal(formatAutoRealtimeNumber(-0), '0.00');
+// 验证旧 Double 实时值展示统一为三位小数，同时处理负零。
+test('Double 实时值展示固定三位小数', () => {
+  assert.equal(formatAutoRealtimeNumber(1), '1.000');
+  assert.equal(formatAutoRealtimeNumber(1.2), '1.200');
+  assert.equal(formatAutoRealtimeNumber(1.2345), '1.235');
+  assert.equal(formatAutoRealtimeNumber(-0), '0.000');
 });
 
 // 验证工程量实时值入口均调用公共展示规则，且编辑命令仍保留 Decimal 原文。
-test('真实业务展示链路使用公共两位小数工具', () => {
+test('真实业务展示链路使用公共三位小数工具', () => {
   for (const source of [dataBusSource, agcSource, avcSource, protocolRealtimeSource]) {
     assert.match(source, /formatDecimalDisplay/);
     assert.match(source, /formatAutoRealtimeNumber/);
@@ -50,7 +53,7 @@ test('真实业务展示链路使用公共两位小数工具', () => {
   assert.match(controlValueSource, /return \{ type: 'Decimal', value: text \}/);
 });
 
-// 公式表示配置本身，常量原文必须保留，避免把0.001误显示为0.00。
+// 公式表示配置本身，常量原文必须保留，避免按展示精度舍入。
 test('数值计算公式与保存配置保留精确常量原文', () => {
   for (const text of ['0.001', '0.12345678901234567890', '-0.00000000000000000001', '1e-20']) {
     const item = {
@@ -69,8 +72,8 @@ test('数值计算公式与保存配置保留精确常量原文', () => {
   }
 });
 
-// 验证协议点表的只读工程量列统一按两位小数展示，同时保留编辑控件的原始文本。
-test('协议点表配置列使用公共两位小数工具', () => {
+// 验证协议点表的只读工程量列统一按三位小数展示，同时保留编辑控件的原始文本。
+test('协议点表配置列使用公共三位小数工具', () => {
   for (const source of [iec104Source, modbusPointTableSource, dlt645PointTableSource]) {
     assert.match(source, /formatDecimalDisplay/);
     assert.match(source, /formatDecimalDisplay\(resolve[^\n]+DecimalText\(record, 'scale'\)\)/);

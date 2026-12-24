@@ -83,11 +83,11 @@ try {
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__agc-overview`);
   // 总目标来自派生缓存，不能用总控原始指令或成员设定合计代替。
   await scenario('总体功率和成员实测设定相邻展示', async () => {
-    await card('总有功目标').getByText(/100\.00/).waitFor();
-    assert.match(await card('总有功实测').innerText(), /57\.71/);
-    assert.match(await card('总有功偏差').innerText(), /42\.29/);
+    await card('总有功目标').getByText(/^100\.000\s*kW$/).waitFor();
+    assert.match(await card('总有功实测').innerText(), /57\.710\s*kW/);
+    assert.match(await card('总有功偏差').innerText(), /42\.290\s*kW/);
     assert.doesNotMatch(await card('总有功目标').innerText(), /999/);
-    assert.match(await row('#1-2').innerText(), /0\.04[\s\S]*42\.31[\s\S]*42\.27/);
+    assert.match(await row('#1-2').innerText(), /0\.040\s*kW[\s\S]*42\.310\s*kW[\s\S]*42\.270\s*kW/);
     await page.screenshot({ path: path.join(output, 'agc-runtime-overview.png') });
   });
   // 复用真实运行总览验证两步确认。组增闭锁不拦截反向命令，受理后不补造控制组实测。
@@ -117,7 +117,7 @@ try {
     assert.deepEqual(state.control, []);
     await dialog.locator('.ant-modal-footer').getByRole('button', { name: /关\s*闭/ }).click();
     await dialog.waitFor({ state: 'hidden' });
-    assert.match(await card('总有功实测').innerText(), /57\.71/);
+    assert.match(await card('总有功实测').innerText(), /57\.710\s*kW/);
   });
   // 点位和数据问题的只读展开不得提交配置或路由。
   await scenario('成员详情和异常明细只读可追溯', async () => {
@@ -138,7 +138,7 @@ try {
     await page.evaluate(() => { window.runtimeFixture.offline = true; });
     await refresh();
     await overview().getByText('连接异常', { exact: true }).first().waitFor();
-    assert.match(await card('总有功实测').innerText(), /57\.71/);
+    assert.match(await card('总有功实测').innerText(), /57\.710\s*kW/);
     await page.evaluate(() => { window.runtimeFixture.offline = false; });
     await refresh();
     await overview().getByText('连接异常', { exact: true }).first().waitFor({ state: 'hidden' });
@@ -152,7 +152,7 @@ try {
     assert.ok((await row('#1-2').innerText()).includes('—'));
     await page.evaluate(points => { window.runtimeFixture.points = points; }, initialPoints);
     await refresh();
-    await card('总有功目标').getByText(/100\.00/).waitFor();
+    await card('总有功目标').getByText(/^100\.000\s*kW$/).waitFor();
   });
   // 不可控成员只测量，不把缓存中的旧设定误当成当前控制目标。
   await scenario('输出源缓存缺失时拒绝同名目的缓存', async () => {
@@ -168,7 +168,7 @@ try {
     assert.match(await row('#1-2').innerText(), /—\s*kW[\s\S]*—/);
     await page.evaluate(points => { window.runtimeFixture.points = points; window.runtimeFixture.destinations = {}; }, initialPoints);
     await refresh();
-    await card('总有功目标').getByText(/100\.00/).waitFor();
+    await card('总有功目标').getByText(/^100\.000\s*kW$/).waitFor();
   });
   // 不可控成员只测量，不把缓存中的旧设定误当成当前控制目标。
   await scenario('不可控成员显示仅测量且不计算控制偏差', async () => {
