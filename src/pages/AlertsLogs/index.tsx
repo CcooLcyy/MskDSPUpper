@@ -11,6 +11,7 @@ import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from
 
 const PAGE_SIZE = 30;
 const REFRESH_INTERVAL_MS = 5000;
+const pageStyle = { minWidth: 0, margin: 'var(--dsp-page-padding)' };
 const protocolOptions = [
   { label: '全部协议', value: '' },
   { label: 'Modbus RTU', value: 'ModbusRTU' },
@@ -178,7 +179,7 @@ function DeviceAlarms() {
     },
   ];
 
-  return <Card size="small">
+  return <Card size="small" style={pageStyle}>
     <Flex vertical gap={16}>
       <Flex align="center" justify="space-between" gap={12} wrap>
         <Space wrap>
@@ -236,9 +237,6 @@ export default function AlertsLogsPage() {
   const { can } = useAppMode();
   const { pending, revision } = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
   if (!can('runtime.read')) return null;
-  return <div style={{ minWidth: 0, padding: 'var(--dsp-page-padding)', background: 'var(--dsp-bg)' }}>
-    {pending
-      ? <Flex align="center" gap={8}><Spin size="small" />正在切换设备</Flex>
-      : <DeviceAlarms key={revision} />}
-  </div>;
+  if (pending) return <Flex align="center" gap={8} style={pageStyle}><Spin size="small" />正在切换设备</Flex>;
+  return <DeviceAlarms key={revision} />;
 }
