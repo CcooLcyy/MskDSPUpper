@@ -118,6 +118,7 @@ pub fn run() {
                 commands::config_backup::set_config_backup_monitor,
                 commands::config_backup::get_config_backup_target,
                 commands::config_backup::list_config_backups,
+                commands::config_backup::list_config_backup_devices,
                 commands::config_backup::preview_config_restore,
                 commands::config_backup::apply_config_restore,
                 commands::config_backup::get_config_restore_result,

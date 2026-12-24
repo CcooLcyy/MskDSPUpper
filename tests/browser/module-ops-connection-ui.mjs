@@ -84,12 +84,21 @@ try {
   await page.addInitScript(() => {
     const state = window.__moduleOpsMock = {
       mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false, directId: '',
-      lookups: [], replies: [],
+      lookups: [], replies: [], backupQueries: [], deviceQueries: [],
       devices: [
         { device_id: 'fixture-device', display_name: '测试远程设备', device_sn: '00042-X', online: true, allow_grpc: true, allow_ssh: false, services: ['ModuleManager'] },
         { device_id: 'fixture-offline', display_name: '离线设备', device_sn: '', online: false, allow_grpc: true, allow_ssh: false, services: [] },
       ],
     };
+    // 按编号搜索后，已注销设备和它最早的备份都在各自的第二页。
+    const sources = [
+      { ...state.devices[1], backup_count: 1, retired: false },
+      ...Array.from({ length: 20 }, (_, i) => ({
+        device_id: 'source-' + i, display_name: '同站设备', device_sn: '001-' + String(i + 1).padStart(2, '0'),
+        backup_count: 1, retired: false,
+      })),
+      { device_id: 'retired', device_sn: '001', display_name: '原机', backup_count: 21, retired: true },
+    ].map((device, i) => ({ ...device, last_backup_at_ms: 1730000000000 - i * 1000 }));
     const info = () => ({ module_name: state.name, version: { version: '0.0.1' }, lib_name: 'fixture.so', dependencies: [], outer_grpc_server: '192.0.2.1:17001', inner_grpc_server: '' });
     let next = 0;
     window.__TAURI_INTERNALS__ = {
@@ -105,15 +114,29 @@ try {
         if (command === 'remote_select_device') { state.remote = true; state.selected = args.deviceId; }
         if (command === 'remote_use_direct') state.remote = false;
         if (command === 'set_manager_addr') state.addresses.push(args.addr);
+        if (command === 'list_config_backup_devices') {
+          state.deviceQueries.push(args.query);
+          const { exclude_device_id, search, offset } = args.query;
+          const matches = sources.filter(d => d.device_id !== exclude_device_id
+            && [d.device_id, d.device_sn, d.display_name].some(value => value.toLowerCase().includes(search.toLowerCase())));
+          return { devices: matches.slice(offset, offset + 20), has_more: matches.length > offset + 20 };
+        }
         if (command === 'list_config_backups') {
-          state.backupQuery = args.query;
-          if (args.query.device_id) return { records: state.backedUp ? [{
+          state.backupQueries.push(args.query);
+          const { device_id, offset } = args.query;
+          const source = sources.find(d => d.device_id === device_id);
+          if (!source) return { records: state.backedUp && device_id === 'fixture-device' ? [{
             ...state.devices[0], snapshot_id: 'own', created_at_ms: 1730000000000, via: 'direct',
             byte_count: 2345, section_count: 6, retired: false,
           }] : [], has_more: false };
-          return { records: [{ device_id: 'retired', device_sn: '001', display_name: '原机',
-            snapshot_id: 'before', created_at_ms: 1730000000000, via: 'relay',
-            byte_count: 2345, section_count: 6, retired: true }], has_more: false };
+          const { backup_count, last_backup_at_ms, ...identity } = source;
+          const records = Array.from({ length: backup_count }, (_, i) => ({
+            ...identity, snapshot_id: device_id + '-' + i, created_at_ms: last_backup_at_ms - i * 1000,
+            via: source.retired ? 'relay' : 'direct', byte_count: 2345, section_count: 6,
+          }));
+          const result = { records: records.slice(offset, offset + 20), has_more: records.length > offset + 20 };
+          if (state.delaySource === device_id) return new Promise(resolve => { state.finishSource = () => resolve(result); });
+          return result;
         }
         if (command === 'get_config_backup_target' && state.restarting) {
           state.restarting = false;
@@ -201,9 +224,25 @@ try {
   await page.screenshot({ path: path.join(output, 'timeout.png'), fullPage: true });
   results.push('超时结束等待，保留并标记旧数据，禁用模块启停，迟到失败无弹窗');
   const drawer = page.locator('.config-backup-drawer');
+  const viewBackups = drawer.getByRole('button', { name: '查看备份', exact: true });
+  const chooseSource = text => drawer.getByRole('row').filter({ hasText: text })
+    .getByRole('button', { name: '查看备份', exact: true }).click();
+  const changeSource = drawer.getByRole('button', { name: '更换原设备', exact: true });
+  const preview = drawer.getByRole('button', { name: /^预\s*演$/ });
+  const nextPage = drawer.getByRole('button', { name: '下一页', exact: true });
+  const lastDeviceQuery = () => page.evaluate(() => window.__moduleOpsMock.deviceQueries.at(-1));
+  const lastBackupQuery = () => page.evaluate(() => window.__moduleOpsMock.backupQueries.at(-1));
   await page.getByRole('button', { name: '配置备份', exact: true }).click();
   await drawer.getByText(/重连同一台下位机/).waitFor();
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.lookups.length), 0);
+  await viewBackups.first().waitFor();
+  assert.deepEqual(await lastDeviceQuery(), { exclude_device_id: '', search: '', offset: 0 });
+  assert.equal(await lastBackupQuery(), undefined, '未连接时也应先选择来源设备');
+  await chooseSource('离线设备');
+  await drawer.getByRole('row').filter({ hasText: '下位机直传' }).waitFor();
+  assert.deepEqual(await lastBackupQuery(), { device_id: 'fixture-offline', search: '', offset: 0 });
+  assert.equal(await preview.isDisabled(), true);
+  results.push('未连接目标时按原设备浏览离线设备的历史，禁止预演');
   await page.keyboard.press('Escape');
   await drawer.waitFor({ state: 'hidden' });
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'success'; window.__moduleOpsMock.name = '重连成功模块'; });
@@ -297,16 +336,77 @@ try {
   results.push('按名称、铭牌编号和完整 ID 搜索，连接仍使用原设备 ID');
   await page.getByRole('button', { name: '配置备份', exact: true }).click();
   await drawer.getByText(/尚无首份备份/).first().waitFor();
-  await page.waitForFunction(() => window.__moduleOpsMock.backupQuery?.device_id === 'fixture-device');
-  assert.equal(await drawer.getByRole('button', { name: /预\s*演/ }).count(), 0);
-  await drawer.getByRole('checkbox', { name: /查看全部授权设备/ }).check();
-  await page.waitForFunction(() => window.__moduleOpsMock.backupQuery?.device_id === '');
-  await drawer.getByText(/原机/).first().waitFor();
-  await drawer.getByPlaceholder('搜索名称、铭牌编号或设备 ID').fill('001');
-  await drawer.getByPlaceholder('搜索名称、铭牌编号或设备 ID').press('Enter');
-  await page.waitForFunction(() => window.__moduleOpsMock.backupQuery.search === '001');
-  await drawer.getByRole('button', { name: /预\s*演/ }).click();
+  await drawer.getByText('本机备份', { exact: true }).waitFor();
+  await page.waitForFunction(() => window.__moduleOpsMock.backupQueries.length > 0);
+  assert.deepEqual(await lastBackupQuery(), { device_id: 'fixture-device', search: '', offset: 0 });
+  assert.equal(await lastDeviceQuery(), undefined);
+  assert.equal(await preview.count(), 0);
+  await drawer.getByText('换机恢复', { exact: true }).click();
+  await viewBackups.first().waitFor();
+  assert.deepEqual(await lastDeviceQuery(), { exclude_device_id: 'fixture-device', search: '', offset: 0 });
+  assert.equal(await viewBackups.count(), 20);
+  assert.equal(await preview.count(), 0, '设备列表不能直接恢复某个版本');
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.backupQueries.every(q => q.device_id === 'fixture-device')), true);
+
+  // 同名设备以 ID 区分。切走后再返回的旧历史不能替换当前列表。
+  await page.evaluate(() => { window.__moduleOpsMock.delaySource = 'source-1'; });
+  await chooseSource('001-02');
+  await page.waitForFunction(() => !!window.__moduleOpsMock.finishSource);
+  assert.deepEqual(await lastBackupQuery(), { device_id: 'source-1', search: '', offset: 0 });
+  await changeSource.click();
+  await viewBackups.first().waitFor();
+  const sourceSearch = drawer.getByPlaceholder('搜索名称、铭牌编号或设备 ID');
+  await sourceSearch.fill('001');
+  await sourceSearch.press('Enter');
+  await page.waitForFunction(() => window.__moduleOpsMock.deviceQueries.at(-1)?.search === '001');
+  await drawer.getByRole('row').filter({ hasText: '001-20' }).waitFor();
+  assert.equal(await drawer.getByRole('row').filter({ hasText: '同站设备' }).count(), 20);
+  await nextPage.click();
+  const retired = drawer.getByRole('row').filter({ hasText: '已注销' });
+  await retired.waitFor();
+  assert.equal(await viewBackups.count(), 1);
+  assert.match(await retired.innerText(), /21\s*份/);
+  assert.deepEqual(await lastDeviceQuery(), { exclude_device_id: 'fixture-device', search: '001', offset: 20 });
+  await chooseSource('已注销');
+  const latest = drawer.getByText('最新', { exact: true });
+  await latest.waitFor();
+  assert.deepEqual(await lastBackupQuery(), { device_id: 'retired', search: '', offset: 0 });
+  await page.evaluate(async () => {
+    window.__moduleOpsMock.finishSource();
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+  });
+  const relayRows = drawer.getByRole('row').filter({ hasText: '上位机代传' });
+  assert.equal(await relayRows.count(), 20);
+  assert.equal(await preview.count(), 20);
+  assert.equal(await latest.count(), 1);
+  assert.equal(await relayRows.first().getByText('最新', { exact: true }).count(), 1);
+  await changeSource.click();
+  await retired.waitFor();
+  assert.equal(await sourceSearch.inputValue(), '001');
+  assert.deepEqual(await lastDeviceQuery(), { exclude_device_id: 'fixture-device', search: '001', offset: 20 });
+  await chooseSource('已注销');
+  await latest.waitFor();
+  await nextPage.click();
+  await page.waitForFunction(() => window.__moduleOpsMock.backupQueries.at(-1)?.offset === 20);
+  await preview.waitFor();
+  assert.equal(await latest.count(), 0);
+  assert.deepEqual(await lastBackupQuery(), { device_id: 'retired', search: '', offset: 20 });
+  assert.equal(await nextPage.isDisabled(), true);
+  await preview.click();
+  await drawer.getByText('换机恢复预演', { exact: true }).waitFor();
+  const selection = await page.evaluate(() => window.__moduleOpsMock.preview);
+  assert.equal(selection.source_device_id, 'retired');
+  assert.equal(selection.snapshot_id, 'retired-20');
+  assert.equal(selection.target.device_id, 'fixture-device');
+  await drawer.getByRole('button', { name: '取消预演' }).click();
+  await preview.waitFor();
+  assert.equal(await latest.count(), 0);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.confirmation), undefined);
+  await preview.click();
+  results.push('换机按设备汇总，同名设备按 ID 取历史，设备和版本分别分页，保留搜索及页码，丢弃旧历史');
   await drawer.getByText('控制组已变更', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.preview), selection, '取消预演后应保留所选设备和当前版本页');
   await drawer.getByText(/采集、调节和远程连接将短时中断/).waitFor();
   const apply = drawer.getByRole('button', { name: '确认恢复', exact: true });
   assert.equal(await apply.isDisabled(), true);
@@ -341,7 +441,7 @@ try {
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.filter(c => c === 'apply_config_restore').length), 1);
   await page.keyboard.press('Escape');
   await drawer.waitFor({ state: 'hidden' });
-  results.push('备份历史按编号查询，换机需要额外确认，远程禁止网络写入，回执未知时仅查结果');
+  results.push('按铭牌编号选原设备，换机需要额外确认，远程禁止网络写入，回执未知时仅查结果');
   await page.getByText('直连', { exact: true }).click();
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'pending'; });
   await page.getByRole('button', { name: '切换至直连', exact: true }).click();

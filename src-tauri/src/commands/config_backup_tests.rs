@@ -3,7 +3,7 @@ use super::*;
 use crate::remote_access::protocol::{
     backup_relay_service_server::{BackupRelayService, BackupRelayServiceServer},
     backup_service_server::{BackupService, BackupServiceServer},
-    BackupList, RestorePermit, RestorePreview,
+    BackupDevice, BackupList, RestorePermit, RestorePreview,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -160,6 +160,8 @@ enum ApplyReply {
 struct Fixture {
     status: Arc<Mutex<BackupStatus>>,
     latest: Arc<Mutex<Option<BackupRecord>>>,
+    device_query: Arc<Mutex<Option<BackupDeviceQuery>>>,
+    device_reply: Arc<Mutex<Option<BackupDeviceList>>>,
     uploads: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
     stall_probe: Arc<AtomicBool>,
@@ -239,6 +241,21 @@ impl BackupService for Fixture {
             records: vec![record()],
             has_more: true,
         }))
+    }
+    async fn list_backup_devices(
+        &self,
+        request: Request<BackupDeviceQuery>,
+    ) -> Result<Response<BackupDeviceList>, Status> {
+        bearer(&request);
+        *self.device_query.lock() = Some(request.into_inner());
+        if *self.denied.lock() {
+            return Err(Status::permission_denied("hidden-credentials"));
+        }
+        self.device_reply
+            .lock()
+            .clone()
+            .map(Response::new)
+            .ok_or_else(|| Status::unimplemented("hidden-credentials"))
     }
     async fn upload_backup(
         &self,
@@ -822,11 +839,129 @@ async fn history_checks_login_and_returns_only_display_fields() {
     assert_eq!(encoded["has_more"], true);
     assert_eq!(encoded["records"][0]["snapshot_id"], "snapshot-1");
     assert!(encoded["records"][0].get("sha256").is_none());
+    // 切到原机后，单机历史不得接受其他设备的版本。
+    let source = Query {
+        device_id: "retired".into(),
+        ..query()
+    };
+    assert!(matches!(history(&state.platform_auth, source).await, Err(INVALID)));
     preview(&state).await;
     state.platform_auth.logout().await.unwrap();
     assert!(history(&state.platform_auth, query()).await.is_err());
     assert!(apply(&state, confirmation()).await.is_err());
     server.abort();
+}
+
+fn source_device() -> BackupDevice {
+    BackupDevice {
+        device_id: "retired".into(),
+        device_sn: "001".into(),
+        display_name: "原设备".into(),
+        last_backup_at_ms: 1234,
+        backup_count: 48,
+        retired: true,
+    }
+}
+
+// 沿用平台登录授权，分页单位是设备。旧平台、撤权及退出登录均不回退到全量历史。
+#[tokio::test]
+async fn source_devices_are_paged_by_platform_and_require_a_current_session() {
+    let (state, service, server, _temporary) = fixture().await;
+    let query = |target: &str| DeviceQuery {
+        exclude_device_id: target.into(),
+        search: " 001 ".into(),
+        offset: 20,
+    };
+    let auth = &state.platform_auth;
+    let old = backup_devices(auth, query("")).await.err().unwrap();
+    assert!(old.contains("升级平台") && !old.contains("hidden-credentials"));
+    let unfiltered = service.device_query.lock().take().unwrap();
+    assert_eq!(unfiltered.exclude_device_id, "");
+
+    *service.device_reply.lock() = Some(BackupDeviceList {
+        devices: vec![source_device()],
+        has_more: false,
+    });
+    let page = backup_devices(auth, query("field")).await.unwrap();
+    assert_eq!(
+        service.device_query.lock().take().unwrap(),
+        BackupDeviceQuery {
+            exclude_device_id: "field".into(),
+            search: "001".into(),
+            limit: 20,
+            offset: 20,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(page).unwrap(),
+        serde_json::json!({
+            "devices": [{
+                "device_id": "retired", "device_sn": "001", "display_name": "原设备",
+                "last_backup_at_ms": 1234, "backup_count": 48, "retired": true
+            }],
+            "has_more": false
+        })
+    );
+    assert!(backup_devices(auth, query("invalid/id")).await.is_err());
+    let long = DeviceQuery {
+        search: "测".repeat(86),
+        ..query("field")
+    };
+    assert!(backup_devices(auth, long).await.is_err());
+    assert!(service.device_query.lock().is_none());
+    *service.denied.lock() = true;
+    let error = backup_devices(auth, query("field")).await.err().unwrap();
+    assert!(error.contains("权限") && !error.contains("hidden-credentials"));
+    auth.logout().await.unwrap();
+    assert!(matches!(backup_devices(auth, query("")).await, Err(CHANGED)));
+    server.abort();
+}
+
+// 一页中不能混入目标机、重复设备或错误统计，编号待补录仍可查看备份。
+#[test]
+fn source_device_summaries_are_validated_before_display() {
+    let page = |devices| BackupDeviceList {
+        devices,
+        has_more: false,
+    };
+    let device = source_device();
+    assert!(device_page(page(vec![device.clone()]), "retired").is_err());
+    assert!(device_page(page(vec![device.clone(); 2]), "").is_err());
+    for invalid in [
+        BackupDevice {
+            backup_count: 0,
+            ..device.clone()
+        },
+        BackupDevice {
+            backup_count: u64::MAX,
+            ..device.clone()
+        },
+        BackupDevice {
+            last_backup_at_ms: i64::MAX,
+            ..device.clone()
+        },
+        BackupDevice {
+            device_id: "bad/id".into(),
+            ..device.clone()
+        },
+    ] {
+        assert!(matches!(device_page(page(vec![invalid]), ""), Err(INVALID)));
+    }
+    let mut devices: Vec<_> = (0..21)
+        .map(|i| BackupDevice {
+            device_id: format!("device-{i}"),
+            device_sn: String::new(),
+            ..device.clone()
+        })
+        .collect();
+    assert!(device_page(page(devices.clone()), "").is_err());
+    devices.pop();
+    let mut complete = page(devices);
+    complete.has_more = true;
+    let mut incomplete = complete.clone();
+    incomplete.devices.pop();
+    assert!(device_page(incomplete, "").is_err());
+    assert!(device_page(complete, "").unwrap().has_more);
 }
 
 #[tokio::test]

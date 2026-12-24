@@ -6,9 +6,10 @@ use crate::{
         authorized, platform_channel,
         protocol::{
             backup_relay_service_client::BackupRelayServiceClient,
-            backup_service_client::BackupServiceClient, BackupExport, BackupFrame, BackupHead,
-            BackupHeader, BackupProbe, BackupQuery, BackupRecord, BackupStatus, BackupTarget,
-            RestoreConfirmation, RestoreLookup, RestoreResult, RestoreSelection,
+            backup_service_client::BackupServiceClient, BackupDeviceList, BackupDeviceQuery,
+            BackupExport, BackupFrame, BackupHead, BackupHeader, BackupProbe, BackupQuery,
+            BackupRecord, BackupStatus, BackupTarget, RestoreConfirmation, RestoreLookup,
+            RestoreResult, RestoreSelection,
         },
     },
     state::AppState,
@@ -17,6 +18,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -46,6 +48,7 @@ const TIMEOUT: &str = "备份服务响应超时，请检查连接";
 const BUSY: &str = "正在传输配置备份，请稍后重试";
 const RPC_BUDGET: Duration = Duration::from_secs(30);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(180);
+const PAGE_SIZE: u32 = 20;
 type Outcome<T> = Result<T, &'static str>;
 
 fn valid_id(id: &str) -> bool {
@@ -319,12 +322,14 @@ fn synchronized(latest: Option<&BackupRecord>, status: &BackupStatus) -> Outcome
     Ok(true)
 }
 
+fn valid_identity(id: &str, name: &str, sn: &str) -> bool {
+    valid_id(id) && text(name, 1024) && text(sn, 256)
+}
+
 fn valid_record(value: &BackupRecord) -> bool {
-    valid_id(&value.device_id)
+    valid_identity(&value.device_id, &value.display_name, &value.device_sn)
         && !value.snapshot_id.is_empty()
         && text(&value.snapshot_id, 256)
-        && text(&value.display_name, 1024)
-        && text(&value.device_sn, 256)
         && valid_content(&value.sha256, value.byte_count, value.schema_version)
         && matches!(value.via.as_str(), "direct" | "relay")
 }
@@ -477,16 +482,25 @@ pub struct HistoryDto {
     has_more: bool,
 }
 
-async fn history(auth: &PlatformAuthManager, query: Query) -> Outcome<HistoryDto> {
-    if !text(&query.search, 512) || (!query.device_id.is_empty() && !valid_id(&query.device_id)) {
+fn search_filter(id: &str, search: &str) -> Outcome<String> {
+    if !text(search, 512) || (!id.is_empty() && !valid_id(id)) {
         return Err("请输入有效的名称、编号或设备 ID");
     }
+    let search = search.trim();
+    if search.len() > 256 {
+        return Err("搜索内容过长，请缩短名称、铭牌编号或设备 ID");
+    }
+    Ok(search.into())
+}
+
+async fn history(auth: &PlatformAuthManager, query: Query) -> Outcome<HistoryDto> {
+    let search = search_filter(&query.device_id, &query.search)?;
     let session = Session::capture(auth)?;
     let mut client = session.platform().await?;
     let request = session.request(BackupQuery {
         device_id: query.device_id.clone(),
-        search: query.search.trim().into(),
-        limit: 20,
+        search,
+        limit: PAGE_SIZE,
         offset: query.offset,
     })?;
     let result = client
@@ -495,7 +509,7 @@ async fn history(auth: &PlatformAuthManager, query: Query) -> Outcome<HistoryDto
         .map_err(|err| Step::History.error(err))?
         .into_inner();
     session.verify()?;
-    if result.records.len() > 20
+    if result.records.len() > PAGE_SIZE as usize
         || result.records.iter().any(|v| {
             !valid_record(v) || (!query.device_id.is_empty() && v.device_id != query.device_id)
         })
@@ -522,6 +536,87 @@ async fn history(auth: &PlatformAuthManager, query: Query) -> Outcome<HistoryDto
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceQuery {
+    exclude_device_id: String,
+    search: String,
+    offset: u32,
+}
+
+#[derive(Serialize)]
+struct BackupDeviceDto {
+    device_id: String,
+    device_sn: String,
+    display_name: String,
+    last_backup_at_ms: i64,
+    backup_count: u64,
+    retired: bool,
+}
+
+#[derive(Serialize)]
+pub struct BackupDevicesDto {
+    devices: Vec<BackupDeviceDto>,
+    has_more: bool,
+}
+
+fn device_page(page: BackupDeviceList, excluded: &str) -> Outcome<BackupDevicesDto> {
+    let size = page.devices.len();
+    if size > PAGE_SIZE as usize || (page.has_more && size != PAGE_SIZE as usize) {
+        return Err(INVALID);
+    }
+    let mut seen = HashSet::new();
+    for device in &page.devices {
+        // 数量和时间必须能由界面的 Number 及 Date 准确显示。
+        if !valid_identity(&device.device_id, &device.display_name, &device.device_sn)
+            || device.device_id == excluded
+            || !seen.insert(&device.device_id)
+            || !(1..=9_007_199_254_740_991).contains(&device.backup_count)
+            || !(1..=8_640_000_000_000_000).contains(&device.last_backup_at_ms)
+        {
+            return Err(INVALID);
+        }
+    }
+    Ok(BackupDevicesDto {
+        devices: page
+            .devices
+            .into_iter()
+            .map(|device| BackupDeviceDto {
+                device_id: device.device_id,
+                device_sn: device.device_sn,
+                display_name: device.display_name,
+                last_backup_at_ms: device.last_backup_at_ms,
+                backup_count: device.backup_count,
+                retired: device.retired,
+            })
+            .collect(),
+        has_more: page.has_more,
+    })
+}
+
+// 平台先按备份授权汇总再分页，避免普通设备目录遗漏已注销原机或混入无备份的设备。
+async fn backup_devices(
+    auth: &PlatformAuthManager,
+    query: DeviceQuery,
+) -> Outcome<BackupDevicesDto> {
+    let search = search_filter(&query.exclude_device_id, &query.search)?;
+    let session = Session::capture(auth)?;
+    let mut client = session.platform().await?;
+    let request = session.request(BackupDeviceQuery {
+        exclude_device_id: query.exclude_device_id.clone(),
+        search,
+        limit: PAGE_SIZE,
+        offset: query.offset,
+    })?;
+    let result = client
+        .list_backup_devices(request)
+        .await
+        .map_err(|err| Step::History.error(err))?
+        .into_inner();
+    session.verify()?;
+    device_page(result, &query.exclude_device_id)
+}
+
 #[tauri::command]
 pub fn set_config_backup_monitor(state: State<'_, AppState>, enabled: bool) -> Outcome<()> {
     let login = if enabled {
@@ -536,6 +631,16 @@ pub fn set_config_backup_monitor(state: State<'_, AppState>, enabled: bool) -> O
 #[tauri::command]
 pub async fn list_config_backups(state: State<'_, AppState>, query: Query) -> Outcome<HistoryDto> {
     timeout(RPC_BUDGET, history(&state.platform_auth, query))
+        .await
+        .map_err(|_| TIMEOUT)?
+}
+
+#[tauri::command]
+pub async fn list_config_backup_devices(
+    state: State<'_, AppState>,
+    query: DeviceQuery,
+) -> Outcome<BackupDevicesDto> {
+    timeout(RPC_BUDGET, backup_devices(&state.platform_auth, query))
         .await
         .map_err(|_| TIMEOUT)?
 }

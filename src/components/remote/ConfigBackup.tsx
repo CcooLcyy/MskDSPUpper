@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Alert, Button, Checkbox, Drawer, Input, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Checkbox, Drawer, Space, Tag, Typography } from 'antd';
 import { HistoryOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { useAppMode } from '../../offline/app-mode-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
-import { platformDeviceLabel, type PlatformDeviceIdentity } from '../../utils/platform-device-identity';
+import { platformDeviceLabel } from '../../utils/platform-device-identity';
+import { backupDevices, backupVersions, viaLabel, type BackupPage, type BackupVersion } from '../../utils/config-backup-history';
 import { startReadPolling } from '../../utils/read-polling';
 import { backupError, restoreBlocked, watchRestoreReceipt, type RestoreReceipt, type RestoreResult } from '../../utils/config-restore-receipt';
+import BackupHistory from './BackupHistory';
 import RestoreStatus from './RestoreStatus';
 import { usePlatformDevices } from './usePlatformDevices';
 
@@ -25,21 +27,7 @@ interface Target {
   synchronized: boolean;
   last_request_id?: string | null;
   last_backup_at_ms: number | null;
-  last_via: RecordRow['via'] | null;
-}
-
-interface RecordRow extends PlatformDeviceIdentity {
-  snapshot_id: string;
-  byte_count: number;
-  section_count: number;
-  created_at_ms: number;
-  via: 'direct' | 'relay';
-  retired: boolean;
-}
-
-interface History {
-  records: RecordRow[];
-  has_more: boolean;
+  last_via: BackupVersion['via'] | null;
 }
 
 interface Preview {
@@ -49,8 +37,6 @@ interface Preview {
   changes: string[];
   network_changed: boolean;
 }
-
-const viaLabel = (via: RecordRow['via']) => via === 'direct' ? '下位机直传' : '上位机代传';
 
 function sameTarget(current: TargetKey, next: TargetKey, afterRestore: boolean) {
   return current.session === next.session && current.device_id === next.device_id
@@ -64,12 +50,10 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
   const identity = devices.data?.find(device => device.device_id === target?.key.device_id);
   const [targetError, setTargetError] = useState<{ message: string; retrying: boolean }>();
   const [revision, setRevision] = useState(0);
-  const [query, setQuery] = useState({ all: false, search: '', offset: 0 });
-  const [history, setHistory] = useState<History>();
-  const [historyError, setHistoryError] = useState('');
+  const [page, setPage] = useState<BackupPage>(() => backupDevices());
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<'preview' | 'apply'>();
-  const [preview, setPreview] = useState<{ row: RecordRow; detail: Preview }>();
+  const [preview, setPreview] = useState<{ row: BackupVersion; detail: Preview }>();
   const [replace, setReplace] = useState(false);
   const [network, setNetwork] = useState(false);
   const [receipt, setReceipt] = useState<RestoreReceipt>();
@@ -125,6 +109,7 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           current = false;
           setTargetError(undefined);
           setTarget(value);
+          setPage(backupVersions(value.key.device_id));
           if (value.last_request_id) observe(value.key, value.last_request_id, 'previous');
         },
         onError: reason => {
@@ -137,16 +122,6 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
   }, [ready, revision, observe]);
 
   const identifying = ready && !target && (!targetError || targetError.retrying);
-  const scopeId = !query.all && target ? target.key.device_id : '';
-  useEffect(() => {
-    if (identifying) return;
-    let current = true;
-    const filter = { device_id: scopeId, search: query.search, offset: query.offset };
-    void invoke<History>('list_config_backups', { query: filter }).then(value => {
-      if (current) setHistory(value);
-    }).catch((reason: unknown) => { if (current) setHistoryError(backupError(reason)); });
-    return () => { current = false; };
-  }, [identifying, scopeId, query, revision]);
 
   // 观察首备和恢复后产生的新版本。只在确认结果后接纳同一目标重启产生的新代次。
   useEffect(() => {
@@ -163,14 +138,13 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           setTarget(undefined);
           setTargetError({ message: '设备已切换，请重新确认恢复目标。', retrying: false });
           setReceipt(undefined);
-          setHistory(undefined);
-          setHistoryError('');
-          setQuery({ all: false, search: '', offset: 0 });
+          setPage(backupDevices());
         } else if (refreshAfterApply || next.synchronized || next.has_backup !== target.has_backup
           || next.last_backup_at_ms !== target.last_backup_at_ms || next.last_via !== target.last_via) {
           setTarget(next);
-          setHistoryError('');
-          setQuery(previous => ({ ...previous, offset: 0 }));
+          // 目标首备完成只刷新本机历史，保留换机时的原设备与两级页码。
+          setPage(previous => previous.kind === 'versions' && !previous.back
+            ? backupVersions(next.key.device_id) : previous);
         }
       } catch (reason) {
         if (current && refreshAfterApply) setError(backupError(reason));
@@ -186,12 +160,6 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
       else window.clearInterval(timer);
     };
   }, [target, busy, preview, receipt?.polling, refreshAfterApply]);
-
-  const updateQuery = (change: Partial<typeof query>) => {
-    setHistory(undefined);
-    setHistoryError('');
-    setQuery(value => ({ ...value, ...change }));
-  };
 
   useEffect(() => {
     if (!preview) return;
@@ -221,8 +189,9 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
   };
 
   const waiting = restoreBlocked(receipt);
-  const prepare = (row: RecordRow) => {
+  const prepare = (row: BackupVersion) => {
     if (!target || waiting || refreshAfterApply) return;
+    if (page.kind !== 'versions' || page.query.device_id !== row.device_id) return;
     void run('preview', async () => {
       setReplace(false);
       setNetwork(false);
@@ -275,7 +244,7 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
         setRevision(value => value + 1);
         setTarget(undefined);
         setTargetError(undefined);
-        updateQuery({ all: false, offset: 0 });
+        setPage(backupDevices());
         clearReceipt();
         setError('');
       }}>刷新状态和历史</Button>}
@@ -329,41 +298,10 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           const previous = waiting && receipt?.requestId === id ? receipt : undefined;
           observe(target.key, id, 'manual', previous?.state, previous?.pendingSeen);
         }} />}
-      <Space wrap>
-        <Typography.Text strong>备份历史</Typography.Text>
-        <Input.Search allowClear maxLength={128} placeholder="搜索名称、铭牌编号或设备 ID"
-          style={{ width: 300 }} disabled={disabled} onSearch={search => {
-            updateQuery({ search: search.trim(), offset: 0 });
-          }} />
-        {target && <Checkbox disabled={disabled} checked={query.all}
-          onChange={event => updateQuery({ all: event.target.checked, offset: 0 })}>查看全部授权设备（换机）</Checkbox>}
-        {query.all && <Typography.Text type="secondary">选择原设备的备份，恢复到上方目标机。</Typography.Text>}
-      </Space>
-      {target && !target.has_backup && !query.all && <Alert type="info" showIcon
-        title="设备连接平台或上位机现场直连后会自动上传首份配置。上传完成前，本机没有可恢复的版本。" />}
-      {historyError ? <Alert showIcon type="error" title={historyError} /> : <Table<RecordRow>
-        size="small" pagination={false} loading={!history || busy === 'preview'} rowKey={row => JSON.stringify([row.device_id, row.snapshot_id])}
-        dataSource={history?.records ?? []} locale={{ emptyText: '暂无符合条件的授权备份' }} scroll={{ x: 690 }}
-        columns={[
-          { title: '来源设备', render: (_, row) => <>
-            <div>{platformDeviceLabel(row)} {row.retired && <Tag>已注销</Tag>}</div>
-            <Typography.Text type="secondary" copyable>{row.device_id}</Typography.Text>
-          </> },
-          { title: '备份时间', width: 205, render: (_, row) => <>
-            <div title={row.snapshot_id}>{new Date(row.created_at_ms).toLocaleString()}</div>
-            <Typography.Text type="secondary">{viaLabel(row.via)}</Typography.Text>
-          </> },
-          { title: '内容', width: 106, render: (_, row) =>
-            <span>{row.section_count} 项<br />{(row.byte_count / 1024).toFixed(1)} KiB</span> },
-          { title: '恢复', width: 104, render: (_, row) => <Button size="small" disabled={!target || disabled || waiting}
-            onClick={() => prepare(row)}>{retryPreview ? '重新预演' : '预演'}</Button> },
-        ]} />}
-      <Space>
-        <Button disabled={!query.offset || disabled} onClick={() => updateQuery({ offset: Math.max(0, query.offset - 20) })}>上一页</Button>
-        <span>第 {query.offset / 20 + 1} 页</span>
-        <Button disabled={!history?.has_more || disabled} onClick={() => updateQuery({ offset: query.offset + 20 })}>下一页</Button>
-      </Space>
-      <Typography.Text type="secondary">预演只比较配置，不会写入设备。备份不要求铭牌编号，恢复前请在平台补齐来源和目标的编号。</Typography.Text>
+      {!identifying && <BackupHistory key={revision + page.kind} page={page} onPage={setPage}
+        targetId={target?.key.device_id} hasBackup={target?.has_backup}
+        disabled={disabled} waiting={waiting} previewing={busy === 'preview'}
+        previewLabel={retryPreview ? '重新预演' : '预演'} onPreview={prepare} />}
     </>}
   </Space>;
 }
