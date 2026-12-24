@@ -72,7 +72,7 @@ export default function ResponsiveActions({
           onOpenChange={setOpen}
           destroyOnHidden
           afterOpenChange={shown => {
-            if (shown) panel.current?.querySelector('button:not(:disabled)')?.focus();
+            if (shown) panel.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
           }}
           content={
             <div
