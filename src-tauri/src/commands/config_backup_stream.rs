@@ -17,7 +17,27 @@ pub(super) fn valid_hex(value: &str, size: usize) -> bool {
 }
 
 pub(super) fn valid_content(digest: &str, size: u64, schema: u32) -> bool {
-    schema == 1 && (1..=67_108_864).contains(&size) && valid_hex(digest, 64)
+    matches!(schema, 1 | 2) && (1..=67_108_864).contains(&size) && valid_hex(digest, 64)
+}
+
+pub(super) fn valid_states(schema: u32, address: &str, device: &str) -> bool {
+    match schema {
+        1 => address.is_empty() && device.is_empty(),
+        2 => {
+            matches!(address, "ready" | "missing" | "error")
+                && matches!(
+                    device,
+                    "ready"
+                        | "unconfigured"
+                        | "unauthorized"
+                        | "unavailable"
+                        | "busy"
+                        | "error"
+                        | "stale"
+                )
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn read_header(frame: &BackupFrame, transfer: &Transfer<'_>) -> Outcome<BackupHeader> {
@@ -27,6 +47,11 @@ pub(super) fn read_header(frame: &BackupFrame, transfer: &Transfer<'_>) -> Outco
     let header = BackupHeader::decode(frame.header.as_slice()).map_err(|_| INVALID)?;
     if header.nonce.len() != 12
         || !valid_content(&header.sha256, header.byte_count, header.schema_version)
+        || !valid_states(
+            header.schema_version,
+            &header.address_state,
+            &header.device_state,
+        )
     {
         return Err(INVALID);
     }
@@ -38,6 +63,9 @@ pub(super) fn read_header(frame: &BackupFrame, transfer: &Transfer<'_>) -> Outco
                 && header.sha256 == status.sha256
                 && header.byte_count == status.byte_count
                 && header.section_count == status.section_count
+                && header.schema_version == status.schema_version
+                && header.address_state == status.address_state
+                && header.device_state == status.device_state
                 && header.restore.is_none()
                 && header.source_sn.is_empty()
                 && header.target_sn.is_empty()

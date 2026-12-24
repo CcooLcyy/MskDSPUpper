@@ -3,9 +3,15 @@ import { startReadPolling } from './read-polling.ts';
 export type RestoreState = 'pending' | 'uncertain' | 'applied' | 'rolled_back' | 'failed'
   | 'rollback_failed' | 'not_found' | 'not_accepted';
 
+export interface RestoreExtension {
+  state: 'pending' | 'completed' | 'incomplete';
+  message: string;
+}
+
 export interface RestoreResult {
   request_id: string;
   state: RestoreState;
+  extension?: RestoreExtension | null;
 }
 
 export interface RestoreReceipt {
@@ -15,6 +21,7 @@ export interface RestoreReceipt {
   pendingSeen: boolean;
   polling: boolean;
   error?: string;
+  extension?: RestoreExtension;
 }
 
 /** 已确认受理的恢复在查到终态前只允许复查同一请求。 */
@@ -22,6 +29,7 @@ export function restoreBlocked(receipt?: RestoreReceipt) {
   if (!receipt) return false;
   const { state, pendingSeen, polling } = receipt;
   return polling || state === 'pending' || state === 'rollback_failed'
+    || (state === 'applied' && receipt.extension?.state === 'pending')
     || (pendingSeen && (!state || state === 'not_found' || state === 'uncertain'));
 }
 
@@ -34,6 +42,7 @@ interface WatchOptions {
   requestId: string;
   origin: RestoreReceipt['origin'];
   initial?: RestoreState;
+  extension?: RestoreExtension;
   pendingSeen?: boolean;
   read: (requestId: string) => Promise<RestoreResult>;
   publish: (receipt: RestoreReceipt) => void;
@@ -43,12 +52,15 @@ interface WatchOptions {
 export function watchRestoreReceipt(options: WatchOptions) {
   const { requestId, origin, read, publish } = options;
   let state = options.initial;
-  let pendingSeen = Boolean(options.pendingSeen || state === 'pending');
+  let extension = options.extension;
+  let pendingSeen = Boolean(options.pendingSeen || state === 'pending' || state === 'applied');
   const limit = origin === 'manual' ? 1 : 12;
   let attempts = 0;
   let misses = 0;
-  let active = origin === 'manual' || !state || state === 'pending' || state === 'uncertain';
-  const report = (error?: string) => publish({ requestId, origin, state, pendingSeen, polling: active, error });
+  const waitingForWrite = () => state === 'pending' || state === 'uncertain'
+    || (state === 'applied' && extension?.state === 'pending');
+  let active = origin === 'manual' || !state || waitingForWrite();
+  const report = (error?: string) => publish({ requestId, origin, state, extension, pendingSeen, polling: active, error });
   report();
   if (!active) return () => {};
 
@@ -68,10 +80,15 @@ export function watchRestoreReceipt(options: WatchOptions) {
           return;
         }
         state = result.state;
-        pendingSeen ||= state === 'pending';
+        // 只收到 DSP 回执时，不能抹去同一请求此前已知的附加配置状态。
+        if (result.extension) extension = result.extension;
+        else if (state === 'not_accepted' || state === 'rolled_back' || state === 'failed' || state === 'rollback_failed') {
+          extension = undefined;
+        }
+        pendingSeen ||= state === 'pending' || state === 'applied';
         misses = state === 'not_found' ? misses + 1 : 0;
         const retryMissing = state === 'not_found' && (origin === 'current' || pendingSeen) && misses < 3;
-        active = attempts < limit && (state === 'pending' || state === 'uncertain' || retryMissing);
+        active = attempts < limit && (waitingForWrite() || retryMissing);
         report();
       },
       onError: error => {

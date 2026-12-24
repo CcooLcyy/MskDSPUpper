@@ -12,6 +12,8 @@ use super::lower_update_runtime;
 mod delta;
 #[path = "lower_update_vertical_security_network.rs"]
 pub(crate) mod vertical_security_network;
+#[path = "lower_update_dispatch_backup.rs"]
+pub(crate) mod dispatch_backup;
 pub use vertical_security_network::{VerticalSecurityNetworkRequestDto, VerticalSecurityNetworkResultDto};
 #[path = "lower_update_module_ops_maintenance.rs"]
 pub(crate) mod module_ops_maintenance;
@@ -4343,6 +4345,7 @@ pub async fn deploy_vertical_security_script(
         &install_dir,
         &remote_path,
         require_current_connection,
+        None,
     )
     .await;
     if automatic {
@@ -4394,6 +4397,7 @@ async fn deploy_vertical_security_script_to_dir(
     install_dir: &str,
     remote_path: &str,
     require_current_connection: impl Fn() -> Result<(), String>,
+    approved: Option<&dispatch_backup::Installed>,
 ) -> Result<RemoteCommandOutput, String> {
     require_current_connection()?;
     let preflight = tokio::time::timeout(
@@ -4439,7 +4443,10 @@ async fn deploy_vertical_security_script_to_dir(
     }
 
     require_current_connection()?;
-    let install_command = build_vertical_security_install_command(remote_path);
+    let install_command = match approved {
+        Some(before) => dispatch_backup::guarded_install(remote_path, &request.script_content, before)?,
+        None => build_vertical_security_install_command(remote_path),
+    };
     tokio::time::timeout(
         LOWER_UPDATE_INSTALL_TIMEOUT,
         execute_root_ssh_command(

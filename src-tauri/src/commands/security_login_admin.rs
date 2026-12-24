@@ -64,10 +64,10 @@ fn safe_certificate_name(name: &str, limit: usize) -> bool {
             .iter()
             .any(|ext| name.to_ascii_lowercase().ends_with(ext))
 }
-fn valid_upload_name(name: &str) -> bool {
+pub(super) fn valid_upload_name(name: &str) -> bool {
     safe_certificate_name(name, 28)
 }
-fn valid_catalog_name(name: &str) -> bool {
+pub(super) fn valid_catalog_name(name: &str) -> bool {
     name.len() <= 122
         && safe_certificate_name(name.strip_prefix("cert_files/").unwrap_or(name), 122)
 }

@@ -6,6 +6,7 @@ import {
   type BackupPage, type BackupVersion,
 } from '../../utils/config-backup-history';
 import { backupError } from '../../utils/config-restore-receipt';
+import { captureIncomplete, captureSummary } from '../../utils/config-restore-scope';
 import { platformDeviceLabel, type PlatformDeviceIdentity } from '../../utils/platform-device-identity';
 import { observeInlineSize } from '../layout/observe-size';
 
@@ -31,7 +32,11 @@ interface DeviceList { devices: BackupDevice[]; has_more: boolean }
 interface VersionList { records: BackupVersion[]; has_more: boolean }
 
 function backupContents(row: BackupVersion) {
-  return <span>{row.section_count} 项 · {(row.byte_count / 1024).toFixed(1)} KiB</span>;
+  return <span>
+    {row.section_count} 项 · {(row.byte_count / 1024).toFixed(1)} KiB
+    <Typography.Text type={captureIncomplete(row) ? 'warning' : 'secondary'}
+      style={{ display: 'block', fontSize: 12 }}>{captureSummary(row)}</Typography.Text>
+  </span>;
 }
 
 function DeviceLabel({ device }: { device: BackupDevice | BackupVersion }) {

@@ -140,3 +140,46 @@ test('已受理的同一请求手动复查失败仍保留待应用，不能解�
   assert.equal(result.polling, false);
   assert.equal(result.error, '设备重启中');
 });
+
+test('DSP 已应用后继续复查待写回部分，查询暂缺附加结果时不能误报全部完成', async t => {
+  const extension = { state: 'pending', message: '等待重新连接' };
+  const completed = { state: 'completed', message: '已核对选中范围' };
+  const poll = observe(t, async n => n === 1 ? reply('applied') : { ...reply('applied'), extension: completed },
+    { initial: 'applied', extension });
+  assert.equal(restoreBlocked(poll.results.at(-1)), true);
+  await poll.tick();
+  assert.deepEqual(poll.results.at(-1).extension, extension);
+  assert.equal(poll.results.at(-1).polling, true);
+  await poll.tick();
+  await poll.tick(60000);
+  const last = poll.results.at(-1);
+  assert.deepEqual(last.extension, completed);
+  assert.equal(last.polling, false);
+  assert.equal(restoreBlocked(last), false);
+  assert.deepEqual(poll.reads, [requestId, requestId]);
+});
+
+test('打开历史时 DSP 已应用但附加配置未完成，保留独立结果并停止轮询', async t => {
+  const extension = { state: 'incomplete', message: '装置不可达' };
+  const poll = observe(t, async () => ({ ...reply('applied'), extension }),
+    { origin: 'previous', initial: undefined });
+  await poll.tick(0);
+  await poll.tick(60000);
+  const last = poll.results.at(-1);
+  assert.deepEqual(last.extension, extension);
+  assert.equal(last.state, 'applied');
+  assert.equal(last.polling, false);
+  assert.equal(poll.reads.length, 1);
+});
+
+test('附加结果查询超时后保留原请求和未完成状态，只允许复查', async t => {
+  const extension = { state: 'pending', message: '正在核对配置' };
+  const poll = observe(t, async () => { throw '连接中断'; }, { initial: 'applied', extension });
+  for (let i = 0; i < 14; i++) await poll.tick();
+  const last = poll.results.at(-1);
+  assert.deepEqual(last.extension, extension);
+  assert.equal(restoreBlocked(last), true);
+  assert.equal(last.polling, false);
+  assert.equal(poll.reads.length, 12);
+  assert.ok(poll.reads.every(id => id === requestId));
+});

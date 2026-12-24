@@ -32,9 +32,11 @@ mod error;
 use error::{busy_before_write, Step};
 #[path = "config_backup_stream.rs"]
 mod stream;
-use stream::{forward, valid_content, valid_hex, Transfer};
+use stream::{forward, valid_content, valid_hex, valid_states, Transfer};
 #[path = "config_backup_restore.rs"]
 mod restore;
+#[path = "config_backup_supplement.rs"]
+mod supplement;
 use restore::{apply, inspect, lookup, prepare, Prepared};
 pub use restore::{Confirm, PreviewDto, ResultDto, Selection, TargetDto};
 
@@ -235,6 +237,11 @@ impl Job<'_> {
             return Err("登录平台与下位机接入平台不同，已停止备份");
         }
         if !valid_content(&status.sha256, status.byte_count, status.schema_version)
+            || !valid_states(
+                status.schema_version,
+                &status.address_state,
+                &status.device_state,
+            )
             || (prepare_restore && !valid_hex(&status.request_id, 32))
         {
             return Err(INVALID);
@@ -316,7 +323,12 @@ fn synchronized(latest: Option<&BackupRecord>, status: &BackupStatus) -> Outcome
     let Some(record) = latest.filter(|record| record.sha256 == status.sha256) else {
         return Ok(false);
     };
-    if record.byte_count != status.byte_count || record.section_count != status.section_count {
+    if record.byte_count != status.byte_count
+        || record.section_count != status.section_count
+        || record.schema_version != status.schema_version
+        || record.address_state != status.address_state
+        || record.device_state != status.device_state
+    {
         return Err(INVALID);
     }
     Ok(true)
@@ -331,6 +343,11 @@ fn valid_record(value: &BackupRecord) -> bool {
         && !value.snapshot_id.is_empty()
         && text(&value.snapshot_id, 256)
         && valid_content(&value.sha256, value.byte_count, value.schema_version)
+        && valid_states(
+            value.schema_version,
+            &value.address_state,
+            &value.device_state,
+        )
         && matches!(value.via.as_str(), "direct" | "relay")
 }
 
@@ -465,6 +482,9 @@ pub struct Query {
 
 #[derive(Serialize)]
 pub struct RecordDto {
+    schema_version: u32,
+    address_state: String,
+    device_state: String,
     snapshot_id: String,
     device_id: String,
     device_sn: String,
@@ -521,6 +541,9 @@ async fn history(auth: &PlatformAuthManager, query: Query) -> Outcome<HistoryDto
             .records
             .into_iter()
             .map(|value| RecordDto {
+                schema_version: value.schema_version,
+                address_state: value.address_state,
+                device_state: value.device_state,
                 snapshot_id: value.snapshot_id,
                 device_id: value.device_id,
                 device_sn: value.device_sn,
@@ -656,7 +679,7 @@ pub async fn get_config_backup_target(state: State<'_, AppState>) -> Outcome<Tar
 pub async fn preview_config_restore(
     state: State<'_, AppState>,
     selection: Selection,
-) -> Outcome<PreviewDto> {
+) -> Result<PreviewDto, String> {
     timeout(TRANSFER_BUDGET, prepare(&state, selection))
         .await
         .map_err(|_| TIMEOUT)?

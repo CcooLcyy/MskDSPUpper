@@ -84,7 +84,7 @@ fn read_command() -> String {
     )
 }
 
-fn module_ops_read_command() -> String {
+pub(super) fn module_ops_read_command() -> String {
     // stat 默认读取链接本身。只有确定两处都不存在时，才允许按未安装处理。
     format!(
         r#"path_state() {{
@@ -137,7 +137,7 @@ fn decode_script(output: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn parse_addresses(bytes: &[u8]) -> Result<VerticalSecurityNetworkAddressesDto, String> {
+pub(super) fn parse_addresses(bytes: &[u8]) -> Result<VerticalSecurityNetworkAddressesDto, String> {
     let invalid = || "DSP 已安装纵密脚本格式不受支持，请先完成 DSP 网络配置".to_string();
     if bytes.is_empty() || bytes.len() > VERTICAL_SECURITY_MAX_SCRIPT_BYTES || bytes.contains(&0) {
         return Err(invalid());
@@ -215,7 +215,7 @@ pub(super) async fn read(
     })
 }
 
-fn parse_module_ops_read_output(
+pub(super) fn parse_module_ops_read_output(
     output: RemoteCommandOutput,
 ) -> Result<ModuleOpsVerticalSecurityNetwork, String> {
     match output.exit_code {
@@ -306,6 +306,19 @@ mod tests {
             script = script.replace(&format!("${{shellQuote({name})}}"), &format!("'{value}'"));
         }
         script
+    }
+
+    #[test]
+    fn backup_dispatch_matches_current_generator_including_shell_escapes() {
+        let addresses = ["30.19.80.177", "30.19.80.189", "30.19.80.190", "30.19.0.1", "30.19.0.250", "30.19.0.254"]
+            .map(|s| s.parse().unwrap());
+        let script = super::super::dispatch_backup::render(&addresses).unwrap();
+        let expected = generated_fixture().replace("\\${", "${").replace("\\\\", "\\");
+        assert_eq!(script, expected);
+        assert!(script.contains("wait_for_ppp0_ipv4"));
+        assert!(script.contains(r#""${PPP0_ADDRESS}""#));
+        assert!(script.contains(r"printf '%s\t%s\t%s\t%s\t%s\n'"));
+        assert_eq!(parse_addresses(script.as_bytes()).unwrap().remote_gateway_address, "30.19.0.254");
     }
 
     #[test]

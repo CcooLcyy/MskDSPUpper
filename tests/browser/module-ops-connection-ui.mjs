@@ -92,6 +92,7 @@ try {
     const state = window.__moduleOpsMock = {
       mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false, directId: '',
       lookups: [], replies: [], backupQueries: [], deviceQueries: [], frameSwitches: [],
+      coverage: { schema_version: 2, address_state: 'ready', device_state: 'ready' },
       devices: [
         { device_id: 'fixture-device', display_name: '测试远程设备', device_sn: '00042-X', online: true, allow_grpc: true, allow_ssh: false, services: ['ModuleManager'] },
         { device_id: 'fixture-offline', display_name: '离线设备', device_sn: '', online: false, allow_grpc: true, allow_ssh: false, services: [] },
@@ -134,12 +135,12 @@ try {
           const { device_id, offset } = args.query;
           const source = sources.find(d => d.device_id === device_id);
           if (!source) return { records: state.backedUp && device_id === 'fixture-device' ? [{
-            ...state.devices[0], snapshot_id: 'own', created_at_ms: 1730000000000, via: 'direct',
+            ...state.devices[0], ...state.coverage, snapshot_id: 'own', created_at_ms: 1730000000000, via: 'direct',
             byte_count: 2345, section_count: 6, retired: false,
           }] : [], has_more: false };
           const { backup_count, last_backup_at_ms, ...identity } = source;
           const records = Array.from({ length: backup_count }, (_, i) => ({
-            ...identity, snapshot_id: device_id + '-' + i, created_at_ms: last_backup_at_ms - i * 1000,
+            ...identity, ...state.coverage, snapshot_id: device_id + '-' + i, created_at_ms: last_backup_at_ms - i * 1000,
             via: source.retired ? 'relay' : 'direct', byte_count: 2345, section_count: 6,
           }));
           const result = { records: records.slice(offset, offset + 20), has_more: records.length > offset + 20 };
@@ -151,6 +152,7 @@ try {
           throw '目标下位机暂未就绪';
         }
         if (command === 'get_config_backup_target') return {
+          ...(state.targetCoverage ?? state.coverage),
           key: { device_id: state.targetId ?? 'fixture-device', generation: state.generation ?? '12',
             remote: state.remote, revision: '1', session: '2' },
           has_backup: Boolean(state.backedUp || state.confirmation), synchronized: Boolean(state.backedUp || state.confirmation),
@@ -159,19 +161,23 @@ try {
         };
         if (command === 'preview_config_restore') {
           state.preview = args.selection;
-          return { request_id: 'e'.repeat(32), source_sn: args.selection.source_device_id === 'retired' ? '001' : '00042-X', target_sn: '00042-X',
+          const { include_dispatch, include_vertical } = args.selection;
+          return { ...state.coverage, include_dispatch, include_vertical,
+            request_id: (include_dispatch || include_vertical ? 'f' : 'e').repeat(32),
+            source_sn: args.selection.source_device_id === 'retired' ? '001' : '00042-X', target_sn: '00042-X',
             changes: ['控制组已变更'], network_changed: true };
         }
         if (command === 'apply_config_restore') {
           state.confirmation = args.confirmation;
-          return { request_id: state.confirmation.request_id, state: state.applyState ?? 'uncertain' };
+          if (state.rejectBeforeWrite) throw '恢复请求已被拒绝，请重新预演';
+          return { request_id: state.confirmation.request_id, state: state.applyState ?? 'uncertain', extension: state.extension };
         }
         if (command === 'get_config_restore_result') {
           state.lookups.push(args);
           if (state.waitLookup) return new Promise(resolve => {
             state.finishLookup = () => resolve({ request_id: args.requestId, state: 'rolled_back' });
           });
-          return { request_id: args.requestId, state: state.replies.shift() ?? 'applied' };
+          return { request_id: args.requestId, state: state.replies.shift() ?? 'applied', extension: state.extension };
         }
         if (command === 'remote_list_devices') {
           if (state.delayDirectory) {
@@ -407,6 +413,26 @@ try {
   assert.equal(selection.source_device_id, 'retired');
   assert.equal(selection.snapshot_id, 'retired-20');
   assert.equal(selection.target.device_id, 'fixture-device');
+  assert.equal(selection.include_dispatch, false);
+  assert.equal(selection.include_vertical, false);
+  const dispatch = drawer.getByRole('checkbox', { name: /恢复调度专网/ });
+  const vertical = drawer.getByRole('checkbox', { name: /覆盖纵密装置配置/ });
+  const replace = drawer.getByRole('checkbox', { name: /确认换机/ });
+  const apply = drawer.getByRole('button', { name: '确认恢复', exact: true });
+  const update = drawer.getByRole('button', { name: '更新预演', exact: true });
+  assert.equal(await dispatch.isChecked(), false);
+  assert.equal(await vertical.isChecked(), false);
+  await replace.check();
+  await dispatch.check();
+  await vertical.check();
+  assert.equal(await apply.isDisabled(), true);
+  await update.click();
+  await drawer.getByText('控制组已变更', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.preview),
+    { ...selection, include_dispatch: true, include_vertical: true });
+  assert.equal(await replace.isChecked(), false);
+  assert.equal(await apply.isDisabled(), true);
+  results.push('远程换机两个范围默认关闭，改动后必须更新预演并重新确认铭牌');
   await drawer.getByRole('button', { name: '取消预演' }).click();
   await preview.waitFor();
   assert.equal(await latest.count(), 0);
@@ -416,7 +442,6 @@ try {
   await drawer.getByText('控制组已变更', { exact: true }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.preview), selection, '取消预演后应保留所选设备和当前版本页');
   await drawer.getByText(/采集、调节和远程连接将短时中断/).waitFor();
-  const apply = drawer.getByRole('button', { name: '确认恢复', exact: true });
   assert.equal(await apply.isDisabled(), true);
   assert.equal(await drawer.getByRole('checkbox', { name: /恢复网络/ }).count(), 0);
   await drawer.getByRole('checkbox', { name: /确认换机/ }).check();
@@ -424,6 +449,7 @@ try {
   await page.waitForFunction(() => !!window.__moduleOpsMock.confirmation);
   assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
     request_id: 'e'.repeat(32), confirmed: true, confirm_replacement: true, include_network: false,
+    include_dispatch: false, include_vertical: false,
   });
   await drawer.getByText(/回执未确认/).first().waitFor();
   await drawer.getByText(/本次恢复.*已应用/).waitFor();
@@ -435,6 +461,9 @@ try {
   const requestId = drawer.getByLabel('恢复请求 ID', { exact: true });
   await drawer.getByText(/目标下位机暂未就绪/).waitFor();
   await drawer.getByText(/上次恢复.*已应用/).waitFor();
+  const dspOnly = drawer.getByRole('alert').filter({ hasText: '仅能确认 DSP 业务' });
+  await dspOnly.waitFor();
+  assert.equal(await dspOnly.evaluate(alert => alert.classList.contains('ant-alert-success')), false);
   assert.equal(await requestId.isVisible(), false);
   const copyId = drawer.getByText(/恢复请求 ID · e{32}/);
   assert.equal(await copyId.isVisible(), false);
@@ -445,11 +474,12 @@ try {
   await requestId.fill('a'.repeat(32));
   await drawer.getByRole('button', { name: '查询结果', exact: true }).click();
   await drawer.getByText(/手动查询.*已应用/).waitFor();
+  await dspOnly.waitFor();
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.lookups.at(-1).requestId), 'a'.repeat(32));
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.filter(c => c === 'apply_config_restore').length), 1);
   await page.keyboard.press('Escape');
   await drawer.waitFor({ state: 'hidden' });
-  results.push('按铭牌编号选原设备，换机需要额外确认，远程禁止网络写入，回执未知时仅查结果');
+  results.push('按铭牌编号选原设备，换机需要额外确认，普通网络始终保留，回执未知时仅查结果');
   await page.getByText('直连', { exact: true }).click();
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'pending'; });
   await page.getByRole('button', { name: '切换至直连', exact: true }).click();
@@ -476,13 +506,18 @@ try {
   assert.equal(await requestId.isVisible(), false);
   await drawer.getByRole('button', { name: '重新预演', exact: true }).click();
   await drawer.getByText('原机恢复预演', { exact: true }).waitFor();
-  const network = drawer.getByRole('checkbox', { name: /同时恢复网络/ });
-  assert.equal(await network.isChecked(), false);
-  await network.check();
+  assert.equal(await drawer.getByRole('checkbox', { name: /同时恢复网络/ }).count(), 0);
+  assert.equal(await dispatch.isChecked(), false);
+  await dispatch.check();
+  assert.equal(await vertical.isChecked(), false);
+  assert.equal(await apply.isDisabled(), true);
+  await update.click();
+  await drawer.getByText('控制组已变更', { exact: true }).waitFor();
   await apply.click();
   await drawer.getByText(/本次恢复.*明确未受理/).waitFor();
   assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
-    request_id: 'e'.repeat(32), confirmed: true, confirm_replacement: false, include_network: true,
+    request_id: 'f'.repeat(32), confirmed: true, confirm_replacement: false, include_network: false,
+    include_dispatch: true, include_vertical: false,
   });
   assert.equal(await drawer.getByRole('button', { name: '重新预演', exact: true }).isEnabled(), true);
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.lookups.length), 1);
@@ -490,7 +525,8 @@ try {
     Object.assign(window.__moduleOpsMock, { applyState: 'pending', replies: ['rolled_back'] });
   });
   await drawer.getByRole('button', { name: '重新预演', exact: true }).click();
-  assert.equal(await network.isChecked(), false);
+  assert.equal(await dispatch.isChecked(), false);
+  assert.equal(await vertical.isChecked(), false);
   await apply.click();
   await drawer.getByText(/本次恢复.*已受理，待应用/).waitFor();
   assert.equal(await drawer.getByRole('button', { name: /预\s*演/ }).isDisabled(), true);
@@ -536,6 +572,61 @@ try {
   await page.keyboard.press('Escape');
   await drawer.waitFor({ state: 'hidden' });
   results.push('账号切换只查新账号对应记录，忽略前一个账号的迟到结果，不重复恢复');
+
+  await open();
+  await page.evaluate(() => {
+    const mock = window.__moduleOpsMock;
+    Object.assign(mock, {
+      backedUp: true, applyState: 'applied', targetCoverage: { ...mock.coverage, address_state: 'error' },
+      extension: { state: 'incomplete', message: '纵密装置未完成回读核对' },
+    });
+  });
+  await page.getByRole('button', { name: '配置备份', exact: true }).click();
+  await drawer.getByText(/六个地址读取失败/).first().waitFor();
+  await drawer.getByRole('row').filter({ hasText: /纵密配置已读取/ }).waitFor();
+  assert.equal(await drawer.getByText('当前配置已备份', { exact: true }).count(), 0);
+  await preview.click();
+  assert.equal(await dispatch.isDisabled(), true);
+  assert.equal(await vertical.isEnabled(), true);
+  await vertical.check();
+  await update.click();
+  await drawer.getByText('控制组已变更', { exact: true }).waitFor();
+  await apply.click();
+  const incomplete = drawer.getByRole('alert').filter({ hasText: '纵密装置未完成回读核对' });
+  await incomplete.waitFor();
+  assert.match(await incomplete.innerText(), /DSP.*已应用/);
+  assert.match(await incomplete.innerText(), /附加配置未完成/);
+  assert.equal(await incomplete.evaluate(alert => alert.classList.contains('ant-alert-success')), false);
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
+    request_id: 'f'.repeat(32), confirmed: true, confirm_replacement: false, include_network: false,
+    include_dispatch: false, include_vertical: true,
+  });
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  results.push('读取六个地址失败仅限制调度，DSP 已应用但附加配置未完成时不能显示整体成功');
+
+  await open();
+  await page.evaluate(() => {
+    const mock = window.__moduleOpsMock;
+    Object.assign(mock, {
+      backedUp: true, rejectBeforeWrite: true, targetCoverage: { ...mock.coverage, device_state: 'unauthorized' },
+      coverage: { schema_version: 1, address_state: '', device_state: '' },
+    });
+  });
+  await page.getByRole('button', { name: '配置备份', exact: true }).click();
+  await drawer.getByRole('row').filter({ hasText: '旧版仅支持 DSP 业务恢复' }).waitFor();
+  await drawer.getByText(/核对.*凭据.*证书.*重新授权/).waitFor();
+  await preview.click();
+  assert.equal(await dispatch.isDisabled(), true);
+  assert.equal(await vertical.isDisabled(), true);
+  assert.equal(await apply.isEnabled(), true);
+  await apply.click();
+  await drawer.getByText(/恢复请求已被拒绝/).waitFor();
+  assert.equal(await drawer.getByText(/回执未确认/).count(), 0);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.lookups.length), 0);
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  results.push('旧版备份可恢复业务，明确拒绝时不把请求当成结果未知');
 
   await open();
   await startPending();

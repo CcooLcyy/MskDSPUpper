@@ -8,6 +8,9 @@ use std::{
 
 #[derive(Serialize)]
 pub struct TargetDto {
+    schema_version: u32,
+    address_state: String,
+    device_state: String,
     pub(super) key: TargetKey,
     pub(super) has_backup: bool,
     synchronized: bool,
@@ -22,10 +25,19 @@ pub struct Selection {
     pub(super) target: TargetKey,
     pub(super) source_device_id: String,
     pub(super) snapshot_id: String,
+    #[serde(default)]
+    pub(super) include_dispatch: bool,
+    #[serde(default)]
+    pub(super) include_vertical: bool,
 }
 
 #[derive(Serialize)]
 pub struct PreviewDto {
+    schema_version: u32,
+    address_state: String,
+    device_state: String,
+    include_dispatch: bool,
+    include_vertical: bool,
     request_id: String,
     source_sn: String,
     pub(super) target_sn: String,
@@ -39,22 +51,28 @@ pub struct Confirm {
     pub(super) request_id: String,
     pub(super) confirmed: bool,
     pub(super) confirm_replacement: bool,
+    #[serde(default)]
     pub(super) include_network: bool,
+    #[serde(default)]
+    pub(super) include_dispatch: bool,
+    #[serde(default)]
+    pub(super) include_vertical: bool,
 }
 
 #[derive(Serialize)]
 pub struct ResultDto {
     request_id: String,
     pub(super) state: String,
+    extension: Option<supplement::Report>,
 }
 
-// 保存一次性预演的身份和公开摘要，不信任界面回传的来源、编号或目标代次。
+// 只在后端保留一次性预演，扩展材料与选择绑定，不信任界面回传的来源和范围。
 pub(super) struct Prepared {
     target: TargetKey,
     selection: RestoreSelection,
     source_sn: String,
     target_sn: String,
-    network_changed: bool,
+    extra: supplement::Plans,
     started: Instant,
 }
 
@@ -109,6 +127,9 @@ pub(super) async fn inspect(state: &AppState) -> Outcome<TargetDto> {
     ));
     context.verify()?;
     Ok(TargetDto {
+        schema_version: status.schema_version,
+        address_state: status.address_state.clone(),
+        device_state: status.device_state.clone(),
         key: context.key(&status.device_id),
         has_backup: latest.is_some(),
         synchronized: synchronized(latest.as_ref(), &status)?,
@@ -118,25 +139,36 @@ pub(super) async fn inspect(state: &AppState) -> Outcome<TargetDto> {
     })
 }
 
-pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<PreviewDto> {
+pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<PreviewDto, String> {
     let context = Context::capture(&state.conn_manager, &state.platform_auth)?;
     context.require(&request.target)?;
     if !valid_id(&request.source_device_id)
         || request.snapshot_id.is_empty()
         || !text(&request.snapshot_id, 256)
     {
-        return Err("请选择有效的来源设备和备份版本");
+        return Err("请选择有效的来源设备和备份版本".into());
     }
     let _lock = state.backups.foreground(&context).await?;
     state.backups.prepared.lock().take();
     let mut job = context.job().await?;
     let started = Instant::now();
     let status = job.probe(&request.target.device_id, true).await?;
+    if request.include_dispatch || request.include_vertical {
+        supplement::require_ready(
+            status.schema_version,
+            &status.address_state,
+            &status.device_state,
+            request.include_dispatch,
+            request.include_vertical,
+        )?;
+        // 预演扩展项需要以实机对照目标安全副本，首次无备份时也走同一代传入口。
+        job.sync(&status).await?;
+    }
     let selection = RestoreSelection {
         source_device_id: request.source_device_id,
         snapshot_id: request.snapshot_id,
-        target_device_id: status.device_id,
-        current_sha256: status.sha256,
+        target_device_id: status.device_id.clone(),
+        current_sha256: status.sha256.clone(),
         request_id: status.request_id.clone(),
     };
     let frames = job
@@ -145,7 +177,7 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<Pre
         .await
         .map_err(|err| Step::Prepare.error(err))?
         .into_inner();
-    let (header, preview) = forward(
+    let (header, mut preview) = forward(
         &context,
         frames,
         Transfer::Restore(&selection),
@@ -163,10 +195,34 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<Pre
     if preview.selection.as_ref() != Some(&selection)
         || preview.source_sn != header.source_sn
         || preview.target_sn != header.target_sn
+        || preview.address_state != header.address_state
+        || preview.device_state != header.device_state
         || preview.changes.len() > 256
         || preview.changes.iter().any(|item| !text(item, 1024))
     {
-        return Err(INVALID);
+        return Err(INVALID.into());
+    }
+    let mut extra = supplement::Plans::default();
+    if request.include_dispatch || request.include_vertical {
+        supplement::require_ready(
+            header.schema_version,
+            &header.address_state,
+            &header.device_state,
+            request.include_dispatch,
+            request.include_vertical,
+        )?;
+        let mut current_job = context.job().await?;
+        extra = supplement::preview(
+            state,
+            &mut current_job,
+            &request.target,
+            &selection,
+            request.include_dispatch,
+            request.include_vertical,
+        )
+        .await?;
+        context.require(&request.target)?;
+        extra.describe(&mut preview.changes);
     }
     tracing::info!(
         request = %&status.request_id[..8],
@@ -180,10 +236,15 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Outcome<Pre
         selection,
         source_sn: header.source_sn,
         target_sn: header.target_sn,
-        network_changed: preview.network_changed,
+        extra,
         started,
     });
     Ok(PreviewDto {
+        schema_version: header.schema_version,
+        address_state: header.address_state,
+        device_state: header.device_state,
+        include_dispatch: request.include_dispatch,
+        include_vertical: request.include_vertical,
         request_id: status.request_id,
         source_sn: preview.source_sn,
         target_sn: preview.target_sn,
@@ -205,8 +266,11 @@ impl Prepared {
         if !request.confirmed || (replacement && !request.confirm_replacement) {
             return Err("请先核对来源和目标，并明确确认恢复或换机");
         }
-        if request.include_network && (self.target.remote || !self.network_changed) {
-            return Err("仅现场直连且网络有变化时可以选择恢复网络");
+        if request.include_network
+            || request.include_dispatch != self.extra.dispatch.is_some()
+            || request.include_vertical != self.extra.vertical.is_some()
+        {
+            return Err("恢复范围与预演不一致，请重新预演");
         }
         Ok(RestoreConfirmation {
             selection: Some(self.selection.clone()),
@@ -214,7 +278,9 @@ impl Prepared {
             target_sn: self.target_sn.clone(),
             confirmed: true,
             confirm_replacement: replacement,
-            include_network: request.include_network,
+            include_network: false,
+            include_dispatch: request.include_dispatch,
+            include_vertical: request.include_vertical,
         })
     }
 
@@ -268,6 +334,7 @@ fn checked_result(result: RestoreResult, key: &TargetKey, request_id: &str) -> O
     Ok(ResultDto {
         request_id: result.request_id,
         state: result.state,
+        extension: None,
     })
 }
 
@@ -304,9 +371,27 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
         &prepared.target.device_id,
     );
     let previous = recall(&receipt);
-    remember(&receipt, &request.request_id)?;
-    if let Err(reason) = context.require(&prepared.target) {
+    let selected = prepared.extra.selected();
+    if selected {
+        // 即使进程退出，也不能仅凭下位机 applied 就推断装置已写回。
+        if supplement::Report::read(&receipt, &request.request_id).is_some() {
+            return Err("该请求已有扩展恢复记录，请查询原请求或重新预演");
+        }
+        supplement::Report::incomplete("扩展恢复没有完成回执，请核实现场配置。查询不会再次写入。")
+            .save(&receipt, &request.request_id)?;
+    }
+    let withdraw = || {
+        if selected {
+            supplement::Report::discard(&receipt, &request.request_id);
+        }
         undo_receipt(&receipt, &request.request_id, previous.as_deref());
+    };
+    if let Err(reason) = remember(&receipt, &request.request_id) {
+        withdraw();
+        return Err(reason);
+    }
+    if let Err(reason) = context.require(&prepared.target) {
+        withdraw();
         return Err(reason);
     }
     // 从此处起 RPC 可能已生效。保留查询句柄，不能借普通读取的自动重连逻辑重发。
@@ -319,16 +404,24 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
                     checked_result(response.into_inner(), &prepared.target, &request.request_id)
                 {
                     tracing::info!(request = %prefix, state = %result.state, "已收到下位机恢复回执");
-                    return Ok(result);
+                    return Ok(finish_selected(
+                        state,
+                        &prepared.target,
+                        prepared.extra,
+                        &receipt,
+                        result,
+                    )
+                    .await);
                 }
                 tracing::warn!(request = %prefix, "下位机恢复回执与原请求不符");
             }
             Ok(Err(status)) if busy_before_write(&status) => {
-                undo_receipt(&receipt, &request.request_id, previous.as_deref());
+                withdraw();
                 tracing::warn!(request = %prefix, "下位机忙，本次恢复未受理");
                 return Ok(ResultDto {
                     request_id: request.request_id,
                     state: "not_accepted".into(),
+                    extension: None,
                 });
             }
             // 这些拒绝只会发生在下位机持久化请求前。断线、超时、已有任务和存储错误仍须查询。
@@ -343,7 +436,7 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
                         | Code::Unimplemented
                 ) =>
             {
-                undo_receipt(&receipt, &request.request_id, previous.as_deref());
+                withdraw();
                 tracing::warn!(request = %prefix, code = ?status.code(), "下位机明确拒绝恢复");
                 return Err("恢复请求已被拒绝，请核对目标配置、权限和设备版本后重新预演");
             }
@@ -355,13 +448,81 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
     } else {
         tracing::warn!(request = %prefix, "提交恢复后连接已变化，保留查询记录");
     }
-    Ok(ResultDto {
+    let unknown = ResultDto {
         request_id: request.request_id,
         state: "uncertain".into(),
-    })
+        extension: None,
+    };
+    Ok(finish_selected(state, &prepared.target, prepared.extra, &receipt, unknown).await)
+}
+
+// 只有本次读取中途重建了相同目标的通道，才允许重试只读查询。设备 ID 仍由每次 probe 实读。
+pub(super) fn reconnected(state: &AppState, target: &TargetKey, previous: u64) -> bool {
+    let Ok(context) = Context::capture(&state.conn_manager, &state.platform_auth) else {
+        return false;
+    };
+    let mut expected = target.clone();
+    expected.generation = context.target.generation.to_string();
+    context.target.generation != previous && context.require(&expected).is_ok()
+}
+
+// 仅首次确认持有计划。占用同一把前台传输锁，写回前按原请求只读等待确切的 DSP 落盘回执。
+async fn finish_selected(
+    state: &AppState,
+    target: &TargetKey,
+    plans: supplement::Plans,
+    receipt: &Path,
+    mut result: ResultDto,
+) -> ResultDto {
+    if !plans.selected() {
+        return result;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while matches!(result.state.as_str(), "pending" | "uncertain" | "not_found") {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let generation = state.conn_manager.runtime_generation();
+        let read = read_result(state, target.clone(), result.request_id.clone());
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(next)) => result = next,
+            Ok(Err(CHANGED)) if reconnected(state, target, generation) => continue,
+            Ok(Err(CHANGED)) | Err(_) => break,
+            Ok(Err(_)) => continue,
+        }
+    }
+    result.extension = Some(if result.state == "applied" {
+        tracing::info!(request = %&result.request_id[..8], "下位机已回读确认，开始一次性应用所选扩展配置");
+        supplement::apply_once(state, target, plans, receipt, &result.request_id).await
+    } else {
+        let report = supplement::Report::incomplete(
+            "没有收到下位机应用成功的回执，未向纵密写入。请先查询原请求并核实现场。",
+        );
+        let _ = report.save(receipt, &result.request_id);
+        report
+    });
+    result
 }
 
 pub(super) async fn lookup(
+    state: &AppState,
+    target: TargetKey,
+    request_id: String,
+) -> Outcome<ResultDto> {
+    let context = Context::capture(&state.conn_manager, &state.platform_auth)?;
+    let _lock = state.backups.foreground(&context).await?;
+    let receipt = state.backups.receipt(
+        &context.session.endpoint,
+        &context.session.account_id,
+        &target.device_id,
+    );
+    let mut result = read_result(state, target, request_id).await?;
+    result.extension = supplement::Report::read(&receipt, &result.request_id);
+    Ok(result)
+}
+
+async fn read_result(
     state: &AppState,
     mut target: TargetKey,
     request_id: String,
@@ -374,7 +535,6 @@ pub(super) async fn lookup(
     // 本次调用开始后再发生任何变化仍按旧连接失效处理。
     target.generation = context.target.generation.to_string();
     context.require(&target)?;
-    let _lock = state.backups.foreground(&context).await?;
     let mut job = context.job().await?;
     // 同地址可能换机，重新读取实际设备 ID 并核对该账号当前授权。
     job.probe(&target.device_id, false).await?;
@@ -393,6 +553,7 @@ pub(super) async fn lookup(
         Err(status) if status.code() == Code::NotFound => ResultDto {
             request_id,
             state: "not_found".into(),
+            extension: None,
         },
         Err(status) => return Err(Step::Lookup.error(status)),
     };

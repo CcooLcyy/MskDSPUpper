@@ -1,6 +1,7 @@
 import type { PlatformDeviceIdentity } from './platform-device-identity';
+import type { CaptureStatus } from './config-restore-scope';
 
-export interface BackupVersion extends PlatformDeviceIdentity {
+export interface BackupVersion extends PlatformDeviceIdentity, CaptureStatus {
   snapshot_id: string;
   byte_count: number;
   section_count: number;

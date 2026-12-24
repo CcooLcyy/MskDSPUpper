@@ -3,7 +3,7 @@ use super::*;
 use crate::remote_access::protocol::{
     backup_relay_service_server::{BackupRelayService, BackupRelayServiceServer},
     backup_service_server::{BackupService, BackupServiceServer},
-    BackupDevice, BackupList, RestorePermit, RestorePreview,
+    BackupDevice, BackupList, RestorePermit, RestorePreview, RestoreSupplementRequest,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -76,6 +76,85 @@ fn rpc_errors_identify_the_failing_peer_without_exposing_the_response() {
     assert!(!busy_before_write(&wrong_code));
     let restart = Step::Probe.error(Status::already_exists("hidden-credentials"));
     assert!(restart.contains("重启"));
+}
+
+#[test]
+fn supplements_require_fresh_data_for_each_selected_scope() {
+    use super::supplement::require_ready;
+    assert!(require_ready(1, "", "", true, false).is_err());
+    assert!(require_ready(2, "missing", "unavailable", true, false).is_ok());
+    assert!(require_ready(2, "error", "ready", false, true).is_ok());
+    assert!(require_ready(2, "ready", "stale", true, true).is_err());
+    assert!(require_ready(2, "ready", "ready", true, true).is_ok());
+}
+
+fn seal_supplement(request: &RestoreSupplementRequest, mut message: Vec<u8>) -> Vec<u8> {
+    use ring::{aead, hmac};
+    use sha2::{Digest, Sha256};
+    let id = &request.selection.as_ref().unwrap().request_id;
+    let key = hmac::Key::new(
+        hmac::HMAC_SHA256,
+        format!("{:x}", Sha256::digest(b"test-session")).as_bytes(),
+    );
+    let secret = hmac::sign(
+        &key,
+        format!("mskdsp/config-backup/v1/supplement/{id}").as_bytes(),
+    );
+    let cipher =
+        aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, secret.as_ref()).unwrap());
+    cipher
+        .seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key([1; 12]),
+            aead::Aad::from(request.encode_to_vec()),
+            &mut message,
+        )
+        .unwrap();
+    message
+}
+
+#[test]
+fn supplement_authentication_covers_user_session_selection_and_flags() {
+    let mut request = RestoreSupplementRequest {
+        selection: Some(RestoreSelection {
+            request_id: "a".repeat(32),
+            ..Default::default()
+        }),
+        include_dispatch: true,
+        include_vertical: false,
+    };
+    let message = seal_supplement(&request, b"fixture".to_vec());
+    let open = |r: &RestoreSupplementRequest, token: &str| {
+        let mut bytes = message.clone();
+        supplement::unseal(token, r, [1; 12], &mut bytes).map(|_| bytes)
+    };
+    assert_eq!(open(&request, "test-session").unwrap(), b"fixture");
+    assert!(open(&request, "other").is_err());
+    request.include_vertical = true;
+    assert!(open(&request, "test-session").is_err());
+}
+
+#[test]
+fn relay_requires_v2_states_to_match_the_dsp_and_upload_receipt() {
+    let mut current = status();
+    current.schema_version = 2;
+    current.address_state = "ready".into();
+    current.device_state = "unavailable".into();
+    let mut upload = header();
+    upload.schema_version = 2;
+    upload.address_state = current.address_state.clone();
+    upload.device_state = current.device_state.clone();
+    let mut saved = record();
+    saved.schema_version = 2;
+    saved.address_state = current.address_state.clone();
+    saved.device_state = current.device_state.clone();
+    assert!(read_header(&frames(upload.clone())[0], &Transfer::Upload(&current, "")).is_ok());
+    assert_eq!(synchronized(Some(&saved), &current), Ok(true));
+    upload.device_state = "ready".into();
+    saved.address_state = "missing".into();
+    assert!(read_header(&frames(upload)[0], &Transfer::Upload(&current, "")).is_err());
+    assert!(synchronized(Some(&saved), &current).is_err());
+    assert!(!stream::valid_states(2, "ready", ""));
+    assert!(!stream::valid_states(1, "ready", "ready"));
 }
 
 #[test]
@@ -172,9 +251,30 @@ struct Fixture {
     missing_head: Arc<AtomicBool>,
     missing_result: Arc<AtomicBool>,
     large_restore: Arc<AtomicBool>,
+    dispatch_missing: Arc<AtomicBool>,
+    supplements: Arc<AtomicUsize>,
+    lookups: Arc<AtomicUsize>,
 }
 
 impl Fixture {
+    fn enable_dispatch_missing(&self) {
+        self.dispatch_missing.store(true, Ordering::SeqCst);
+        let mut current = self.status.lock();
+        current.schema_version = 2;
+        current.address_state = "ready".into();
+        current.device_state = "unavailable".into();
+    }
+
+    fn upload_header(&self) -> BackupHeader {
+        let mut value = header();
+        if self.dispatch_missing.load(Ordering::SeqCst) {
+            value.schema_version = 2;
+            value.address_state = "ready".into();
+            value.device_state = "unavailable".into();
+        }
+        value
+    }
+
     async fn wait_for_upload(&self) {
         timeout(Duration::from_secs(3), async {
             while self.uploads.load(Ordering::SeqCst) == 0 {
@@ -215,6 +315,51 @@ fn stream(header: BackupHeader) -> Frames {
 
 #[tonic::async_trait]
 impl BackupService for Fixture {
+    type GetRestoreSupplementStream = Frames;
+    async fn get_restore_supplement(
+        &self,
+        request: Request<RestoreSupplementRequest>,
+    ) -> Result<Response<Frames>, Status> {
+        assert!(
+            self.dispatch_missing.load(Ordering::SeqCst),
+            "未勾选的普通业务恢复不得请求纵密材料"
+        );
+        bearer(&request);
+        let request = request.into_inner();
+        assert!(request.include_dispatch && !request.include_vertical);
+        let selected = request.selection.as_ref().unwrap();
+        assert_eq!(selected.source_device_id, "retired");
+        assert_eq!(selected.target_device_id, "field");
+        assert_eq!(selected.snapshot_id, "snapshot-1");
+        assert_eq!(selected.request_id, confirmation().request_id);
+        assert_eq!(selected.current_sha256, status().sha256);
+        assert_eq!(self.uploads.load(Ordering::SeqCst), 1, "先完成目标安全副本");
+        assert_eq!(self.supplements.fetch_add(1, Ordering::SeqCst), 0);
+        let pair = serde_json::json!({
+            "source": {
+                "version":1, "address_state":"missing", "addresses":[],
+                "device_state":"unavailable", "tables":{}, "certificates":[]
+            },
+            "target": {
+                "version":1, "address_state":"ready",
+                "addresses":["10.1.1.1","10.1.1.2","10.1.1.3","10.2.1.1","10.2.1.2","10.2.1.3"],
+                "device_state":"unavailable", "tables":{}, "certificates":[]
+            }
+        });
+        let bytes = seal_supplement(&request, serde_json::to_vec(&pair).unwrap());
+        let mut response = vec![Ok(BackupFrame {
+            header: vec![1; 12],
+            data: vec![],
+        })];
+        response.extend(bytes.chunks(127).map(|chunk| {
+            Ok(BackupFrame {
+                header: vec![],
+                data: chunk.to_vec(),
+            })
+        }));
+        Ok(Response::new(tokio_stream::iter(response)))
+    }
+
     async fn get_backup_head(
         &self,
         request: Request<BackupTarget>,
@@ -263,13 +408,20 @@ impl BackupService for Fixture {
     ) -> Result<Response<BackupRecord>, Status> {
         bearer(&request);
         let mut input = request.into_inner();
-        for frame in frames(header()) {
+        let uploaded = self.upload_header();
+        for frame in frames(uploaded.clone()) {
             assert_eq!(input.message().await?, Some(frame));
         }
         assert_eq!(input.message().await?, None);
         self.uploads.fetch_add(1, Ordering::SeqCst);
-        *self.latest.lock() = Some(record());
-        Ok(Response::new(record()))
+        let saved = BackupRecord {
+            schema_version: uploaded.schema_version,
+            address_state: uploaded.address_state,
+            device_state: uploaded.device_state,
+            ..record()
+        };
+        *self.latest.lock() = Some(saved.clone());
+        Ok(Response::new(saved))
     }
     type PrepareRestoreStream = Frames;
     async fn prepare_restore(
@@ -277,6 +429,10 @@ impl BackupService for Fixture {
         request: Request<RestoreSelection>,
     ) -> Result<Response<Frames>, Status> {
         bearer(&request);
+        let mut source = self.upload_header();
+        if self.dispatch_missing.load(Ordering::SeqCst) {
+            source.address_state = "missing".into();
+        }
         Ok(Response::new(stream(BackupHeader {
             purpose: "restore".into(),
             byte_count: if self.large_restore.load(Ordering::SeqCst) {
@@ -287,7 +443,7 @@ impl BackupService for Fixture {
             restore: Some(request.into_inner()),
             source_sn: "001".into(),
             target_sn: "002".into(),
-            ..header()
+            ..source
         })))
     }
     async fn authorize_restore(
@@ -298,6 +454,11 @@ impl BackupService for Fixture {
         assert_eq!(self.latest.lock().as_ref().unwrap().sha256, status().sha256);
         let mut confirmation = request.into_inner();
         assert!(confirmation.confirmed && confirmation.confirm_replacement);
+        if self.dispatch_missing.load(Ordering::SeqCst) {
+            assert!(confirmation.include_dispatch);
+            assert!(!confirmation.include_vertical && !confirmation.include_network);
+            assert_eq!(self.supplements.load(Ordering::SeqCst), 1);
+        }
         if *self.corrupt.lock() {
             confirmation.include_network = !confirmation.include_network;
         }
@@ -334,7 +495,7 @@ impl BackupRelayService for Fixture {
         assert_eq!(request.device_id, "field");
         assert_eq!(request.base_id, "");
         assert_eq!(request.expected_sha256, status().sha256);
-        Ok(Response::new(stream(header())))
+        Ok(Response::new(stream(self.upload_header())))
     }
     async fn preview_restore(
         &self,
@@ -357,6 +518,8 @@ impl BackupRelayService for Fixture {
             target_sn: restore.target_sn,
             changes: vec!["控制组".into()],
             network_changed: true,
+            address_state: restore.address_state,
+            device_state: restore.device_state,
         }))
     }
     async fn apply_restore(
@@ -396,6 +559,7 @@ impl BackupRelayService for Fixture {
     ) -> Result<Response<RestoreResult>, Status> {
         let request = request.into_inner();
         assert_eq!(request.request_id, "f".repeat(32));
+        self.lookups.fetch_add(1, Ordering::SeqCst);
         if self.missing_result.load(Ordering::SeqCst) {
             return Err(Status::not_found("hidden-credentials"));
         }
@@ -562,6 +726,8 @@ fn confirmation() -> Confirm {
         confirmed: true,
         confirm_replacement: true,
         include_network: false,
+        include_dispatch: false,
+        include_vertical: false,
     }
 }
 
@@ -573,12 +739,106 @@ async fn preview(state: &AppState) {
             source_device_id: "retired".into(),
             snapshot_id: "snapshot-1".into(),
             target: target.key,
+            include_dispatch: false,
+            include_vertical: false,
         },
     )
     .await
     .unwrap();
     assert_eq!(preview.target_sn, "002");
     assert!(!serde_json::to_string(&preview).unwrap().contains("sha256"));
+}
+
+// 只启动 fixture() 的回环 gRPC 服务。来源未配置地址时只恢复拨号，
+// 无需读取维护凭据、部署地址脚本或触发 SSH 重新采集。
+async fn preview_dispatch_missing(state: &AppState, service: &Fixture) -> TargetKey {
+    service.enable_dispatch_missing();
+    let initial = inspect(state).await.unwrap();
+    assert!(!initial.has_backup && initial.last_request_id.is_none());
+    let target = initial.key;
+    let preview = prepare(
+        state,
+        Selection {
+            target: target.clone(),
+            source_device_id: "retired".into(),
+            snapshot_id: "snapshot-1".into(),
+            include_dispatch: true,
+            include_vertical: false,
+        },
+    )
+    .await
+    .unwrap();
+    let view = serde_json::to_value(preview).unwrap();
+    assert_eq!(view["include_dispatch"], true);
+    assert_eq!(view["include_vertical"], false);
+    assert_eq!(view["address_state"], "missing");
+    assert_eq!(view["changes"], serde_json::json!(["控制组"]));
+    assert!(!view.to_string().contains("10.1.1.1"));
+    assert_eq!(service.supplements.load(Ordering::SeqCst), 1);
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    target
+}
+
+#[tokio::test]
+async fn selected_dispatch_preserves_addresses_and_recalls_completed_scope_without_replay() {
+    let (mut state, service, server, temporary) = fixture().await;
+    state.backups = Arc::new(BackupTasks::new(temporary.path().join("first-restore")));
+    *service.apply_reply.lock() = ApplyReply::Pending;
+    let target = preview_dispatch_missing(&state, &service).await;
+    let confirm = || Confirm {
+        include_dispatch: true,
+        ..confirmation()
+    };
+    let result = timeout(Duration::from_secs(15), apply(&state, confirm()))
+        .await
+        .expect("DSP pending 后应按原请求读取 applied，不能等待真实维护服务")
+        .unwrap();
+    let result = serde_json::to_value(result).unwrap();
+    assert_eq!(result["state"], "applied");
+    assert_eq!(result["extension"]["state"], "completed");
+    assert_eq!(
+        result["extension"]["message"],
+        "调度拨号已核对，未改写地址脚本"
+    );
+    assert_eq!(service.lookups.load(Ordering::SeqCst), 1);
+    assert!(
+        apply(&state, confirm()).await.is_err(),
+        "确认计划仅能消费一次"
+    );
+    state.conn_manager.clear_runtime_cache();
+    let id = confirmation().request_id;
+    assert_eq!(
+        inspect(&state).await.unwrap().last_request_id,
+        Some(id.clone())
+    );
+    let recalled = serde_json::to_value(lookup(&state, target, id).await.unwrap()).unwrap();
+    assert_eq!(recalled, result);
+    assert_eq!(service.lookups.load(Ordering::SeqCst), 2);
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(service.supplements.load(Ordering::SeqCst), 1);
+    assert_eq!(service.writes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn dropping_dispatch_after_preview_requires_new_confirmation_before_any_write() {
+    let (state, service, server, temporary) = fixture().await;
+    preview_dispatch_missing(&state, &service).await;
+    assert!(apply(&state, confirmation()).await.is_err());
+    assert!(apply(
+        &state,
+        Confirm {
+            include_dispatch: true,
+            ..confirmation()
+        }
+    )
+    .await
+    .is_err());
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(service.lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
+    server.abort();
 }
 
 #[tokio::test]
@@ -795,6 +1055,41 @@ async fn lost_apply_ack_cannot_be_replayed_and_result_survives_reconnection() {
 }
 
 #[tokio::test]
+async fn resume_checks_only_relax_the_runtime_generation_on_the_original_connection() {
+    let (state, service, server, _temporary) = fixture().await;
+    let target = inspect(&state).await.unwrap().key;
+    let previous = state.conn_manager.runtime_generation();
+    assert!(!restore::reconnected(&state, &target, previous));
+    state.conn_manager.clear_runtime_cache();
+    assert!(restore::reconnected(&state, &target, previous));
+    let changed = TargetKey {
+        session: "other".into(),
+        ..target.clone()
+    };
+    assert!(!restore::reconnected(&state, &changed, previous));
+    assert!(state.conn_manager.set_manager_addr("127.0.0.1:1".into()));
+    assert!(!restore::reconnected(&state, &target, previous));
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn expanded_scope_requires_another_preview_and_never_reaches_device() {
+    let (state, service, server, _temporary) = fixture().await;
+    for (include_dispatch, include_vertical) in [(true, false), (false, true), (true, true)] {
+        preview(&state).await;
+        let changed = Confirm {
+            include_dispatch,
+            include_vertical,
+            ..confirmation()
+        };
+        assert!(apply(&state, changed).await.is_err());
+    }
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn replacement_requires_confirmation_current_identity_generation_digest_and_exact_permit() {
     let (state, service, server, temporary) = fixture().await;
     preview(&state).await;
@@ -844,7 +1139,10 @@ async fn history_checks_login_and_returns_only_display_fields() {
         device_id: "retired".into(),
         ..query()
     };
-    assert!(matches!(history(&state.platform_auth, source).await, Err(INVALID)));
+    assert!(matches!(
+        history(&state.platform_auth, source).await,
+        Err(INVALID)
+    ));
     preview(&state).await;
     state.platform_auth.logout().await.unwrap();
     assert!(history(&state.platform_auth, query()).await.is_err());
@@ -913,7 +1211,10 @@ async fn source_devices_are_paged_by_platform_and_require_a_current_session() {
     let error = backup_devices(auth, query("field")).await.err().unwrap();
     assert!(error.contains("权限") && !error.contains("hidden-credentials"));
     auth.logout().await.unwrap();
-    assert!(matches!(backup_devices(auth, query("")).await, Err(CHANGED)));
+    assert!(matches!(
+        backup_devices(auth, query("")).await,
+        Err(CHANGED)
+    ));
     server.abort();
 }
 
@@ -993,6 +1294,33 @@ async fn remote_replacement_uses_the_selected_tunnel_and_forbids_network_even_wi
     assert_eq!(service.uploads.load(Ordering::SeqCst), 1);
     assert!(state.conn_manager.is_remote());
     server.abort();
+}
+
+#[test]
+fn first_scope_receipt_creates_its_directory_and_cannot_replay_a_plan() {
+    use supplement::Report;
+    let temporary = tempfile::tempdir().unwrap();
+    let tasks = BackupTasks::new(temporary.path().join("new-user"));
+    let path = tasks.receipt("http://a", "user", "field");
+    let id = "a".repeat(32);
+    assert!(!path.parent().unwrap().exists());
+    assert!(Report::read(&path, &id).is_none());
+    let pending = Report::incomplete("等待 DSP 结果");
+    assert!(pending.save(&path, "../invalid").is_err());
+    pending.save(&path, &id).unwrap();
+    assert_eq!(restore::recall(&path), None);
+    let report = serde_json::to_value(Report::read(&path, &id).unwrap()).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({"state":"incomplete","message":"等待 DSP 结果"})
+    );
+    assert!(Report::read(&path, &"b".repeat(32)).is_none());
+    assert!(Report::read(&tasks.receipt("http://a", "other", "field"), &id).is_none());
+    restore::remember(&path, &id).unwrap();
+    std::fs::write(path.with_extension(format!("{id}.scope")), b"{").unwrap();
+    let report = serde_json::to_value(Report::read(&path, &id).unwrap()).unwrap();
+    assert_eq!(report["state"], "incomplete");
+    assert_eq!(restore::recall(&path), Some(id));
 }
 
 #[test]

@@ -23,6 +23,8 @@ tauri-build = { version = "2", features = [] }
 tonic-build = "0.13"
 
 [dependencies]
+base64 = "0.22"
+ring = "0.17"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2.7.0"
 tauri-plugin-opener = "2"
@@ -36,7 +38,7 @@ prost-types = "0.13"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 anyhow = "1"
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls-no-provider"] }
 sha2 = "0.10"

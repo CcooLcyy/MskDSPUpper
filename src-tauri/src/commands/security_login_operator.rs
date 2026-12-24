@@ -1,7 +1,7 @@
 //! 安全操作员配置：固定文件、会话内草稿版本及上传后的回读核对。
 use super::{admin, operator_codec::{self as codec, Row}};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Debug, Deserialize)]
@@ -25,11 +25,14 @@ pub struct OperatorResult {
     pub bidirectional_allowed: bool,
     pub message: String,
     pub verified: bool,
+    // 恢复前与平台最近一次完整采集逐字节比较，不通过 IPC 发送装置文件。
+    #[serde(skip)]
+    pub(super) raw: Arc<[u8]>,
 }
 
 struct Snapshot {
     revision: String,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
 }
 #[derive(Default)]
 pub(super) struct OperatorState {
@@ -116,7 +119,7 @@ async fn references<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((interfaces, certificates, tunnel_ids))
 }
 
-fn validate_references(
+pub(super) fn validate_references(
     kind: &str, rows: &[Row], interfaces: &[String], certificates: &[String],
     tunnel_ids: &[String], bidirectional_allowed: bool,
 ) -> Result<(), admin::AdminError> {
@@ -160,14 +163,14 @@ pub(super) async fn execute<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(reject("配置草稿与当前会话版本不匹配，请重新读取"));
         }
         let current = admin::download(stream, file, true).await?;
-        if current != snapshot.bytes {
+        if current.as_slice() != snapshot.bytes.as_ref() {
             state.snapshots.remove(&request.kind);
             return Err(reject("装置配置已被其他操作修改，未执行上传；请重新读取后合并"));
         }
     }
     let mut bytes = if request.action == "read" {
         admin::download(stream, file, true).await?
-    } else { state.snapshots.get(&request.kind).unwrap().bytes.clone() };
+    } else { state.snapshots.get(&request.kind).unwrap().bytes.to_vec() };
     let mut rows = codec::parse(&request.kind, &bytes).map_err(reject)?;
     let (interfaces, certificates, tunnel_ids) = references(stream, &request.kind, &rows).await?;
     let mut verified = false;
@@ -189,10 +192,11 @@ pub(super) async fn execute<S: AsyncRead + AsyncWrite + Unpin>(
         } else { "装置已接受上传，但回读配置与草稿不一致；请保留草稿并重新读取核对" }.into();
     }
     let revision = revision()?;
-    state.snapshots.insert(request.kind.clone(), Snapshot { revision: revision.clone(), bytes });
+    let raw: Arc<[u8]> = bytes.into();
+    state.snapshots.insert(request.kind.clone(), Snapshot { revision: revision.clone(), bytes: raw.clone() });
     tracing::info!(kind = request.kind, action = request.action, rows = rows.len(), verified,
         "纵密配置操作结束，不记录配置正文");
-    Ok(OperatorResult { kind: request.kind.clone(), revision, rows, interfaces, certificates,
+    Ok(OperatorResult { kind: request.kind.clone(), revision, rows, interfaces, certificates, raw,
         tunnel_ids, bidirectional_allowed, message, verified })
 }
 

@@ -444,9 +444,73 @@ pub(super) fn load_resolved_profile(
     Ok(profile.into_connection(target))
 }
 
+// 恢复按选定 DSP 使用现有维护身份。设备自有凭据无效时不尝试默认密码。
+fn dispatch_profile(
+    target: &ModuleOpsMaintenanceTarget,
+    profile: Option<StoredProfile>,
+    load_default: impl FnOnce() -> Result<Option<DefaultSshPassword>, String>,
+) -> Result<StoredProfile, String> {
+    let mut profile = match profile {
+        Some(profile) => profile,
+        None => {
+            let password = load_default()?.ok_or(PROFILE_MISSING)?;
+            StoredProfile {
+                ssh_account: suggested_direct_ssh_account(target)?
+                    .unwrap_or_else(|| PLATFORM_SSH_DEFAULT_USER.into()),
+                auth: LowerUpdateSshAuthDto::Password { password: password.password.to_string() },
+                sudo_password: String::new(),
+                reuse_ssh_password_for_sudo: true,
+            }
+        }
+    };
+    profile.validate(target)?;
+    if let ModuleOpsMaintenanceTarget::Direct { manager_addr } = target {
+        let host = direct_default_ssh_host(manager_addr)?;
+        if !parse_upload_account(&profile.ssh_account)?.host.eq_ignore_ascii_case(&host) {
+            return Err("调度专网恢复要求 SSH 主机与当前直连 DSP 地址相同，请核对模块运维凭据".into());
+        }
+    }
+    Ok(profile)
+}
+
+pub(super) async fn resolve_dispatch_profile(
+    state: &AppState,
+    target: ModuleOpsMaintenanceTarget,
+) -> Result<(ConnectionTarget, ModuleOpsMaintenanceConnection), String> {
+    let (selection, target) = authorize_maintenance_target(state, target).await?;
+    let _guard = STORE_LOCK.lock().map_err(|_| "系统维护凭据库不可用")?;
+    require_current(&selection)?;
+    let profile = dispatch_profile(&target, load_profile(&target)?, || {
+        load_default_ssh_password(state, &target)
+    })?;
+    require_current(&selection)?;
+    Ok((selection, profile.into_connection(target)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_profile_never_uses_a_saved_account_for_another_direct_host() {
+        let target = ModuleOpsMaintenanceTarget::Direct { manager_addr: "dsp:17000".into() };
+        let profile = |host: &str| StoredProfile {
+            ssh_account: format!("operator@{host}:2222"),
+            auth: LowerUpdateSshAuthDto::Certificate,
+            sudo_password: "fixture-only".into(),
+            reuse_ssh_password_for_sudo: false,
+        };
+        assert!(dispatch_profile(&target, Some(profile("other")), || panic!("已有配置")).is_err());
+        let profile = dispatch_profile(&target, Some(profile("dsp")), || panic!("已有配置")).unwrap();
+        assert_eq!(profile.ssh_account, "operator@dsp:2222");
+        assert!(matches!(profile.auth, LowerUpdateSshAuthDto::Certificate));
+        assert!(dispatch_profile(&target, None, || Ok(None)).is_err());
+        let fallback = dispatch_profile(&target, None, || Ok(Some(DefaultSshPassword {
+            password: Zeroizing::new("fixture-only".into()), packaged: false,
+        }))).unwrap();
+        assert!(fallback.reuse_ssh_password_for_sudo);
+        assert_eq!(fallback.ssh_account, suggested_direct_ssh_account(&target).unwrap().unwrap());
+    }
 
     // 当前目标变化后拒绝继续使用旧凭据，即使随后切回相同地址。
     #[test]

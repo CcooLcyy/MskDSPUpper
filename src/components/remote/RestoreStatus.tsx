@@ -6,7 +6,7 @@ const labels = { current: '本次恢复', previous: '上次恢复', manual: '手
 const outcomes: Record<RestoreState, string> = {
   pending: '已受理，待应用',
   uncertain: '回执未确认',
-  applied: '配置已应用并回读一致',
+  applied: 'DSP 业务配置已应用并回读一致',
   rolled_back: '已回滚到恢复前的配置',
   failed: '恢复失败',
   rollback_failed: '回滚失败',
@@ -35,13 +35,23 @@ function StatusNotice({ receipt, disabled, onLookup }: {
   disabled: boolean;
   onLookup: (id: string) => void;
 }) {
-  const { origin, state, polling, error } = receipt;
-  const type = state === 'applied' ? 'success' : state === 'failed' || state === 'rollback_failed'
-    ? 'error' : !state && !error ? 'info' : 'warning';
-  const needsReview = !polling && (error || state === 'pending' || state === 'uncertain' || state === 'not_found');
+  const { origin, state, extension, polling, error } = receipt;
+  const dspOnly = state === 'applied' && origin !== 'current' && !extension;
+  const complete = state === 'applied' && !error && !dspOnly && (!extension || extension.state === 'completed');
+  const type = complete ? 'success' : state === 'failed' || state === 'rollback_failed'
+    ? 'error' : (!state || dspOnly) && !error ? 'info' : 'warning';
+  const needsReview = !polling && (error || state === 'pending' || state === 'uncertain' || state === 'not_found'
+    || (extension && extension.state !== 'completed'));
   return <Alert showIcon type={type}
     title={labels[origin] + ' · ' + (state ? outcomes[state] : error ? '查询暂不可用' : '正在查询结果')}
     description={<>
+      {dspOnly && <div>本机没有此请求的附加配置记录。此回执仅能确认 DSP 业务，无法确认调度专网或纵密装置的写回结果。</div>}
+      {extension && <div>
+        <strong>{extension.state === 'completed' ? '附加配置已完成'
+          : extension.state === 'pending' ? '附加配置待确认' : '附加配置未完成'}</strong>
+        {extension.message && <span> · {extension.message}</span>}
+        {extension.state !== 'completed' && <div>请复查原请求并核对现场，系统不会自动重发写入。</div>}
+      </div>}
       {guidance(receipt)}
       {polling && origin !== 'manual' && '正在自动查询结果。'}
       {error && <div>{error}</div>}

@@ -33,6 +33,9 @@ mod operator;
 mod operator_codec;
 pub use operator::{OperatorRequest, OperatorResult};
 
+#[path = "security_login_backup.rs"]
+pub(crate) mod backup;
+
 #[path = "security_login_builtin.rs"]
 mod builtin;
 
@@ -1406,22 +1409,32 @@ impl Drop for LoginConnectionCleanup<'_> {
 
 async fn run_login(
     state: &AppState,
-    mut request: LoginRequest,
+    request: LoginRequest,
     automatic: bool,
 ) -> Result<LoginResult, String> {
-    tracing::info!("开始独立纵密登录请求");
-    let manager = &state.security_login;
-    let mut result = LoginResult::new(&request);
-    let _authentication_guard = match manager.authentication.try_lock() {
+    let authentication = match state.security_login.authentication.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            return Ok(result.failure(
+            return Ok(LoginResult::new(&request).failure(
                 2,
                 "authentication_pending",
                 "纵密已有登录流程正在执行，请等待结束后再操作",
             ));
         }
     };
+    run_login_exclusive(state, request, automatic, &authentication).await
+}
+
+// 多角色恢复在整个操作期间持有认证锁，复用手动登录的单次请求及账号锁定检查。
+async fn run_login_exclusive(
+    state: &AppState,
+    mut request: LoginRequest,
+    automatic: bool,
+    _authentication: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<LoginResult, String> {
+    tracing::info!("开始独立纵密登录请求");
+    let manager = &state.security_login;
+    let mut result = LoginResult::new(&request);
     let packet = match encode_login(&request.username, &request.password, request.role) {
         Ok(packet) => packet,
         Err(message) => return Ok(result.failure(2, "invalid_credentials", message)),
