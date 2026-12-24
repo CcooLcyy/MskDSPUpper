@@ -85,6 +85,7 @@ fn main() {
         .compile_protos(
             &[
                 proto_dir.join("DataCenter.proto"),
+                proto_dir.join("IEC104.proto"),
                 proto_dir.join("ModbusRTU.proto"),
                 proto_dir.join("AGC.proto"),
                 proto_dir.join("CellularDialer.proto"),

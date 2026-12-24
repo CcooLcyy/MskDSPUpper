@@ -62,6 +62,7 @@ pub fn get_platform_auth_status(state: State<'_, AppState>) -> PlatformAuthStatu
 #[tauri::command]
 pub async fn platform_logout(state: State<'_, AppState>) -> Result<PlatformAuthStatus, String> {
     state.backups.enable(None);
+    state.iec104_frames.enable(None);
     state.security_login.cancel_all();
     let status = state.platform_auth.logout().await?;
     state.remote_ssh.close_all();

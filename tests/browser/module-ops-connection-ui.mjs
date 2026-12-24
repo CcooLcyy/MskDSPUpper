@@ -36,6 +36,7 @@ import {createRoot} from 'react-dom/client';
 import {MemoryRouter} from 'react-router-dom';
 import ModuleOps from ${JSON.stringify('/@fs/' + component)};
 import {ConfigBackupMonitor} from ${JSON.stringify('/@fs/' + root + '/src/components/remote/ConfigBackupMonitor.tsx')};
+import {Iec104FrameMonitorSession} from ${JSON.stringify('/@fs/' + root + '/src/components/remote/Iec104FrameMonitorSession.tsx')};
 import {AppModeContext} from ${JSON.stringify('/@fs/' + root + '/src/offline/app-mode-context.ts')};
 import {PlatformAuthContext} from ${JSON.stringify('/@fs/' + root + '/src/auth/platform-auth-context.ts')};
 const context={mode:'online',desktopRuntime:true,can:(capability:string)=>['module.ops','runtime.control'].includes(capability)};
@@ -44,11 +45,17 @@ function Fixture(){
   const [owner,setOwner]=useState('fixture');
   const [mode,setMode]=useState('online');
   const [endpoint,setEndpoint]=useState('http://60.208.15.90:50000');
-  const platformAuth = { snapshot: { phase: 'authenticated', owner, settings: { grpc_endpoint: endpoint }, status: {username:owner, connection_state:'online'} } };
+  const [expires,setExpires]=useState(100);
+  const [endingSession,setEndingSession]=useState(false);
+  const platformAuth = { snapshot: { phase: 'authenticated', owner, endingSession, settings: { grpc_endpoint: endpoint }, status: {username:owner, connection_state:'online', expires_at:expires} } };
   return <PlatformAuthContext.Provider value={platformAuth as any}><AppModeContext.Provider value={{...context,mode} as any}>
     <ConfigBackupMonitor />
+    <Iec104FrameMonitorSession />
     <button onClick={()=>setShown(false)}>卸载测试页面</button>
     <button onClick={()=>setMode('offline')}>测试进入离线工作区</button>
+    <button onClick={()=>setMode('online')}>测试切回在线</button>
+    <button onClick={()=>setExpires(value=>value+1)}>测试更新登录期限</button>
+    <button onClick={()=>setEndingSession(true)}>测试退出登录</button>
     <button onClick={()=>setOwner(value=>value==='fixture'?'another':'fixture')}>测试切换账号</button>
     <button onClick={()=>setEndpoint('http://other:50000')}>测试切换平台</button>
     {shown&&<ModuleOps/>}
@@ -84,7 +91,7 @@ try {
   await page.addInitScript(() => {
     const state = window.__moduleOpsMock = {
       mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false, directId: '',
-      lookups: [], replies: [], backupQueries: [], deviceQueries: [],
+      lookups: [], replies: [], backupQueries: [], deviceQueries: [], frameSwitches: [],
       devices: [
         { device_id: 'fixture-device', display_name: '测试远程设备', device_sn: '00042-X', online: true, allow_grpc: true, allow_ssh: false, services: ['ModuleManager'] },
         { device_id: 'fixture-offline', display_name: '离线设备', device_sn: '', online: false, allow_grpc: true, allow_ssh: false, services: [] },
@@ -106,6 +113,7 @@ try {
       invoke: async (command, args) => {
         state.calls.push(command);
         if (command === 'set_config_backup_monitor') state.monitor = args.enabled;
+        if (command === 'set_iec104_frame_monitor_enabled') state.frameSwitches.push(args.enabled);
         if (command === 'remote_connection_status') return {
           remote: state.remote, device_id: state.remote ? state.selected : null, active: state.remote,
           endpoint: state.remote ? 'http://60.208.15.90:50000' : null,
@@ -531,12 +539,25 @@ try {
 
   await open();
   await startPending();
+  const frameSwitches = () => page.evaluate(() => window.__moduleOpsMock.frameSwitches);
+  const beforeUnmount = await frameSwitches();
+  assert.equal(beforeUnmount.at(-1), true, '无需打开报文日志即可启用监看');
   await page.getByRole('button', { name: '卸载测试页面', exact: true }).click();
   await settle(true);
   assert.equal(await page.locator('.module-ops-page').count(), 0);
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.monitor), true);
+  await page.getByRole('button', { name: '测试更新登录期限' }).click();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.deepEqual(await frameSwitches(), beforeUnmount, '离开模块运维和刷新登录期限不应重建报文监看');
   await page.getByRole('button', { name: '测试进入离线工作区' }).click();
   await page.waitForFunction(() => window.__moduleOpsMock.monitor === false);
+  await page.waitForFunction(() => window.__moduleOpsMock.frameSwitches.at(-1) === false);
+  await page.getByRole('button', { name: '测试切回在线' }).click();
+  await page.waitForFunction(() => window.__moduleOpsMock.frameSwitches.at(-1) === true);
+  await page.getByRole('button', { name: '测试退出登录' }).click();
+  await page.waitForFunction(() => window.__moduleOpsMock.frameSwitches.at(-1) === false);
+  assert.deepEqual((await frameSwitches()).slice(beforeUnmount.length), [false, true, false]);
+  results.push('报文监看与页面无关，离线时关闭，切回在线恢复，退出登录再次关闭');
   assert.equal(await page.locator('.ant-message').count(), 0);
   assert.deepEqual(pageErrors, [], '页面不应存在未捕获异常');
   results.push('离开页面结束等待，迟到失败不弹消息或抛异常');

@@ -8,19 +8,13 @@ export const frameEventKind = {
 } as const;
 
 export interface FrameRecord {
-  conn_name: string;
+  id: number;
   timestamp_ms: number;
   kind: number;
   apdu: number[];
   detail: string;
   dropped_count: number;
 }
-
-export type FrameUpdate = { type: 'batch'; records: FrameRecord[] }
-  | { type: 'ended' }
-  | { type: 'target_changed' }
-  | { type: 'unsupported' }
-  | { type: 'error'; message: string };
 
 export type FrameClass = 'I' | 'S' | 'U' | 'unknown';
 
@@ -63,8 +57,8 @@ const causes: Record<number, string> = {
   20: '总召唤响应',
 };
 
-export function formatFrameHex(bytes: readonly number[]) {
-  return bytes.map((byte) => byte.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+export function formatFrameHex(bytes: ArrayLike<number>) {
+  return Array.from(bytes, byte => byte.toString(16).toUpperCase().padStart(2, '0')).join(' ');
 }
 
 export function classifyFrame(bytes: readonly number[]): FrameClass {

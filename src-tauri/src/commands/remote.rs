@@ -81,6 +81,7 @@ pub async fn remote_select_device(
     if !device.online {
         return Err("设备当前离线".into());
     }
+    let iec104_available = super::iec104_monitor_session::advertises_iec104(&device);
     let remote =
         RemoteConnection::new(device, state.platform_auth.clone()).map_err(|e| e.to_string())?;
     state
@@ -88,6 +89,10 @@ pub async fn remote_select_device(
         .select_remote_if_current(generation, remote)
         .await
         .map_err(|e| e.to_string())?;
+    let selected = generation.wrapping_add(1);
+    if iec104_available && state.conn_manager.runtime_generation() == selected {
+        state.iec104_frames.ready(selected, true);
+    }
     tracing::info!(device_id, "已选择平台远程设备，旧连接已取消");
     Ok(())
 }

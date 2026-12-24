@@ -69,11 +69,16 @@ impl Service<Uri> for ModuleConnector {
     }
 }
 
+struct Rejection {
+    code: Option<Code>,
+    reason: String,
+}
+
 pub(crate) struct RemoteChannel {
     pub channel: Channel,
     pub has_response: AtomicBool,
-    // 未写入表示转发中，None 表示普通断流，Some 保存禁止重试的原因。
-    end: Arc<OnceLock<Option<String>>>,
+    // 未写入表示转发中，None 表示普通断流。长订阅需要区分撤权和暂时离线。
+    end: Arc<OnceLock<Option<Rejection>>>,
 }
 
 impl RemoteChannel {
@@ -82,7 +87,11 @@ impl RemoteChannel {
     }
 
     pub(crate) fn rejection(&self) -> Option<&str> {
-        self.end.get().and_then(Option::as_deref)
+        self.end.get()?.as_ref().map(|r| r.reason.as_str())
+    }
+
+    pub(crate) fn rejection_code(&self) -> Option<Code> {
+        self.end.get()?.as_ref()?.code
     }
 
     #[cfg(test)]
@@ -126,7 +135,10 @@ impl RemoteConnection {
             let outcome = tokio::select! {
                 biased;
                 _ = wait_canceled(canceled) => {
-                    let _ = end.set(Some("远程设备或平台登录已切换".into()));
+                    let _ = end.set(Some(Rejection {
+                        code: None,
+                        reason: "远程设备或平台登录已切换".into(),
+                    }));
                     return;
                 }
                 _ = released => {
@@ -150,7 +162,13 @@ impl RemoteConnection {
                     {
                         None
                     } else {
-                        Some(format!("平台远程隧道失败：{error}"))
+                        Some(Rejection {
+                            code: status.map(tonic::Status::code),
+                            reason: match status {
+                                Some(s) => format!("平台远程隧道失败：{}", s.message()),
+                                None => format!("平台远程隧道失败：{error}"),
+                            },
+                        })
                     }
                 }
             };

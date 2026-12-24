@@ -12,6 +12,7 @@ import { PlatformAuthProvider } from './auth/PlatformAuthProvider';
 import { PlatformAuthGate } from './auth/PlatformAuthGate';
 import { PlatformTemplateMonitor } from './features/modbus-templates/PlatformTemplateMonitor';
 import { ConfigBackupMonitor } from './components/remote/ConfigBackupMonitor';
+import { Iec104FrameMonitorSession } from './components/remote/Iec104FrameMonitorSession';
 
 function App() {
   return (
@@ -22,6 +23,7 @@ function App() {
           <PlatformAuthGate>
             <AppModeProvider>
               <ConfigBackupMonitor />
+              <Iec104FrameMonitorSession />
               <AppUpdateProvider>
                 <LowerUpdateAutoProvider>
                   <LowerUpdateDeploymentProvider>

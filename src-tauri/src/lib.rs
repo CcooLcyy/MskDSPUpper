@@ -59,6 +59,11 @@ pub fn run() {
         app_state.conn_manager.clone(),
         app_state.platform_auth.clone(),
     );
+    let frame_monitor = commands::iec104_frames::run_monitor(
+        app_state.iec104_frames.clone(),
+        app_state.conn_manager.clone(),
+        app_state.platform_auth.clone(),
+    );
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -68,6 +73,7 @@ pub fn run() {
         .manage(app_state)
         .setup(move |_| {
             tauri::async_runtime::spawn(backup_monitor);
+            tauri::async_runtime::spawn(frame_monitor);
             let cache_root = startup_cache_root.clone();
             tauri::async_runtime::spawn(async move {
                 match commands::lower_update::cleanup_lower_update_cache_startup(&cache_root).await
@@ -152,8 +158,8 @@ pub fn run() {
                 commands::iec104::iec104_get_link,
                 commands::iec104::iec104_list_links,
                 commands::iec104::iec104_list_link_changes,
-                commands::iec104_frames::iec104_start_frame_monitor,
-                commands::iec104_frames::iec104_stop_frame_monitor,
+                commands::iec104_monitor_session::set_iec104_frame_monitor_enabled,
+                commands::iec104_frames::iec104_read_frame_history,
                 commands::iec104::iec104_delete_link,
                 commands::iec104::iec104_start_link,
                 commands::iec104::iec104_stop_link,

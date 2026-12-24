@@ -76,10 +76,12 @@ pub async fn reconnect_lower_update_runtime(
     tracing::info!(target, "下位机更新完成，开始自动刷新业务连接");
     let generation = state.conn_manager.runtime_generation();
     let result = reconnect_runtime(&state.conn_manager, request).await;
-    if matches!(result, Ok(true)) && !state.conn_manager.is_remote()
-        && state.conn_manager.runtime_generation() == generation.wrapping_add(1)
-    {
-        state.backups.ready(generation.wrapping_add(1));
+    let refreshed = generation.wrapping_add(1);
+    if matches!(result, Ok(true)) && state.conn_manager.runtime_generation() == refreshed {
+        super::iec104_monitor_session::runtime_ready(&state, refreshed);
+        if !state.conn_manager.is_remote() {
+            state.backups.ready(refreshed);
+        }
     }
     match &result {
         Ok(true) => tracing::info!(target, "下位机业务连接自动刷新完成"),
@@ -100,6 +102,7 @@ mod rpc_tests;
 mod tests {
     use super::*;
     use crate::{
+        commands::iec104_monitor_session::{advertises_iec104, runtime_availability},
         platform_auth::PlatformAuthManager,
         remote_access::{RemoteConnection, RemoteDevice},
     };
@@ -145,7 +148,18 @@ mod tests {
             auth,
         )
         .unwrap();
+        // 设备刚上线时服务清单可能尚未更新，后续模块列表仍可确认 IEC104 已就绪。
+        let mut device = remote.device.clone();
+        assert!(!advertises_iec104(&device));
+        device.services.push("IEC104".into());
+        assert!(advertises_iec104(&device));
+        device.allow_grpc = false;
+        assert!(!advertises_iec104(&device));
         manager.select_remote(Some(remote.clone())).await;
+        let generation = manager.runtime_generation();
+        assert_eq!(runtime_availability(&manager, generation), Some(false));
+        manager.update_module_addr("IEC104", "device:17234");
+        assert_eq!(runtime_availability(&manager, generation), Some(true));
         let mut target = request("device");
         assert!(!matches_update_target(&manager, &target).unwrap());
         target.remote_target = Some(LowerUpdateRemoteTargetDto {
@@ -167,6 +181,7 @@ mod tests {
         assert!(remote.active());
         let snapshot = manager.runtime_refresh_snapshot();
         remote.cancel();
+        assert_eq!(runtime_availability(&manager, manager.runtime_generation()), None);
         assert!(!manager.runtime_refresh_is_current(&snapshot));
         assert!(!manager.publish_runtime_refresh(&snapshot).await);
     }

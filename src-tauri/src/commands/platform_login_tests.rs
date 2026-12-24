@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    commands::iec104_monitor_session::set_iec104_frame_monitor_enabled,
     platform_auth::PlatformAuthManager,
     remote_access::{RemoteConnection, RemoteDevice},
     runtime_paths::RuntimePaths,
@@ -38,9 +39,18 @@ async fn logout_clears_selected_device_and_runtime_cache_without_resetting_direc
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap();
 
+    let login = app.state::<AppState>().platform_auth.remote_credentials().unwrap().2;
+    set_iec104_frame_monitor_enabled(app.state(), true).unwrap();
+    assert_eq!(app.state::<AppState>().iec104_frames.enabled_login(), Some(login));
+    set_iec104_frame_monitor_enabled(app.state(), false).unwrap();
+    assert_eq!(app.state::<AppState>().iec104_frames.enabled_login(), None);
+    set_iec104_frame_monitor_enabled(app.state(), true).unwrap();
+
     let status = platform_logout(app.state()).await.unwrap();
     let state = app.state::<AppState>();
     assert!(!status.authenticated);
+    assert_eq!(state.iec104_frames.enabled_login(), None);
+    assert!(set_iec104_frame_monitor_enabled(app.state(), true).is_err());
     assert!(!remote.active());
     assert!(state.conn_manager.remote_connection().is_none());
     assert!(state.conn_manager.get_module_addr("IEC104").is_none());

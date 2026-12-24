@@ -1,32 +1,32 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Alert, App, Button, Card, Descriptions, Modal, Select, Space, Table, Tag, Typography } from 'antd';
 import { CopyOutlined } from '@ant-design/icons';
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import type { ColumnsType, TableRef } from 'antd/es/table';
 import type { Iec104LinkInfo } from '../../adapters/types';
 import { useAppMode } from '../../offline/app-mode-context';
 import { formatErrorText } from '../../utils/runtime-restart';
-import { classifyFrame, describeFrame, formatFrameHex, frameEventKind } from './frame-monitor';
-import type { FrameClass, FrameRecord, FrameUpdate } from './frame-monitor';
+import { describeFrame, formatFrameHex, frameEventKind } from './frame-monitor';
+import type { FrameClass } from './frame-monitor';
+import { frameHistoryCursor, frameScrollTarget, mergeFrameHistory } from './frame-history';
+import type { FrameHistory, FramePage, FrameRow } from './frame-history';
 import './frame-monitor.css';
 
 const { Text } = Typography;
-const RECORD_LIMIT = 1000;
+const REFRESH_MS = 150;
 const clock = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23',
 });
 
-type Direction = 'RX' | 'TX';
-type MonitorState = { type: 'connecting' } | { type: 'ready' } | Exclude<FrameUpdate, { type: 'batch' }>;
-
-interface FrameRow {
-  id: number;
-  record: FrameRecord;
-  direction?: Direction;
-  frameClass?: FrameClass;
-  hex: string;
-  label: string;
-}
+const monitorStatus = {
+  waiting: ['default', '等待 IEC104 模块就绪'],
+  connecting: ['processing', '订阅连接中'],
+  ready: ['success', '订阅就绪'],
+  reconnecting: ['processing', '正在重新订阅'],
+  legacy: ['warning', '单连接兼容模式'],
+  unsupported: ['default', '设备不支持监看'],
+  error: ['error', '报文订阅异常'],
+} as const;
 
 const diagnostics: Record<number, string> = {
   [frameEventKind.ready]: '订阅就绪',
@@ -35,13 +35,23 @@ const diagnostics: Record<number, string> = {
   [frameEventKind.dropped]: '监看记录丢弃',
 };
 
-function makeRow(record: FrameRecord, id: number): FrameRow {
-  const direction = record.kind === frameEventKind.rx ? 'RX' : record.kind === frameEventKind.tx ? 'TX' : undefined;
-  const frameClass = direction ? classifyFrame(record.apdu) : undefined;
-  return {
-    id, record, direction, frameClass, hex: formatFrameHex(record.apdu),
-    label: frameClass ? (frameClass === 'unknown' ? '未知帧' : `${frameClass} 帧`) : diagnostics[record.kind] ?? '未知事件',
-  };
+function frameLabel(row: FrameRow) {
+  if (!row.frameClass) return diagnostics[row.kind] ?? '未知事件';
+  return row.frameClass === 'unknown' ? '未知帧' : `${row.frameClass} 帧`;
+}
+
+function firstVisibleRow(container: HTMLDivElement | null) {
+  const viewport = container?.querySelector('.ant-table-tbody-virtual-holder');
+  if (!viewport) return null;
+  const top = viewport.getBoundingClientRect().top;
+  for (const row of viewport.querySelectorAll<HTMLElement>('[data-row-key]')) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > top) {
+      // 虚拟列表收到非零偏移才会按行顶端对齐。
+      return { key: Number(row.dataset.rowKey), offset: rect.top - top || 0.01 };
+    }
+  }
+  return null;
 }
 
 function displayTime(timestamp: number) {
@@ -53,13 +63,14 @@ function FrameDetailsDialog({ row, onClose, onCopy }: {
   onClose: () => void;
   onCopy: (hex: string) => void;
 }) {
-  const details = useMemo(() => row ? describeFrame(row.record.apdu) : null, [row]);
+  const details = useMemo(() => row ? describeFrame(Array.from(row.apdu)) : null, [row]);
+  const hex = useMemo(() => row ? formatFrameHex(row.apdu) : '', [row]);
   const header = details?.header;
   const objects = details?.objects?.map((object, index) => ({ ...object, index }));
 
   return (
     <Modal
-      title={row ? `${displayTime(row.record.timestamp_ms)} · ${row.direction} · ${row.label}` : '报文详情'}
+      title={row ? `${displayTime(row.timestamp_ms)} · ${row.direction} · ${frameLabel(row)}` : '报文详情'}
       open={row !== null}
       onCancel={onClose}
       width={740}
@@ -69,9 +80,9 @@ function FrameDetailsDialog({ row, onClose, onCopy }: {
         <Space orientation="vertical" size={12} className="iec104-frame-details">
           <Space>
             <Text strong>原始 APDU（HEX）</Text>
-            <Button size="small" icon={<CopyOutlined />} onClick={() => onCopy(row.hex)}>复制报文</Button>
+            <Button size="small" icon={<CopyOutlined />} onClick={() => onCopy(hex)}>复制报文</Button>
           </Space>
-          <pre className="iec104-frame-details-hex">{row.hex}</pre>
+          <pre className="iec104-frame-details-hex">{hex}</pre>
           <Descriptions size="small" column={2}>
             <Descriptions.Item label="APCI">{details.control}</Descriptions.Item>
             {header && <>
@@ -106,55 +117,72 @@ function FrameDetailsDialog({ row, onClose, onCopy }: {
   );
 }
 
-function FrameMonitor({ connName, linkStatus }: { connName: string; linkStatus?: string }) {
+function FrameMonitor({ connId, connName, linkStatus }: { connId: number; connName: string; linkStatus?: string }) {
   const { message } = App.useApp();
-  const [records, setRecords] = useState<FrameRow[]>([]);
-  const [pausedRows, setPausedRows] = useState<FrameRow[] | null>(null);
-  const [state, setState] = useState<MonitorState>({ type: 'connecting' });
-  const [attempt, setAttempt] = useState(0);
-  const [dropped, setDropped] = useState(0);
-  const [directionFilter, setDirectionFilter] = useState<Direction | 'all'>('all');
+  const [history, setHistory] = useState<FrameHistory>();
+  const [readError, setReadError] = useState('');
+  const [paused, setPaused] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [directionFilter, setDirectionFilter] = useState<'RX' | 'TX' | 'all'>('all');
   const [classFilter, setClassFilter] = useState<FrameClass | 'all'>('all');
   const [selectedFrame, setSelectedFrame] = useState<FrameRow | null>(null);
   const table = useRef<TableRef>(null);
   const container = useRef<HTMLDivElement>(null);
-  const nextId = useRef(0);
+  const anchor = useRef<ReturnType<typeof firstVisibleRow>>(null);
+  const requestOlder = useRef(false);
   const [bodyHeight, setBodyHeight] = useState(180);
 
-  useEffect(() => {
-    const monitorId = crypto.randomUUID();
-    let disposed = false;
-    const stop = () => void invoke('iec104_stop_frame_monitor', { monitorId }).catch(() => {});
-    const events = new Channel<FrameUpdate>((update) => {
-      if (disposed) return;
-      if (update.type !== 'batch') {
-        if (update.type === 'target_changed') {
-          setRecords([]);
-          setPausedRows(null);
-          setSelectedFrame(null);
-          setDropped(0);
-        }
-        setState(update);
-        return;
-      }
-      const batch = update.records.filter(record => record.conn_name === connName);
-      if (batch.some(record => record.kind === frameEventKind.ready)) setState({ type: 'ready' });
-      const droppedInBatch = batch.reduce((total, record) =>
-        record.kind === frameEventKind.dropped ? total + record.dropped_count : total, 0);
-      if (droppedInBatch > 0) setDropped(total => total + droppedInBatch);
-      const rows = batch.map(record => makeRow(record, ++nextId.current));
-      if (rows.length > 0) setRecords(previous => [...previous, ...rows].slice(-RECORD_LIMIT));
-    });
+  const acceptPage = useEffectEvent((previous: FrameHistory | undefined, page: FramePage, older: boolean) => {
+    const changed = previous !== undefined && previous.epoch !== page.epoch;
+    const next = mergeFrameHistory(previous, page, older, !paused || changed);
+    if (changed) {
+      setSelectedFrame(null);
+      setPaused(false);
+      requestOlder.current = false;
+      setLoadingOlder(false);
+    } else if (paused && previous?.rows[0]?.id !== next.rows[0]?.id) {
+      // 向前翻页和旧记录自然轮换会改变首行编号，按可见行还原阅读位置。
+      anchor.current = firstVisibleRow(container.current);
+    }
+    setHistory(next);
+    setReadError('');
+    return next;
+  });
 
-    void invoke('iec104_start_frame_monitor', { monitorId, connName, events })
-      .then(() => { if (disposed) stop(); })
-      .catch((error: unknown) => { if (!disposed) setState({ type: 'error', message: formatErrorText(error) }); });
+  useEffect(() => {
+    let disposed = false;
+    let timer: number | undefined;
+    let current: FrameHistory | undefined;
+    // 翻页和追赶最新报文共用一个在途请求。切页只停止本地读取，后台仍持续记录。
+    async function read() {
+      const older = requestOlder.current;
+      requestOlder.current = false;
+      let delay = REFRESH_MS;
+      try {
+        const page = await invoke<FramePage>('iec104_read_frame_history', {
+          connId, connName, ...frameHistoryCursor(current, older),
+        });
+        if (disposed) return;
+        current = acceptPage(current, page, older);
+        if ((current.rows.at(-1)?.id ?? 0) < page.latest_id) delay = 16;
+      } catch (cause) {
+        if (disposed) return;
+        setReadError(formatErrorText(cause));
+        delay = 1000;
+      } finally {
+        if (!disposed) {
+          if (older) setLoadingOlder(false);
+          timer = window.setTimeout(read, requestOlder.current ? 0 : delay);
+        }
+      }
+    }
+
+    timer = window.setTimeout(read, 0);
     return () => {
       disposed = true;
-      events.onmessage = () => {};
-      stop();
+      window.clearTimeout(timer);
     };
-  }, [attempt, connName]);
+  }, [connId, connName]);
 
   useLayoutEffect(() => {
     const element = container.current;
@@ -168,34 +196,44 @@ function FrameMonitor({ connName, linkStatus }: { connName: string; linkStatus?:
     return () => observer.disconnect();
   }, []);
 
-  const filteredRows = useMemo(() => (pausedRows ?? records).filter(row => !row.direction || (
-    (directionFilter === 'all' || row.direction === directionFilter)
-    && (classFilter === 'all' || row.frameClass === classFilter)
-  )), [classFilter, directionFilter, pausedRows, records]);
-  const latestVisible = filteredRows.at(-1)?.id;
+  const rows = history?.rows;
+  const filteredRows = useMemo(() => {
+    if (!rows) return [];
+    if (directionFilter === 'all' && classFilter === 'all') return rows;
+    return rows.filter(row => !row.direction || (
+      (directionFilter === 'all' || row.direction === directionFilter)
+      && (classFilter === 'all' || row.frameClass === classFilter)
+    ));
+  }, [classFilter, directionFilter, rows]);
 
-  useEffect(() => {
-    if (pausedRows || latestVisible == null) return;
-    const frame = requestAnimationFrame(() => table.current?.scrollTo({ key: latestVisible }));
+  useLayoutEffect(() => {
+    const target = frameScrollTarget(filteredRows, paused, anchor.current);
+    anchor.current = null;
+    if (!target) return;
+    if (paused) {
+      table.current?.scrollTo(target);
+      return;
+    }
+    const frame = requestAnimationFrame(() => table.current?.scrollTo(target));
     return () => cancelAnimationFrame(frame);
-  }, [bodyHeight, latestVisible, pausedRows]);
+  }, [bodyHeight, filteredRows, paused]);
 
   const columns = useMemo<ColumnsType<FrameRow>>(() => [
     {
       title: <span title="下位机记录时刻，按本机时区显示">时间</span>, width: 136,
-      render: (_value, row) => displayTime(row.record.timestamp_ms),
+      render: (_value, row) => displayTime(row.timestamp_ms),
     },
     {
       title: '方向', width: 80,
       render: (_value, row) => row.direction ? <Tag color={row.direction === 'RX' ? 'blue' : 'cyan'}>{row.direction}</Tag> : '—',
     },
-    { title: '类型 / 事件', dataIndex: 'label', width: 138 },
+    { title: '类型 / 事件', width: 138, render: (_value, row) => frameLabel(row) },
     {
       title: '原始 APDU（HEX） / 说明', ellipsis: true,
       render: (_value, row) => {
-        if (row.direction) return <span className="iec104-frame-hex">{row.hex}</span>;
-        if (row.record.kind === frameEventKind.dropped) return `丢弃 ${row.record.dropped_count} 条监看记录`;
-        return row.record.detail || '—';
+        if (row.direction) return <span className="iec104-frame-hex">{formatFrameHex(row.apdu)}</span>;
+        if (row.kind === frameEventKind.dropped) return row.detail || `丢弃 ${row.dropped_count} 条监看记录`;
+        return row.detail || '—';
       },
     },
     {
@@ -213,18 +251,12 @@ function FrameMonitor({ connName, linkStatus }: { connName: string; linkStatus?:
     }
   }
 
-  const retry = <Button size="small" onClick={() => {
-    setRecords([]);
-    setPausedRows(null);
-    setSelectedFrame(null);
-    setDropped(0);
-    setState({ type: 'connecting' });
-    setAttempt(value => value + 1);
-  }}>重新订阅</Button>;
-  const paused = pausedRows !== null;
-  const emptyText = state.type === 'connecting' ? '正在连接报文订阅'
-    : state.type !== 'ready' ? '报文订阅未就绪'
-      : records.length > 0 ? '当前筛选没有匹配记录' : '暂无报文记录';
+  const [statusColor, statusText] = monitorStatus[history?.status ?? 'connecting'];
+  const notice = history && history.status !== 'waiting' && history.status !== 'connecting' && history.message;
+  const hasEarlier = history && history.rows.length > 0 && history.rows[0].id > history.oldest_id;
+  const emptyText = readError ? '读取报文缓存失败'
+    : rows?.length ? '已加载的报文中没有匹配记录'
+      : history?.status === 'ready' || history?.status === 'legacy' ? '暂无报文记录' : statusText;
 
   return (
     <>
@@ -240,20 +272,27 @@ function FrameMonitor({ connName, linkStatus }: { connName: string; linkStatus?:
             { value: 'U', label: 'U 帧' }, { value: 'unknown', label: '未知帧' },
           ]}
         />
-        <Button size="small" aria-pressed={paused} onClick={() => setPausedRows(paused ? null : records)}>
+        <Button size="small" aria-pressed={paused} onClick={() => setPaused(!paused)}>
           {paused ? '恢复滚动' : '暂停滚动'}
         </Button>
-        {state.type === 'connecting' && <Tag color="processing">订阅连接中</Tag>}
-        {state.type === 'ready' && <Tag color="success">订阅就绪</Tag>}
+        <Button size="small" disabled={!hasEarlier} loading={loadingOlder} onClick={() => {
+          setPaused(true);
+          setLoadingOlder(true);
+          requestOlder.current = true;
+        }}>加载更早记录</Button>
+        {!readError && <Tag color={statusColor}>{statusText}</Tag>}
         {linkStatus && <Text type="secondary">{linkStatus}</Text>}
-        <Text type="secondary">最近 {RECORD_LIMIT} 条</Text>
-        {paused && <Text type="secondary">{state.type === 'ready' ? '滚动已暂停，继续接收中' : '滚动已暂停'}</Text>}
-        {dropped > 0 && <Tag color="warning">下位机监看已丢弃 {dropped} 条</Tag>}
+        {history && <Text type="secondary">已加载 {history.rows.length} 条，缓存 {history.total} 条</Text>}
+        {paused && <Text type="secondary">自动滚动已暂停</Text>}
+        {history && history.oldest_id > 1 && <Text type="secondary">更早记录已轮换</Text>}
+        {history && history.dropped > 0 && <Tag color="warning">本连接监看已丢弃 {history.dropped} 条</Tag>}
+        {history && history.stream_dropped > 0 && <Tag color="warning">
+          设备监看累计缺失 {history.stream_dropped} 条，连接未知。最近一次 {displayTime(history.stream_gap_ms)} {history.stream_gap}
+        </Tag>}
+        {history?.interrupted && <Tag color="warning">监看曾中断，记录可能不连续</Tag>}
       </Space>
-      {state.type === 'unsupported' && <Alert type="info" showIcon title="当前下位机版本不支持实时报文订阅" />}
-      {state.type === 'error' && <Alert type="warning" showIcon title="报文订阅中断" description={records.length ? `当前显示的是上次接收的报文。\n${state.message}` : state.message} action={retry} />}
-      {state.type === 'target_changed' && <Alert type="info" showIcon title="设备已切换，原报文订阅已结束" action={retry} />}
-      {state.type === 'ended' && <Alert type="info" showIcon title="报文订阅已结束" action={retry} />}
+      {readError ? <Alert type="warning" showIcon title="读取本机报文缓存失败，将自动重试" description={readError} />
+        : notice && <Alert type={history?.status === 'unsupported' ? 'info' : 'warning'} showIcon title={notice} />}
       <div ref={container} className="iec104-frame-table">
         <Table<FrameRow>
           ref={table} virtual size="small" tableLayout="fixed" rowKey="id" columns={columns}
@@ -274,7 +313,7 @@ export default function FrameMonitorPanel({ links, connName, loading, linkStatus
 }) {
   const { can, desktopRuntime } = useAppMode();
   const options = links.flatMap(link => link.config?.conn_name ? [{ label: link.config.conn_name, value: link.config.conn_name }] : []);
-  const selected = options.some(option => option.value === connName) ? connName : null;
+  const selected = links.find(link => link.config?.conn_name === connName);
 
   return (
     <Card title="报文日志" size="small" className="protocol-log-card iec104-frame-panel">
@@ -282,13 +321,14 @@ export default function FrameMonitorPanel({ links, connName, loading, linkStatus
         <Text>IEC104 连接</Text>
         <Select
           aria-label="IEC104 连接" placeholder={loading ? '正在读取连接' : '选择连接'}
-          size="small" style={{ minWidth: 200 }} options={options} value={selected ?? undefined}
+          size="small" style={{ minWidth: 200 }} options={options} value={selected?.config?.conn_name}
           loading={loading} disabled={options.length === 0} onChange={onSelect}
         />
       </Space>
       {!can('realtime') ? <Alert type="info" showIcon title="离线工作区无法查看实时报文" />
         : !desktopRuntime ? <Alert type="info" showIcon title="实时报文需要在桌面上位机连接下位机" />
-          : selected ? <FrameMonitor key={selected} connName={selected} linkStatus={linkStatus} />
+          : selected && connName ? <FrameMonitor key={JSON.stringify([selected.conn_id, connName])}
+              connId={selected.conn_id} connName={connName} linkStatus={linkStatus} />
             : <Text type="secondary">{loading ? '正在读取 IEC104 连接' : '暂无可监看的 IEC104 连接'}</Text>}
     </Card>
   );

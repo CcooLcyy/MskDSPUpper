@@ -8,25 +8,33 @@ use crate::proto::iec104_proto::{
     SimulationPeriodicStatus, SimulationPoint, SimulationRequest, SimulationSnapshot, StartLinkRequest, StopLinkRequest, UpsertLinkRequest,
     UpsertPointTableRequest, QuerySoeRequest, QuerySoeResponse,
 };
-use crate::proto::iec104_proto::{FrameEvent, SubscribeFramesRequest};
+use crate::proto::iec104_proto::{FrameEvent, SubscribeAllFramesRequest, SubscribeFramesRequest};
 
 pub struct Iec104Client<'a> {
     conn: &'a ConnectionManager,
 }
 
+// 长订阅独立持有通道，重连时不复用可能已经静默中断的业务连接。
+pub(crate) async fn subscribe_all_frames(
+    channel: tonic::transport::Channel,
+    cursor: SubscribeAllFramesRequest,
+) -> Result<tonic::Streaming<FrameEvent>> {
+    let mut client = Iec104ServiceClient::new(channel);
+    Ok(client.subscribe_all_frames(cursor).await?.into_inner())
+}
+
+pub(crate) async fn subscribe_frames(
+    channel: tonic::transport::Channel,
+    conn_name: String,
+) -> Result<tonic::Streaming<FrameEvent>> {
+    let mut client = Iec104ServiceClient::new(channel);
+    let response = client.subscribe_frames(SubscribeFramesRequest { conn_name }).await?;
+    Ok(response.into_inner())
+}
+
 impl<'a> Iec104Client<'a> {
     pub fn new(conn: &'a ConnectionManager) -> Self {
         Self { conn }
-    }
-
-    pub async fn subscribe_frames(&self, conn_name: String) -> Result<tonic::Streaming<FrameEvent>> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        // 只由调用方限制订阅建立时间，给流设置 gRPC 请求期限会中断空闲链路的监看。
-        let response = client
-            .subscribe_frames(SubscribeFramesRequest { conn_name })
-            .await?;
-        Ok(response.into_inner())
     }
 
     pub async fn upsert_link(&self, config: LinkConfig, create_only: bool) -> Result<LinkInfo> {

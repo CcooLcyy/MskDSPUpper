@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::iec104_monitor_session::runtime_availability;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -129,6 +130,8 @@ fn request() -> LowerUpdateReconnectRequestDto {
 async fn real_rpc_refreshes_both_lists_and_replaces_old_module_addresses() {
     let (connection, manager, _server) = manager().await;
     let address = connection.manager_addr();
+    let previous = connection.runtime_generation();
+    assert_eq!(runtime_availability(&connection, previous), Some(false));
     connection.update_module_addr("old", "127.0.0.1:1");
     assert!(reconnect_runtime(&connection, request()).await.unwrap());
     assert_eq!(manager.info_calls.load(Ordering::SeqCst), 1);
@@ -139,6 +142,8 @@ async fn real_rpc_refreshes_both_lists_and_replaces_old_module_addresses() {
         Some("127.0.0.1:17234")
     );
     assert!(connection.get_module_addr("old").is_none());
+    assert_eq!(runtime_availability(&connection, previous), None);
+    assert_eq!(runtime_availability(&connection, connection.runtime_generation()), Some(true));
 }
 
 // 在 RPC 内设置同步屏障，确定性覆盖更新期间用户切换设备的竞态。

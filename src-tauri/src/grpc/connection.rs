@@ -70,7 +70,7 @@ impl ConnectionManager {
         }
     }
 
-    /// 设置 ModuleManager 地址，返回地址是否发生变化
+    /// 地址变化时同步清理旧设备缓存，返回地址是否发生变化。
     pub fn set_manager_addr(&self, addr: String) -> bool {
         // 页面恢复现场地址不会隐式切走当前远程设备。
         let remote = self.remote.read();
@@ -85,6 +85,8 @@ impl ConnectionManager {
 
         tracing::info!(old_manager_addr = %*current, manager_addr = %addr, "更新 ModuleManager 地址");
         *current = addr;
+        // 与 connection_target、运行快照共用地址锁，不能让新设备沿用旧代次的模块通道。
+        self.clear_runtime_cache();
         self.target_revision.send_modify(|revision| *revision = revision.wrapping_add(1));
         true
     }
@@ -281,9 +283,9 @@ impl ConnectionManager {
 
     /// 清除模块地址和 Channel，供地址切换或强制重连使用
     pub fn clear_runtime_cache(&self) {
-        let generation = self.runtime_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut module_addrs = self.module_addrs.write();
         let mut channels = self.channels.write();
+        let generation = self.runtime_generation.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::info!(
             generation,
             module_address_count = module_addrs.len(),
@@ -455,7 +457,6 @@ mod tests {
         let snapshot = manager.runtime_operation_snapshot().unwrap();
         assert!(manager.runtime_refresh_is_current(&snapshot));
         manager.set_manager_addr("device-b:17000".into());
-        manager.clear_runtime_cache();
         manager.update_module_addr("ModbusRTU", "device-b:17001");
         assert!(!manager.runtime_refresh_is_current(&snapshot));
         assert_eq!(snapshot.connection.manager_addr(), "device-a:17000");
@@ -601,7 +602,6 @@ mod tests {
         let snapshot = manager.runtime_refresh_snapshot();
         snapshot.connection.update_module_addr("old", "first:17001");
         manager.set_manager_addr("second:17999".into());
-        manager.clear_runtime_cache();
         manager.update_module_addr("new", "second:17002");
 
         assert!(!manager.publish_runtime_refresh(&snapshot).await);
@@ -626,22 +626,35 @@ mod tests {
     fn same_manager_address_preserves_module_address_cache() {
         let manager = ConnectionManager::new("192.168.1.219:17000".to_string());
         manager.update_module_addr("ModbusRTU", "192.168.1.219:17123");
+        let original = manager.connection_target();
 
         assert!(!manager.set_manager_addr("192.168.1.219:17000".to_string()));
+        assert!(!original.changes.has_changed().unwrap());
+        assert_eq!(manager.runtime_generation(), original.generation);
         assert_eq!(
             manager.get_module_addr("ModbusRTU").as_deref(),
             Some("192.168.1.219:17123")
         );
     }
 
-    #[test]
-    fn changed_manager_address_is_reported_and_runtime_cache_can_be_cleared() {
+    // 监听者看到新地址时，不能再用上一台设备的代次、模块地址或通道建立监看。
+    #[tokio::test]
+    async fn changed_manager_address_invalidates_runtime_before_publishing_target() {
         let manager = ConnectionManager::new("127.0.0.1:17000".to_string());
         manager.update_module_addr("IEC104", "127.0.0.1:17543");
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:17543").connect_lazy();
+        manager.channels.write().insert("127.0.0.1:17543".into(), channel);
+        let original = manager.connection_target();
 
         assert!(manager.set_manager_addr("192.168.1.219:17000".to_string()));
-        manager.clear_runtime_cache();
 
+        assert!(original.changes.has_changed().unwrap());
+        let selected = manager.connection_target();
+        assert_eq!(selected.generation, original.generation + 1);
+        let snapshot = manager.runtime_operation_snapshot().unwrap();
+        assert_eq!(snapshot.generation(), selected.generation);
+        assert!(snapshot.connection.get_module_addr("IEC104").is_none());
+        assert!(snapshot.connection.channels.read().is_empty());
         assert_eq!(manager.manager_addr(), "192.168.1.219:17000");
         assert!(manager.get_module_addr("IEC104").is_none());
     }

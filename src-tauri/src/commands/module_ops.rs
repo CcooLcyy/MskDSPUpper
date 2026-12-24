@@ -215,7 +215,8 @@ pub async fn set_manager_addr(
     })?;
     let address_changed = state.conn_manager.set_manager_addr(normalized_addr.clone());
     let reset_runtime = should_reset_manager_runtime(address_changed, force_reconnect);
-    if reset_runtime {
+    // 换址时连接管理器已经在设备选择锁内清理，仅同址强制重连需单独清理。
+    if reset_runtime && !address_changed {
         state.conn_manager.clear_runtime_cache();
     }
     tracing::info!(
@@ -256,6 +257,7 @@ pub async fn get_running_module_info(
         tracing::error!(error = %error, "获取运行中模块信息失败");
         error.to_string()
     })?;
+    super::iec104_monitor_session::runtime_ready(&state, generation);
     if !state.conn_manager.is_remote() && generation == state.conn_manager.runtime_generation() {
         state.backups.ready(generation);
     }

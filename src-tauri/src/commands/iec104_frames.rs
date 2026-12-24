@@ -1,173 +1,390 @@
-use anyhow::{anyhow, Result};
+//! IEC104 报文随桌面登录和设备连接采集。页面只读取本机内存，关闭页面不会取消订阅。
+use crate::{
+    grpc::{connection::{ConnectionManager, RuntimeRefreshSnapshot}, iec104},
+    platform_auth::PlatformAuthManager,
+    proto::iec104_proto::{FrameEvent, FrameEventKind},
+    remote_access::RemoteChannel,
+    state::AppState,
+};
+use anyhow::{anyhow, ensure};
 use parking_lot::Mutex;
-use serde::Serialize;
-use std::collections::{hash_map::Entry, HashMap};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::Duration;
-use tauri::{ipc::Channel, State};
-use tokio::sync::watch;
-use tokio::time::{interval, timeout, MissedTickBehavior};
+use tauri::State;
+use tokio::{sync::watch, time::timeout};
+use tonic::Code;
 
-use crate::grpc::{connection::ConnectionManager, iec104::Iec104Client};
-use crate::platform_auth::PlatformAuthManager;
-use crate::proto::iec104_proto::FrameEvent;
-use crate::state::AppState;
+mod history;
+pub use history::FramePage;
+use history::History;
+#[cfg(test)]
+mod tests;
 
-const START_TIMEOUT: Duration = Duration::from_secs(5);
-const BATCH_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_BATCH: usize = 128;
-const MAX_MONITORS: usize = 8;
+const START_TIMEOUT: Duration = Duration::from_secs(8);
+// 平台 OpenTunnel 自身最多等待 15 秒，另留时间获取名额和接收首条 READY。
+const REMOTE_START_TIMEOUT: Duration = Duration::from_secs(18);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(9);
+const LEGACY_MESSAGE: &str = "旧版下位机仅支持监看选中的连接，无法补传切换期间的报文";
 
-#[derive(Default)]
-pub(crate) struct FrameMonitors(Mutex<HashMap<String, watch::Sender<()>>>);
-
-#[derive(Serialize)]
-pub struct FrameRecord {
-    conn_name: String,
-    timestamp_ms: i64,
-    kind: i32,
-    apdu: Vec<u8>,
-    detail: String,
-    dropped_count: u64,
+#[derive(Clone, Copy, Default)]
+struct Gate {
+    login: Option<u64>,
+    runtime: Option<u64>,
+    available: bool,
 }
 
-impl From<FrameEvent> for FrameRecord {
-    fn from(event: FrameEvent) -> Self {
+#[derive(Clone, PartialEq, Eq)]
+struct Selection {
+    id: u32,
+    name: String,
+}
+
+// 同一登录和设备的短时重连复用已收历史，切换目标或退出后原任务只能访问旧对象。
+struct Session {
+    login: u64,
+    revision: u64,
+    epoch: u64,
+    history: Mutex<History>,
+    legacy_selection: watch::Sender<Option<Selection>>,
+}
+
+impl Session {
+    fn new(login: u64, revision: u64) -> Self {
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         Self {
-            conn_name: event.conn_name,
-            timestamp_ms: event.timestamp_ms,
-            kind: event.kind,
-            apdu: event.apdu,
-            detail: event.detail,
-            dropped_count: event.dropped_count,
+            login,
+            revision,
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
+            history: Mutex::default(),
+            legacy_selection: watch::Sender::new(None),
+        }
+    }
+
+    fn status(&self, status: &'static str, message: impl Into<String>) {
+        self.history.lock().set_status(status, message);
+    }
+}
+
+pub(crate) struct FrameMonitors {
+    gate: watch::Sender<Gate>,
+    session: Mutex<Option<Arc<Session>>>,
+}
+
+impl Default for FrameMonitors {
+    fn default() -> Self {
+        Self {
+            gate: watch::Sender::new(Gate::default()),
+            session: Mutex::default(),
         }
     }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum FrameUpdate {
-    Batch { records: Vec<FrameRecord> },
-    Ended,
-    TargetChanged,
-    Unsupported,
-    Error { message: String },
-}
-
-#[tauri::command]
-pub async fn iec104_start_frame_monitor(
-    state: State<'_, AppState>,
-    monitor_id: String,
-    conn_name: String,
-    events: Channel<FrameUpdate>,
-) -> Result<(), String> {
-    if conn_name.trim().is_empty() || monitor_id.is_empty() || monitor_id.len() > 64 {
-        return Err("报文监看缺少连接名或有效订阅标识".into());
-    }
-
-    let manager = state.conn_manager.clone();
-    let mut target_changes = manager.connection_target().changes;
-    let snapshot = manager
-        .runtime_operation_snapshot()
-        .map_err(|_| "设备连接已切换，请重试报文监看".to_string())?;
-    let auth = state.platform_auth.clone();
-    let monitors = state.iec104_frames.clone();
-    let (cancel, mut cancelled) = watch::channel(());
-
-    {
-        let mut active = monitors.0.lock();
-        if active.len() >= MAX_MONITORS {
-            return Err("上位机报文监看已达到订阅上限".into());
-        }
-        match active.entry(monitor_id.clone()) {
-            Entry::Vacant(slot) => {
-                slot.insert(cancel);
+impl FrameMonitors {
+    pub(super) fn enable(&self, login: Option<u64>) {
+        self.gate.send_if_modified(|gate| {
+            let changed = gate.login != login;
+            gate.login = login;
+            if login.is_none() {
+                *gate = Gate::default();
             }
-            Entry::Occupied(_) => return Err("报文监看已存在".into()),
+            changed
+        });
+        let mut current = self.session.lock();
+        if current.as_ref().is_some_and(|s| Some(s.login) != login) {
+            current.take();
         }
     }
 
-    tauri::async_runtime::spawn(async move {
-        let terminal = tokio::select! {
-            biased;
-            _ = cancelled.changed() => None,
-            _ = target_changes.changed() => Some(FrameUpdate::TargetChanged),
-            result = forward_frames(&snapshot.connection, &auth, conn_name, &events) => Some(match result {
-                Ok(()) => FrameUpdate::Ended,
-                Err(error) if error.downcast_ref::<tonic::Status>()
-                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented) => FrameUpdate::Unsupported,
-                Err(error) => FrameUpdate::Error { message: error.to_string() },
-            }),
-        };
-        if let Some(terminal) = terminal {
-            let _ = events.send(terminal);
+    #[cfg(test)]
+    pub(super) fn enabled_login(&self) -> Option<u64> {
+        self.gate.borrow().login
+    }
+
+    pub(super) fn ready(&self, generation: u64, available: bool) {
+        self.gate.send_if_modified(|gate| {
+            if gate.runtime.is_some_and(|previous| previous > generation) {
+                return false;
+            }
+            let changed = gate.runtime != Some(generation) || gate.available != available;
+            gate.runtime = Some(generation);
+            gate.available = available;
+            changed
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        &self,
+        manager: &ConnectionManager,
+        auth: &PlatformAuthManager,
+        id: u32,
+        name: &str,
+        epoch: Option<u64>,
+        after: Option<u64>,
+        before: Option<u64>,
+    ) -> Result<FramePage, String> {
+        if name.trim().is_empty() || (after.is_some() && before.is_some()) {
+            return Err("报文历史的连接名或分页参数无效".into());
         }
-        monitors.0.lock().remove(&monitor_id);
-    });
-    Ok(())
+        auth.require_authenticated()?;
+        let target = manager.connection_target();
+        let current = self.session.lock().clone();
+        let Some(session) = current.filter(|session| {
+            session.revision == target.revision
+                && self.gate.borrow().login == Some(session.login)
+                && auth.remote_generation_valid(session.login)
+        }) else {
+            return Ok(History::default().page(id, name, None, None));
+        };
+        // 仅旧版设备需要知道当前查看哪条连接。相同选择不会反复建立流。
+        session.legacy_selection.send_if_modified(|choice| {
+            if choice.as_ref().is_some_and(|c| c.id == id && c.name == name) {
+                return false;
+            }
+            *choice = Some(Selection { id, name: name.to_owned() });
+            true
+        });
+        let mut page = if epoch == Some(session.epoch) {
+            session.history.lock().page(id, name, after, before)
+        } else {
+            session.history.lock().page(id, name, None, None)
+        };
+        page.epoch = session.epoch;
+        if !matches!(target.changes.has_changed(), Ok(false))
+            || !self.session.lock().as_ref().is_some_and(|s| Arc::ptr_eq(s, &session))
+            || !auth.remote_generation_valid(session.login)
+        {
+            return Ok(History::default().page(id, name, None, None));
+        }
+        Ok(page)
+    }
 }
 
 #[tauri::command]
-pub async fn iec104_stop_frame_monitor(
+pub async fn iec104_read_frame_history(
     state: State<'_, AppState>,
-    monitor_id: String,
-) -> Result<(), String> {
-    if let Some(cancel) = state.iec104_frames.0.lock().get(&monitor_id) {
-        let _ = cancel.send(());
-    }
-    Ok(())
+    conn_id: u32,
+    conn_name: String,
+    epoch: Option<u64>,
+    after: Option<u64>,
+    before: Option<u64>,
+) -> Result<FramePage, String> {
+    state.iec104_frames.read(
+        &state.conn_manager, &state.platform_auth, conn_id, &conn_name, epoch, after, before,
+    )
 }
 
-async fn forward_frames(
+pub(crate) async fn run_monitor(
+    tasks: Arc<FrameMonitors>,
+    manager: Arc<ConnectionManager>,
+    auth: Arc<PlatformAuthManager>,
+) {
+    let mut updates = tasks.gate.subscribe();
+    loop {
+        let gate = *updates.borrow_and_update();
+        let mut target = manager.connection_target();
+        let Some(login) = gate.login.filter(|&value| auth.remote_generation_valid(value)) else {
+            tasks.session.lock().take();
+            if updates.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        let session = {
+            let mut current = tasks.session.lock();
+            if tasks.gate.borrow().login != Some(login) {
+                continue;
+            }
+            if current.as_ref().is_some_and(|s| s.login != login || s.revision != target.revision) {
+                current.take();
+            }
+            current.get_or_insert_with(|| Arc::new(Session::new(login, target.revision))).clone()
+        };
+        let active = gate.available && gate.runtime == Some(target.generation)
+            && target.remote.as_ref().is_none_or(|remote| remote.active() && remote.device.allow_grpc);
+        if !active {
+            session.status("waiting", "等待设备上的 IEC104 模块就绪");
+        }
+        // 同址重连只改变运行代次。空闲链路也要及时取消旧流，不能等待下一帧。
+        let invalidated = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !auth.remote_generation_valid(login)
+                    || manager.runtime_generation() != target.generation
+                    || (active && target.remote.as_ref().is_some_and(|remote| !remote.active()))
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = updates.changed() => {}
+            _ = target.changes.changed() => {}
+            _ = invalidated => {}
+            _ = receive(&session, &manager, target.generation), if active => {}
+        }
+    }
+}
+
+fn grpc_code(error: &anyhow::Error) -> Option<Code> {
+    error.downcast_ref::<tonic::Status>().map(tonic::Status::code)
+}
+
+async fn receive(session: &Session, manager: &ConnectionManager, generation: u64) {
+    let mut selection = session.legacy_selection.subscribe();
+    let mut legacy = false;
+    let mut delay = 1;
+    loop {
+        let choice = if legacy {
+            session.status("legacy", LEGACY_MESSAGE);
+            let current = selection.borrow_and_update().clone();
+            if current.is_none() {
+                let _ = selection.changed().await;
+                continue;
+            }
+            current
+        } else {
+            let mut history = session.history.lock();
+            if history.cursor.capture_id.is_empty() {
+                history.set_status("connecting", "正在连接报文订阅");
+            }
+            None
+        };
+        let result = tokio::select! {
+            biased;
+            _ = selection.changed(), if legacy => continue,
+            result = read_stream(session, manager, generation, choice.as_ref(), &mut delay) => result,
+        };
+        let Err(error) = result else { return };
+        let code = grpc_code(&error);
+        if !legacy && code == Some(Code::Unimplemented) {
+            legacy = true;
+            tracing::info!("下位机未支持全连接监看，改为兼容单连接订阅");
+            continue;
+        }
+        if code == Some(Code::Unimplemented) {
+            session.status("unsupported", "当前下位机版本不支持实时报文订阅");
+            std::future::pending::<()>().await;
+        }
+        let reason = error.downcast_ref::<tonic::Status>()
+            .map_or_else(|| error.to_string(), |status| status.message().to_owned());
+        if matches!(code, Some(Code::PermissionDenied | Code::Unauthenticated)) {
+            session.status("error", format!("无权订阅报文，请检查当前登录和设备权限。{reason}"));
+            std::future::pending::<()>().await;
+        }
+        let message = format!("报文订阅中断，{delay} 秒后重试。{reason}");
+        tracing::warn!(generation, %reason, delay, "IEC104 报文订阅中断");
+        session.status("reconnecting", message);
+        tokio::select! {
+            _ = selection.changed(), if legacy => continue,
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        }
+        delay = (delay * 2).min(8);
+    }
+}
+
+async fn read_stream(
+    session: &Session,
     manager: &ConnectionManager,
-    auth: &PlatformAuthManager,
-    conn_name: String,
-    events: &Channel<FrameUpdate>,
-) -> Result<()> {
-    let (mut stream, first) = timeout(START_TIMEOUT, async {
-        let client = Iec104Client::new(manager);
-        let mut stream = client.subscribe_frames(conn_name).await?;
-        let first = stream.message().await?;
+    generation: u64,
+    legacy: Option<&Selection>,
+    delay: &mut u64,
+) -> anyhow::Result<()> {
+    // 只固定目标与地址。新建独立的通道缓存，避免在静默断流后再次拿到旧通道。
+    let snapshot = manager.runtime_refresh_snapshot();
+    let remote = snapshot.connection.remote_connection();
+    if remote.is_none() {
+        if let Some(addr) = manager.get_module_addr("IEC104") {
+            snapshot.connection.update_module_addr("IEC104", &addr);
+        }
+    }
+    if snapshot.generation() != generation || !manager.runtime_refresh_is_current(&snapshot) {
+        return Ok(());
+    }
+    let tunnel = remote.map(|device| device.module_channel("IEC104")).transpose()?;
+    consume(session, manager, &snapshot, tunnel.as_deref(), legacy, delay)
+        .await
+        .map_err(|error| {
+            // 平台在关闭本地 IO 前写入外层原因。只有设备自身的 UNIMPLEMENTED 才能触发降级。
+            let Some(channel) = tunnel.as_ref() else { return error };
+            let Some(reason) = channel.rejection() else { return error };
+            match channel.rejection_code() {
+                Some(code @ (Code::PermissionDenied | Code::Unauthenticated)) => {
+                    tonic::Status::new(code, reason).into()
+                }
+                _ => anyhow!("{reason}"),
+            }
+        })
+}
+
+async fn consume(
+    session: &Session,
+    manager: &ConnectionManager,
+    snapshot: &RuntimeRefreshSnapshot,
+    tunnel: Option<&RemoteChannel>,
+    legacy: Option<&Selection>,
+    delay: &mut u64,
+) -> anyhow::Result<()> {
+    let generation = snapshot.generation();
+    let start = if tunnel.is_some() { REMOTE_START_TIMEOUT } else { START_TIMEOUT };
+    let (mut stream, first) = timeout(start, async {
+        let channel = match tunnel {
+            Some(remote) => remote.channel.clone(),
+            None => snapshot.connection.module_channel("IEC104").await?,
+        };
+        let mut stream = if let Some(link) = legacy {
+            iec104::subscribe_frames(channel, link.name.clone()).await?
+        } else {
+            let request = session.history.lock().cursor.clone();
+            iec104::subscribe_all_frames(channel, request).await?
+        };
+        let first = next_event(&mut stream).await?;
         Ok::<_, anyhow::Error>((stream, first))
     })
     .await
     .map_err(|_| anyhow!("建立 IEC104 报文订阅超时"))??;
-    let Some(first) = first else {
+    if !manager.runtime_refresh_is_current(snapshot) {
         return Ok(());
-    };
-
-    let mut records = Vec::with_capacity(MAX_BATCH);
-    records.push(first.into());
-    let mut flush = interval(BATCH_INTERVAL);
-    flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut check_auth = interval(Duration::from_secs(1));
-    check_auth.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
+    }
+    if legacy.is_some() {
+        ensure!(first.kind() == FrameEventKind::Ready, "单连接监看缺少就绪事件");
+        session.status("legacy", LEGACY_MESSAGE);
+    } else {
+        session.history.lock().begin(first)?;
+    }
+    tracing::info!(generation, legacy = legacy.is_some(), "IEC104 报文订阅就绪");
+    let mut received = 0u8;
     loop {
-        tokio::select! {
-            biased;
-            _ = check_auth.tick() => {
-                auth.require_authenticated().map_err(|message| anyhow!(message))?;
-            }
-            _ = flush.tick() => send_batch(events, &mut records)?,
-            // 每个转发周期最多读一批，等待期间由 gRPC 向下位机提供流量反馈。
-            frame = stream.message(), if records.len() < MAX_BATCH => match frame {
-                Ok(Some(frame)) => records.push(frame.into()),
-                result => {
-                    send_batch(events, &mut records)?;
-                    result?;
-                    return Ok(());
-                }
-            },
+        // 旧版流不发送空闲保活，不能把正常的业务静默当成断线。
+        let mut event = if legacy.is_some() {
+            next_event(&mut stream).await?
+        } else {
+            timeout(IDLE_TIMEOUT, next_event(&mut stream)).await
+                .map_err(|_| anyhow!("监看流连续 9 秒没有收到报文或保活信号"))??
+        };
+        if manager.runtime_generation() != generation {
+            return Ok(());
+        }
+        if let Some(link) = legacy {
+            ensure!(event.conn_name == link.name, "报文监看连接名不匹配");
+            event.conn_id = link.id;
+            session.history.lock().append(event);
+        } else {
+            session.history.lock().accept(event)?;
+        }
+        *delay = 1;
+        received = received.wrapping_add(1);
+        if received == 0 {
+            // 大批补传时也让外层轮询设备切换、退出等通知。
+            tokio::task::yield_now().await;
         }
     }
 }
 
-fn send_batch(events: &Channel<FrameUpdate>, records: &mut Vec<FrameRecord>) -> Result<()> {
-    if !records.is_empty() {
-        let records = std::mem::replace(records, Vec::with_capacity(MAX_BATCH));
-        events
-            .send(FrameUpdate::Batch { records })
-            .map_err(|error| anyhow!(error.to_string()))?;
-    }
-    Ok(())
+async fn next_event(stream: &mut tonic::Streaming<FrameEvent>) -> anyhow::Result<FrameEvent> {
+    stream.message().await?.ok_or_else(|| anyhow!("下位机已结束报文订阅"))
 }
