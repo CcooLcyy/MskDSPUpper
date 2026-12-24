@@ -15,9 +15,9 @@
   min-width: 0;
   min-height: 0;
   padding: 32px;
-  border: 1px dashed #4a4a4f;
-  border-radius: 4px;
-  background: rgba(45, 45, 48, 0.58);
+  border: 1px dashed var(--dsp-divider);
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-surface);
 }
 
 .protocol-config-view {
@@ -27,7 +27,15 @@
   gap: 0;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+}
+
+/* 上栏高度沿用用户的拖动结果。还原小窗口时仍能滚动到下栏点表。 */
+.protocol-config-view.resizable-split--vertical {
+  overflow: auto;
+}
+
+.protocol-config-view.resizable-split--vertical > .resizable-split-pane--second {
+  min-height: 240px;
 }
 
 .protocol-soe-view {
@@ -51,6 +59,72 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+}
+
+/* 调整分栏时保留对象标题和操作区，较长的连接参数在栏内滚动。 */
+:is(.modbus-connection-card, .dlt645-connection-card) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+  overflow: auto;
+}
+
+:is(.modbus-connection-card, .dlt645-connection-card) > .ant-card-body {
+  min-height: 80px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+:is(.modbus-page, .dlt645-page, .iec104-page) .ant-card-small > .ant-card-head {
+  flex-shrink: 0;
+  min-height: 48px;
+  padding: 8px 12px;
+}
+
+:is(.modbus-page, .dlt645-page, .iec104-page) .ant-card-head-wrapper {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+:is(.modbus-page, .dlt645-page, .iec104-page) .ant-card-head-title {
+  min-width: min(100%, 112px);
+  padding-block: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+:is(.modbus-page, .dlt645-page, .iec104-page) .ant-card-head-title .ant-space-item {
+  min-width: 0;
+}
+
+:is(.modbus-page, .dlt645-page, .iec104-page) .ant-card-head-title .ant-typography-secondary {
+  font: var(--dsp-caption);
+}
+
+:is(.modbus-page, .dlt645-page, .iec104-page) .ant-card-extra {
+  max-width: 100%;
+  padding-block: 0;
+  margin-inline-start: auto;
+}
+
+:is(.modbus-page, .dlt645-page) .protocol-point-card {
+  overflow: auto;
+}
+
+:is(.modbus-page, .dlt645-page) .protocol-point-card > .ant-card-body {
+  min-height: 128px;
+  overflow: auto;
+  padding: 12px;
+}
+
+:is(.modbus-page, .dlt645-page) .protocol-table-scroll {
+  min-height: 128px;
+}
+
+.dlt645-page .protocol-point-card > .ant-card-body > .ant-tabs {
+  min-height: 192px;
 }
 
 .protocol-top-row {
@@ -167,36 +241,56 @@
 .protocol-realtime-cell {
   display: inline-flex;
   align-items: center;
-  min-height: 22px;
-  padding: 0 4px;
-  border-radius: 4px;
+  min-height: 20px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
-.protocol-realtime-cell--mono {
+.protocol-realtime-cell,
+.protocol-read-plan-toolbar,
+:is(.modbus-connection-card, .dlt645-connection-card) .ant-descriptions {
   font-variant-numeric: tabular-nums;
 }
 
-.protocol-realtime-cell--pulse {
-  animation: protocol-realtime-pulse 720ms ease-out;
+.protocol-realtime-cell--mono {
+  font-family: var(--dsp-mono);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
 }
 
 .protocol-connection-item {
   position: relative;
   width: 100%;
   min-width: 0;
-  padding: 10px 68px 10px 12px;
-  border: 1px solid #3d3d45;
-  border-radius: 6px;
-  background: #2b2b31;
+  padding: 8px 68px 8px 12px;
+  border-radius: var(--dsp-radius);
+}
+
+.protocol-connection-item:hover {
+  background: var(--dsp-hover);
 }
 
 .protocol-connection-item.is-selected {
-  background: #37373d;
+  background: var(--dsp-selected);
+}
+
+.protocol-connection-item.is-selected::before {
+  position: absolute;
+  inset: 8px auto 8px 0;
+  width: 3px;
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-accent);
+  content: '';
 }
 
 .protocol-connection-item-main {
   min-width: 0;
   cursor: pointer;
+}
+
+.protocol-connection-item-main[aria-disabled='true'] {
+  cursor: default;
 }
 
 .protocol-connection-item-main > .ant-space {
@@ -215,9 +309,10 @@
   max-width: 100%;
 }
 
-.protocol-connection-item-main:focus-visible {
-  outline: 2px solid #1890ff;
-  outline-offset: 2px;
+.protocol-connection-item-main .protocol-connection-description {
+  display: block;
+  margin-top: 4px;
+  font: var(--dsp-caption);
 }
 
 .protocol-connection-item-actions {
@@ -243,16 +338,8 @@
   scrollbar-gutter: stable;
 }
 
-@keyframes protocol-realtime-pulse {
-  0% {
-    background: rgba(24, 144, 255, 0.24);
-    box-shadow: 0 0 0 1px rgba(24, 144, 255, 0.18);
-  }
-
-  100% {
-    background: transparent;
-    box-shadow: 0 0 0 1px transparent;
-  }
+.protocol-connection-list-scroll .ant-list-item {
+  padding-block: 4px !important;
 }
 
 .protocol-point-card > .ant-card-body > .ant-tabs {
@@ -284,143 +371,86 @@
   min-height: 0;
 }
 
-.protocol-log-console {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  min-height: 100%;
+.protocol-log-scroll .protocol-log-empty {
+  margin: auto;
   padding: 16px;
-  border-radius: 4px;
-  background: #1e1e1e;
-  color: #aaa;
-  font-family: "Consolas", monospace;
-  font-size: 12px;
-  line-height: 22px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
-.protocol-log-line--hint {
-  margin-top: 8px;
-  color: #666;
+.protocol-log-empty .ant-empty-description {
+  font: var(--dsp-body);
+  color: var(--dsp-muted);
 }
 
-.modbus-page .protocol-config-view {
-  overflow: hidden;
+.protocol-log-empty strong {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 600;
+  color: var(--dsp-text);
 }
 
-.dlt645-page .protocol-config-view {
-  overflow: hidden;
-}
-
-.dlt645-page .protocol-top-row {
-  display: flex;
-  align-items: stretch;
-}
-
+.modbus-connection-shell,
 .dlt645-connection-shell {
   display: flex;
   min-width: 0;
-}
-
-.dlt645-connection-card {
-  width: 100%;
-  min-width: 0;
-}
-
-.dlt645-connection-card .ant-card-head {
-  min-height: 52px;
-}
-
-.dlt645-connection-card .ant-card-head-title,
-.dlt645-connection-card .ant-card-extra {
-  min-width: 0;
-}
-
-.dlt645-connection-card .ant-card-extra {
-  max-width: 72%;
+  overflow: auto;
 }
 
 .dlt645-connection-title {
   min-width: 0;
-  row-gap: 4px;
 }
 
 .dlt645-connection-name,
 .dlt645-connection-meter {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
+.modbus-connection-actions,
 .dlt645-connection-actions {
   justify-content: flex-end;
-  row-gap: 4px;
 }
 
-.dlt645-connection-descriptions .ant-descriptions-item-content {
+:is(.modbus-connection-card, .dlt645-connection-card) .ant-descriptions-item-content {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .dlt645-connection-descriptions .ant-descriptions-item-content > .ant-space {
   max-width: 100%;
 }
 
-.dlt645-connection-section {
-  padding: 4px 0 2px;
-}
-
 .dlt645-connection-section + .dlt645-connection-section {
-  padding-top: 10px;
-  margin-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--dsp-divider);
 }
 
 .dlt645-connection-section-title {
   display: block;
   margin: 0 0 8px;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 600;
+  color: var(--dsp-text);
+  font: var(--dsp-section-title);
 }
 
-.dlt645-connection-section--serial {
-  padding-right: 8px;
-  padding-left: 8px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.02);
-}
-
-.dlt645-connection-section--serial + .dlt645-connection-section {
-  border-top: 0;
-}
-
+.modbus-connection-empty,
 .dlt645-connection-empty {
   display: grid;
-  min-height: 126px;
+  min-height: 120px;
   place-items: center;
 }
 
+.modbus-last-error,
 .dlt645-last-error {
-  margin-top: 14px;
+  margin-top: 16px;
 }
 
-.dlt645-page-alert {
-  flex: 0 0 auto;
-  margin: 8px 12px 0;
-}
-
-.modbus-page-alert {
-  flex: 0 0 auto;
-  margin: 8px 12px 0;
-}
-
+.dlt645-page-alert,
+.modbus-page-alert,
 .iec104-page-alert {
   flex: 0 0 auto;
   margin: 8px 12px 0;
-}
-
-.iec104-page .protocol-config-view {
-  overflow: hidden;
 }
 
 .iec104-import-batch-toolbar {
@@ -428,25 +458,24 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.02);
+  padding: 8px 12px;
 }
 
 .iec104-import-row-error > td {
-  background: rgba(255, 77, 79, 0.06) !important;
+  background: color-mix(in srgb, var(--dsp-error) 10%, var(--dsp-surface)) !important;
 }
 
+.iec104-import-batch-toolbar,
 .iec104-ioa-allocation-panel,
 .iec104-ioa-adjust-list {
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-surface);
+  font-variant-numeric: tabular-nums;
 }
 
 .iec104-ioa-allocation-panel {
-  padding: 10px 12px;
+  padding: 12px;
 }
 
 .iec104-ioa-allocation-toolbar,
@@ -454,18 +483,18 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .iec104-ioa-allocation-list {
   display: flex;
   max-height: 190px;
-  margin-top: 10px;
+  margin-top: 12px;
   padding-right: 4px;
   overflow: auto;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .iec104-ioa-allocation-item {
@@ -474,9 +503,10 @@
   align-items: center;
   gap: 8px;
   min-height: 32px;
-  padding: 3px 4px;
-  border-radius: 3px;
-  font-size: 12px;
+  padding: 4px;
+  border-radius: var(--dsp-radius);
+  font: var(--dsp-body);
+  font-variant-numeric: tabular-nums;
   cursor: grab;
   touch-action: none;
 }
@@ -489,16 +519,16 @@
 
 .iec104-ioa-allocation-item:hover,
 .iec104-ioa-adjust-row:hover {
-  background: rgba(22, 119, 255, 0.08);
+  background: var(--dsp-hover);
 }
 
 .iec104-ioa-drag-handle {
-  color: #8c8c8c;
+  color: var(--dsp-muted);
 }
 
 .iec104-ioa-order,
 .iec104-ioa-adjust-order {
-  color: #8c8c8c;
+  color: var(--dsp-muted);
   text-align: center;
   white-space: nowrap;
 }
@@ -513,7 +543,7 @@
 }
 
 .iec104-ioa-adjust-list {
-  overflow: hidden;
+  overflow-x: auto;
 }
 
 .iec104-ioa-adjust-header,
@@ -521,19 +551,20 @@
   display: grid;
   grid-template-columns: 70px minmax(150px, 1.3fr) minmax(130px, 1fr) 150px minmax(100px, 0.8fr);
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  font-size: 12px;
+  gap: 8px;
+  padding: 8px 12px;
 }
 
 .iec104-ioa-adjust-header {
-  color: #8c8c8c;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--dsp-text);
+  font-weight: 600;
+  background: var(--dsp-nav);
+  border-bottom: 1px solid var(--dsp-divider);
 }
 
 .iec104-ioa-adjust-row {
-  min-height: 42px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  min-height: 40px;
+  border-bottom: 1px solid var(--dsp-divider);
   cursor: grab;
   touch-action: none;
 }
@@ -543,7 +574,7 @@
 }
 
 .iec104-ioa-adjust-row.has-error {
-  background: rgba(255, 77, 79, 0.06);
+  background: color-mix(in srgb, var(--dsp-error) 10%, var(--dsp-surface));
 }
 
 .iec104-ioa-adjust-row > .ant-typography {
@@ -557,22 +588,21 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .iec104-ioa-input-dual {
-  overflow: hidden;
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font: var(--dsp-caption);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .iec104-ioa-form-extra {
   display: flex;
   align-items: flex-start;
   flex-wrap: wrap;
-  gap: 2px 8px;
-  line-height: 1.45;
+  gap: 4px 8px;
+  line-height: 20px;
 }
 
 .iec104-ioa-form-extra > .ant-space-item {
@@ -587,17 +617,19 @@
   margin-top: 2px;
 }
 
-.iec104-ioa-adjust-status {
-  overflow: hidden;
-  color: #ff7875;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.iec104-ioa-adjust-row > .iec104-ioa-adjust-status {
+  color: var(--dsp-error);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.iec104-config-modal {
-  max-width: calc(100vw - 32px);
+.ant-modal:is(.modbus-config-modal, .dlt645-config-modal, .iec104-config-modal) {
+  top: 24px;
+  max-width: calc(100vw - 48px);
 }
 
+.modbus-config-modal .ant-modal-content,
+.dlt645-config-modal .ant-modal-content,
 .iec104-config-modal .ant-modal-content {
   display: flex;
   max-height: calc(100dvh - 48px);
@@ -606,48 +638,7 @@
   overflow: hidden;
 }
 
-.modbus-page .protocol-top-row {
-  display: flex;
-  align-items: stretch;
-}
-
-.modbus-page .modbus-connection-shell {
-  display: flex;
-  min-width: 0;
-}
-
-.modbus-page .modbus-connection-card {
-  width: 100%;
-  min-width: 0;
-}
-
-.modbus-connection-card .ant-card-head {
-  min-height: 52px;
-}
-
-.modbus-connection-card .ant-card-extra {
-  max-width: 72%;
-}
-
-.modbus-connection-actions {
-  justify-content: flex-end;
-}
-
-.modbus-connection-empty {
-  display: grid;
-  min-height: 126px;
-  place-items: center;
-}
-
-.modbus-last-error {
-  margin-top: 14px;
-}
-
-.modbus-page .protocol-point-card .ant-card-extra {
-  max-width: 72%;
-}
-
-.modbus-page .protocol-point-card .ant-card-extra > .ant-space {
+:is(.modbus-page, .dlt645-page) .protocol-point-card .ant-card-extra > .ant-space {
   justify-content: flex-end;
 }
 
@@ -668,18 +659,21 @@
   gap: 8px;
   flex-wrap: wrap;
   padding: 8px 12px;
-  margin: -8px -12px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--dsp-divider);
+  background: var(--dsp-nav);
+}
+
+.protocol-point-card .protocol-point-filter-panel {
+  margin: -12px -12px 12px;
 }
 
 .protocol-read-plan-toolbar {
   flex: 0 0 auto;
-  padding: 10px 12px;
+  padding: 8px 12px;
   margin-bottom: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-nav);
 }
 
 .protocol-read-plan-heading,
@@ -688,7 +682,7 @@
 .protocol-read-plan-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -696,14 +690,15 @@
   flex-wrap: wrap;
 }
 
-.protocol-read-plan-heading > .ant-typography-secondary {
-  font-size: 12px;
+.protocol-read-plan-heading > .ant-typography-secondary,
+.protocol-read-plan-block .protocol-read-plan-description {
+  font: var(--dsp-caption);
 }
 
 .protocol-read-plan-editor {
-  padding-top: 10px;
-  margin-top: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--dsp-divider);
 }
 
 .protocol-read-plan-summary {
@@ -726,8 +721,9 @@
 .protocol-read-plan-block {
   padding: 8px;
   margin-bottom: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
+  flex-wrap: wrap;
 }
 
 .protocol-read-plan-block .ant-input-number {
@@ -739,114 +735,59 @@
   flex-wrap: wrap;
 }
 
-.modbus-form-section {
-  padding: 4px 0 2px;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.modbus-form-section:first-child {
-  padding-top: 0;
-  border-top: 0;
-}
-
-.modbus-form-section-title {
-  display: block;
-  margin: 2px 0 12px;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.modbus-form-section-hint {
-  display: block;
-  margin: -6px 0 12px;
-  color: #8c8c8c;
-  font-size: 12px;
-}
-
-.modbus-read-block {
-  padding: 10px 12px 0;
-  margin-bottom: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 4px;
-}
-
-.modbus-config-modal {
-  max-width: calc(100vw - 32px);
-}
-
-.modbus-config-modal .ant-modal-content {
-  display: flex;
-  max-height: calc(100dvh - 48px);
-  flex-direction: column;
-  padding: 0;
-  overflow: hidden;
-}
-
-.modbus-config-modal .ant-form-item:last-child {
-  margin-bottom: 12px;
-}
-
-.dlt645-config-modal {
-  max-width: calc(100vw - 32px);
-}
-
-.dlt645-config-modal .ant-modal-content {
-  display: flex;
-  max-height: calc(100dvh - 48px);
-  flex-direction: column;
-  padding: 0;
-  overflow: hidden;
-}
-
-.dlt645-config-modal .ant-form-item:last-child {
-  margin-bottom: 12px;
-}
-
+.modbus-form-section,
 .dlt645-form-section {
-  padding: 4px 0 2px;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding-top: 12px;
+  border-top: 1px solid var(--dsp-divider);
 }
 
+.modbus-form-section:first-child,
 .dlt645-form-section:first-child {
   padding-top: 0;
   border-top: 0;
 }
 
+.modbus-form-section-title,
 .dlt645-form-section-title {
   display: block;
-  margin: 2px 0 12px;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
+  margin-bottom: 12px;
+  color: var(--dsp-text);
+  font: var(--dsp-section-title);
 }
 
+.modbus-form-section-hint,
 .dlt645-form-section-hint {
   display: block;
-  margin: -6px 0 12px;
-  color: #8c8c8c;
-  font-size: 12px;
+  margin: -4px 0 12px;
+  color: var(--dsp-muted);
+  font: var(--dsp-caption);
+}
+
+.modbus-read-block {
+  padding: 12px 12px 0;
+  margin-bottom: 12px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
 }
 
 .dlt645-block-editor {
   min-width: 0;
   max-height: min(46vh, 420px);
-  overflow-x: auto;
-  overflow-y: auto;
-  padding: 10px 12px 0;
+  overflow: auto;
+  padding: 12px 12px 0;
   margin-top: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 4px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
   scrollbar-gutter: stable;
 }
 
 .dlt645-block-item-row {
   min-width: 0;
-  padding: 10px 10px 0;
-  margin: 0 0 8px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.02);
+  padding: 12px 12px 0;
+  margin-bottom: 12px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-surface);
 }
 
 .dlt645-block-item-heading {
@@ -854,13 +795,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 28px;
-  padding-bottom: 6px;
+  min-height: 32px;
+  padding-bottom: 8px;
 }
 
 .dlt645-block-item-index {
-  color: #fff;
-  font-size: 12px;
+  color: var(--dsp-text);
+  font-size: 14px;
   font-weight: 600;
 }
 
@@ -871,25 +812,11 @@
 
 .dlt645-block-item-advanced {
   padding-top: 8px;
-  margin-top: 2px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--dsp-divider);
 }
 
 .dlt645-block-item-row .ant-form-item {
-  margin-bottom: 10px;
-}
-
-.dlt645-block-item-row:last-of-type {
-  margin-bottom: 10px;
-}
-
-.dlt645-page .protocol-point-card .ant-card-extra {
-  max-width: 78%;
-}
-
-.dlt645-page .protocol-point-card .ant-card-extra > .ant-space {
-  justify-content: flex-end;
-  row-gap: 6px;
+  margin-bottom: 12px;
 }
 
 .dlt645-point-toolbar {
@@ -920,58 +847,18 @@
 
 .dlt645-point-secondary-actions,
 .dlt645-point-primary-actions {
-  row-gap: 6px;
-}
-
-@media (max-width: 1200px) {
-  .modbus-page .protocol-config-view {
-    overflow: auto;
-  }
-
-  .dlt645-page .protocol-config-view {
-    overflow: auto;
-  }
-
-  .iec104-page .protocol-config-view {
-    overflow: auto;
-  }
-
-  .modbus-page .modbus-connection-card .ant-card-extra,
-  .modbus-page .protocol-point-card .ant-card-extra,
-  .dlt645-page .dlt645-connection-card .ant-card-extra,
-  .dlt645-page .protocol-point-card .ant-card-extra {
-    max-width: 100%;
-  }
+  row-gap: 8px;
 }
 
 @media (max-width: 760px) {
-  .modbus-config-modal {
+  .ant-modal:is(.modbus-config-modal, .dlt645-config-modal, .iec104-config-modal) {
+    top: 0;
     width: calc(100vw - 16px) !important;
     max-width: calc(100vw - 16px);
     margin: 8px auto;
   }
 
-  .modbus-config-modal .ant-modal-content {
-    max-height: calc(100dvh - 16px);
-  }
-
-  .dlt645-config-modal {
-    width: calc(100vw - 16px) !important;
-    max-width: calc(100vw - 16px);
-    margin: 8px auto;
-  }
-
-  .dlt645-config-modal .ant-modal-content {
-    max-height: calc(100dvh - 16px);
-  }
-
-  .iec104-config-modal {
-    width: calc(100vw - 16px) !important;
-    max-width: calc(100vw - 16px);
-    margin: 8px auto;
-  }
-
-  .iec104-config-modal .ant-modal-content {
+  :is(.modbus-config-modal, .dlt645-config-modal, .iec104-config-modal) .ant-modal-content {
     max-height: calc(100dvh - 16px);
   }
 
@@ -988,62 +875,35 @@
     grid-template-columns: 54px minmax(110px, 1fr) minmax(95px, 0.9fr) 120px;
   }
 
-  .iec104-ioa-adjust-header > span:last-child,
-  .iec104-ioa-adjust-row > .iec104-ioa-adjust-status,
-  .iec104-ioa-adjust-row > .ant-tag {
+  .iec104-ioa-adjust-header > span:last-child {
     display: none;
   }
 
-  .modbus-connection-card .ant-card-extra,
-  .modbus-page .protocol-point-card .ant-card-extra,
-  .dlt645-page .dlt645-connection-card .ant-card-extra,
-  .dlt645-page .protocol-point-card .ant-card-extra {
+  .iec104-ioa-adjust-row > .iec104-ioa-adjust-status,
+  .iec104-ioa-adjust-row > .ant-tag {
+    grid-column: 2 / -1;
+    justify-self: start;
+  }
+
+  :is(.modbus-page, .dlt645-page) :is(.modbus-connection-card, .dlt645-connection-card, .protocol-point-card) .ant-card-extra {
     width: 100%;
   }
 
-  .dlt645-connection-actions {
+  .modbus-connection-actions,
+  :is(.modbus-page, .dlt645-page) .protocol-point-card .ant-card-extra > .ant-space,
+  .dlt645-connection-actions,
+  .dlt645-point-toolbar,
+  .dlt645-point-primary-actions,
+  .dlt645-point-secondary-actions {
     justify-content: flex-start;
   }
 
-  .dlt645-connection-name,
-  .dlt645-connection-meter {
-    max-width: min(52vw, 220px);
-  }
-
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar {
-    width: 100%;
-    justify-content: flex-start;
-  }
-
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar > .dlt645-point-toolbar-main,
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar > .dlt645-point-primary-actions,
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar > .dlt645-point-secondary-actions {
+  .dlt645-point-toolbar > * {
     max-width: 100%;
-  }
-
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar > .dlt645-point-primary-actions,
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar > .dlt645-point-secondary-actions {
-    flex-wrap: wrap;
-  }
-
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar > .dlt645-point-primary-actions {
-    justify-content: flex-start;
-  }
-
-  .dlt645-page .protocol-point-card .ant-card-extra > .dlt645-point-toolbar > .dlt645-point-secondary-actions {
-    justify-content: flex-start;
-  }
-
-  .modbus-connection-card .ant-card-extra,
-  .modbus-page .protocol-point-card .ant-card-extra,
-  .dlt645-page .dlt645-connection-card .ant-card-extra,
-  .dlt645-page .protocol-point-card .ant-card-extra {
-    width: 100%;
   }
 
   .protocol-read-plan-block {
     align-items: stretch;
-    flex-wrap: wrap;
   }
 
   .protocol-read-plan-block .ant-select,
@@ -1051,151 +911,10 @@
     flex: 1 1 180px;
     min-width: 0;
   }
-
-  .modbus-connection-actions,
-  .modbus-page .protocol-point-card .ant-card-extra > .ant-space,
-  .dlt645-connection-actions {
-    justify-content: flex-start;
-  }
 }
 
 @media (max-width: 520px) {
-  .modbus-config-modal .ant-modal-footer .ant-btn {
+  :is(.modbus-config-modal, .dlt645-config-modal, .iec104-config-modal) .ant-modal-footer .ant-btn {
     min-width: 84px;
   }
-
-  .dlt645-config-modal .ant-modal-footer .ant-btn {
-    min-width: 84px;
-  }
-
-  .iec104-config-modal .ant-modal-footer .ant-btn {
-    min-width: 84px;
-  }
-}
-
-.protocol-header-main {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  min-width: 0;
-}
-
-.protocol-header-main.is-protocol {
-  gap: 0;
-}
-
-.protocol-header-title-text {
-  display: block;
-  overflow: hidden;
-  color: #fff;
-  font-size: 16px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.protocol-header-view-switcher {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  flex-shrink: 0;
-  padding-left: 18px;
-}
-
-.protocol-header-main.is-protocol .protocol-header-view-switcher {
-  padding-left: 0;
-}
-
-.protocol-header-view-switcher::before {
-  content: '';
-  width: 1px;
-  height: 18px;
-  margin-right: 14px;
-  flex-shrink: 0;
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.02) 0%,
-    rgba(255, 255, 255, 0.18) 50%,
-    rgba(255, 255, 255, 0.02) 100%
-  );
-}
-
-.protocol-header-tabs-divider {
-  width: 1px;
-  height: 18px;
-  margin: 0 16px;
-  flex-shrink: 0;
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.02) 0%,
-    rgba(255, 255, 255, 0.18) 50%,
-    rgba(255, 255, 255, 0.02) 100%
-  );
-}
-
-.protocol-header-main.is-protocol .protocol-header-view-switcher::before {
-  display: none;
-}
-
-.app-view-tabs {
-  min-width: 0;
-}
-
-.app-view-tabs > .ant-tabs-nav {
-  margin: 0 0 12px;
-}
-
-.app-view-tabs > .ant-tabs-nav::before {
-  border-bottom-color: rgba(255, 255, 255, 0.08);
-}
-
-.app-view-tabs > .ant-tabs-nav .ant-tabs-nav-wrap,
-.app-view-tabs > .ant-tabs-nav .ant-tabs-nav-list {
-  align-items: center;
-}
-
-.app-view-tabs > .ant-tabs-nav .ant-tabs-tab {
-  margin: 0 0 0 18px;
-  padding: 11px 0 9px;
-  color: #9aa5b3;
-  font-size: 14px;
-  line-height: 1;
-  transition: color 0.18s ease;
-}
-
-.app-view-tabs > .ant-tabs-nav .ant-tabs-tab:first-child {
-  margin-left: 0;
-}
-
-.app-view-tabs > .ant-tabs-nav .ant-tabs-tab:hover {
-  color: #d8e3ef;
-}
-
-.app-view-tabs > .ant-tabs-nav .ant-tabs-tab .ant-tabs-tab-btn {
-  color: inherit;
-  font-weight: 500;
-}
-
-.app-view-tabs > .ant-tabs-nav .ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn {
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.app-view-tabs > .ant-tabs-nav .ant-tabs-ink-bar {
-  height: 3px;
-  border-radius: 999px;
-  background: #4da3ff;
-  box-shadow: 0 0 12px rgba(77, 163, 255, 0.35);
-}
-
-/* The header switcher uses the same visual language as page-level view tabs. */
-.protocol-header-tabs {
-  min-width: 0;
-}
-
-.protocol-header-tabs > .ant-tabs-nav {
-  margin: 0;
-}
-
-.protocol-header-tabs > .ant-tabs-content-holder {
-  display: none;
 }

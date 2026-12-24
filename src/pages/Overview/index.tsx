@@ -14,7 +14,6 @@ import {
   ApiOutlined,
   AppstoreOutlined,
   ArrowRightOutlined,
-  CheckCircleOutlined,
   ControlOutlined,
   DashboardOutlined,
   DatabaseOutlined,
@@ -32,7 +31,7 @@ import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-ev
 import { getStoredManagerAddress } from '../../utils/app-settings';
 import './index.css';
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
 
 const DEFAULT_MANAGER_ADDR = '127.0.0.1:17000';
 
@@ -44,8 +43,6 @@ type SummaryCard = {
   icon: React.ReactNode;
   path: string;
   hint: string;
-  color?: string;
-  iconColor?: string;
 };
 
 
@@ -389,7 +386,6 @@ const Overview: React.FC = () => {
         icon: <AppstoreOutlined />,
         path: '/module-ops',
         hint: '进入模块运维',
-        iconColor: '#8b9aaa',
       },
       {
         title: '运行模块',
@@ -397,8 +393,6 @@ const Overview: React.FC = () => {
         icon: <PlayCircleOutlined />,
         path: '/module-ops',
         hint: '查看运行状态',
-        color: '#52c41a',
-        iconColor: '#52c41a',
       },
       {
         title: '协议连接',
@@ -406,7 +400,6 @@ const Overview: React.FC = () => {
         icon: <ApiOutlined />,
         path: '/protocol/iec104',
         hint: '进入协议接入',
-        iconColor: '#36cfc9',
       },
       {
         title: 'AGC 控制组',
@@ -414,7 +407,6 @@ const Overview: React.FC = () => {
         icon: <ControlOutlined />,
         path: '/control?module=agc',
         hint: '查看控制策略',
-        iconColor: '#faad14',
       },
       {
         title: '数据路由',
@@ -422,7 +414,6 @@ const Overview: React.FC = () => {
         icon: <NodeIndexOutlined />,
         path: '/data-bus',
         hint: '进入数据总线',
-        iconColor: '#69b1ff',
       },
     ],
     [dashboardData],
@@ -473,11 +464,13 @@ const Overview: React.FC = () => {
       {contextHolder}
 
       <header className="overview-header">
-        <div className="overview-heading">
-          <Text className="overview-eyebrow">MSKDSP / RUNTIME</Text>
-          <Title level={2} className="overview-title">
-            系统总览
-          </Title>
+        <div className="overview-section-heading">
+          <div>
+            <Text id="overview-summary-title" strong>
+              运行概况
+            </Text>
+            <Text type="secondary">ModuleManager 与业务模块快照</Text>
+          </div>
         </div>
         <div className="overview-header-actions">
           <div className="overview-sync-status" aria-live="polite">
@@ -503,19 +496,6 @@ const Overview: React.FC = () => {
       )}
 
       <section className="overview-section" aria-labelledby="overview-summary-title">
-        <div className="overview-section-heading">
-          <div>
-            <Text id="overview-summary-title" strong>
-              运行概况
-            </Text>
-            <Text type="secondary">已接入接口返回的当前快照</Text>
-          </div>
-          <Space size={6} className="overview-source-note">
-            <CheckCircleOutlined />
-            <Text type="secondary">ModuleManager</Text>
-          </Space>
-        </div>
-
         <div className="overview-summary-grid">
           {summaryCards.map((card) => (
             <Card
@@ -536,22 +516,9 @@ const Overview: React.FC = () => {
             >
               <div className="overview-stat-card-head">
                 <Text type="secondary">{card.title}</Text>
-                <span
-                  className="overview-stat-icon"
-                  aria-hidden="true"
-                  style={{
-                    color: card.iconColor,
-                    borderColor: card.iconColor ? `${card.iconColor}66` : undefined,
-                    backgroundColor: card.iconColor ? `${card.iconColor}16` : undefined,
-                  }}
-                >
-                  {card.icon}
-                </span>
+                <span className="overview-stat-icon" aria-hidden="true">{card.icon}</span>
               </div>
-              <Statistic
-                value={card.value ?? (loading ? '…' : '—')}
-                valueStyle={{ color: card.color, fontSize: 28 }}
-              />
+              <Statistic value={card.value ?? (loading ? '…' : '—')} />
               <div className="overview-stat-card-footer">
                 <Text type="secondary">{card.value === null ? cardPlaceholder : card.hint}</Text>
                 <ArrowRightOutlined />
@@ -573,17 +540,17 @@ const Overview: React.FC = () => {
         </div>
         <div className="overview-runtime-grid">
           {[
-            { key: 'cpu', title: 'CPU 占用率', icon: <DashboardOutlined />, metric: deviceRuntime.cpu, color: '#69b1ff' },
-            { key: 'memory', title: '内存占用率', icon: <DatabaseOutlined />, metric: deviceRuntime.memory, color: '#95de64' },
-          ].map(({ key, title, icon, metric, color }) => {
+            { key: 'cpu', title: 'CPU 占用率', icon: <DashboardOutlined />, metric: deviceRuntime.cpu },
+            { key: 'memory', title: '内存占用率', icon: <DatabaseOutlined />, metric: deviceRuntime.memory },
+          ].map(({ key, title, icon, metric }) => {
             const quality = deviceQuality(metric.quality);
             return (
               <Card key={key} size="small" className="overview-runtime-card" bordered>
                 <div className="overview-runtime-card-head">
-                  <Space size={8}><span className="overview-runtime-icon" style={{ color }}>{icon}</span><Text type="secondary">{title}</Text></Space>
+                  <Space size={8}><span className="overview-runtime-icon">{icon}</span><Text type="secondary">{title}</Text></Space>
                   <Tag color={quality.color}>{quality.label}</Tag>
                 </div>
-                <Statistic value={metric.value === null ? '-' : metric.value} suffix={metric.value === null ? undefined : '%'} precision={metric.value === null ? undefined : 1} valueStyle={{ color, fontSize: 28 }} />
+                <Statistic value={metric.value === null ? '-' : metric.value} suffix={metric.value === null ? undefined : '%'} precision={metric.value === null ? undefined : 1} />
                 <Text type="secondary" className="overview-runtime-time">{metric.value === null ? (runtimePaused ? '请刷新运行状态' : runtimeLoading ? '读取中' : deviceRuntime.error || '暂无可用数据') : deviceMetricTime(metric.tsMs)}</Text>
               </Card>
             );
@@ -608,13 +575,11 @@ const Overview: React.FC = () => {
             title="当前速率"
             value={rate?.current_points_per_second ?? '-'}
             suffix={rate ? '点/s' : undefined}
-            valueStyle={{ fontSize: 26, color: throughput?.source === 'backend' ? '#52c41a' : undefined }}
           />
           <Statistic
             title="窗口峰值"
             value={rate?.peak_points_per_second ?? '-'}
             suffix={rate ? '点/s' : undefined}
-            valueStyle={{ fontSize: 20 }}
           />
           <Text type="secondary" className="overview-throughput-note">
             {throughput?.source === 'browser-demo'

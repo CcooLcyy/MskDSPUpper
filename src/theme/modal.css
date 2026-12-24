@@ -3,13 +3,14 @@
 .ant-modal:not(.ant-modal-confirm) .ant-modal-content {
   padding: 0;
   overflow: hidden;
+  border-radius: var(--dsp-radius-lg);
 }
 
 .ant-modal:not(.ant-modal-confirm) .ant-modal-header {
   flex: 0 0 auto;
   margin: 0;
   padding: 16px 48px 14px 20px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--dsp-divider);
 }
 
 .ant-modal:not(.ant-modal-confirm) .ant-modal-close {
@@ -26,7 +27,7 @@
   flex: 0 0 auto;
   margin: 0;
   padding: 12px 20px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--dsp-divider);
 }
 
 /* 大型编辑器各自保留宽高和内容编排，共用可滚动正文。 */

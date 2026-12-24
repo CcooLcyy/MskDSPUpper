@@ -150,7 +150,7 @@ export default function AvcLocalVoltagePolicyChart({ policy, runtime, unit, onCh
   const boundary = bands[boundaryIndex]?.start_minute;
   const boundaryValue = boundary === undefined ? '' : formatPolicyMinute(boundary);
 
-  return <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+  return <Space orientation="vertical" size={12} style={{ width: '100%' }}>
     {onChange && <Typography.Text type="secondary">点击色带选中时段，点击下方时间轴拆分；拖动电压边缘和分界线可调整，点击边缘数值可精确输入。</Typography.Text>}
     <div style={{ overflowX: 'auto' }}>
       <svg

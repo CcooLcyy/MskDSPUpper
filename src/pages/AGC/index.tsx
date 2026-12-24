@@ -45,6 +45,7 @@ import type {
 } from '../../adapters';
 import { CONTROL_VIEW_QUERY_KEY, normalizeControlView } from '../../components/control/control-view';
 import ControlGroupList from '../../components/control/ControlGroupList';
+import UnavailableLogPanel from '../../components/protocol/UnavailableLogPanel';
 import RemoteReadState from '../../components/RemoteReadState';
 import useControlGroups from '../../components/control/useControlGroups';
 import { createControlRuntimePoller, readControlPair } from '../../components/control/control-group-read';
@@ -1563,6 +1564,7 @@ const AGC: React.FC = () => {
     {
       title: '最新值',
       key: 'value',
+      align: 'right',
       width: 120,
       render: (_, record) => formatPointValue(record.tag ? runtimeUpdates[record.tag] : null),
     },
@@ -1634,7 +1636,7 @@ const AGC: React.FC = () => {
       name: item.config?.group_name ?? `group_${item.conn_id}`,
       connId: item.conn_id,
       stateLabel: STATE_MAP[item.state]?.label ?? '未知',
-      stateColor: item.state === 2 ? '#4caf50' : item.state === 3 ? '#ff9800' : '#9e9e9e',
+      stateColor: item.state === 2 ? 'var(--dsp-success)' : item.state === 3 ? 'var(--dsp-warning)' : 'var(--dsp-muted)',
       stateTagColor: STATE_MAP[item.state]?.color ?? 'default',
       commandMode: item.config?.p_cmd ? '有功目标' : '未配置',
       memberCount: item.config?.members.length ?? 0,
@@ -1760,21 +1762,7 @@ const AGC: React.FC = () => {
           </Card>
         </ResizableSplit>
       ) : (
-        <Card
-          title="控制日志"
-          size="small"
-          bordered
-          className="protocol-log-card"
-        >
-          <div className="protocol-log-scroll">
-            <div className="protocol-log-console">
-              <div>[AGC] --:--:--.--- {selectedGroupName ?? '<group>'} - 控制日志 — 接入实时数据后渲染</div>
-              <div className="protocol-log-line--hint">
-                等待实时控制回路、状态回写与告警事件接入后显示详细日志...
-              </div>
-            </div>
-          </div>
-        </Card>
+        <UnavailableLogPanel title="控制日志" source={selectedGroupName ? `AGC · ${selectedGroupName}` : 'AGC'} />
       )}
       </>}
 

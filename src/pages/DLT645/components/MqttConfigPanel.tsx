@@ -89,6 +89,7 @@ const MqttConfigPanel: React.FC<Props> = ({ block = false, readOnly = false }) =
 
       <Modal
         title="MQTT 连接配置"
+        className="dlt645-config-modal"
         open={modalOpen}
         onCancel={() => setModalOpen(false)}
         onOk={() => void handleSubmit()}

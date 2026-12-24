@@ -229,7 +229,7 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
   return <section aria-label="就地调节策略">
     {readStatus}
     {showLocalRuntime && <LocalRuntimeCards info={appliedInfo} unit={unit} cachedVoltage={cachedVoltage} />}
-    <Space orientation="vertical" size={6} style={{ width: '100%', paddingTop: 10, marginTop: showLocalRuntime ? 12 : 0, borderTop: `1px solid ${token.colorBorderSecondary}` }}>
+    <Space orientation="vertical" size={8} style={{ width: '100%', paddingTop: 12, marginTop: showLocalRuntime ? 12 : 0, borderTop: `1px solid ${token.colorBorderSecondary}` }}>
       <Space wrap size={8}>
         <Typography.Text strong>就地调节策略</Typography.Text>
         {(snapshot || draft) && <Button size="small" onClick={openPolicy}>{canEdit ? '配置分时电压' : '查看分时电压'}</Button>}

@@ -289,7 +289,7 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
           },
         },
         { title: '类型', dataIndex: 'kind', width: 100, render: (kind: EntryKind) => entryKinds[kind] },
-        { title: '大小', dataIndex: 'size', width: 120, render: (size: number | null) =>
+        { title: '大小', dataIndex: 'size', width: 120, align: 'right', render: (size: number | null) =>
           size === null ? '—' : <span title={`${size.toLocaleString('zh-CN')} B`}>{formatSize(size)}</span> },
         { title: '修改时间', dataIndex: 'modified_at', width: 180, render: (mtime: number | null) => mtime === null ? '—' : dateFormat.format(mtime * 1000) },
       ]} />

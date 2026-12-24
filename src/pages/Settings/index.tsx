@@ -357,7 +357,7 @@ const Settings: React.FC = () => {
   }, [messageApi, moduleImportMode, moduleImportSelection, selectedImportSections, showImportResult]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
+    <div className="settings-page">
       {contextHolder}
       {modalContextHolder}
 
@@ -383,7 +383,7 @@ const Settings: React.FC = () => {
                 </Descriptions.Item>
               ) : null}
             </Descriptions>
-            <Space wrap style={{ marginTop: 12 }}>
+            <Space wrap style={{ marginTop: 16 }}>
               <Button icon={<FolderOpenOutlined />} onClick={() => void handleOpenRuntimeDirectory('data')}>
                 打开配置目录
               </Button>
@@ -445,6 +445,7 @@ const Settings: React.FC = () => {
       </Card>
 
       <Modal
+        className="config-transfer-modal"
         open={isFullImportModalOpen}
         title="选择导入方式"
         okText="开始导入"
@@ -462,7 +463,7 @@ const Settings: React.FC = () => {
             <Text type="secondary">
               文件包含模块: {formatSectionNames(fullImportSections)}
             </Text>
-            <Text strong>导入方式</Text>
+            <Text strong style={{ font: 'var(--dsp-section-title)' }}>导入方式</Text>
             <Radio.Group
               value={fullImportMode}
               onChange={(event) => setFullImportMode(event.target.value as ConfigImportMode)}
@@ -474,16 +475,9 @@ const Settings: React.FC = () => {
 
                   return (
                     <label key={option.key} style={{ display: 'block', cursor: 'pointer' }}>
-                      <div
-                        style={{
-                          padding: '10px 12px',
-                          border: isSelected ? '1px solid #1677ff' : '1px solid rgba(255, 255, 255, 0.08)',
-                          borderRadius: 8,
-                          background: isSelected ? 'rgba(22, 119, 255, 0.08)' : 'transparent',
-                        }}
-                      >
+                      <div className="config-transfer-option" data-selected={isSelected}>
                         <Radio value={option.key}>{option.label}</Radio>
-                        <div style={{ marginTop: 6, marginLeft: 24 }}>
+                        <div className="config-transfer-description">
                           <Text type="secondary">{option.description}</Text>
                         </div>
                       </div>

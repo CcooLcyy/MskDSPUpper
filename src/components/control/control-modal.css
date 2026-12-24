@@ -23,47 +23,50 @@
 .control-config-modal .control-config-intro {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  margin-bottom: 14px;
-  padding: 10px 12px;
-  border: 1px solid rgba(22, 119, 255, 0.22);
-  border-radius: 6px;
-  background: rgba(22, 119, 255, 0.07);
+  gap: 8px;
+  margin-bottom: 16px;
+  padding: 12px;
+  border-inline-start: 3px solid var(--dsp-accent);
+  border-radius: var(--dsp-radius-lg);
+  background: var(--dsp-surface);
 }
 
 .control-config-modal .control-config-intro__mark {
   flex: 0 0 auto;
-  color: #1677ff;
+  color: var(--dsp-accent);
   font-weight: 600;
 }
 
 .control-config-modal .control-config-intro__text {
-  color: rgba(255, 255, 255, 0.68);
-  font-size: 12px;
-  line-height: 1.6;
+  color: var(--dsp-muted);
+  font: var(--dsp-caption);
 }
 
 .control-config-modal .control-config-section.ant-card {
   margin-bottom: 12px;
-  border-color: rgba(255, 255, 255, 0.1);
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.025);
+  border-color: var(--dsp-divider);
+  border-radius: var(--dsp-radius-lg);
+  background: var(--dsp-surface);
   box-shadow: none;
 }
 
 .control-config-modal .control-config-section:not(.ant-card) {
   margin-bottom: 12px;
-  padding: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.025);
+  padding: 16px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius-lg);
+  background: var(--dsp-surface);
 }
 
 .control-config-modal .control-config-section__heading {
   margin-bottom: 12px;
-  color: rgba(255, 255, 255, 0.88);
-  font-size: 13px;
-  font-weight: 600;
+  color: var(--dsp-text);
+}
+
+.control-config-modal .control-config-section__heading,
+.control-group-modal .control-mappings-inline__heading > .ant-typography,
+.control-group-modal .control-group-members__heading > .ant-typography {
+  font: var(--dsp-section-title);
 }
 
 .control-config-modal .control-config-grid {
@@ -87,23 +90,18 @@
 .control-config-modal .control-allocation-note {
   display: block;
   margin-top: 2px;
-  font-size: 12px;
-  line-height: 1.5;
+  font: var(--dsp-caption);
 }
 
 .control-config-modal .control-config-section .ant-card-head {
-  min-height: 42px;
-  padding: 0 14px;
-  border-bottom-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.025);
-}
-
-.control-config-modal .control-config-section .ant-card-head-title {
-  font-weight: 600;
+  min-height: 44px;
+  padding: 0 16px;
+  border-bottom-color: var(--dsp-divider);
+  background: var(--dsp-surface);
 }
 
 .control-config-modal .control-config-section .ant-card-body {
-  padding: 14px;
+  padding: 16px;
 }
 
 .control-config-modal .control-config-section--members .ant-card-body {
@@ -111,16 +109,15 @@
 }
 
 .control-config-modal .control-config-section--members .ant-card-head {
-  padding-inline: 14px;
+  padding-inline: 16px;
 }
 
 .control-config-modal .control-config-section--members .ant-table-thead > tr > th {
   white-space: nowrap;
-  font-size: 12px;
 }
 
 .control-config-modal .control-config-section--members .ant-table-tbody > tr > td {
-  padding-block: 10px;
+  padding-block: 8px;
 }
 
 .control-config-modal .control-config-section--members .ant-input-number {
@@ -151,10 +148,9 @@
 .control-config-modal .control-form-label-help {
   display: block;
   margin-top: -4px;
-  margin-bottom: 10px;
-  color: rgba(255, 255, 255, 0.45);
-  font-size: 12px;
-  line-height: 1.5;
+  margin-bottom: 8px;
+  color: var(--dsp-muted);
+  font: var(--dsp-caption);
 }
 
 .control-config-modal .control-config-advanced {
@@ -195,15 +191,16 @@
   min-width: 0;
 }
 
-.agc-member-editor__section-title {
+.agc-member-editor__section-title.ant-typography {
   display: block;
+  font: var(--dsp-section-title);
   margin-bottom: 12px;
 }
 
-.agc-member-editor__note {
+.agc-member-editor__note.ant-typography {
   display: block;
   margin-block: 8px 16px;
-  font-size: 12px;
+  font: var(--dsp-caption);
 }
 
 .agc-member-editor__advanced {
@@ -216,16 +213,16 @@
 }
 
 .agc-member-editor__routes {
-  padding: 12px 14px;
+  padding: 12px 16px;
   margin-bottom: 16px;
-  border-radius: 6px;
-  background: rgba(22, 119, 255, 0.07);
-  font-size: 12px;
-  line-height: 1.8;
+  border-radius: var(--dsp-radius-lg);
+  background: var(--dsp-surface);
+  font: var(--dsp-caption);
   overflow-wrap: anywhere;
 }
 
 .agc-member-modal__footer {
+  flex-wrap: wrap;
   text-align: left;
 }
 
@@ -238,7 +235,7 @@
   position: sticky;
   top: -16px;
   z-index: 2;
-  background: #333333;
+  background: var(--dsp-raised);
 }
 
 .control-group-modal .control-group-tabs .ant-tabs-tabpane {
@@ -262,7 +259,7 @@
 
 .control-group-modal .control-group-member {
   padding: 16px 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  border-bottom: 1px solid var(--dsp-divider);
   min-width: 0;
 }
 
@@ -272,7 +269,8 @@
   align-items: center;
   gap: 8px 24px;
   margin-bottom: 12px;
-  color: #aaaaaa;
+  color: var(--dsp-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .control-group-modal .control-group-member__weight {

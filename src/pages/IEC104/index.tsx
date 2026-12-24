@@ -2867,6 +2867,7 @@ const IEC104: React.FC = () => {
     const realtimeValueColumn = {
       title: selectedSlaveStation ? '上送值预览' : '实时值',
       key: 'realtime_value',
+      align: 'right' as const,
       width: 160,
       render: (_value: unknown, record: Iec104Point) => {
         const display = resolveIec104RuntimeDisplay(
@@ -2998,6 +2999,7 @@ const IEC104: React.FC = () => {
         title: 'Scale',
         dataIndex: 'scale_decimal',
         key: 'scale',
+        align: 'right' as const,
         width: 100,
         render: (_value: string, record: Iec104Point) =>
           formatDecimalDisplay(resolveIec104PointDecimalText(record, 'scale')),
@@ -3006,6 +3008,7 @@ const IEC104: React.FC = () => {
         title: 'Offset',
         dataIndex: 'offset_decimal',
         key: 'offset',
+        align: 'right' as const,
         width: 100,
         render: (_value: string, record: Iec104Point) =>
           formatDecimalDisplay(resolveIec104PointDecimalText(record, 'offset')),
@@ -3014,6 +3017,7 @@ const IEC104: React.FC = () => {
         title: 'Deadband',
         dataIndex: 'deadband_decimal',
         key: 'deadband',
+        align: 'right' as const,
         width: 110,
         render: (_value: string, record: Iec104Point) =>
           formatDecimalDisplay(resolveIec104PointDecimalText(record, 'deadband')),
@@ -3574,6 +3578,7 @@ const IEC104: React.FC = () => {
         open={simulationModalOpen}
         footer={null}
         width={900}
+        className="iec104-config-modal"
         onCancel={() => setSimulationModalOpen(false)}
       >
         {listReadError}
@@ -3664,7 +3669,7 @@ const IEC104: React.FC = () => {
           columns={[
             { title: 'Tag', dataIndex: 'tag', key: 'tag' },
             { title: '类型', dataIndex: 'point_type', key: 'point_type', render: (value: number) => POINT_TYPE_LABELS[value] ?? value },
-            { title: '模拟值', key: 'value', render: (_: unknown, record: Iec104SimulationSnapshot['points'][number]) => record.point_type === 2 ? (record.bool_value ? 'true' : 'false') : record.double_value == null ? '-' : formatAutoRealtimeNumber(record.double_value) },
+            { title: '模拟值', key: 'value', align: 'right', render: (_: unknown, record: Iec104SimulationSnapshot['points'][number]) => record.point_type === 2 ? (record.bool_value ? 'true' : 'false') : record.double_value == null ? '-' : formatAutoRealtimeNumber(record.double_value) },
             { title: '品质', dataIndex: 'quality', key: 'quality', render: (value: number) => value === 0 ? '良好' : `0x${value.toString(16).toUpperCase()}` },
           ]}
           locale={{ emptyText: simulationReadBlocked || !selectedSlaveStation ? '模拟值待确认' : '尚未生成模拟值' }}

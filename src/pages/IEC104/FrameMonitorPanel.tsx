@@ -74,6 +74,7 @@ function FrameDetailsDialog({ row, onClose, onCopy }: {
       open={row !== null}
       onCancel={onClose}
       width={740}
+      className="iec104-config-modal"
       footer={<Button onClick={onClose}>关闭</Button>}
     >
       {row && details && (
@@ -101,7 +102,7 @@ function FrameDetailsDialog({ row, onClose, onCopy }: {
             <Table
               columns={[
                 { title: '信息对象地址 (IOA)', dataIndex: 'ioa', width: 165 },
-                { title: '值', dataIndex: 'value' },
+                { title: '值', dataIndex: 'value', align: 'right' },
                 { title: '品质 / 限定词 / 时标', dataIndex: 'descriptor' },
               ]}
               dataSource={objects}

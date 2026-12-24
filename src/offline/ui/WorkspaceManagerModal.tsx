@@ -216,8 +216,8 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
       dataIndex: 'file_name',
       key: 'file_name',
       render: (fileName: string, record) => (
-        <Space size={8}>
-          <Text strong>{fileName}</Text>
+        <Space size={8} wrap>
+          <Text strong style={{ overflowWrap: 'anywhere' }}>{fileName}</Text>
           {record.file_path === workspaceFilePath ? <Tag color="gold">当前</Tag> : null}
         </Space>
       ),
@@ -234,6 +234,7 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
       dataIndex: 'size_bytes',
       key: 'size_bytes',
       width: 100,
+      align: 'right',
       render: (value: number) => <Text type="secondary">{formatSize(value)}</Text>,
     },
     {
@@ -262,11 +263,11 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
   return (
     <Modal open={isOpen} title="离线工作区" width={760} onCancel={onClose} footer={null}>
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
-        <div>
+        <div style={{ overflowWrap: 'anywhere' }}>
           <Text type="secondary">当前工作区：</Text>
           <Text strong>{workspace?.workspace_name ?? '未打开'}</Text>
-          <div>
-            <Text type="secondary" style={{ fontSize: 12 }}>
+          <div style={{ marginTop: 4 }}>
+            <Text type="secondary" style={{ fontFamily: 'var(--dsp-mono)', fontSize: 12, lineHeight: '16px' }}>
               {workspaceFilePath ?? '尚未保存到文件'}
             </Text>
           </div>
@@ -294,6 +295,7 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
           size="small"
           columns={columns}
           dataSource={files}
+          scroll={{ x: 620 }}
           loading={loading}
           pagination={false}
           locale={{ emptyText: '工作区目录下暂无文件' }}

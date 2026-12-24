@@ -43,6 +43,7 @@ export default function ManualSimulationEditor({ connName, points, snapshot, loa
   return (
     <Modal
       open title={`手动选点模拟 · ${connName}`} width={920}
+      className="iec104-config-modal"
       okText="保存模拟值" cancelText="取消" confirmLoading={loading}
       cancelButtonProps={{ disabled: loading }} closable={!loading} maskClosable={!loading}
       keyboard={!loading} onCancel={onCancel} onOk={() => void save()}

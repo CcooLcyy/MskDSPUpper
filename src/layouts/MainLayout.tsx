@@ -277,24 +277,9 @@ const MainLayout: React.FC = () => {
         }}
         width={200}
         className="main-layout-sider"
-        style={{ borderRight: '1px solid #3e3e42' }}
       >
-        <div
-          style={{
-            height: 48,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: collapsed ? 'center' : 'flex-start',
-            padding: collapsed ? 0 : '0 16px',
-            borderBottom: '1px solid #3e3e42',
-          }}
-        >
-          <Text
-            strong
-            style={{ color: '#fff', fontSize: collapsed ? 14 : 16, whiteSpace: 'nowrap' }}
-          >
-            {collapsed ? 'DSP' : 'MskDSP 控制台'}
-          </Text>
+        <div className="main-layout-brand">
+          <Text strong>{collapsed ? 'DSP' : 'MskDSP 控制台'}</Text>
         </div>
         <div className="main-layout-sider-menu-wrap">
           <Menu
@@ -315,19 +300,15 @@ const MainLayout: React.FC = () => {
         </div>
       </Sider>
       <Layout style={{ minWidth: 0, minHeight: 0 }}>
-        <Header
-          style={{
-            padding: '0 24px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            borderBottom: '1px solid #3e3e42',
-            height: 48,
-          }}
-        >
+        <Header className="main-layout-header">
           <div className={`protocol-header-main${suppressHeaderTitle ? ' is-protocol' : ''}`}>
             {!suppressHeaderTitle ? (
-              <Text strong className="protocol-header-title-text">
+              <Text
+                strong
+                className={`protocol-header-title-text${isSecurityPage ? ' is-location' : ''}`}
+                role={isSecurityPage ? undefined : 'heading'}
+                aria-level={isSecurityPage ? undefined : 1}
+              >
                 {isSecurityPage ? `纵密 · ${currentLabel}` : currentLabel}
               </Text>
             ) : null}
@@ -336,7 +317,7 @@ const MainLayout: React.FC = () => {
             {isDataBusPage ? <DataBusHeaderViewSwitcher /> : null}
             {isSoftwareUpdatePage ? <SoftwareUpdateHeaderViewSwitcher /> : null}
           </div>
-          <Space size={12} align="center">
+          <Space className="main-layout-header-actions" size={12} align="center">
             <LowerUpdateDeploymentHeader />
             <OfflineModeControls />
             <PlatformAccountControl />

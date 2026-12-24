@@ -1,0 +1,32 @@
+.ant-list-item.control-group-row {
+  padding: 8px 16px !important;
+  overflow-wrap: anywhere;
+}
+
+.control-group-row[aria-disabled="false"]:hover {
+  background: var(--dsp-hover);
+}
+
+.ant-list-item.control-group-row.is-active {
+  background: var(--dsp-selected);
+  box-shadow: inset 3px 0 var(--dsp-accent);
+}
+
+.control-group-row__heading {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.control-group-row :is(.ant-space, .ant-space-item) {
+  min-width: 0;
+}
+
+.control-group-row__heading > .ant-space-item:last-child {
+  flex: 0 0 auto;
+}
+
+.control-group-row__summary.ant-typography {
+  display: block;
+  font: var(--dsp-caption);
+  font-variant-numeric: tabular-nums;
+}

@@ -291,7 +291,7 @@ const ModuleOps: React.FC = () => {
         const info = getRunningInfo(record.module_name);
 
         return info ? (
-          <Text code style={{ fontSize: 12 }}>
+          <Text code>
             {info.outer_grpc_server}
           </Text>
         ) : (

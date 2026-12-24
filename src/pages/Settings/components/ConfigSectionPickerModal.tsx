@@ -2,6 +2,7 @@ import React from 'react';
 import { Button, Checkbox, Divider, Modal, Radio, Space, Typography } from 'antd';
 import type { ConfigExportSectionId } from '../../../adapters';
 import type { ConfigImportMode, ConfigImportModeOption, ConfigSectionOption } from '../../../utils/config-export';
+import '../config-transfer.css';
 
 const { Text } = Typography;
 
@@ -56,16 +57,9 @@ function renderImportModeOption(
 
   return (
     <label key={option.key} style={{ display: 'block', cursor: 'pointer' }}>
-      <div
-        style={{
-          padding: '10px 12px',
-          border: isSelected ? '1px solid #1677ff' : '1px solid rgba(255, 255, 255, 0.08)',
-          borderRadius: 8,
-          background: isSelected ? 'rgba(22, 119, 255, 0.08)' : 'transparent',
-        }}
-      >
+      <div className="config-transfer-option" data-selected={isSelected}>
         <Radio value={option.key}>{option.label}</Radio>
-        <div style={{ marginTop: 6, marginLeft: 24 }}>
+        <div className="config-transfer-description">
           <Text type="secondary">{option.description}</Text>
         </div>
       </div>
@@ -101,6 +95,7 @@ const ConfigSectionPickerModal: React.FC<ConfigSectionPickerModalProps> = ({
 
   return (
     <Modal
+      className="config-transfer-modal"
       open={open}
       title={title}
       okText={confirmText}
@@ -115,7 +110,7 @@ const ConfigSectionPickerModal: React.FC<ConfigSectionPickerModalProps> = ({
         style={{
           display: 'flex',
           flexWrap: 'wrap',
-          gap: 20,
+          gap: 16,
           alignItems: 'flex-start',
         }}
       >
@@ -127,7 +122,7 @@ const ConfigSectionPickerModal: React.FC<ConfigSectionPickerModalProps> = ({
               maxWidth: '100%',
             }}
           >
-            <Text strong style={{ display: 'block', marginBottom: 10 }}>
+            <Text strong className="config-transfer-heading">
               {importModeTitle ?? '导入方式'}
             </Text>
             <Radio.Group
@@ -175,24 +170,21 @@ const ConfigSectionPickerModal: React.FC<ConfigSectionPickerModalProps> = ({
                 {groupedOptions.map((group, groupIndex) => (
                   <div key={group.key}>
                     {groupIndex > 0 ? <Divider style={{ margin: '4px 0 12px' }} /> : null}
-                    <Text strong style={{ display: 'block', marginBottom: 10 }}>
+                    <Text strong className="config-transfer-heading">
                       {group.label}
                     </Text>
                     <Space direction="vertical" size={12} style={{ width: '100%' }}>
                       {group.items.map((option) => (
                         <div
                           key={option.key}
-                          style={{
-                            padding: '10px 12px',
-                            border: '1px solid rgba(255, 255, 255, 0.08)',
-                            borderRadius: 8,
-                            opacity: option.disabled ? 0.55 : 1,
-                          }}
+                          className="config-transfer-option"
+                          data-selected={selectedKeys.includes(option.key) && !option.disabled}
+                          data-disabled={option.disabled}
                         >
                           <Checkbox value={option.key} disabled={option.disabled}>
                             {option.label}
                           </Checkbox>
-                          <div style={{ marginTop: 6, marginLeft: 24 }}>
+                          <div className="config-transfer-description">
                             <Text type="secondary">{option.description}</Text>
                           </div>
                         </div>

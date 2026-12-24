@@ -85,8 +85,8 @@ export function PlatformLogin() {
             okText: '退出并更换账号', cancelText: '取消',
             onOk: async () => { form.setFieldValue('password', ''); await controller.logout(); },
           });
-        }}>退出并更换账号</Button>} style={{ marginBottom: 18 }} /> : null}
-        {desktop && snapshot.error ? <Alert type="error" showIcon title={snapshot.error} style={{ marginBottom: 18 }} /> : null}
+        }}>退出并更换账号</Button>} style={{ marginBottom: 16 }} /> : null}
+        {desktop && snapshot.error ? <Alert type="error" showIcon title={snapshot.error} style={{ marginBottom: 16 }} /> : null}
         {snapshot.phase === 'initialization_failed' ? (
           <Space wrap>
             <Button type="primary" onClick={() => { void controller.retryInitialization(); }}>重试加载配置</Button>
@@ -99,12 +99,12 @@ export function PlatformLogin() {
             void request;
           }}>
             <Form.Item name="username" label="账号" rules={[{ required: true, whitespace: true, message: '请输入平台账号' }]}>
-              <Input prefix={<UserOutlined />} autoComplete="username" placeholder="平台账号" size="large" readOnly={!!snapshot.owner} autoFocus={!snapshot.owner} />
+              <Input prefix={<UserOutlined />} autoComplete="username" placeholder="平台账号" readOnly={!!snapshot.owner} autoFocus={!snapshot.owner} />
             </Form.Item>
             <Form.Item name="password" label="密码" rules={[{ required: true, message: '请输入密码' }]}>
-              <Input.Password prefix={<LockOutlined />} autoComplete="current-password" placeholder="请输入密码" size="large" autoFocus={!!snapshot.owner} onChange={() => { passwordEdited.current = true; }} />
+              <Input.Password prefix={<LockOutlined />} autoComplete="current-password" placeholder="请输入密码" autoFocus={!!snapshot.owner} onChange={() => { passwordEdited.current = true; }} />
             </Form.Item>
-            <Space wrap size={24} style={{ marginBottom: 20 }}>
+            <Space wrap size={24} style={{ marginBottom: 16 }}>
               <Form.Item name="remember_password" valuePropName="checked" style={{ marginBottom: 0 }}>
                 <Checkbox onChange={event => { if (!event.target.checked) void forgetPassword(); }}>记住密码</Checkbox>
               </Form.Item>
@@ -112,7 +112,7 @@ export function PlatformLogin() {
                 <Checkbox onChange={event => { if (event.target.checked) form.setFieldValue('remember_password', true); }}>下次自动登录</Checkbox>
               </Form.Item>
             </Space>
-            <Button type="primary" htmlType="submit" block size="large" loading={busy}>
+            <Button type="primary" htmlType="submit" block loading={busy}>
               {snapshot.endingSession ? '正在退出登录' : snapshot.phase === 'booting' ? '正在读取登录设置' : snapshot.phase === 'initializing' ? '正在加载工作台' : snapshot.phase === 'authenticating' ? '正在验证账号' : '登录'}
             </Button>
           </Form>

@@ -18,7 +18,7 @@
       body {
         overflow: hidden;
         color-scheme: dark;
-        font-family: "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+        font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
       }
 
       #boot-splash {
@@ -28,11 +28,9 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 14px;
-        background:
-          radial-gradient(circle at top, rgba(0, 122, 204, 0.22), transparent 42%),
-          #1e1e1e;
-        color: #d7dde5;
+        gap: 16px;
+        background: #1e1e1e;
+        color: #ffffff;
         z-index: 9999;
         transition: opacity 160ms ease;
       }
@@ -47,25 +45,31 @@
         height: 28px;
         border-radius: 50%;
         border: 3px solid rgba(255, 255, 255, 0.15);
-        border-top-color: #007acc;
+        border-top-color: #79c0ff;
         animation: boot-spin 0.9s linear infinite;
       }
 
       .boot-splash__title {
-        font-size: 18px;
+        font-size: 20px;
+        line-height: 26px;
         font-weight: 600;
-        letter-spacing: 0.04em;
       }
 
       .boot-splash__desc {
-        font-size: 13px;
-        color: #9aa4af;
+        font-size: 14px;
+        line-height: 20px;
+        color: #aaaaaa;
       }
 
       @keyframes boot-spin {
         to {
           transform: rotate(360deg);
         }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .boot-splash__spinner { animation: none; }
+        #boot-splash { transition: none; }
       }
     </style>
   </head>

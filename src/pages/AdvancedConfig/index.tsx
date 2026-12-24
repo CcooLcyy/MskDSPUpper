@@ -1702,6 +1702,7 @@ const AdvancedConfigPage: React.FC = () => {
         </Card>
 
         <Modal
+          className="advanced-config-download"
           open={isDownloadModalOpen}
           title="下载到上位机"
           okText={isDownloadTaskActive ? '后台运行' : '完成'}
@@ -1723,7 +1724,9 @@ const AdvancedConfigPage: React.FC = () => {
               <Descriptions.Item label="校验状态">
                 <Tag color={getDownloadStageTagColor(autoDownloadProgress?.stage ?? downloadStage)}>{getDownloadStageLabel(autoDownloadProgress?.stage ?? downloadStage)}</Tag>
               </Descriptions.Item>
-              <Descriptions.Item label="实际 SHA256">{downloadedPackageSha256}</Descriptions.Item>
+              <Descriptions.Item label="实际 SHA256">
+                <span className="advanced-config-hash">{downloadedPackageSha256}</span>
+              </Descriptions.Item>
             </Descriptions>
             <Progress
               percent={autoDownloadProgress?.percent ?? downloadModalProgress}

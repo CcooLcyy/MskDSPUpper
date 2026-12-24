@@ -1,0 +1,52 @@
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--dsp-page-padding);
+  min-width: 0;
+  padding: var(--dsp-page-padding);
+  background: var(--dsp-bg);
+}
+
+.settings-page .ant-descriptions-item-label {
+  width: 128px;
+  white-space: nowrap;
+}
+
+.settings-page .ant-typography code,
+.config-transfer-modal .ant-typography code {
+  font-family: var(--dsp-mono);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.config-transfer-modal .ant-typography {
+  overflow-wrap: anywhere;
+}
+
+.config-transfer-heading.ant-typography {
+  display: block;
+  margin-bottom: 12px;
+  font: var(--dsp-section-title);
+}
+
+.config-transfer-option {
+  padding: 12px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius-lg);
+  background: var(--dsp-nav);
+}
+
+.config-transfer-option[data-selected='true'] {
+  border-color: var(--dsp-accent);
+  background: var(--dsp-selected);
+}
+
+.config-transfer-option[data-disabled='true'] {
+  background: var(--dsp-surface);
+  color: var(--dsp-muted);
+}
+
+.config-transfer-description {
+  margin: 4px 0 0 24px;
+}

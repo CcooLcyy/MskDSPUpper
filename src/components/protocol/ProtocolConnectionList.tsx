@@ -99,13 +99,14 @@ function ProtocolConnectionList<T extends ProtocolConnectionListItemBase>({
             const itemActionsDisabled = actionsDisabled || getItemActionsDisabled(item);
 
             return (
-              <List.Item key={connName} style={{ padding: '4px 0', borderBlockEnd: 'none' }}>
+              <List.Item key={connName} style={{ borderBlockEnd: 'none' }}>
                 <div
                   className={`protocol-connection-item${isSelected ? ' is-selected' : ''}`}
                 >
                   <div
                     className="protocol-connection-item-main"
                     role="button"
+                    aria-current={isSelected || undefined}
                     tabIndex={actionsDisabled ? -1 : 0}
                     aria-disabled={actionsDisabled}
                     onClick={() => {
@@ -130,24 +131,23 @@ function ProtocolConnectionList<T extends ProtocolConnectionListItemBase>({
                             height: 8,
                             borderRadius: '50%',
                             background: stateColor,
-                            boxShadow: `0 0 10px ${stateColor}`,
                             flexShrink: 0,
                           }}
                         />
                       </Tooltip>
                       <div style={{ minWidth: 0 }}>
-                        <Text strong style={{ display: 'block', color: '#fff' }} ellipsis>
+                        <Text strong style={{ display: 'block' }} ellipsis>
                           {connName}
                         </Text>
                         {getDescription || getStateLabel ? (
-                          <Text type="secondary" style={{ display: 'block', fontSize: 12 }} ellipsis>
+                          <Text type="secondary" className="protocol-connection-description" ellipsis>
                             {getDescription?.(item) ?? getStateLabel?.(item)}
                           </Text>
                         ) : null}
                       </div>
                     </Space>
                   </div>
-                  <Space size={2} className="protocol-connection-item-actions">
+                  <Space size={4} className="protocol-connection-item-actions">
                     {onCopy ? (
                       <Tooltip title="复制连接">
                         <Button

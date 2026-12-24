@@ -8,10 +8,11 @@ export function PlatformAccountControl() {
   const status = snapshot.phase === 'authenticated' ? snapshot.status : null;
   const online = status?.connection_state === 'online';
   if (!status?.authenticated) return null;
+  const accountName = status.display_name || status.username || '平台账号';
   return (
-    <Space size={8} style={{ flexShrink: 0 }}>
+    <Space size={8} className="platform-account">
       <Tooltip title={status?.message || (online ? '平台在线' : '平台正在重连，会话到期前可继续本地配置')}>
-        <Badge status={online ? 'success' : 'warning'} text={<Typography.Text style={{ fontSize: 13 }}>{status?.display_name || status?.username || '平台账号'}</Typography.Text>} />
+        <Badge status={online ? 'success' : 'warning'} text={<Typography.Text className="platform-account-name" title={accountName}>{accountName}</Typography.Text>} />
       </Tooltip>
       {status.role && <Tag style={{ marginInlineEnd: 0 }}>{status.role === 'admin' ? '管理员' : '运维人员'}</Tag>}
       <Button size="small" type="text" icon={<LogoutOutlined />} onClick={() => {

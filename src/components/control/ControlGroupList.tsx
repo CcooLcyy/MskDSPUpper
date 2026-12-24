@@ -1,6 +1,7 @@
 import React from 'react';
 import { Button, Card, List, Space, Tag, Typography } from 'antd';
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import './control-group-list.css';
 
 const { Text } = Typography;
 
@@ -60,17 +61,14 @@ const ControlGroupList: React.FC<ControlGroupListProps> = ({
           const isActive = item.name === selectedName;
           return (
             <List.Item
+              className={isActive ? 'control-group-row is-active' : 'control-group-row'}
               aria-disabled={!ready}
               onClick={() => { if (ready) onSelect(item.name); }}
-              style={{
-                cursor: ready ? 'pointer' : 'default',
-                padding: '8px 16px',
-                background: isActive ? '#37373d' : 'transparent',
-              }}
+              style={{ cursor: ready ? 'pointer' : 'default' }}
             >
               <Space direction="vertical" size={4} style={{ width: '100%' }}>
-                <Space size={10} style={{ width: '100%', justifyContent: 'space-between' }}>
-                  <Space size={10}>
+                <Space size={8} className="control-group-row__heading">
+                  <Space size={8}>
                     <span
                       style={{
                         display: 'inline-block',
@@ -80,13 +78,13 @@ const ControlGroupList: React.FC<ControlGroupListProps> = ({
                         background: item.stateColor,
                       }}
                     />
-                    <Text style={{ color: '#fff' }}>{item.name}</Text>
+                    <Text>{item.name}</Text>
                   </Space>
                   <Tag color={item.stateTagColor} style={{ marginInlineEnd: 0 }}>
                     {item.stateLabel}
                   </Tag>
                 </Space>
-                <Text type="secondary" style={{ fontSize: 12 }}>
+                <Text type="secondary" className="control-group-row__summary">
                   conn_id={item.connId} | {item.commandMode} | 成员 {item.memberCount} | 默认点 {item.defaultPointCount}
                 </Text>
               </Space>
@@ -95,7 +93,7 @@ const ControlGroupList: React.FC<ControlGroupListProps> = ({
         }}
       />
     </div>
-    {ready && <div style={{ padding: '8px 12px', borderTop: '1px solid #3e3e42' }}>
+    {ready && <div style={{ padding: '8px 12px', borderTop: '1px solid var(--dsp-divider)' }}>
       <Button block icon={<PlusOutlined />} onClick={onCreate}>
         + 新增控制组
       </Button>

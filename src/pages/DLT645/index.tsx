@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Col, Form, Input, InputNumber, message, Modal, Row, Select, Space, Switch, Tag } from 'antd';
+import { Alert, Button, Col, Form, Input, InputNumber, message, Modal, Row, Select, Space, Switch, Tag } from 'antd';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
@@ -7,6 +7,7 @@ import { useProtocolLinks } from '../../components/protocol/use-protocol-links';
 import { useFormDraft } from '../../drafts/use-form-draft';
 import type { Dlt645LinkConfig, Dlt645Point, Dlt645Block, Dlt645BlockItem } from '../../adapters';
 import ProtocolConnectionList from '../../components/protocol/ProtocolConnectionList';
+import UnavailableLogPanel from '../../components/protocol/UnavailableLogPanel';
 import ResizableSplit from '../../components/layout/ResizableSplit';
 import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import { normalizeProtocolView, PROTOCOL_VIEW_QUERY_KEY } from '../../components/protocol/protocol-view';
@@ -1530,18 +1531,7 @@ const DLT645: React.FC = () => {
           </ProtocolReadBoundary>
         </ResizableSplit>
       ) : (
-        <Card title="报文日志" size="small" bordered className="protocol-log-card">
-          <div className="protocol-log-scroll">
-            <div className="protocol-log-console">
-              <div>
-                <span style={{ color: '#007acc' }}>[TX]</span>
-                {' '}
-                --:--:--.--- - 报文日志 — 接入实时数据后渲染
-              </div>
-              <div className="protocol-log-line--hint">等待链路启动后显示报文收发记录...</div>
-            </div>
-          </div>
-        </Card>
+        <UnavailableLogPanel title="报文日志" source="DLT645" />
       )}
       </ProtocolReadBoundary>
 

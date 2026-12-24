@@ -175,7 +175,7 @@ const PointTable: React.FC<Props> = ({
       render: renderTag,
     };
     const diColumn = { title: 'DI', dataIndex: 'di', key: 'di', width: 120, fixed: 'left' as const };
-    const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80 };
+    const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80, align: 'right' as const };
     const bitPositionColumn = {
       title: '遥信解析',
       key: 'bit_position',
@@ -200,6 +200,7 @@ const PointTable: React.FC<Props> = ({
       title: '缩放系数',
       dataIndex: 'scale_decimal',
       key: 'scale',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: Dlt645Point) =>
         formatDecimalDisplay(resolveDlt645EngineeringDecimalText(record, 'scale')),
@@ -208,6 +209,7 @@ const PointTable: React.FC<Props> = ({
       title: '偏移量',
       dataIndex: 'offset_decimal',
       key: 'offset',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: Dlt645Point) =>
         formatDecimalDisplay(resolveDlt645EngineeringDecimalText(record, 'offset')),
@@ -216,6 +218,7 @@ const PointTable: React.FC<Props> = ({
       title: '死区',
       dataIndex: 'deadband_decimal',
       key: 'deadband',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: Dlt645Point) =>
         formatDecimalDisplay(resolveDlt645EngineeringDecimalText(record, 'deadband')),
@@ -223,6 +226,7 @@ const PointTable: React.FC<Props> = ({
     const realtimeValueColumn = {
       title: '实时值',
       key: 'realtime_value',
+      align: 'right' as const,
       width: 160,
       render: (_value: unknown, record: Dlt645Point) => renderRealtimeValue(record.tag),
     };
@@ -318,7 +322,7 @@ const PointTable: React.FC<Props> = ({
       fixed: 'left' as const,
       render: renderTag,
     };
-    const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80 };
+    const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80, align: 'right' as const };
     const bitPositionColumn = {
       title: '位解析',
       key: 'bit_position',
@@ -343,6 +347,7 @@ const PointTable: React.FC<Props> = ({
       title: '缩放系数',
       dataIndex: 'scale_decimal',
       key: 'scale',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: Dlt645BlockItem) =>
         formatDecimalDisplay(resolveDlt645EngineeringDecimalText(record, 'scale')),
@@ -351,6 +356,7 @@ const PointTable: React.FC<Props> = ({
       title: '偏移量',
       dataIndex: 'offset_decimal',
       key: 'offset',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: Dlt645BlockItem) =>
         formatDecimalDisplay(resolveDlt645EngineeringDecimalText(record, 'offset')),
@@ -359,6 +365,7 @@ const PointTable: React.FC<Props> = ({
       title: '死区',
       dataIndex: 'deadband_decimal',
       key: 'deadband',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: Dlt645BlockItem) =>
         formatDecimalDisplay(resolveDlt645EngineeringDecimalText(record, 'deadband')),
@@ -366,6 +373,7 @@ const PointTable: React.FC<Props> = ({
     const realtimeValueColumn = {
       title: '实时值',
       key: 'realtime_value',
+      align: 'right' as const,
       width: 160,
       render: (_value: unknown, record: Dlt645BlockItem) => renderRealtimeValue(record.tag),
     };
@@ -405,10 +413,11 @@ const PointTable: React.FC<Props> = ({
       fixed: 'left' as const,
       render: (value: string) => <Text strong>{value}</Text>,
     };
-    const dataLengthColumn = { title: '块数据长度', dataIndex: 'block_data_len', key: 'block_data_len', width: 100 };
+    const dataLengthColumn = { title: '块数据长度', dataIndex: 'block_data_len', key: 'block_data_len', width: 100, align: 'right' as const };
     const itemsCountColumn = {
       title: '子项数量',
       key: 'items_count',
+      align: 'right' as const,
       width: 80,
       render: (_value: unknown, record: Dlt645Block) => record.items.length,
     };

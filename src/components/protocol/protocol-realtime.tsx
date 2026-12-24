@@ -364,16 +364,9 @@ function renderProtocolRealtimeCell(
   revision: number | null | undefined,
   options?: { monospace?: boolean },
 ): React.ReactNode {
-  const classNames = ['protocol-realtime-cell'];
-  if (revision != null && revision > 0) {
-    classNames.push('protocol-realtime-cell--pulse');
-  }
-  if (options?.monospace) {
-    classNames.push('protocol-realtime-cell--mono');
-  }
-
+  const className = options?.monospace ? 'protocol-realtime-cell protocol-realtime-cell--mono' : 'protocol-realtime-cell';
   return (
-    <span key={`protocol-realtime-${revision ?? 0}`} className={classNames.join(' ')}>
+    <span key={`protocol-realtime-${revision ?? 0}`} className={className}>
       {content}
     </span>
   );
@@ -419,9 +412,7 @@ export function renderProtocolRealtimeTimestampCell(
   }
 
   return renderProtocolRealtimeCell(
-    <Text style={{ fontFamily: '"Consolas", monospace', fontSize: 12 }}>
-      {formatProtocolRealtimeTimestamp(update.ts_ms)}
-    </Text>,
+    formatProtocolRealtimeTimestamp(update.ts_ms),
     revision,
     { monospace: true },
   );

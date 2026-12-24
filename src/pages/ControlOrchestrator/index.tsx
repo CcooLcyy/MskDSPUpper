@@ -671,7 +671,7 @@ const ControlOrchestratorPage: React.FC = () => {
   const pendingNotice = pendingBinding && <Alert type="error" showIcon title={`编排“${pendingBinding.config.sequence_name}”已保存，自动路由未同步`} description={<><div>{pendingBinding.reason}</div><div>可重试路由同步，或编辑本编排修正触发源点及目标后重新保存。重试仅同步已保存的配置，当前草稿需重新保存。恢复前不能执行或删除编排。</div></>} action={<Button loading={retrying} disabled={!listReady || (busy && !retrying)} onClick={() => void retryBinding()}>重试路由同步</Button>} />;
   const columns: ColumnsType<ControlOrchestratorWorkflowConfig> = [
     { title: '编排名称', dataIndex: 'sequence_name', render: (value: string) => <Text strong>{value}</Text> },
-    { title: '步骤数', render: (_, record) => <Tag>{record.steps.length}</Tag> },
+    { title: '步骤数', align: 'right', render: (_, record) => record.steps.length },
     { title: '触发方式', render: (_, record) => record.trigger ? '源点自动触发／手工执行' : '仅手工执行' },
     { title: '步骤摘要', render: (_, record) => record.steps.map((step) => step.step_name).join(' → ') },
   ];
@@ -695,7 +695,7 @@ const ControlOrchestratorPage: React.FC = () => {
       <Button icon={<PlayCircleOutlined aria-hidden="true" />} loading={executing} disabled={!selected || formLocked || Boolean(pendingBinding)} onClick={execute}>{executing ? '执行中' : '执行'}</Button>
       <Button icon={<ReloadOutlined aria-hidden="true" />} loading={loading} disabled={busy || loading} onClick={() => void refresh()}>刷新</Button>
     </Space></Card>
-    <Card className="orchestrator-list" size="small" title="控制编排">
+    <Card className="orchestrator-list" size="small" title="编排列表">
       {listReadState}
       {(listReady || configs.length > 0) && <Table rowKey="sequence_name" size="small" dataSource={configs} columns={columns} locale={{ emptyText: '暂无编排，请新建编排' }}
         rowClassName={(record) => record.sequence_name === selectedName ? 'orchestrator-selected-row' : ''}

@@ -181,7 +181,7 @@ export function Iec104BatchRouteModal({
     { title: '顺序', key: 'position', width: 90, render: (_, { position }) => position + 1 },
     {
       title: '源连接', key: 'connection', ellipsis: true,
-      render: (_, { connection, position }) => <Space size={6}>
+      render: (_, { connection, position }) => <Space size={8}>
         <span>{connectionLabel(connection)}</span>
         {position === 0 && <Tag>样板</Tag>}
       </Space>,

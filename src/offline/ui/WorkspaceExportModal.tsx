@@ -165,7 +165,17 @@ const WorkspaceExportModal: React.FC<WorkspaceExportModalProps> = ({ open, onClo
         footer={<Button type="primary" onClick={handleClose}>关闭</Button>}
       >
         <Paragraph copyable={{ text: deliveryText, tooltips: ['复制交付提示', '已复制'] }}>
-          <pre style={{ whiteSpace: 'pre-wrap', margin: 0, fontSize: 12 }}>{deliveryText}</pre>
+          <pre style={{
+            margin: 0,
+            padding: 12,
+            borderRadius: 'var(--dsp-radius)',
+            background: 'var(--dsp-bg)',
+            fontFamily: 'var(--dsp-mono)',
+            fontSize: 14,
+            lineHeight: '20px',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+          }}>{deliveryText}</pre>
         </Paragraph>
       </Modal>
     );
@@ -192,7 +202,7 @@ const WorkspaceExportModal: React.FC<WorkspaceExportModalProps> = ({ open, onClo
           void handleExport();
         }}
       >
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+        <Space direction="vertical" size={16} style={{ width: '100%', overflowWrap: 'anywhere' }}>
           <Space size={8}>
             <Tag color={errors.length > 0 ? 'red' : 'green'}>错误 {errors.length}</Tag>
             <Tag color={warnings.length > 0 ? 'gold' : 'default'}>提醒 {warnings.length}</Tag>
@@ -205,7 +215,7 @@ const WorkspaceExportModal: React.FC<WorkspaceExportModalProps> = ({ open, onClo
           {errors.length > 0 ? (
             <div>
               <Text strong>阻断问题（必须先修正）</Text>
-              <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>
+              <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>
                 {errors.map((issue, index) => (
                   <li key={`${issue.code}-${index}`}>
                     <Text type="danger">{issue.message}</Text>
@@ -218,7 +228,7 @@ const WorkspaceExportModal: React.FC<WorkspaceExportModalProps> = ({ open, onClo
           {warnings.length > 0 ? (
             <div>
               <Text strong>提醒（可继续导出）</Text>
-              <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>
+              <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>
                 {warnings.map((issue, index) => (
                   <li key={`${issue.code}-${index}`}>
                     <Text type="warning">{issue.message}</Text>

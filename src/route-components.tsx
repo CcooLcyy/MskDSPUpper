@@ -30,7 +30,7 @@ function RouteLoading() {
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        color: '#aaa',
+        color: 'var(--dsp-muted)',
         fontSize: 14,
       }}
     >

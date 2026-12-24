@@ -65,8 +65,10 @@ const OfflineModeControls: React.FC = () => {
     <>
       <Space size={8} wrap>
         <Tag color="gold">离线工作区</Tag>
-        <Text strong>{workspace?.workspace_name ?? '未命名工作区'}</Text>
-        <Text type="secondary" style={{ fontSize: 12 }}>
+        <Text strong className="main-layout-workspace-name" title={workspace?.workspace_name}>
+          {workspace?.workspace_name ?? '未命名工作区'}
+        </Text>
+        <Text type="secondary" style={{ font: 'var(--dsp-caption)' }}>
           {workspaceFilePath ? '未下发到设备' : '尚未保存到文件'}
         </Text>
         <Button size="small" icon={<SaveOutlined />} onClick={() => setManagerOpen(true)}>

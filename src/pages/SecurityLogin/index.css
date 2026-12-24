@@ -1,28 +1,30 @@
 .security-login-page {
+  /* 528px 减去卡片边框及两侧 16px 留白，表单可用宽度约 494px。 */
+  --security-form-width: 528px;
   display: flex;
   flex-direction: column;
   justify-content: center;
   min-height: 100%;
-  padding: clamp(32px, 5vh, 64px) 32px;
+  padding: var(--dsp-page-padding);
   container-name: security-login;
 }
 
 .security-login-page .security-login-frame {
   width: 100%;
-  max-width: 880px;
+  max-width: calc(var(--security-form-width) + 32px + 300px);
   margin-inline: auto;
 }
 
-.security-login-page.is-authenticated { justify-content: flex-start; padding-block: 24px; }
+.security-login-page.is-authenticated { justify-content: flex-start; }
 .security-login-page.is-authenticated .security-login-frame { max-width: 1440px; }
 .security-login-page.is-authenticated .security-workbench-heading { margin-bottom: 16px; }
 
 .security-login-page .security-workbench-heading {
-  margin-bottom: 28px;
+  margin-bottom: 24px;
 }
 
 .security-login-page .security-workbench-heading p {
-  line-height: 1.7;
+  line-height: 20px;
 }
 
 .security-login-page .security-login-workbench {
@@ -32,10 +34,10 @@
 .security-login-page .security-login-context {
   gap: 16px 24px;
   padding: 0 0 24px;
-  margin-bottom: 28px;
+  margin-bottom: 24px;
   background: none;
   border: 0;
-  border-bottom: 1px solid rgba(255, 255, 255, .1);
+  border-bottom: 1px solid var(--dsp-divider);
   border-radius: 0;
 }
 
@@ -52,33 +54,24 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 20px;
-  font-size: 13px;
-  color: rgba(255, 255, 255, .7);
+  gap: 8px 16px;
+  font-size: 14px;
+  color: var(--dsp-muted);
 }
 
 .security-login-page .security-login-context strong {
   margin-left: 8px;
-  color: rgba(255, 255, 255, .9);
+  color: var(--dsp-text);
 }
 
 .security-login-page .security-login-columns {
-  grid-template-columns: minmax(0, 540px) minmax(0, 300px);
-  gap: 40px;
+  grid-template-columns: minmax(0, var(--security-form-width)) minmax(0, 300px);
+  gap: 32px;
   max-width: none;
 }
 
-.security-login-page .security-login-auth > .ant-card-head {
-  min-height: 56px;
-  padding-inline: 24px;
-}
-
-.security-login-page .security-login-auth > .ant-card-body {
-  padding: 24px;
-}
-
 .security-login-page .security-login-fields {
-  gap: 18px;
+  gap: 16px;
 }
 
 .security-login-page .security-login-fields label {
@@ -87,55 +80,54 @@
 
 .security-login-page .security-login-actions {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   margin-top: 24px;
 }
 
 .security-login-page .security-login-actions > .ant-btn {
-  min-height: 36px;
+  min-height: 32px;
 }
 
 .security-login-page .security-login-progress {
   min-width: 0;
-  padding-top: 17px;
+  padding-top: 12px;
 }
 
 .security-login-page .security-login-progress h2 {
   margin: 0 0 16px;
-  font-size: 16px;
-  line-height: 1.5;
+  font: var(--dsp-section-title);
 }
 
 .security-login-page .security-login-progress .security-access-step {
   grid-template-columns: 10px minmax(0, 1fr) auto;
   gap: 8px;
-  padding: 7px 0;
+  padding: 8px 0;
 }
 
 .security-login-page .security-login-progress .security-access-step p {
-  margin-top: 2px;
-  line-height: 1.5;
+  margin-top: 4px;
+  line-height: 16px;
 }
 
 .security-login-page .security-login-progress .security-access-boundary {
-  margin-top: 20px;
-  line-height: 1.7;
+  margin-top: 16px;
+  line-height: 20px;
 }
 
 .security-login-page .security-login-frame > .security-login-hint {
-  max-width: 540px;
-  margin: 20px 0 0;
-  line-height: 1.7;
+  max-width: var(--security-form-width);
+  margin: 16px 0 0;
+  line-height: 20px;
 }
 
-@container security-login (max-width: 780px) {
+@container security-login (max-width: 820px) {
   .security-login-page .security-login-frame {
-    max-width: 540px;
+    max-width: var(--security-form-width);
   }
 
   .security-login-page .security-login-columns {
     grid-template-columns: minmax(0, 1fr);
-    gap: 28px;
+    gap: 24px;
   }
 
   .security-login-page .security-login-progress {
@@ -145,11 +137,11 @@
 
 @container security-login (max-width: 440px) {
   .security-login-page .security-login-auth > .ant-card-head {
-    padding-inline: 18px;
+    padding-inline: 12px;
   }
 
   .security-login-page .security-login-auth > .ant-card-body {
-    padding: 18px;
+    padding: 12px;
   }
 
   .security-login-page .security-login-mode-controls,

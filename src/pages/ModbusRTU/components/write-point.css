@@ -1,7 +1,7 @@
 .modbus-write-modal .ant-modal-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   max-height: calc(100dvh - 172px);
   overflow: auto;
   overflow-wrap: anywhere;
@@ -14,7 +14,7 @@
 .modbus-write-point,
 .modbus-write-entry > div:first-child {
   display: grid;
-  gap: 6px;
+  gap: 8px;
 }
 
 .modbus-write-entry,
@@ -34,9 +34,14 @@
 .modbus-write-preview {
   justify-content: flex-start;
   align-items: center;
-  gap: 6px 24px;
-  background: var(--ant-color-fill-quaternary, rgba(127, 127, 127, 0.08));
-  padding: 10px 12px;
-  border-radius: 6px;
+  gap: 8px 24px;
+  background: var(--dsp-nav);
+  padding: 12px;
+  border-radius: var(--dsp-radius);
   font-variant-numeric: tabular-nums;
+}
+
+.modbus-write-preview b {
+  color: var(--dsp-text);
+  font-weight: 600;
 }

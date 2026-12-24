@@ -197,7 +197,7 @@ function CellularDevice({
     {status && <CellularStatusCard status={status} />}
     {configError && configError.message !== statusError?.message && <CellularConnectionError error={configError} />}
     {config && values && <Card title="拨号配置" size="small">
-      <Flex vertical gap={12}>
+      <Flex vertical gap={16}>
         {saved && <Alert type="success" showIcon title="下位机已保存拨号配置" />}
         {configPending && <Alert type="info" showIcon title="下位机正在应用已保存的配置" />}
         {!config.apn && <Alert type="info" showIcon title="下位机尚未配置 APN" />}
@@ -260,7 +260,13 @@ function SimManagementView() {
     return () => { current = false; };
   }, [connection, reload]);
 
-  return <Flex vertical gap={12} style={{ padding: 16, minWidth: 0 }}>
+  return <Flex vertical gap="var(--dsp-page-padding)" style={{
+    minWidth: 0,
+    padding: 'var(--dsp-page-padding)',
+    background: 'var(--dsp-bg)',
+    overflowWrap: 'anywhere',
+    fontVariantNumeric: 'tabular-nums',
+  }}>
     {!selected && <Card size="small"><Spin /> 正在确认当前下位机连接</Card>}
     {selected?.error && <Alert type="error" showIcon title={selected.error.message}
       action={<Button size="small" onClick={reloadTarget}>重试</Button>} />}

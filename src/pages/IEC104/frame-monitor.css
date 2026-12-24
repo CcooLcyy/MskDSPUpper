@@ -5,6 +5,24 @@
 
 .iec104-frame-toolbar {
   flex: 0 0 auto;
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.iec104-frame-toolbar .ant-space-item {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.iec104-frame-toolbar .ant-typography-secondary {
+  font: var(--dsp-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.iec104-frame-toolbar .ant-tag {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .iec104-frame-table {
@@ -16,7 +34,9 @@
 
 .iec104-frame-hex,
 .iec104-frame-details-hex {
-  font-family: Consolas, monospace;
+  font-family: var(--dsp-mono);
+  color: var(--dsp-text);
+  font-variant-numeric: tabular-nums;
 }
 
 .iec104-frame-details {
@@ -25,6 +45,10 @@
 
 .iec104-frame-details-hex {
   margin: 0;
+  padding: 12px;
+  background: var(--dsp-bg);
+  border-radius: var(--dsp-radius);
+  line-height: 20px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

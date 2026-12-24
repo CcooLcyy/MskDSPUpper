@@ -118,7 +118,7 @@ function SetpointSession(props: Props & { revision: number }) {
         </>}
       </Space>}
     >
-      <Space orientation="vertical" size={14} style={{ width: '100%' }}>
+      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
         <Space wrap>
           <Tag color="blue">{target.module_name}</Tag>
           <Text strong>{target.group_name}</Text>
@@ -159,7 +159,7 @@ function SetpointSession(props: Props & { revision: number }) {
               {result.request_id && <Text type="secondary" copyable={{ text: result.request_id }}>请求编号 {result.request_id}</Text>}
             </Space>}
           />
-          {receipt.values.length > 0 && <Descriptions size="small" column={{ xs: 1, sm: 2 }} style={{ marginTop: 10 }}>
+          {receipt.values.length > 0 && <Descriptions size="small" column={{ xs: 1, sm: 2 }} style={{ marginTop: 12 }}>
             {receipt.values.map(item => <Descriptions.Item key={item.label} label={item.label}>{item.value}</Descriptions.Item>)}
           </Descriptions>}
         </div>}

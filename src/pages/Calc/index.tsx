@@ -390,7 +390,7 @@ const CalcPage: React.FC = () => {
     {contextHolder}
     {dataRouter ? <CalcNavigationGuard blocked={locked} /> : null}
     <div className="calc-page-header">
-      <div><Typography.Title level={4}>数值计算</Typography.Title><Text type="secondary">选择输入点，配置运算，并关联结果去向。</Text></div>
+      <Text type="secondary">选择输入点，配置运算，并关联结果去向。</Text>
       <Space wrap>
         {groupDirty && !groupModalOpen && <Button disabled={actionsLocked} onClick={() => setGroupModalOpen(true)}>继续编辑分组草稿</Button>}
         {readReady && !dirty && !groupDirty && !pending && savedGroup && savedGroup === groupName && <Tag color="success">已保存</Tag>}

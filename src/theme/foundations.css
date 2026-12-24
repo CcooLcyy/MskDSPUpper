@@ -1,0 +1,135 @@
+/* 保持工作区、Portal 弹层和独立预览使用相同的尺寸与排版。 */
+:root {
+  color-scheme: dark;
+  --dsp-page-padding: 24px;
+  --dsp-page-title: 600 24px/32px var(--dsp-font);
+  --dsp-section-title: 600 16px/22px var(--dsp-font);
+  --dsp-body: 400 14px/20px var(--dsp-font);
+  --dsp-caption: 400 12px/16px var(--dsp-font);
+}
+
+@media (max-width: 1100px) {
+  :root { --dsp-page-padding: 16px; }
+}
+
+@media (max-width: 840px) {
+  :root { --dsp-page-padding: 12px; }
+}
+
+body {
+  font: var(--dsp-body);
+  color: var(--dsp-text);
+  background: var(--dsp-bg);
+}
+
+.ant-card .ant-card-head-title,
+.ant-drawer .ant-drawer-title {
+  font: var(--dsp-section-title);
+}
+
+.ant-drawer .ant-drawer-header,
+.ant-drawer .ant-drawer-body {
+  padding: 16px;
+}
+
+.ant-drawer .ant-drawer-footer {
+  padding: 12px 16px;
+}
+
+.app-view-tabs {
+  min-width: 0;
+}
+
+.app-view-tabs > .ant-tabs-nav {
+  margin: 0 0 12px;
+}
+
+.app-view-tabs > .ant-tabs-nav .ant-tabs-tab {
+  margin: 0;
+  padding: 8px 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.app-view-tabs > .ant-tabs-nav .ant-tabs-tab + .ant-tabs-tab {
+  margin-inline-start: 16px;
+}
+
+.app-view-tabs > .ant-tabs-nav .ant-tabs-tab-active .ant-tabs-tab-btn {
+  font-weight: 600;
+  text-shadow: none;
+}
+
+.app-view-tabs > .ant-tabs-nav .ant-tabs-ink-bar {
+  height: 3px;
+  border-radius: var(--dsp-radius);
+}
+
+/* 普通行和虚拟行都可以被长内容撑高。虚拟列表保留组件自身的测量逻辑。 */
+.ant-table {
+  --dsp-table-head: 36px;
+  --dsp-table-row: 40px;
+}
+
+.ant-table-small {
+  --dsp-table-head: 32px;
+  --dsp-table-row: 32px;
+}
+
+.ant-table-thead > tr > :is(th, td).ant-table-cell {
+  height: var(--dsp-table-head);
+  font-weight: 600;
+}
+
+.ant-table-tbody > tr.ant-table-row > .ant-table-cell {
+  height: var(--dsp-table-row);
+}
+
+.ant-table-tbody-virtual .ant-table-row {
+  min-height: var(--dsp-table-row);
+}
+
+.ant-table .ant-table-cell,
+.ant-statistic .ant-statistic-content {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 主色用于实心按钮，深底文字、细描边与焦点使用浅蓝色。 */
+.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled):not(.ant-btn-background-ghost) {
+  border-color: var(--dsp-border);
+}
+
+.ant-btn.ant-btn-color-primary:is(.ant-btn-variant-outlined, .ant-btn-background-ghost):not(:disabled) {
+  color: var(--dsp-accent);
+  border-color: currentColor;
+}
+
+.ant-btn.ant-btn-color-primary:is(.ant-btn-variant-outlined, .ant-btn-background-ghost):not(:disabled):hover {
+  background: var(--dsp-selected);
+  color: var(--dsp-text);
+}
+
+.ant-btn.ant-btn-color-primary:is(.ant-btn-variant-link, .ant-btn-variant-text):not(:disabled) {
+  color: var(--dsp-accent);
+}
+
+.ant-btn.ant-btn-color-primary:is(.ant-btn-variant-link, .ant-btn-variant-text):not(:disabled):hover {
+  color: var(--dsp-text);
+}
+
+body :is(.ant-btn, .ant-menu-item, .ant-menu-submenu-title, .ant-tabs-tab-btn, .ant-switch, .ant-modal-close,
+  .ant-drawer-close, .ant-layout-sider-trigger, a[href], button, [role="button"], [role="link"], summary,
+  pre[tabindex]):not(:disabled):focus-visible {
+  outline: 2px solid var(--dsp-accent);
+  outline-offset: 2px;
+}
+
+body :is(.ant-tabs-tab-btn, .ant-menu-item, .ant-layout-sider-trigger):not(:disabled):focus-visible {
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ant-btn, .ant-tabs-ink-bar, .ant-menu-item, .ant-menu-submenu-title, .ant-table-cell {
+    transition: none;
+  }
+}

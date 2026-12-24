@@ -149,7 +149,8 @@ function LowerUpdateDeploymentTaskUi() {
       : task.stage === 'image_mismatch'
         ? '构建不一致'
         : task.stage === 'verify_failed' ? '确认失败' : '待确认';
-  const wrapStyle = { overflowWrap: 'anywhere' as const, minWidth: 0 };
+  const wrapStyle = { overflowWrap: 'anywhere', minWidth: 0, fontVariantNumeric: 'tabular-nums' } as const;
+  const logStyle = { fontFamily: 'var(--dsp-mono)', fontSize: 14, lineHeight: '20px' };
 
   return (
     <>
@@ -157,12 +158,13 @@ function LowerUpdateDeploymentTaskUi() {
         open={detailOpen}
         title="下发并安装"
         width={620}
+        centered
         onCancel={closeDetails}
         onOk={closeDetails}
         okText={isRunning ? '后台执行' : '关闭'}
         cancelButtonProps={{ style: { display: 'none' } }}
         mask={{ closable: true }}
-        styles={{ body: { maxHeight: '72vh', overflowY: 'auto' } }}
+        styles={{ body: { maxHeight: 'min(72vh, calc(100dvh - 160px))', overflowY: 'auto' } }}
       >
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
           {canStopWaiting ? <Space orientation="vertical" style={{ width: '100%' }}>
@@ -259,11 +261,11 @@ function LowerUpdateDeploymentTaskUi() {
           </Space> : null}
           <div style={{ width: '100%' }}>
             <Text type="secondary">安装输出</Text>
-            <Input.TextArea aria-label="安装标准输出" value={task.taskLog || task.installResult?.stdout || '-'} readOnly autoSize={{ minRows: 2, maxRows: 6 }} />
+            <Input.TextArea aria-label="安装标准输出" style={logStyle} value={task.taskLog || task.installResult?.stdout || '-'} readOnly autoSize={{ minRows: 2, maxRows: 6 }} />
           </div>
           <div style={{ width: '100%' }}>
             <Text type="secondary">错误输出</Text>
-            <Input.TextArea aria-label="安装错误输出" value={task.installResult?.stderr || '-'} readOnly autoSize={{ minRows: 2, maxRows: 4 }} />
+            <Input.TextArea aria-label="安装错误输出" style={logStyle} value={task.installResult?.stderr || '-'} readOnly autoSize={{ minRows: 2, maxRows: 4 }} />
           </div>
           <Text type="secondary">{closed ? '原任务本地记录已归档，设备已阻止该任务的后续提交。需要升级时请另行发起新任务。' : task.remoteTarget ? '宿主机独立检查运行状态，失败时自动回退；稳定状态保留当前版本与一个先前版本。回退失败保留恢复材料。' : '安装命令成功并确认运行镜像后，会清理设备上的历史安装包，保留本次安装包；安装或镜像确认失败时保留所有包。'}</Text>
         </Space>

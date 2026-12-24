@@ -46,7 +46,7 @@ export default function ControlMappingsEditor({ mapping, fields, groupName = map
             || pointTagOrder.compare(left.endpoint.tag, right.endpoint.tag));
         }
         return <div key={controlMappingFieldKey(field)} style={{ marginBottom: 16 }}>
-          <Space wrap style={{ marginBottom: 6 }}>
+          <Space wrap style={{ marginBottom: 8 }}>
             <Typography.Text strong>{field.label}</Typography.Text>
             <Tag>{field.direction === 'input' ? '数据来源 → 控制组' : '控制组 → 发送目标'}</Tag>
             {showLocalTags && <Typography.Text code>{field.tag}</Typography.Text>}

@@ -393,7 +393,7 @@ const PointTable: React.FC<Props> = ({
       width: 100,
       sorter: (left: ModbusPoint, right: ModbusPoint) => left.address - right.address,
     };
-    const registerCountColumn = { title: '寄存器数', dataIndex: 'reg_count', key: 'reg_count', width: 90 };
+    const registerCountColumn = { title: '寄存器数', dataIndex: 'reg_count', key: 'reg_count', width: 90, align: 'right' as const };
     const bitIndexColumn = {
       title: 'BOOL 解析',
       dataIndex: 'bit_index',
@@ -411,6 +411,7 @@ const PointTable: React.FC<Props> = ({
     const realtimeValueColumn = {
       title: '实时值',
       key: 'realtime_value',
+      align: 'right' as const,
       width: 160,
       render: (_value: unknown, record: ModbusPoint) => {
         const update = realtimeByTag[record.tag];
@@ -453,6 +454,7 @@ const PointTable: React.FC<Props> = ({
       title: '缩放系数',
       dataIndex: 'scale_decimal',
       key: 'scale',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: ModbusPoint) =>
         formatDecimalDisplay(resolveModbusPointDecimalText(record, 'scale')),
@@ -461,6 +463,7 @@ const PointTable: React.FC<Props> = ({
       title: '偏移量',
       dataIndex: 'offset_decimal',
       key: 'offset',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: ModbusPoint) =>
         formatDecimalDisplay(resolveModbusPointDecimalText(record, 'offset')),
@@ -469,6 +472,7 @@ const PointTable: React.FC<Props> = ({
       title: '死区',
       dataIndex: 'deadband_decimal',
       key: 'deadband',
+      align: 'right' as const,
       width: 120,
       render: (_value: string, record: ModbusPoint) =>
         formatDecimalDisplay(resolveModbusPointDecimalText(record, 'deadband')),
@@ -585,7 +589,7 @@ const PointTable: React.FC<Props> = ({
     ) : (
       <Space direction="vertical" size={6}>
         <Text type="secondary">暂无点位</Text>
-        {onApplyTemplate && <Button type="primary" size="small" icon={<FolderOpenOutlined />} disabled={actionsDisabled} onClick={onApplyTemplate}>从模板添加点位</Button>}
+        {onApplyTemplate && <Button size="small" icon={<FolderOpenOutlined />} disabled={actionsDisabled} onClick={onApplyTemplate}>从模板添加点位</Button>}
         <Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={onAdd}>
           添加第一点位
         </Button>
@@ -780,7 +784,7 @@ const PointTable: React.FC<Props> = ({
         {readPlanMode === 2 ? (
           <div className="protocol-read-plan-editor">
             <div className="protocol-read-plan-summary">
-              <Space size={10} wrap>
+              <Space size={8} wrap>
                 <Text strong>批量读取区间</Text>
                 <Text type="secondary">共 {readPlanBlocks.length} 个</Text>
                 <Text type={uncoveredPoints.length > 0 ? 'warning' : 'secondary'}>
@@ -840,9 +844,9 @@ const PointTable: React.FC<Props> = ({
                   key={`read-plan-block-${index}`}
                   style={{
                     borderColor: readPlanValidation.invalidIndexes.has(index)
-                      ? '#ff4d4f'
+                      ? 'var(--dsp-error)'
                       : readPlanValidation.overlapIndexes.has(index)
-                        ? '#faad14'
+                        ? 'var(--dsp-warning)'
                         : undefined,
                   }}
                 >
@@ -882,7 +886,7 @@ const PointTable: React.FC<Props> = ({
                   />
                   <Text
                     type={readPlanValidation.invalidIndexes.has(index) ? 'danger' : 'secondary'}
-                    style={{ fontSize: 12 }}
+                    className="protocol-read-plan-description"
                   >
                     结束地址 {Number(block.start) + Number(block.quantity) - 1}
                     {readPlanValidation.issuesByIndex.get(index)?.length

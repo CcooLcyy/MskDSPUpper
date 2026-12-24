@@ -1,64 +1,79 @@
 .advanced-config-page {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: var(--dsp-page-padding);
   min-width: 0;
+  padding: var(--dsp-page-padding);
+  background: var(--dsp-bg);
+  font-variant-numeric: tabular-nums;
+}
+
+.advanced-config-page .ant-descriptions-item-content,
+.advanced-config-page .ant-typography,
+.advanced-config-download .ant-descriptions-item-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.advanced-config-download {
+  font-variant-numeric: tabular-nums;
+}
+
+.advanced-config-page .ant-tag {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .advanced-config-parameter-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  gap: 16px;
 }
 
 .advanced-config-section {
   min-width: 0;
-  padding: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
+  padding: 16px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius-lg);
+  background: var(--dsp-nav);
 }
 
 .advanced-config-section-title {
-  margin-bottom: 12px;
-  color: #ffffff;
-  font-size: 14px;
-  font-weight: 600;
+  margin-bottom: 16px;
+  color: var(--dsp-text);
+  font: var(--dsp-section-title);
 }
 
 .advanced-config-action-row {
   margin-top: 16px;
 }
 
-.advanced-config-background-download {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 12px;
-  padding: 8px 10px;
-  border: 1px solid rgba(64, 169, 255, 0.35);
-  border-radius: 4px;
-  background: rgba(24, 144, 255, 0.06);
-}
-
+.advanced-config-background-download,
 .advanced-config-cached-package {
   margin-top: 16px;
-  padding: 10px 12px;
-  border: 1px solid rgba(64, 169, 255, 0.35);
-  border-radius: 4px;
-  background: rgba(24, 144, 255, 0.06);
-}
-
-.advanced-config-cached-package-item {
-  padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.advanced-config-hash {
+  padding: 12px;
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-surface);
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 960px) {
-  .advanced-config-parameter-grid {
-    grid-template-columns: 1fr;
-  }
+.advanced-config-background-download {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-inline-start: 2px solid var(--dsp-accent);
+}
+
+.advanced-config-cached-package-item {
+  padding-top: 12px;
+  border-top: 1px solid var(--dsp-divider);
+}
+
+.advanced-config-hash,
+.advanced-config-hash code {
+  font-family: var(--dsp-mono);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
 }

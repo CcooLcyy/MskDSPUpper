@@ -2,9 +2,14 @@
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   min-width: 0;
   min-height: 0;
+  /* 终端工作区下沿始终贴合窗口，给终端和文件表格留出完整高度。 */
+  padding: var(--dsp-page-padding) var(--dsp-page-padding) 0;
+  overflow: auto;
+  background: var(--dsp-bg);
+  font-variant-numeric: tabular-nums;
 }
 
 .remote-ops-page > .ant-card:not(.remote-ops-workspace),
@@ -30,12 +35,20 @@
   overflow: auto;
 }
 
+.remote-ops-workspace {
+  min-height: 280px;
+}
+
+.remote-ops-workspace > .ant-card-body > .remote-ops-alert:first-child {
+  margin-top: 0;
+}
+
 .remote-ops-tabs {
   min-height: 120px;
 }
 
 .remote-ops-terminal-tabs > .ant-tabs-nav {
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 
 .remote-ops-terminal-tabs.ant-tabs > .ant-tabs-nav > .ant-tabs-nav-wrap {
@@ -54,7 +67,10 @@
   gap: 8px;
 }
 
-.remote-ops-identity {
+.remote-ops-identity,
+.remote-ops-current-path {
+  min-width: 0;
+  font-family: var(--dsp-mono);
   overflow-wrap: anywhere;
 }
 
@@ -79,7 +95,6 @@
 .remote-ops-current-path {
   display: block;
   margin-top: 8px;
-  overflow-wrap: anywhere;
 }
 
 .remote-ops-download {
@@ -96,6 +111,8 @@
 
 .remote-ops-list .ant-btn-link {
   height: auto;
+  min-height: 24px;
+  max-width: 100%;
   padding: 0;
   text-align: left;
   white-space: normal;
@@ -105,7 +122,7 @@
 .remote-ops-preview {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
 }
 
 .remote-ops-preview-reader {
@@ -119,16 +136,18 @@
   flex: 1 1 0;
   min-height: 0;
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px;
   overflow: auto;
   overscroll-behavior: contain;
   white-space: pre;
-  font-family: Consolas, 'Cascadia Mono', monospace;
-  font-size: 13px;
-  line-height: 1.55;
-  border: 1px solid var(--ant-color-border-secondary);
-  border-radius: 6px;
-  background: var(--ant-color-fill-quaternary);
+  font-family: var(--dsp-mono);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  color: var(--dsp-text);
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-bg);
 }
 
 .remote-ops-preview pre.remote-ops-preview-wrap {
@@ -138,9 +157,9 @@
 
 .remote-ops-log-error,
 .remote-ops-log-fatal {
-  color: var(--ant-color-error-text, #ff4d4f);
+  color: var(--dsp-error);
 }
 
 .remote-ops-log-warning {
-  color: var(--ant-color-warning-text, #d89614);
+  color: var(--dsp-warning);
 }

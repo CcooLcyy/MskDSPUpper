@@ -1,12 +1,13 @@
 import type { ModbusTemplateContext } from '../../adapters/types';
 import type { TemplateCommit } from '../../features/modbus-templates/bindings';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Card, Col, Form, Input, InputNumber, message, Modal, Row, Select, Space, Typography } from 'antd';
+import { Button, Col, Form, Input, InputNumber, message, Modal, Row, Select, Space, Typography } from 'antd';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../../adapters';
 import { useProtocolLinks } from '../../components/protocol/use-protocol-links';
 import type { ModbusLinkConfig, ModbusLinkInfo, ModbusPoint, ModbusReadPlan, ModbusSerialConfig } from '../../adapters';
 import ProtocolConnectionList from '../../components/protocol/ProtocolConnectionList';
+import UnavailableLogPanel from '../../components/protocol/UnavailableLogPanel';
 import ResizableSplit from '../../components/layout/ResizableSplit';
 import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import { normalizeProtocolView, PROTOCOL_VIEW_QUERY_KEY } from '../../components/protocol/protocol-view';
@@ -1427,18 +1428,7 @@ const ModbusRTU: React.FC = () => {
           </ProtocolReadBoundary>
         </ResizableSplit>
       ) : (
-        <Card title="报文日志" size="small" bordered className="protocol-log-card">
-          <div className="protocol-log-scroll">
-            <div className="protocol-log-console">
-              <div>
-                <span style={{ color: '#007acc' }}>[TX]</span>
-                {' '}
-                --:--:--.--- - 报文日志 — 接入实时数据后渲染
-              </div>
-              <div className="protocol-log-line--hint">等待链路启动后显示报文收发记录...</div>
-            </div>
-          </div>
-        </Card>
+        <UnavailableLogPanel title="报文日志" source="Modbus RTU" />
       )}
       </ProtocolReadBoundary>
 

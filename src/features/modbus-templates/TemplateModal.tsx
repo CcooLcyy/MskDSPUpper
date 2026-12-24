@@ -307,9 +307,9 @@ export default function TemplateModal({
     if (!busy && !working) onClose();
   }} closable={!busy && !working} mask={{
     closable: !busy && !working
-  }} width="min(1380px, calc(100vw - 40px))" centered className="modbus-template-modal" styles={{
+  }} width="min(1380px, calc(100vw - 48px))" centered className="modbus-template-modal" styles={{
     container: {
-      height: 'min(900px, calc(100dvh - 40px))',
+      height: 'min(900px, calc(100dvh - 48px))',
       display: 'flex',
       flexDirection: 'column',
       overflow: 'hidden'
@@ -322,7 +322,7 @@ export default function TemplateModal({
       minHeight: 0,
       display: 'flex',
       flexDirection: 'column',
-      overflow: 'hidden'
+      overflow: 'auto'
     },
     footer: {
       flexShrink: 0
@@ -352,10 +352,10 @@ export default function TemplateModal({
         }}>刷新平台模板</Button>
   </Space></div>
   {blocking && <Alert showIcon type="error" title={blocking} style={{
-      marginBottom: 10
+      marginBottom: 12
     }} />}
   {(catalogCached || entry?.cached) && <Alert showIcon type="warning" title="平台暂时无法连接，正在使用本平台已缓存的目录或点表；显示版本可能不是最新版本。" style={{
-      marginBottom: 10
+      marginBottom: 12
     }} />}
   {bindings.applications.some(app => app.platform_id === platformId && !summaries.some(item => item.id === app.template_id)) && !loading && catalogLoaded && <Alert type="info" showIcon title="部分已应用模板不在当前平台目录中，设备现有点位保留。" />}
   <div className="mt-layout"><aside className="mt-picker">
@@ -380,7 +380,7 @@ export default function TemplateModal({
               }}>{entry.template.notes.map((note, index) => <p key={index}>{note}</p>)}</div>,
               okText: '已阅读'
             })}>适用说明</Button></div>
-   <Alert type="info" title="请手动勾选需要应用的变更。新增、更新和删除可一起选择，未选项保留现场配置；已添加且无平台变化的点不可重复选择。" style={{ marginBottom: 10 }} />
+   <Alert type="info" title="请手动勾选需要应用的变更。新增、更新和删除可一起选择，未选项保留现场配置；已添加且无平台变化的点不可重复选择。" style={{ marginBottom: 12 }} />
    <Input prefix={<SearchOutlined />} aria-label="搜索点位" placeholder="搜索点位名称、地址或变更字段" value={pointSearch} onChange={event => setPointSearch(event.target.value)} allowClear />
    <div className="mt-selection"><Text>共 {planResult.rows.length} 个点位 · 已添加 {planResult.rows.filter(row => row.applied).length} 个 · 请手动选择变更</Text><Button size="small" disabled={disabled} onClick={() => setSelected([])}>清空选择</Button></div>
    <div className="mt-table-area"><Table<PreviewRow> rowKey="id" size="small" columns={columns} dataSource={rows} pagination={false} scroll={{

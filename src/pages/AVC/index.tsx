@@ -35,6 +35,7 @@ import type {
 } from '../../adapters';
 import { CONTROL_VIEW_QUERY_KEY, normalizeControlView } from '../../components/control/control-view';
 import ControlGroupList from '../../components/control/ControlGroupList';
+import UnavailableLogPanel from '../../components/protocol/UnavailableLogPanel';
 import RemoteReadState from '../../components/RemoteReadState';
 import useControlGroups from '../../components/control/useControlGroups';
 import { createControlRuntimePoller, readControlPair } from '../../components/control/control-group-read';
@@ -1437,7 +1438,7 @@ const AVC: React.FC = () => {
       name: item.config?.group_name ?? `group_${item.conn_id}`,
       connId: item.conn_id,
       stateLabel: STATE_MAP[item.state]?.label ?? '未知',
-      stateColor: item.state === 2 ? '#4caf50' : item.state === 3 ? '#ff9800' : '#9e9e9e',
+      stateColor: item.state === 2 ? 'var(--dsp-success)' : item.state === 3 ? 'var(--dsp-warning)' : 'var(--dsp-muted)',
       stateTagColor: STATE_MAP[item.state]?.color ?? 'default',
       commandMode: item.config?.voltage_cmd ? '目标电压' : item.config?.q_total_cmd ? '总无功' : '未配置',
       memberCount: item.config?.members.length ?? 0,
@@ -1463,6 +1464,7 @@ const AVC: React.FC = () => {
     {
       title: '最新值',
       key: 'value',
+      align: 'right',
       width: 120,
       render: (_, record) => formatPointValue(record.tag ? runtimeUpdates[record.tag] : null),
     },
@@ -1593,16 +1595,7 @@ const AVC: React.FC = () => {
           </Card>
         </ResizableSplit>
       ) : (
-        <Card title="控制日志" size="small" bordered className="protocol-log-card">
-          <div className="protocol-log-scroll">
-            <div className="protocol-log-console">
-              <div>[AVC] --:--:--.--- {selectedGroupName ?? '<group>'} - 控制日志 — 接入实时数据后渲染</div>
-              <div className="protocol-log-line--hint">
-                当前版本先完成 AVC 配置与运行控制，日志流后续再接入。
-              </div>
-            </div>
-          </div>
-        </Card>
+        <UnavailableLogPanel title="控制日志" source={selectedGroupName ? `AVC · ${selectedGroupName}` : 'AVC'} />
       )}
       </>}
 

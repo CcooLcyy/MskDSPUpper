@@ -88,7 +88,7 @@ export default function BackupHistory({
         columns={[
           { title: '原设备', render: (_, row) => <DeviceLabel device={row} /> },
           { title: '最近备份', width: 205, render: (_, row) => new Date(row.last_backup_at_ms).toLocaleString() },
-          { title: '备份数', width: 90, render: (_, row) => row.backup_count + ' 份' },
+          { title: '备份数', width: 90, align: 'right', render: (_, row) => row.backup_count + ' 份' },
           { title: '操作', width: 104, render: (_, row) => <Button size="small" disabled={disabled}
             onClick={() => onPage(backupVersions(row.device_id, page))}>查看备份</Button> },
         ]} /> : <Table<BackupVersion>
@@ -100,7 +100,7 @@ export default function BackupHistory({
             {!offset && index === 0 && <Tag color="success">最新</Tag>}
           </Space> },
           { title: '上传方式', width: 130, render: (_, row) => viaLabel(row.via) },
-          { title: '备份内容', width: 176, render: (_, row) =>
+          { title: '备份内容', width: 176, align: 'right', render: (_, row) =>
             <span>{row.section_count} 项 · {(row.byte_count / 1024).toFixed(1)} KiB</span> },
           { title: '恢复', width: 104, render: (_, row) => <Button size="small" disabled={!targetId || disabled || waiting}
             onClick={() => onPreview(row)}>{previewLabel}</Button> },

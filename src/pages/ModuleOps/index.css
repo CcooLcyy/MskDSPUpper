@@ -2,10 +2,13 @@
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  padding: var(--dsp-page-padding);
+  overflow: auto;
+  background: var(--dsp-bg);
+  font-variant-numeric: tabular-nums;
 }
 
 .module-ops-connection-card {
@@ -34,9 +37,14 @@
   margin-left: auto;
 }
 
-.module-ops-connection-actions .ant-tag {
+.module-ops-connection-actions .ant-tag,
+.module-ops-table-scroll .ant-tag {
+  max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.module-ops-connection-actions .ant-tag {
   margin-inline-end: 0;
 }
 
@@ -70,7 +78,7 @@
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  min-height: 0;
+  min-height: 196px;
   overflow: hidden;
 }
 
@@ -95,8 +103,39 @@
   overflow: auto;
 }
 
+.module-ops-table-scroll > .ant-typography {
+  display: block;
+  padding: 16px;
+}
+
+.module-ops-table-scroll .ant-descriptions-item-content {
+  overflow-wrap: anywhere;
+}
+
 .module-ops-table-scroll .ant-table-thead > tr > th {
   position: sticky;
   top: 0;
   z-index: 1;
+}
+
+.module-ops-table-scroll .ant-typography code {
+  font-family: var(--dsp-mono);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.config-backup-drawer .ant-drawer-body {
+  font-variant-numeric: tabular-nums;
+}
+
+.config-backup-drawer details {
+  padding: 12px;
+  border: 1px solid var(--dsp-divider);
+  border-radius: var(--dsp-radius);
+  background: var(--dsp-nav);
+}
+
+.config-backup-drawer summary {
+  color: var(--dsp-accent);
 }

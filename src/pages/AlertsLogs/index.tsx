@@ -165,7 +165,7 @@ function DeviceAlarms() {
     { title: '发生时间', width: 155, render: (_, alarm) => formatTime(alarm.opened_at_ms) },
     { title: '最近异常', width: 155, render: (_, alarm) => formatTime(alarm.last_at_ms) },
     ...(view === 'history' ? [{ title: '结束时间', width: 155, render: (_: unknown, alarm: DeviceAlarm) => formatTime(alarm.closed_at_ms) }] : []),
-    { title: '次数', dataIndex: 'occurrences', width: 70 },
+    { title: '次数', dataIndex: 'occurrences', width: 70, align: 'right' },
     {
       title: '确认情况', width: 180,
       render: (_, alarm) => alarm.acknowledged_at_ms
@@ -179,7 +179,7 @@ function DeviceAlarms() {
   ];
 
   return <Card size="small">
-    <Flex vertical gap={12}>
+    <Flex vertical gap={16}>
       <Flex align="center" justify="space-between" gap={12} wrap>
         <Space wrap>
           <Segmented<'current' | 'history'> value={view} options={[
@@ -214,7 +214,7 @@ function DeviceAlarms() {
         locale={{ emptyText: view === 'current' ? '没有符合条件的当前告警' : '没有符合条件的告警记录' }}
         expandable={{ expandedRowRender: (alarm) => {
           const logFile = logFiles.get(alarm.module);
-          return <Flex vertical gap={4}>
+          return <Flex vertical gap={4} style={{ overflowWrap: 'anywhere' }}>
             <Typography.Text>告警编号 {alarm.id}</Typography.Text>
             <Typography.Text>{alarm.detail || '无详细信息'}</Typography.Text>
             {logFile && <Typography.Text type="secondary">原始日志 <Typography.Text code copyable>{logFile}</Typography.Text></Typography.Text>}
@@ -236,6 +236,9 @@ export default function AlertsLogsPage() {
   const { can } = useAppMode();
   const { pending, revision } = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
   if (!can('runtime.read')) return null;
-  if (pending) return <Flex align="center" gap={8}><Spin size="small" />正在切换设备</Flex>;
-  return <DeviceAlarms key={revision} />;
+  return <div style={{ minWidth: 0, padding: 'var(--dsp-page-padding)', background: 'var(--dsp-bg)' }}>
+    {pending
+      ? <Flex align="center" gap={8}><Spin size="small" />正在切换设备</Flex>
+      : <DeviceAlarms key={revision} />}
+  </div>;
 }

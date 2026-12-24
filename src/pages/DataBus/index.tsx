@@ -967,9 +967,9 @@ const DataBus: React.FC = () => {
     { title: '来源', key: 'source', width: 270, render: (_, item) => { const conn = connections.find((c) => c.conn_id === item.src_conn_id); return <Text>{conn ? `${conn.module_name}/${conn.conn_name}` : `连接_${item.src_conn_id}`} : {item.src_tag}</Text>; } },
     { title: '', key: 'direction', width: 42, align: 'center', render: () => <Text type="secondary">→</Text> },
     { title: '目标', key: 'destination', width: 270, render: (_, item) => { const conn = connections.find((c) => c.conn_id === item.dst_conn_id); return <Text>{conn ? `${conn.module_name}/${conn.conn_name}` : `连接_${item.dst_conn_id}`} : {item.dst_tag}</Text>; } },
-    { title: '当前值', key: 'value', width: 120, render: (_, item) => formatPointValue(item.value) },
-    { title: '数据时间', key: 'timestamp', width: 150, render: (_, item) => <Text style={{ fontFamily: 'Consolas, monospace', fontSize: 12 }}>{formatTimestamp(item.ts_ms)}</Text> },
-    { title: '新鲜度', key: 'age', width: 96, render: (_, item) => formatAge(item.ts_ms) },
+    { title: '当前值', key: 'value', align: 'right', width: 120, render: (_, item) => formatPointValue(item.value) },
+    { title: '数据时间', key: 'timestamp', width: 150, render: (_, item) => <Text className="data-bus-timestamp">{formatTimestamp(item.ts_ms)}</Text> },
+    { title: '新鲜度', key: 'age', align: 'right', width: 96, render: (_, item) => formatAge(item.ts_ms) },
     { title: '质量', key: 'quality', width: 90, render: (_, item) => { const quality = QUALITY_MAP[item.quality] ?? QUALITY_MAP[0]; return <Tag color={quality.color}>{quality.label}</Tag>; } },
   ];
 
@@ -1070,7 +1070,7 @@ const DataBus: React.FC = () => {
           const active = item.conn_id === selectedConnId;
           return <button key={item.conn_id} type="button" className={`data-bus-connection-item${active ? ' is-active' : ''}`} aria-pressed={active} disabled={!connectionsReady} onClick={() => { setSelectedConnId(item.conn_id); setCatalogTagSearch(''); }}>
             <span className="data-bus-connection-heading"><Text strong>{item.conn_name}</Text><Tag color="blue">{item.module_name}</Tag></span>
-            <Text type="secondary" style={{ fontSize: 12 }}>编号 {item.conn_id} · {describeTagCount(item, tagSnapshot)}</Text>
+            <Text type="secondary">编号 {item.conn_id} · {describeTagCount(item, tagSnapshot)}</Text>
           </button>;
         })}
         {connectionsReady && filteredConnections.length === 0 && <div className="data-bus-catalog-empty"><Text type="secondary">{connections.length ? '没有匹配的连接' : '暂无已注册连接，请先在协议页面配置连接'}</Text>{connectionSearch && <Button type="link" size="small" onClick={() => setConnectionSearch('')}>清空搜索</Button>}</div>}
@@ -1093,7 +1093,7 @@ const DataBus: React.FC = () => {
     connectionReadState, connections.length, connectionsReady, filteredConnections, loading, openCreateRoute, refreshConnections, selectedConn, selectedConnId,
     tagDirectory, tagSnapshot, toggleCatalog]);
 
-  return <div style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+  return <div className="data-bus-page">
     {contextHolder}
     {dataRouter && <RouteSubmitGuard submitting={routeSubmitting} />}
     {view === 'config' ? <ResizableSplit
@@ -1172,12 +1172,12 @@ const DataBus: React.FC = () => {
         />
         </> : routesReady && connectionsReady && <div className="data-bus-route-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<Space orientation="vertical" size={8}><Text strong>尚未配置路由</Text><Text type="secondary">将源点位的数据转发到目标点位</Text><Text type="secondary">从左侧选择连接或点位，或直接新增批量映射。</Text></Space>}><Button type="primary" disabled={routeReadOnly} icon={<PlusOutlined />} onClick={() => openCreateRoute()}>新增第一条路由</Button></Empty></div>}
       </Card>
-    </ResizableSplit> : <Card title={<Space size={8}>
+    </ResizableSplit> : <Card className="data-bus-realtime-card" title={<Space size={8}>
       <span>实时值</span><Tag color={autoRefresh ? 'green' : 'default'} icon={autoRefresh ? <SyncOutlined spin /> : undefined}>
         {autoRefresh ? '自动刷新 3 秒' : '已暂停'}
       </Tag>
-    </Space>} size="small" extra={<Space>
-      <Text type="secondary" style={{ fontSize: 12 }}>{lastRealtimeAt ? `上次更新 ${formatTimestamp(lastRealtimeAt)}` : '尚未更新'}</Text>
+    </Space>} size="small" extra={<Space wrap>
+      <Text type="secondary" className="data-bus-last-update">{lastRealtimeAt ? `上次更新 ${formatTimestamp(lastRealtimeAt)}` : '尚未更新'}</Text>
       <Switch checked={autoRefresh} checkedChildren="自动" unCheckedChildren="暂停" onChange={setAutoRefresh} />
       <Button icon={<ReloadOutlined aria-hidden />} loading={loading || (monitoring && realtimeLoading)}
         disabled={loading || (monitoring && realtimeLoading)}
@@ -1186,7 +1186,11 @@ const DataBus: React.FC = () => {
       {connectionReadState}
       {monitoring && <RemoteReadState label="实时值" loading={(!realtime && (autoRefresh || realtimeLoading)) || (realtimeLoading && !!realtime?.error)}
         error={realtime?.error} stale={realtime?.stale} compact={realtimeUpdates.length > 0} onRetry={refreshRealtime} />}
-      <div style={{ padding: '12px 16px', display: 'flex', gap: 12, borderBottom: '1px solid #3e3e42' }}><Select disabled={!connectionsReady} value={monitorConnId} onChange={setMonitorConnId} style={{ width: 220 }} options={[{ value: 'all', label: '全部连接' }, ...connections.map((conn) => ({ value: conn.conn_id, label: `${conn.module_name}/${conn.conn_name}` }))]} /><Input allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} prefix={<SearchOutlined />} placeholder="筛选标签或连接编号" value={monitorSearch} onChange={(event) => setMonitorSearch(event.target.value)} style={{ maxWidth: 320 }} />{showRealtimeTable && <Text type="secondary" style={{ marginLeft: 'auto', alignSelf: 'center', fontSize: 12 }}>共 {filteredRealtimeData.length} 条快照</Text>}</div>
+      <div className="route-filter-toolbar">
+        <Select disabled={!connectionsReady} value={monitorConnId} onChange={setMonitorConnId} style={{ width: 220 }} options={[{ value: 'all', label: '全部连接' }, ...connections.map((conn) => ({ value: conn.conn_id, label: `${conn.module_name}/${conn.conn_name}` }))]} />
+        <Input className="route-filter-search" allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} prefix={<SearchOutlined />} placeholder="筛选标签或连接编号" value={monitorSearch} onChange={(event) => setMonitorSearch(event.target.value)} style={{ maxWidth: 320 }} />
+        {showRealtimeTable && <Text type="secondary" className="route-filter-count">共 {filteredRealtimeData.length} 条快照</Text>}
+      </div>
       {showRealtimeTable && <Table rowKey="key" columns={realtimeColumns} dataSource={filteredRealtimeData} pagination={false} size="middle" scroll={{ x: 1100, y: 'calc(100vh - 290px)' }} locale={{ emptyText: connections.length ? '暂无最新值，请确认目标连接已启动并产生数据' : '暂无已注册连接' }} />}
     </Card>}
     <Modal
@@ -1311,7 +1315,7 @@ const DataBus: React.FC = () => {
           <div className="route-builder-grid">
             <div className="route-builder-panel route-builder-panel-source">
               <Text strong>源点位</Text>
-              <div className="route-tag-tools"><Input allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} placeholder="搜索源标签" value={sourceTagSearch} onChange={(event) => setSourceTagSearch(event.target.value)} /><Button size="small" disabled={routeSubmitting || filteredSourceTags.length === 0} onClick={() => updateActiveDirection({ sourceTags: selectFilteredTags(selectedSourceTags, filteredSourceTags) })}>全选筛选结果</Button></div>
+              <div className="route-tag-tools"><Input size="small" allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} placeholder="搜索源标签" value={sourceTagSearch} onChange={(event) => setSourceTagSearch(event.target.value)} /><Button size="small" disabled={routeSubmitting || filteredSourceTags.length === 0} onClick={() => updateActiveDirection({ sourceTags: selectFilteredTags(selectedSourceTags, filteredSourceTags) })}>全选筛选结果</Button></div>
               <Text type="secondary" className="route-builder-caption">点选标签，按点击顺序编号</Text>
               <Select
                 mode="multiple"
@@ -1355,7 +1359,7 @@ const DataBus: React.FC = () => {
             </div>
             <div className="route-builder-panel route-builder-panel-destination">
               <Text strong>目标点位</Text>
-              <div className="route-tag-tools"><Input allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} placeholder="搜索目标标签" value={destinationTagSearch} onChange={(event) => setDestinationTagSearch(event.target.value)} /><Button size="small" disabled={routeSubmitting || filteredDestinationTags.length === 0} onClick={() => updateActiveDirection({ destinationTags: selectFilteredTags(selectedDestinationTags, filteredDestinationTags) })}>全选筛选结果</Button></div>
+              <div className="route-tag-tools"><Input size="small" allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} placeholder="搜索目标标签" value={destinationTagSearch} onChange={(event) => setDestinationTagSearch(event.target.value)} /><Button size="small" disabled={routeSubmitting || filteredDestinationTags.length === 0} onClick={() => updateActiveDirection({ destinationTags: selectFilteredTags(selectedDestinationTags, filteredDestinationTags) })}>全选筛选结果</Button></div>
               <Text type="secondary" className="route-builder-caption">点选标签，按点击顺序编号</Text>
               <Select
                 mode="multiple"

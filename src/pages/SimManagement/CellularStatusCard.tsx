@@ -65,11 +65,11 @@ export default function CellularStatusCard({ status }: { status: CellularStatus 
       { key: 'ipv4', label: `${status.interface_name || 'ppp0'} IPv4`, children: status.ipv4 || '未取址' },
       { key: 'peer', label: '专网探测', children: peers[status.peer_status] ?? '未检测' },
     ]} />
-    <Space orientation="vertical" style={{ width: '100%' }}>
+    <Space orientation="vertical" size={12} style={{ width: '100%' }}>
       {status.detail && <Typography.Text type="secondary">{status.detail}</Typography.Text>}
       {!online && status.fallback_reason && <Alert type="warning" showIcon title="制式回落" description={status.fallback_reason} />}
       {!online && status.last_error && <Alert type={failed ? 'error' : 'info'} showIcon
-        title={failed ? '最近一次拨号错误' : '上次尝试的拨号错误'} description={<Space orientation="vertical" size={2}>
+        title={failed ? '最近一次拨号错误' : '上次尝试的拨号错误'} description={<Space orientation="vertical" size={4}>
         <span>{status.last_error}</span>
         <Space size={12} wrap>
           {status.last_error_code && <span>错误码 {status.last_error_code}</span>}

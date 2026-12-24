@@ -7,7 +7,6 @@
 }
 
 .iec104-connection-picker.ant-modal .iec104-connection-picker-container {
-  --iec104-picker-padding: clamp(12px, 2.5vw, 24px);
   display: flex;
   flex-direction: column;
   max-height: min(76dvh, 600px);
@@ -20,7 +19,6 @@
   gap: 12px;
   min-height: 0;
   overflow: auto;
-  padding: 12px var(--iec104-picker-padding);
 }
 
 .iec104-connection-picker-toolbar,
@@ -48,7 +46,9 @@
 }
 
 .iec104-connection-picker-count {
-  color: #aaa;
+  color: var(--dsp-muted);
+  font: var(--dsp-caption);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -69,13 +69,16 @@
   width: 100%;
   table-layout: fixed;
   border-collapse: collapse;
+  font: var(--dsp-body);
+  font-variant-numeric: tabular-nums;
 }
 
 .iec104-connection-picker-list th,
 .iec104-connection-picker-list td {
-  padding: 10px;
-  border-bottom: 1px solid #3e3e42;
-  background: #2d2d30;
+  padding: 8px;
+  height: 40px;
+  border-bottom: 1px solid var(--dsp-divider);
+  background: var(--dsp-surface);
   overflow-wrap: anywhere;
   text-align: start;
 }
@@ -84,17 +87,19 @@
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
-  color: #ccc;
-  font-weight: 500;
+  height: 36px;
+  color: var(--dsp-text);
+  background: var(--dsp-nav);
+  font-weight: 600;
 }
 
 .iec104-connection-picker-row:hover td,
 .iec104-connection-picker-row:focus-within td {
-  background: #37373d;
+  background: var(--dsp-hover);
 }
 
 .iec104-connection-picker-row[aria-current='true'] td {
-  background: #203341;
+  background: var(--dsp-selected);
 }
 
 .iec104-connection-picker-name {
@@ -129,9 +134,9 @@
 
 .iec104-connection-picker-current {
   display: inline-block;
-  margin-inline-start: 6px;
-  color: #83c7fa;
-  font-size: 12px;
+  margin-inline-start: 8px;
+  color: var(--dsp-accent);
+  font: var(--dsp-caption);
   white-space: nowrap;
 }
 
@@ -151,13 +156,13 @@
 
   .iec104-connection-picker-compact {
     display: block;
-    color: #aaa;
-    font-size: 12px;
+    color: var(--dsp-muted);
+    font: var(--dsp-caption);
   }
 
   .iec104-connection-picker-list th,
   .iec104-connection-picker-list td {
-    padding-inline: 6px;
+    padding-inline: 4px;
   }
 
   .iec104-connection-picker-list .iec104-connection-picker-tcp {

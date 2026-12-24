@@ -159,6 +159,7 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
 
   return (
     <Modal title="应用平台 PCD 模板" open width={1120} onCancel={onClose}
+      className="dlt645-config-modal"
       closable={!applying} mask={{ closable: false }} keyboard={!applying}
       confirmLoading={applying} cancelButtonProps={{ disabled: applying }}
       okButtonProps={{ disabled: readOnly || !context || !chosen.length || isBusy }}
@@ -169,10 +170,10 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
       </div>
       {readOnly && <Alert type="warning" showIcon title="当前连接或点表尚未确认，暂不能应用模板" />}
       {batch.points.some(point => point.enum_mask != null) && (
-        <Alert type="info" showIcon style={{ marginBottom: 10 }}
+        <Alert type="info" showIcon style={{ marginBottom: 12 }}
           title="所选运行状态需要下位机支持 DLT645 掩码匹配。旧版下位机会拒绝本次整批追加。" />
       )}
-      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 10 }}
+      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 12 }}
         description={!context && summaries.length > 0 ? '目录显示的是上次读取结果，请重新刷新目录和点表。' : undefined} />}
       <div className="mt-layout" style={{ height: 'min(52vh, 530px)' }}>
         <aside className="mt-picker">
@@ -196,7 +197,7 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
           {loadingTemplate ? <Spin /> : entry && context ? (
             <>
               <Space wrap>
-                <Segmented<'point' | 'block'> value={tab} onChange={setTab}
+                <Segmented<'point' | 'block'> size="small" value={tab} onChange={setTab}
                   options={[{ value: 'point', label: `单点 (${entry.points.length})` }, { value: 'block', label: `数据块 (${entry.blocks.length})` }]} />
                 <Button size="small" disabled={isBusy || !addable.length}
                   onClick={() => setChecked(addable.map((row) => row.key))}>全选可添加项</Button>
@@ -207,7 +208,7 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
                   title: '模板说明', content: <ul>{entry.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>,
                 })}>模板说明</Button>}
               </Space>
-              <div className="mt-table-area" style={{ marginTop: 10 }}>
+              <div className="mt-table-area" style={{ marginTop: 12 }}>
                 <Table<PcdPreviewRow> rowKey="key" dataSource={visible} size="small" pagination={false}
                   scroll={{ x: 640, y: '100%' }}
                   columns={[
