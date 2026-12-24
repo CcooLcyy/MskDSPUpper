@@ -36,6 +36,17 @@ body {
   padding: 12px 16px;
 }
 
+.ant-drawer:is(.ant-drawer-left, .ant-drawer-right) .ant-drawer-content-wrapper {
+  max-width: 100%;
+}
+
+.ant-drawer .ant-drawer-body {
+  min-width: 0;
+  min-height: 0;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+
 .app-view-tabs {
   min-width: 0;
 }

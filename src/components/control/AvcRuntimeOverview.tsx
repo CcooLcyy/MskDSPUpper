@@ -108,7 +108,7 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
   const readPoint = (signal: AvcSignalSpec | null | undefined, cache = props.updates) => signal?.tag ? cache[signal.tag.trim()] : undefined;
 
   const columns: ColumnsType<AvcMemberConfig> = [
-    { title: '成员', key: 'member', width: 180, render: (_, member) => <div>
+    { title: '成员', key: 'member', fixed: 'left', width: 148, render: (_, member) => <div>
       <Text strong>{member.member_name}</Text>
       <div className="agc-runtime-member-caption"><Text type="secondary">
         {member.controllable ? `可控 · 权重 ${resolveAgcDecimalText(member, 'weight', 'weight_decimal', '1')}` : '仅测量'}

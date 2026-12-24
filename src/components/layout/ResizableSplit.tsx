@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { observeContentSize } from './observe-size';
+import { clampSplitSize, resolveSplitLayout } from './split-size';
 import './resizable-split.css';
 
 interface ResizableSplitProps {
@@ -10,20 +12,19 @@ interface ResizableSplitProps {
   minSize: number;
   maxSize: number;
   storageKey?: string;
+  collapsible?: boolean;
 }
-
-const clamp = (value: number, min: number, max: number): number => Math.min(Math.max(value, min), max);
 
 const readStoredSize = (storageKey: string | undefined, defaultSize: number, minSize: number, maxSize: number): number => {
   if (!storageKey || typeof window === 'undefined') {
-    return clamp(defaultSize, minSize, maxSize);
+    return clampSplitSize(defaultSize, minSize, maxSize);
   }
 
   try {
-    const stored = Number(window.localStorage.getItem(storageKey));
-    return Number.isFinite(stored) ? clamp(stored, minSize, maxSize) : clamp(defaultSize, minSize, maxSize);
+    const stored = Number(window.localStorage.getItem(storageKey) ?? defaultSize);
+    return Number.isFinite(stored) ? clampSplitSize(stored, minSize, maxSize) : clampSplitSize(defaultSize, minSize, maxSize);
   } catch {
-    return clamp(defaultSize, minSize, maxSize);
+    return clampSplitSize(defaultSize, minSize, maxSize);
   }
 };
 
@@ -36,36 +37,62 @@ const ResizableSplit: React.FC<ResizableSplitProps> = ({
   minSize,
   maxSize,
   storageKey,
+  collapsible = true,
 }) => {
   const panes = useMemo(() => React.Children.toArray(children).slice(0, 2), [children]);
-  const [size, setSize] = useState(() => readStoredSize(storageKey, defaultSize, minSize, maxSize));
+  const root = useRef<HTMLDivElement>(null);
+  const directoryId = useId();
+  const [collapsed, setCollapsed] = useState(false);
+  const [extent, setExtent] = useState(0);
+  const [preference, setPreference] = useState(() => ({
+    storageKey, size: readStoredSize(storageKey, defaultSize, minSize, maxSize),
+  }));
+  if (preference.storageKey !== storageKey) {
+    setPreference({ storageKey, size: readStoredSize(storageKey, defaultSize, minSize, maxSize) });
+  }
   const dragRef = useRef<{ startCoordinate: number; startSize: number } | null>(null);
   const isVertical = orientation === 'vertical';
+  const canCollapse = collapsible && !isVertical;
+  const hidden = canCollapse && collapsed;
 
-  const updateSize = useCallback((nextSize: number) => {
-    setSize(clamp(nextSize, minSize, maxSize));
-  }, [maxSize, minSize]);
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (!element) return;
+    return observeContentSize(element, (width, height) => {
+      const available = isVertical ? height : width;
+      if (available > 0) setExtent(Math.floor(available));
+    });
+  }, [isVertical]);
 
-  useEffect(() => {
-    if (!storageKey || typeof window === 'undefined') {
-      return;
-    }
-    try {
-      window.localStorage.setItem(storageKey, String(size));
-    } catch {
-      // Persistence is optional and can be unavailable in restricted browser contexts.
-    }
-  }, [size, storageKey]);
-
-  useEffect(() => {
-    const handlePointerMove = (event: PointerEvent) => {
-      if (!dragRef.current) {
-        return;
+  // 仅限制当前显示宽度。窗口恢复时仍使用用户拖动的尺寸。
+  const layout = resolveSplitLayout({ extent, preferredSize: preference.size, minSize, maxSize, vertical: isVertical });
+  const { limit, size } = layout;
+  const stacked = layout.stacked && !hidden;
+  const updateSize = (nextSize: number, reset = false) => {
+    // 已达临时上限时继续拖动或按方向键，不应丢掉宽窗中的偏好。重置始终恢复真实默认值。
+    const next = clampSplitSize(nextSize, minSize, reset ? maxSize : limit);
+    if (reset ? next === preference.size : next === size) return;
+    setPreference({ storageKey, size: next });
+    if (storageKey) {
+      try {
+        window.localStorage.setItem(storageKey, String(next));
+      } catch {
+        // 无持久化权限时仅保留当前会话尺寸。
       }
-      const coordinate = isVertical ? event.clientY : event.clientX;
-      updateSize(dragRef.current.startSize + coordinate - dragRef.current.startCoordinate);
-    };
+    }
+  };
+
+  const resizeFromPointer = useEffectEvent((event: PointerEvent) => {
+    const drag = dragRef.current;
+    if (!drag || hidden || stacked) return;
+    const coordinate = isVertical ? event.clientY : event.clientX;
+    updateSize(drag.startSize + coordinate - drag.startCoordinate);
+  });
+
+  useEffect(() => {
+    const handlePointerMove = (event: PointerEvent) => resizeFromPointer(event);
     const handlePointerUp = () => {
+      if (!dragRef.current) return;
       dragRef.current = null;
       document.body.classList.remove('resizable-split-dragging', 'resizable-split-dragging--vertical');
     };
@@ -77,9 +104,9 @@ const ResizableSplit: React.FC<ResizableSplitProps> = ({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
-      document.body.classList.remove('resizable-split-dragging', 'resizable-split-dragging--vertical');
+      handlePointerUp();
     };
-  }, [isVertical, updateSize]);
+  }, []);
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === 'mouse' && event.button !== 0) {
@@ -108,33 +135,56 @@ const ResizableSplit: React.FC<ResizableSplitProps> = ({
       updateSize(minSize);
     } else if (event.key === 'End') {
       event.preventDefault();
-      updateSize(maxSize);
+      updateSize(limit);
     }
   };
 
   const handleDoubleClick = () => {
-    updateSize(defaultSize);
+    updateSize(defaultSize, true);
   };
 
   return (
-    <div className={`resizable-split${isVertical ? ' resizable-split--vertical' : ''}${className ? ` ${className}` : ''}`} style={style}>
-      <div className="resizable-split-pane resizable-split-pane--first" style={{ flexBasis: size }}>
+    <div
+      ref={root}
+      className={[
+        'resizable-split',
+        isVertical && 'resizable-split--vertical',
+        stacked && 'resizable-split--stacked',
+        hidden && 'resizable-split--collapsed',
+        className,
+      ].filter(Boolean).join(' ')}
+      style={style}
+    >
+      <div id={directoryId} className="resizable-split-pane resizable-split-pane--first" hidden={hidden}
+        style={{ flexBasis: stacked ? undefined : size }}>
         {panes[0]}
       </div>
-      <div
-        className="resizable-split-divider"
-        role="separator"
-        aria-label={isVertical ? '调整上方面板高度' : '调整左侧面板宽度'}
-        aria-orientation={isVertical ? 'horizontal' : 'vertical'}
-        aria-valuemin={minSize}
-        aria-valuemax={maxSize}
-        aria-valuenow={Math.round(size)}
-        tabIndex={0}
-        title={isVertical ? '拖动调整面板高度，双击恢复默认' : '拖动调整面板宽度，双击恢复默认'}
-        onPointerDown={handlePointerDown}
-        onDoubleClick={handleDoubleClick}
-        onKeyDown={handleKeyDown}
-      />
+      <div className="resizable-split-divider">
+        {!hidden && !stacked && <div
+          className="resizable-split-grip"
+          role="separator"
+          aria-controls={directoryId}
+          aria-label={isVertical ? '调整上方面板高度' : '调整左侧面板宽度'}
+          aria-orientation={isVertical ? 'horizontal' : 'vertical'}
+          aria-valuemin={minSize}
+          aria-valuemax={limit}
+          aria-valuenow={Math.round(size)}
+          tabIndex={0}
+          title={isVertical ? '拖动调整面板高度，双击恢复默认' : '拖动调整面板宽度，双击恢复默认'}
+          onPointerDown={handlePointerDown}
+          onDoubleClick={handleDoubleClick}
+          onKeyDown={handleKeyDown}
+        />}
+        {canCollapse && <button
+          type="button"
+          className="resizable-split-toggle"
+          aria-label={hidden ? '展开目录' : '收起目录'}
+          title={hidden ? '展开目录' : '收起目录'}
+          aria-controls={directoryId}
+          aria-expanded={!hidden}
+          onClick={() => setCollapsed(value => !value)}
+        />}
+      </div>
       <div className="resizable-split-pane resizable-split-pane--second">
         {panes[1]}
       </div>

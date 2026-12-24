@@ -1,3 +1,16 @@
+.main-layout-workbench {
+  container: dsp-frame / inline-size;
+}
+
+.main-layout-content {
+  container: dsp-workspace / inline-size;
+}
+
+/* 顶栏与页面共同扣除应用侧栏的宽度，侧栏收起时自动恢复留白。 */
+.main-layout-workbench > :is(.main-layout-header, .main-layout-content) {
+  --dsp-page-padding: 24px;
+}
+
 .main-layout-sider {
   overflow: hidden;
   border-right: 1px solid var(--dsp-divider);
@@ -83,6 +96,7 @@
   display: flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
   gap: 16px;
 }
 
@@ -136,6 +150,9 @@
 }
 
 .main-layout-header-actions > .ant-space-item,
+.main-layout-workspace-actions,
+.main-layout-workspace-actions > .ant-space-item,
+.platform-account > .ant-space-item,
 .platform-account {
   min-width: 0;
   max-width: 100%;
@@ -145,17 +162,70 @@
 .platform-account-name.ant-typography,
 .main-layout-workspace-name.ant-typography {
   display: inline-block;
-  max-width: clamp(80px, 14vw, 240px);
+  max-width: clamp(80px, 16cqi, 240px);
   overflow: hidden;
   text-overflow: ellipsis;
   vertical-align: bottom;
   white-space: nowrap;
 }
 
-@media (max-width: 1100px) {
+@container dsp-frame (max-width: 900px) {
+  .main-layout-workbench > :is(.main-layout-header, .main-layout-content) {
+    --dsp-page-padding: 16px;
+  }
+
   .main-layout-header.ant-layout-header,
   .protocol-header-main,
   .protocol-header-view-switcher {
     gap: 0 8px;
+  }
+}
+
+@container dsp-frame (max-width: 640px) {
+  .main-layout-workbench > :is(.main-layout-header, .main-layout-content) {
+    --dsp-page-padding: 12px;
+  }
+
+  .main-layout-header .protocol-header-main {
+    min-height: 40px;
+    flex-wrap: wrap;
+  }
+
+  .main-layout-header .protocol-header-tabs > .ant-tabs-nav .ant-tabs-tab {
+    padding-block: 8px;
+  }
+
+  .main-layout-header .main-layout-header-actions {
+    padding-block: 4px;
+  }
+
+  .main-layout-header .main-layout-header-actions,
+  .main-layout-header .main-layout-workspace-actions {
+    justify-content: flex-start;
+  }
+}
+
+@container dsp-frame (max-width: 440px) {
+  .main-layout-header .lower-update-status.ant-btn {
+    max-width: 100%;
+    min-height: 24px;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .main-layout-header .protocol-header-title-text {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .main-layout-header .protocol-header-view-switcher,
+  .main-layout-header .platform-account {
+    flex-wrap: wrap;
+  }
+
+  .protocol-header-main:not(.is-protocol) .protocol-header-view-switcher::before,
+  .protocol-header-tabs-divider {
+    display: none;
   }
 }

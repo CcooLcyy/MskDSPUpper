@@ -55,8 +55,8 @@ function LocalRuntimeCards({ info, unit, cachedVoltage }: { info: AvcLocalVoltag
     </article>
     <article aria-label="生效电压区间" className="agc-runtime-power-card">
       <Typography.Text type="secondary">生效电压区间</Typography.Text>
-      <div className="agc-runtime-power-value">
-        {band ? `${band.lower_voltage}～${band.upper_voltage}` : '—'} {band && unit && <span>{unit}</span>}
+      <div className="agc-runtime-power-value agc-runtime-power-range">
+        {band ? <><bdi>{band.lower_voltage}～</bdi><wbr /><bdi>{band.upper_voltage}</bdi></> : '—'} {band && unit && <span>{unit}</span>}
       </div>
       <Typography.Text type="secondary">{band ? <AvcLocalVoltageBandRange band={band} /> : info?.policy ? '暂无生效时段' : info ? '尚未应用策略' : '暂无策略数据'}</Typography.Text>
     </article>
@@ -259,7 +259,7 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
         >保存并应用</Button>}
       </Space>}
     >
-      <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+      <Space className="avc-voltage-policy-body" orientation="vertical" size={12}>
         <Space wrap>
           <Tag color={showDraft ? 'warning' : 'blue'}>{showDraft ? '编辑草稿 · 不影响运行' : '下位机已应用策略'}</Tag>
           {showDraft && <Button size="small" onClick={() => {
@@ -283,7 +283,7 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
           onChange={showDraft && canEdit ? editDraft : undefined}
         /> : <Typography.Text type="secondary">{readError ? '下位机策略暂不可读取。' : '尚未应用分时电压策略。'}</Typography.Text>}
         {showDraft && policy ? <>
-          <Space wrap size={16} align="start">
+          <Space className="avc-voltage-policy-fields" wrap size={16} align="start">
             <label>
               比例系数 Kp（kvar/{unit || '电压单位'}）
               <Input value={policy.kp} disabled={!canEdit} onChange={(event) => {

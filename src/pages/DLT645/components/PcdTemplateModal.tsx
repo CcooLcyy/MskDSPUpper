@@ -3,6 +3,7 @@ import { Alert, Button, Empty, Input, Modal, Segmented, Space, Spin, Table, Tag,
 import { invoke } from '@tauri-apps/api/core';
 import type { Dlt645BlockItem, Dlt645Point } from '../../../adapters';
 import type { PlatformTemplateRecord, PlatformTemplateSummary } from '../../../features/modbus-templates/catalog-core';
+import { useProtocolLayout } from '../../../components/protocol/use-protocol-layout';
 import '../../../features/modbus-templates/templates.css';
 import { describeDlt645Bool } from '../dlt645-form-rules';
 import {
@@ -42,6 +43,7 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
   const [checked, setChecked] = useState<string[]>([]);
   const [tab, setTab] = useState<'point' | 'block'>('point');
   const [search, setSearch] = useState('');
+  const { measure, leading } = useProtocolLayout();
   const [error, setError] = useState('');
   const [loadRevision, setLoadRevision] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -193,7 +195,7 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
             ))}
           </div>
         </aside>
-        <section className="mt-detail">
+        <section ref={measure} className="mt-detail">
           {loadingTemplate ? <Spin /> : entry && context ? (
             <>
               <Space wrap>
@@ -210,9 +212,9 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
               </Space>
               <div className="mt-table-area" style={{ marginTop: 12 }}>
                 <Table<PcdPreviewRow> rowKey="key" dataSource={visible} size="small" pagination={false}
-                  scroll={{ x: 640, y: '100%' }}
+                  scroll={{ x: 740, y: '100%' }}
                   columns={[
-                    { title: 'Tag / 数据块', key: 'name', render: (_, row) => row.kind === 'point' ? row.value.point.tag : row.value.name },
+                    { title: 'Tag / 数据块', key: 'name', width: 132, fixed: leading, render: (_, row) => row.kind === 'point' ? row.value.point.tag : row.value.name },
                     { title: 'DI', key: 'di', render: (_, row) => row.kind === 'point' ? row.value.point.di : row.value.block.block_di },
                     {
                       title: '配置', key: 'fields', render: (_, row) => row.kind === 'block'
@@ -223,6 +225,7 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
                     { title: '说明', key: 'note', render: (_, row) => row.reason || (row.kind === 'point' && row.value.note) || '—' },
                   ]}
                   rowSelection={{
+                    fixed: !!leading,
                     selectedRowKeys: checked.filter((key) => visibleKeys.has(key)),
                     getCheckboxProps: (row) => ({ disabled: isBusy || row.status !== 'add' }),
                     onChange: (keys) => setChecked([...checked.filter((key) => !visibleKeys.has(key)), ...keys.map(String)]),

@@ -1451,7 +1451,8 @@ const AVC: React.FC = () => {
     {
       title: '类型',
       key: 'kind',
-      width: 160,
+      fixed: 'left',
+      width: 144,
       render: (_, record) => DEFAULT_POINT_KIND_LABELS[record.kind] ?? record.name ?? '未知',
     },
     {
@@ -1724,7 +1725,7 @@ const AVC: React.FC = () => {
               naturalSortInputTag={groupValues?.voltage_meas?.tag?.trim()}
               description="选择电压量测和当前命令模式的外部来源。修改在保存控制组时生效。" />
             {commandMode === 'q_total' && (
-              <div style={{ display: 'flex', gap: 16 }}>
+              <div className="control-config-fields">
                 <div style={{ width: 260 }}>
                   <Form.Item
                     name={['q_total_cmd', 'mode']}
@@ -1800,7 +1801,7 @@ const AVC: React.FC = () => {
               <Card className="control-config-section control-config-section--parameters" title="电压控制参数" size="small" bordered>
                 <Alert type="info" showIcon title="电压-无功比例系数需根据现场整定"
                   description="偏差超过死区时，目标总无功等于当前总无功实测加上比例系数乘以电压偏差。比例系数过小会使调节变慢，过大可能造成过冲或振荡。" style={{ marginBottom: 12 }} />
-                <div style={{ display: 'flex', gap: 16 }}>
+                <div className="control-config-fields">
                   <div style={{ flex: 1 }}>
                     <Form.Item
                       name={['voltage_control', 'kp']}

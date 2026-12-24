@@ -2,7 +2,6 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-height: calc(100dvh - 172px);
   overflow: auto;
   overflow-wrap: anywhere;
 }
@@ -44,4 +43,14 @@
 .modbus-write-preview b {
   color: var(--dsp-text);
   font-weight: 600;
+}
+
+@container dsp-modal (max-width: 480px) {
+  .modbus-write-entry > div:first-child {
+    flex-basis: 100%;
+  }
+
+  .modbus-write-preview {
+    gap: 8px 12px;
+  }
 }

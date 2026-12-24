@@ -93,7 +93,7 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
     </Descriptions>;
   };
   const columns: ColumnsType<AgcMemberConfig> = [
-    { title: '成员', key: 'name', width: 180, render: (_, member, index) => <div><Text strong>{member.member_name}</Text>
+    { title: '成员', key: 'name', fixed: 'left', width: 148, render: (_, member, index) => <div><Text strong>{member.member_name}</Text>
       <div className="agc-runtime-member-caption"><Text type="secondary">{member.controllable ? '可控' : '仅测量'} · 容量 {formatDecimalDisplay(resolveAgcDecimalText(member, 'capacity_kw', 'capacity_kw_decimal'))} kW</Text></div>
       {member.controllable && <div className="agc-runtime-member-caption"><Text type="secondary">{allocation === 'custom' ? `权重 ${formatDecimalDisplay(resolveAgcDecimalText(member, 'weight', 'weight_decimal', '1'))}` : `理论占比 ${((shares[index] ?? 0) * 100).toFixed(1)}%`}</Text></div>}
     </div> },

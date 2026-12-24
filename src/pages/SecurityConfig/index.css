@@ -15,6 +15,7 @@
 
 .security-config-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
 }
@@ -32,7 +33,7 @@
 .security-config-heading h1 { margin: 0 0 4px; font: var(--dsp-page-title); }
 .security-config-heading p { margin: 0; color: var(--dsp-muted); }
 .security-config-target-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 32px; margin-bottom: 16px; }
-.security-config-target-summary { display: grid; gap: 8px; font-size: 14px; color: var(--dsp-muted); }
+.security-config-target-summary { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; font-size: 14px; color: var(--dsp-muted); }
 .security-config-business-heading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
 .security-config-business-heading > span { font-size: 12px; color: var(--dsp-muted); }
 .security-config-address-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
@@ -227,7 +228,8 @@
   }
 }
 
-@media (max-width: 520px) {
+@container security-config (max-width: 520px) {
   .security-config-workspace > .ant-card > .ant-card-body,
   .security-config-form > .ant-card > .ant-card-body { padding: 12px; }
+  .security-config-actions .ant-space { flex-wrap: wrap; }
 }

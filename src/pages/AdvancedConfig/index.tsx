@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import RemoteReadState from '../../components/RemoteReadState';
+import { observeInlineSize } from '../../components/layout/observe-size';
 import { usePolledRead } from '../../components/remote/usePolledRead';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import {
@@ -432,6 +433,16 @@ const AdvancedConfigPage: React.FC = () => {
   const [credentialReadRevision, setCredentialReadRevision] = useState(0);
   const [searchParams] = useSearchParams();
   const activeUpdateTab = normalizeSoftwareUpdateView(searchParams.get(SOFTWARE_UPDATE_VIEW_QUERY_KEY));
+  const pageRegion = React.useRef<HTMLDivElement>(null);
+  const sourceRegion = React.useRef<HTMLDivElement>(null);
+  const [detailColumns, setDetailColumns] = useState(1);
+  const [cacheColumns, setCacheColumns] = useState(1);
+  React.useLayoutEffect(() => {
+    if (pageRegion.current) return observeInlineSize(pageRegion.current, width => setDetailColumns(width >= 680 ? 2 : 1));
+  }, []);
+  React.useLayoutEffect(() => {
+    if (sourceRegion.current) return observeInlineSize(sourceRegion.current, width => setCacheColumns(width >= 560 ? 2 : 1));
+  }, [activeUpdateTab]);
   const [selectedChannel, setChannel] = useState<LowerUpdateActiveChannel>(DEFAULT_LOWER_UPDATE_CHANNEL);
   const [currentLowerImageId, setCurrentLowerImageId] = useState('-');
   const [latestLowerImageId, setLatestLowerImageId] = useState('-');
@@ -1183,7 +1194,7 @@ const AdvancedConfigPage: React.FC = () => {
 
   const renderAppUpdateCard = (): React.ReactNode => (
     <Card title="上位机更新" size="small" bordered>
-      <Descriptions size="small" column={2}>
+      <Descriptions size="small" column={detailColumns}>
         <Descriptions.Item label="客户端版本">{appVersion}</Descriptions.Item>
         <Descriptions.Item label="更新状态">
           <Tag color={getAppUpdateTagColor(updateStatus.kind)}>{getAppUpdateTagLabel(updateStatus.kind)}</Tag>
@@ -1255,7 +1266,7 @@ const AdvancedConfigPage: React.FC = () => {
   return (
       <>
         {contextHolder}
-        <div className="advanced-config-page">
+        <div className="advanced-config-page" ref={pageRegion}>
         {activeUpdateTab === 'upper' ? renderAppUpdateCard() : (
           <>
 
@@ -1451,7 +1462,7 @@ const AdvancedConfigPage: React.FC = () => {
               </Form>
             </div>
 
-            <div className="advanced-config-section">
+            <div className="advanced-config-section" ref={sourceRegion}>
               <div className="advanced-config-section-title">发布来源</div>
               <Form layout="vertical" size="small">
                 <Form.Item label="目标架构">
@@ -1546,15 +1557,15 @@ const AdvancedConfigPage: React.FC = () => {
                       : 'unknown';
                     return (
                       <div className="advanced-config-cached-package-item" key={cachedPackage.package_path}>
-                        <Descriptions size="small" column={2}>
+                        <Descriptions size="small" column={cacheColumns}>
                           <Descriptions.Item label="版本">{cachedPackage.manifest.version}</Descriptions.Item>
                           <Descriptions.Item label="来源">{cachedPackage.manifest.local_import ? '本地导入' : UPDATE_CHANNEL_LABELS[cachedPackage.manifest.channel]}</Descriptions.Item>
                           <Descriptions.Item label="安装包">{cachedPackage.manifest.asset.name}</Descriptions.Item>
                           <Descriptions.Item label="下载时间">{formatDownloadedAt(cachedPackage.downloaded_at)}</Descriptions.Item>
-                          <Descriptions.Item label="镜像 ID" span={2}>
+                          <Descriptions.Item label="镜像 ID" span={cacheColumns}>
                             <Text code className="advanced-config-hash">{cachedPackage.manifest.image_id}</Text>
                           </Descriptions.Item>
-                          <Descriptions.Item label="SHA256" span={2}>
+                          <Descriptions.Item label="SHA256" span={cacheColumns}>
                             <Text code className="advanced-config-hash">{cachedPackage.sha256}</Text>
                           </Descriptions.Item>
                         </Descriptions>
@@ -1586,7 +1597,7 @@ const AdvancedConfigPage: React.FC = () => {
                   })}
                 </Space>
               </div>
-              <Space wrap className="advanced-config-action-row">
+              <div className="advanced-config-action-row">
                 <Button
                   icon={<FileSearchOutlined />}
                   onClick={() => void handleImportLocalUpdate()}
@@ -1629,7 +1640,7 @@ const AdvancedConfigPage: React.FC = () => {
                 >
                   下发并安装
                 </Button>
-              </Space>
+              </div>
               {deploymentTask ? (
                 <div className="advanced-config-background-download">
                   <Space wrap size={8}>
@@ -1680,7 +1691,7 @@ const AdvancedConfigPage: React.FC = () => {
             </Space>
           }
         >
-          <Descriptions size="small" column={2}>
+          <Descriptions size="small" column={detailColumns}>
             <Descriptions.Item label="所选版本">{activeManifest?.version || '-'}</Descriptions.Item>
             <Descriptions.Item label="安装来源">{isLocalPackageSelected ? '本地导入' : UPDATE_CHANNEL_LABELS[channel]}</Descriptions.Item>
             <Descriptions.Item label="当前运行镜像 ID">
@@ -1695,7 +1706,7 @@ const AdvancedConfigPage: React.FC = () => {
             <Descriptions.Item label="下发状态">
               <Tag color={getDeliveryStatusColor(displayedDeliveryStatus)}>{displayedDeliveryStatus}</Tag>
             </Descriptions.Item>
-            <Descriptions.Item label="SHA256" span={2}>
+            <Descriptions.Item label="SHA256" span={detailColumns}>
               <Text code className="advanced-config-hash">{sha256}</Text>
             </Descriptions.Item>
           </Descriptions>

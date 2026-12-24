@@ -61,7 +61,7 @@ function RouteTable({ routes, readOnly = false, rowKey, selectedRowKeys, onSelec
       ),
     },
     {
-      title: '操作', key: 'action', width: 74,
+      title: '操作', key: 'action', fixed: 'right', width: 74,
       render: (_, route) => (
         <Popconfirm
           title="确认删除该路由？" okText="删除" cancelText="取消"

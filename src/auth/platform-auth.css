@@ -4,6 +4,7 @@
 .platform-login-screen {
   position: fixed;
   inset: 0;
+  container: platform-login / inline-size;
   z-index: 2147483646;
   overflow-y: auto;
   background: var(--dsp-bg);
@@ -87,13 +88,19 @@
 /* 业务弹窗通过 portal 挂在工作台外，锁定时隐藏，仅允许登录页的退出确认。 */
 body[data-platform-auth-locked] :is(.ant-modal-root:not(.platform-auth-confirm), .ant-drawer, .ant-popover, .ant-tooltip, .ant-dropdown, .ant-select-dropdown, .ant-picker-dropdown, .ant-message, .ant-notification) { display: none !important; }
 
-@media (max-width: 680px) {
+@container platform-login (max-width: 680px) {
   .platform-login-panel { grid-template-columns: minmax(0, 1fr); }
   .platform-login-brand { padding: 24px; border-right: 0; border-bottom: 1px solid var(--dsp-divider); }
   .platform-login-brand .platform-login-brand-title { margin-top: 16px; }
   .platform-login-brand .platform-login-brand-note { padding-top: 16px; }
   .platform-login-form-panel { padding: 24px; }
   .platform-login-browser-notice { margin-top: 16px; }
+}
+
+@container platform-login (max-width: 420px) {
+  .platform-login-brand,
+  .platform-login-form-panel { padding: 16px; }
+  .platform-login-form-panel .ant-space { flex-wrap: wrap; }
 }
 
 @media (max-height: 620px) and (min-width: 681px) {

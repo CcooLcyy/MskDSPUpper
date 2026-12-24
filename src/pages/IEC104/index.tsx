@@ -43,6 +43,7 @@ import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useSearchParams } from 'react-router-dom';
 import Iec104PointTable from './PointTable';
+import { pointTableWidth, useProtocolLayout } from '../../components/protocol/use-protocol-layout';
 import RemoteReadState from '../../components/RemoteReadState';
 import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
 import { readDataCenterConnections } from '../../utils/data-center-reads';
@@ -622,6 +623,8 @@ const IEC104: React.FC = () => {
   const [ioaCategoryFilter, setIoaCategoryFilter] = useState<IoaCategoryFilterKey>();
   const [pointSearch, setPointSearch] = useState('');
   const [pointTableView, setPointTableView] = useState<'config' | 'runtime'>('config');
+  const { measure: measureWorkspace, leading, compact, trailing } = useProtocolLayout();
+  const importLayout = useProtocolLayout();
   const [ioaInputHex, setIoaInputHex] = useState(false);
   const [selectedPointTags, setSelectedPointTags] = useState<string[]>([]);
   const [ioaAdjustModalOpen, setIoaAdjustModalOpen] = useState(false);
@@ -2813,8 +2816,8 @@ const IEC104: React.FC = () => {
       title: 'Tag (标签)',
       dataIndex: 'tag',
       key: 'tag',
-      width: 180,
-      fixed: 'left' as const,
+      width: compact ? 136 : 180,
+      fixed: leading,
       render: (value: string, record: Iec104Point) => pointTableView === 'runtime'
         && (!simulationUpdatesByTag.has(value) || (selectedSlaveStation && record.fixed_value_enabled === true))
         ? <span key={value} ref={observeTag} data-realtime-tag={value}><Text strong>{value}</Text></span>
@@ -2824,7 +2827,7 @@ const IEC104: React.FC = () => {
       title: 'IOA (信息体地址)',
       dataIndex: 'ioa',
       key: 'ioa',
-      width: 230,
+      width: compact ? 184 : 230,
       defaultSortOrder: 'ascend' as const,
       render: (ioa: number) => {
         const category = getIoaCategoryFilterByIoa(ioa);
@@ -2940,6 +2943,7 @@ const IEC104: React.FC = () => {
       title: '操作',
       key: 'action',
       width: 108,
+      fixed: trailing,
       render: (_value: unknown, record: Iec104Point) => {
         const originalIndex = pointIndexByTag.get(record.tag);
         if (originalIndex === undefined) {
@@ -3026,6 +3030,9 @@ const IEC104: React.FC = () => {
     ];
   }, [
     pointActionsDisabled,
+    compact,
+    leading,
+    trailing,
     handleDeletePoint,
     openCopyPoint,
     openEditPoint,
@@ -3053,7 +3060,8 @@ const IEC104: React.FC = () => {
       title: '来源点位',
       dataIndex: 'sourceLabel',
       key: 'sourceLabel',
-      width: 280,
+      width: importLayout.compact ? 160 : 280,
+      fixed: importLayout.leading,
       ellipsis: true,
       render: (value: string) => <Text>{value}</Text>,
     },
@@ -3248,8 +3256,8 @@ const IEC104: React.FC = () => {
     {
       title: '操作',
       key: 'action',
-      width: 100,
-      fixed: 'right',
+      width: 72,
+      fixed: importLayout.trailing,
       render: (_: unknown, record) => (
         <Button
           type="link"
@@ -3298,7 +3306,7 @@ const IEC104: React.FC = () => {
       {currentView === 'config' && pointTableView === 'runtime' && !simulationModalOpen && simulationReadState}
 
       {currentView === 'config' ? (
-        <section className="iec104-point-workspace">
+        <section ref={measureWorkspace} className="iec104-point-workspace">
           <div className="iec104-current-connection">
             <div className="iec104-current-connection-name">
               <Text type="secondary">当前连接</Text>
@@ -4889,14 +4897,14 @@ const IEC104: React.FC = () => {
             />
           ) : null}
 
-          <div className="protocol-table-scroll">
+          <div ref={importLayout.measure} className="protocol-table-scroll">
             <Table
               rowKey="key"
               columns={importPointColumns}
               dataSource={importPointDrafts}
               pagination={false}
               size="small"
-              scroll={{ x: 1880, y: 360 }}
+              scroll={{ x: pointTableWidth(importPointColumns), y: 'min(44dvh, 360px)' }}
               rowClassName={(record) => (importValidation.rowIssues.has(record.key) ? 'iec104-import-row-error' : '')}
               locale={{
                 emptyText: importSourceConnId ? '请选择需要导入的来源点位' : '请先选择来源连接',

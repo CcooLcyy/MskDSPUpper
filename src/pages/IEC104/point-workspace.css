@@ -1,4 +1,5 @@
 .iec104-point-workspace {
+  container: iec104-points / inline-size;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -158,4 +159,34 @@
   display: block;
   margin-bottom: 8px;
   font: var(--dsp-section-title);
+}
+
+@container iec104-points (max-width: 860px) {
+  .iec104-point-commands {
+    flex-basis: 100%;
+    margin-inline-start: 0;
+  }
+
+  .iec104-point-commands .ant-segmented {
+    margin-inline-end: auto;
+  }
+
+  .iec104-point-search .ant-input-affix-wrapper {
+    max-width: none;
+  }
+}
+
+@container iec104-points (max-width: 480px) {
+  .iec104-current-connection-name,
+  .iec104-point-search {
+    flex-basis: 100%;
+  }
+
+  .iec104-point-commands .ant-segmented {
+    margin-inline-end: 0;
+  }
+
+  .iec104-point-filter-select {
+    flex: 1 1 144px;
+  }
 }

@@ -86,7 +86,7 @@ const ControlRuntimeStatus = ({
       aria-label="运行点值明细" size="small" rowKey="tag" pagination={false} scroll={{ x: 720 }}
       dataSource={describeControlRuntimePoints(updates, tags, nowMs, ageLimit)}
       columns={[
-        { title: '点位', dataIndex: 'tag', width: 210, render: (tag: string) => <span style={{ overflowWrap: 'anywhere' }}>{tag}</span> },
+        { title: '点位', dataIndex: 'tag', fixed: 'left', width: 156, render: (tag: string) => <span style={{ overflowWrap: 'anywhere' }}>{tag}</span> },
         { title: '缓存值', key: 'value', align: 'right', width: 140, render: (_, row) => {
           const value = row.update?.value;
           if (!value) return '—';

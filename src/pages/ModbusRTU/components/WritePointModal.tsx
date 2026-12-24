@@ -209,7 +209,7 @@ export default function WritePointModal({ link, links, point, revision, owner, r
   const config = link.config!;
   const parameters = single?.parameters;
   const columns: ColumnsType<Row> = [
-    { title: '连接', width: 150, render: (_, row) => <Text strong>{row.link.config?.conn_name}</Text> },
+    { title: '连接', width: 120, fixed: 'left', render: (_, row) => <Text strong>{row.link.config?.conn_name}</Text> },
     { title: '串口', width: 128, render: (_, row) => portName(row.link.config!) },
     { title: '从站', width: 60, render: (_, row) => row.link.config?.device_id },
     { title: sending || complete ? '写入结果' : '核对结果', render: (_, row) => {
@@ -300,6 +300,7 @@ export default function WritePointModal({ link, links, point, revision, owner, r
         dataSource={editing ? rows : reviewing ? planned : chosen}
         scroll={{ x: 570, y: 235 }}
         rowSelection={editing && batch ? {
+          fixed: true,
           selectedRowKeys: selected, getCheckboxProps: row => ({ disabled: !row.target || scanning || blocked }),
           onChange: keys => setSelected(keys.map(Number)),
         } : undefined} />

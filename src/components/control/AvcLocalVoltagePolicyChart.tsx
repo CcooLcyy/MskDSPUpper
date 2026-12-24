@@ -150,14 +150,13 @@ export default function AvcLocalVoltagePolicyChart({ policy, runtime, unit, onCh
   const boundary = bands[boundaryIndex]?.start_minute;
   const boundaryValue = boundary === undefined ? '' : formatPolicyMinute(boundary);
 
-  return <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+  return <Space className="avc-voltage-chart" orientation="vertical" size={12} style={{ width: '100%' }}>
     {onChange && <Typography.Text type="secondary">点击色带选中时段，点击下方时间轴拆分；拖动电压边缘和分界线可调整，点击边缘数值可精确输入。</Typography.Text>}
-    <div style={{ overflowX: 'auto' }}>
+    <div className="avc-voltage-chart__plot">
       <svg
         ref={svgRef}
         aria-label={runtime ? '已应用的 24 小时电压区间' : '草稿 24 小时电压区间'}
         viewBox="0 0 900 225"
-        style={{ display: 'block', width: '100%', minWidth: 560, userSelect: 'none' }}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
@@ -254,7 +253,7 @@ export default function AvcLocalVoltagePolicyChart({ policy, runtime, unit, onCh
       <Typography.Text style={{ color: token.colorWarningText }}>┄ 实测电压</Typography.Text>
       <Typography.Text style={{ color: token.colorSuccessText }}>┄ 生效时段纠偏停止阈值</Typography.Text>
     </Space>}
-    {band && <Space wrap>
+    {band && <Space className="avc-voltage-chart__limits" wrap>
       <Select
         aria-label="时段"
         value={selectedIndex}

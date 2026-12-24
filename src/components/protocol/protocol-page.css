@@ -56,9 +56,19 @@
 }
 
 .protocol-soe-card > .ant-card-body {
+  display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
   min-height: 0;
   overflow: auto;
+}
+
+.protocol-soe-card > .ant-card-body > :not(.protocol-table-scroll) {
+  flex-shrink: 0;
+}
+
+.protocol-soe-card > .ant-card-body > .ant-btn {
+  align-self: flex-start;
 }
 
 /* 调整分栏时保留对象标题和操作区，较长的连接参数在栏内滚动。 */
@@ -119,11 +129,40 @@
   padding: 12px;
 }
 
-:is(.modbus-page, .dlt645-page) .protocol-table-scroll {
+.protocol-table-scroll.protocol-table-fill {
+  flex: 1 1 0;
   min-height: 128px;
 }
 
-.dlt645-page .protocol-point-card > .ant-card-body > .ant-tabs {
+/* 只让外层点表的正文滚动。数据块子表按内容展开，不继承父表的高度约束。 */
+.protocol-table-fill > .ant-table-wrapper,
+.protocol-table-fill > .ant-table-wrapper > .ant-spin,
+.protocol-table-fill :is(.ant-spin-nested-loading, .ant-spin-container, .ant-table, .ant-table-container):not(.ant-table-expanded-row *) {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.protocol-table-fill .ant-table-header {
+  flex-shrink: 0;
+}
+
+.protocol-table-fill .ant-table-body {
+  min-height: 0;
+  flex: 1 1 0;
+}
+
+.protocol-table-fill .ant-table-cell {
+  overflow-wrap: anywhere;
+}
+
+.dlt645-point-tabs {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
   min-height: 192px;
 }
 
@@ -232,7 +271,7 @@
   overflow: auto;
 }
 
-.protocol-table-scroll .ant-table-thead > tr > th {
+.protocol-table-scroll:where(:not(.protocol-table-fill)) .ant-table-thead > tr > th {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -342,7 +381,7 @@
   padding-block: 4px !important;
 }
 
-.protocol-point-card > .ant-card-body > .ant-tabs {
+.dlt645-point-tabs > .ant-tabs {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -350,20 +389,17 @@
   min-height: 0;
 }
 
-.protocol-point-card > .ant-card-body > .ant-tabs > .ant-tabs-content-holder,
-.protocol-point-card > .ant-card-body > .ant-tabs > .ant-tabs-content-holder > .ant-tabs-content,
-.protocol-point-card > .ant-card-body > .ant-tabs > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane {
+.dlt645-point-tabs :is(.ant-tabs-content-holder, .ant-tabs-content, .ant-tabs-tabpane) {
   min-width: 0;
   min-height: 0;
 }
 
-.protocol-point-card > .ant-card-body > .ant-tabs > .ant-tabs-content-holder,
-.protocol-point-card > .ant-card-body > .ant-tabs > .ant-tabs-content-holder > .ant-tabs-content {
+.dlt645-point-tabs :is(.ant-tabs-content-holder, .ant-tabs-content) {
   display: flex;
   flex: 1 1 auto;
 }
 
-.protocol-point-card > .ant-card-body > .ant-tabs > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane-active,
+.dlt645-point-tabs .ant-tabs-tabpane-active,
 .protocol-tabs-pane {
   display: flex;
   flex: 1 1 auto;
@@ -499,6 +535,7 @@
 
 .iec104-ioa-allocation-item {
   display: grid;
+  flex: none;
   grid-template-columns: 18px 24px minmax(120px, 0.8fr) minmax(160px, 1.2fr) auto;
   align-items: center;
   gap: 8px;
@@ -640,16 +677,6 @@
 
 :is(.modbus-page, .dlt645-page) .protocol-point-card .ant-card-extra > .ant-space {
   justify-content: flex-end;
-}
-
-.modbus-point-advanced-toggle-slot {
-  display: inline-flex;
-  flex: 0 0 auto;
-}
-
-.modbus-point-advanced-toggle-slot.is-hidden {
-  visibility: hidden;
-  pointer-events: none;
 }
 
 .protocol-point-filter-panel {
@@ -861,13 +888,18 @@
   :is(.modbus-config-modal, .dlt645-config-modal, .iec104-config-modal) .ant-modal-content {
     max-height: calc(100dvh - 16px);
   }
+}
 
+@container dsp-modal (max-width: 700px) {
   .iec104-ioa-allocation-item {
-    grid-template-columns: 18px 24px minmax(100px, 1fr) auto;
+    grid-template-columns: 18px 24px minmax(0, 1fr) auto;
   }
 
   .iec104-ioa-allocation-source {
-    display: none;
+    grid-column: 3 / -1;
+    grid-row: 2;
+    font: var(--dsp-caption);
+    overflow-wrap: anywhere;
   }
 
   .iec104-ioa-adjust-header,
@@ -885,7 +917,15 @@
     justify-self: start;
   }
 
-  :is(.modbus-page, .dlt645-page) :is(.modbus-connection-card, .dlt645-connection-card, .protocol-point-card) .ant-card-extra {
+  .iec104-import-batch-toolbar > .ant-select {
+    flex: 1 1 160px;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+@container dsp-pane (max-width: 760px) {
+  :is(.modbus-page, .dlt645-page, .iec104-page) :is(.modbus-connection-card, .dlt645-connection-card, .protocol-point-card, .protocol-soe-card) .ant-card-extra {
     width: 100%;
   }
 
@@ -902,6 +942,10 @@
     max-width: 100%;
   }
 
+  :is(.modbus-page, .dlt645-page) :is(.modbus-connection-card, .dlt645-connection-card, .protocol-point-card) .ant-card-head-title {
+    flex: 1 1 100%;
+  }
+
   .protocol-read-plan-block {
     align-items: stretch;
   }
@@ -910,6 +954,23 @@
   .protocol-read-plan-block .ant-input-number {
     flex: 1 1 180px;
     min-width: 0;
+  }
+}
+
+@container dsp-pane (max-width: 520px) {
+  .protocol-point-filter-panel > :is(.ant-select, .ant-input-affix-wrapper) {
+    flex: 1 1 148px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  :is(.modbus-page, .dlt645-page) :is(.modbus-connection-actions, .dlt645-connection-actions, .protocol-point-card .ant-card-extra > .ant-space) {
+    max-width: 100%;
+  }
+
+  .protocol-read-plan-block .protocol-read-plan-description {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
   }
 }
 

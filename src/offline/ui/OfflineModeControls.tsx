@@ -63,7 +63,7 @@ const OfflineModeControls: React.FC = () => {
 
   return (
     <>
-      <Space size={8} wrap>
+      <Space className="main-layout-workspace-actions" size={8} wrap>
         <Tag color="gold">离线工作区</Tag>
         <Text strong className="main-layout-workspace-name" title={workspace?.workspace_name}>
           {workspace?.workspace_name ?? '未命名工作区'}

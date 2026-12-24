@@ -46,8 +46,11 @@
   max-width: 100%;
 }
 
-.data-bus-realtime-card .ant-card-head-title {
+.data-bus-realtime-card .ant-card-head-title,
+.data-bus-route-card .ant-card-head-title {
   flex-basis: max-content;
+  max-width: 100%;
+  white-space: normal;
 }
 
 .data-bus-connection-card > .ant-card-body,
@@ -62,9 +65,49 @@
 }
 
 .data-bus-realtime-card > .ant-card-body {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-width: 0;
   overflow: auto;
+}
+
+.data-bus-realtime-card {
+  container: data-monitor / inline-size;
+}
+
+.data-bus-realtime-card > .ant-card-body > :not(.data-bus-realtime-table) {
+  flex-shrink: 0;
+}
+
+/* 表头跟随表格滚动区。上方的连接提示和筛选换行后只占用实际高度。 */
+.data-bus-realtime-table {
+  flex: 1 1 0;
+  min-height: 160px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.data-bus-realtime-table .ant-table-thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.data-bus-realtime-table .ant-table-cell,
+.data-bus-route-hint .ant-typography {
+  overflow-wrap: anywhere;
+}
+
+.data-bus-realtime-endpoint {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+
+.data-bus-realtime-endpoint .ant-typography-secondary {
+  font: var(--dsp-caption);
+  font-variant-numeric: tabular-nums;
 }
 
 .data-bus-realtime-card .route-filter-toolbar > .ant-select {
@@ -84,6 +127,100 @@
 
 .data-bus-timestamp.ant-typography {
   font-family: var(--dsp-mono);
+}
+
+@container data-monitor (max-width: 940px) {
+  .data-bus-realtime-table table,
+  .data-bus-realtime-table .ant-table-tbody,
+  .data-bus-realtime-table .ant-table-placeholder,
+  .data-bus-realtime-table .ant-table-placeholder > .ant-table-cell {
+    display: block;
+    width: 100%;
+  }
+
+  .data-bus-realtime-table colgroup {
+    display: none;
+  }
+
+  .data-bus-realtime-table .ant-table-thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .data-bus-realtime-table .ant-table-tbody > tr.ant-table-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr) minmax(112px, 0.7fr);
+    grid-template-areas:
+      "source direction destination value"
+      "timestamp timestamp age quality";
+    align-items: center;
+    gap: 8px;
+    padding: 12px;
+    border-bottom: 1px solid var(--dsp-divider);
+  }
+
+  .data-bus-realtime-table .ant-table-tbody > tr.ant-table-row > .ant-table-cell {
+    display: block;
+    min-width: 0;
+    height: auto;
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .data-bus-realtime-table .realtime-source { grid-area: source; }
+  .data-bus-realtime-table .realtime-direction { grid-area: direction; }
+  .data-bus-realtime-table .realtime-destination { grid-area: destination; }
+  .data-bus-realtime-table .realtime-value { grid-area: value; font-weight: 600; }
+  .data-bus-realtime-table .realtime-timestamp { grid-area: timestamp; }
+  .data-bus-realtime-table .realtime-age { grid-area: age; }
+  .data-bus-realtime-table .realtime-quality { grid-area: quality; text-align: end; }
+  .data-bus-realtime-table .realtime-quality .ant-tag { margin-inline-end: 0; }
+
+  .data-bus-realtime-table .realtime-value::before,
+  .data-bus-realtime-table .realtime-timestamp::before,
+  .data-bus-realtime-table .realtime-age::before {
+    font: var(--dsp-caption);
+    color: var(--dsp-muted);
+    margin-inline-end: 4px;
+  }
+
+  .data-bus-realtime-table .realtime-value::before { content: "当前值"; }
+  .data-bus-realtime-table .realtime-timestamp::before { content: "数据时间"; }
+  .data-bus-realtime-table .realtime-age::before { content: "新鲜度"; }
+
+  .data-bus-realtime-table .realtime-value > span,
+  .data-bus-realtime-table .realtime-timestamp > span {
+    display: inline-block;
+    max-width: 100%;
+  }
+}
+
+@container data-monitor (max-width: 560px) {
+  .data-bus-realtime-card .ant-card-extra {
+    margin-inline-start: 0;
+  }
+
+  .data-bus-realtime-card .route-filter-toolbar > .ant-select,
+  .data-bus-realtime-card .route-filter-search {
+    flex: 1 1 160px;
+    max-width: none;
+  }
+
+  .data-bus-realtime-table .ant-table-tbody > tr.ant-table-row {
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "direction source source"
+      "direction destination destination"
+      "value value quality"
+      "timestamp timestamp age";
+  }
+
+  .data-bus-realtime-table .realtime-direction {
+    transform: rotate(90deg);
+  }
 }
 
 .data-bus-catalog-hint {
@@ -287,59 +424,48 @@
   background: var(--dsp-selected);
 }
 
-@media (max-width: 900px) {
-  .data-bus-config-grid.resizable-split:not(.resizable-split--vertical) {
-    overflow-x: hidden;
-    overflow-y: auto;
-  }
+.data-bus-config-grid.resizable-split--stacked {
+  overflow-x: hidden;
+  overflow-y: auto;
+}
 
-  .data-bus-config-grid.resizable-split:not(.resizable-split--vertical) > .resizable-split-pane--first {
-    flex-basis: 320px !important;
-    min-height: 320px;
-    max-height: 320px;
-  }
+.data-bus-config-grid.resizable-split--stacked > .resizable-split-pane--first {
+  flex: 0 0 320px;
+  min-height: 320px;
+  max-height: 320px;
+}
 
-  .data-bus-config-grid.resizable-split:not(.resizable-split--vertical) > .resizable-split-pane--second {
-    flex: 1 0 auto;
-    min-height: 400px;
-  }
+.data-bus-config-grid.resizable-split--stacked > .resizable-split-pane--second {
+  flex: 1 0 400px;
+  min-height: 400px;
+}
 
-  .data-bus-config-grid .data-bus-connection-list {
-    flex: 0 0 96px;
-    min-height: 72px;
-  }
+.data-bus-config-grid.resizable-split--stacked .data-bus-connection-list {
+  flex: 0 0 96px;
+  min-height: 72px;
+}
 
-  .data-bus-config-grid .data-bus-connection-card > .ant-card-body {
-    overflow-y: auto;
-  }
+.data-bus-config-grid.resizable-split--stacked .data-bus-connection-card > .ant-card-body {
+  overflow-y: auto;
+}
 
-  .data-bus-config-grid .data-bus-tag-directory {
-    flex: 0 0 auto;
-    min-height: 200px;
-  }
+.data-bus-config-grid.resizable-split--stacked .data-bus-tag-directory {
+  flex: 0 0 auto;
+  min-height: 200px;
+}
 
-  .data-bus-config-grid .data-bus-tag-list {
-    flex: 0 0 auto;
-    min-height: 80px;
-    max-height: 160px;
-  }
+.data-bus-config-grid.resizable-split--stacked .data-bus-tag-list {
+  flex: 0 0 auto;
+  min-height: 80px;
+  max-height: 160px;
+}
 
-  .data-bus-config-grid .data-bus-catalog-hint {
-    display: none;
-  }
+.data-bus-config-grid.resizable-split--stacked .data-bus-catalog-hint {
+  display: none;
+}
 
-  .data-bus-config-grid .data-bus-tag-header {
-    padding-top: 8px;
-  }
-
-  .data-bus-config-grid .route-filter-search {
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .data-bus-config-grid .route-filter-toolbar > .ant-select {
-    max-width: 100%;
-  }
+.data-bus-config-grid.resizable-split--stacked .data-bus-tag-header {
+  padding-top: 8px;
 }
 
 .route-filter-toolbar {
@@ -353,7 +479,7 @@
 
 .route-filter-search {
   flex: 1 1 240px;
-  min-width: 200px;
+  min-width: 0;
   max-width: 360px;
 }
 
@@ -361,6 +487,32 @@
   margin-left: auto;
   font: var(--dsp-caption);
   font-variant-numeric: tabular-nums;
+}
+
+@container dsp-pane (max-width: 840px) {
+  .data-bus-route-card .route-filter-toolbar > .ant-select {
+    flex: 1 1 calc(50% - 4px);
+    min-width: 0;
+  }
+
+  .data-bus-route-card .route-filter-search {
+    flex-basis: 140px;
+    max-width: none;
+  }
+}
+
+@container dsp-pane (max-width: 460px) {
+  .data-bus-route-card .route-filter-toolbar {
+    padding: 8px 12px;
+  }
+
+  .data-bus-route-card .route-filter-count {
+    flex-basis: 100%;
+  }
+
+  .data-bus-route-card .ant-card-extra {
+    margin-inline-start: 0;
+  }
 }
 
 .route-builder-grid {
@@ -484,6 +636,7 @@
 }
 
 .route-group-editor {
+  container: route-editor / inline-size;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
@@ -496,6 +649,28 @@
 
 .route-group-editor > * {
   flex-shrink: 0;
+}
+
+.route-batch-modal .ant-flex > *,
+.route-batch-modal .ant-space-item,
+.route-batch-modal .ant-select,
+.route-group-editor > *,
+.route-connection-pickers > *,
+.route-custom-row .ant-select,
+.route-mapping-workspace .ant-space-item {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.route-batch-modal .ant-table-cell {
+  overflow-wrap: anywhere;
+}
+
+.route-modal-footer > .ant-space {
+  margin-inline-start: auto;
+  max-width: 100%;
+  justify-content: flex-end;
 }
 
 .route-group-editor-heading,
@@ -798,6 +973,44 @@
   font-size: 12px;
 }
 
+.route-custom-label {
+  display: none;
+}
+
+@container route-editor (max-width: 460px) {
+  .route-custom-header {
+    display: none;
+  }
+
+  .route-custom-label {
+    display: inline;
+    color: var(--dsp-muted);
+  }
+
+  .route-custom-row {
+    grid-template-columns: 20px max-content minmax(0, 1fr) 32px;
+    padding-block: 8px;
+    border-top: 1px solid var(--dsp-divider);
+  }
+
+  .route-custom-row > .route-pair-arrow {
+    grid-area: 1 / 1 / 3 / 2;
+    transform: rotate(90deg);
+  }
+
+  .route-custom-row > .ant-btn {
+    grid-area: 1 / 4 / 3 / 5;
+  }
+
+  .route-tag-tools {
+    flex-wrap: wrap;
+  }
+
+  .route-tag-tools .ant-input-affix-wrapper {
+    flex: 1 1 160px;
+  }
+}
+
 .route-submit-summary {
   max-height: 160px;
   overflow: auto;
@@ -817,14 +1030,6 @@
 
   .route-group-editor {
     padding: 12px;
-  }
-
-  .data-bus-config-grid {
-    overflow: auto;
-  }
-
-  .route-filter-count.ant-typography {
-    margin-left: 0;
   }
 
   .route-builder-grid {

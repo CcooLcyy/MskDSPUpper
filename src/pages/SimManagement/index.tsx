@@ -219,14 +219,16 @@ function CellularDevice({
           <Form.Item label="专网 APN" htmlFor="cellular-apn" required={values.enabled}>
             <Input id="cellular-apn" value={values.apn} onChange={event => changeDraft({ ...values, apn: event.target.value })} />
           </Form.Item>
-          <Form.Item label="探测 IPv4 地址" htmlFor="cellular-address" extra="可选。仅填写现场授权进行 TCP 探测的专网端点。">
-            <Input id="cellular-address" value={values.probe_address} onChange={event => changeDraft({ ...values, probe_address: event.target.value })} />
-          </Form.Item>
-          <Form.Item label="探测 TCP 端口" htmlFor="cellular-port">
-            <InputNumber<number> id="cellular-port" value={values.probe_port || null} min={1} max={65535} precision={0}
-              style={{ width: '100%' }} onChange={port => changeDraft({ ...values, probe_port: port ?? 0 })} />
-          </Form.Item>
-          <Space>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0 16px' }}>
+            <Form.Item label="探测 IPv4 地址" htmlFor="cellular-address" style={{ flex: '2 1 280px', minWidth: 0 }} extra="可选。仅填写现场授权进行 TCP 探测的专网端点。">
+              <Input id="cellular-address" value={values.probe_address} onChange={event => changeDraft({ ...values, probe_address: event.target.value })} />
+            </Form.Item>
+            <Form.Item label="探测 TCP 端口" htmlFor="cellular-port" style={{ flex: '1 1 144px', minWidth: 0 }}>
+              <InputNumber<number> id="cellular-port" value={values.probe_port || null} min={1} max={65535} precision={0}
+                style={{ width: '100%' }} onChange={port => changeDraft({ ...values, probe_port: port ?? 0 })} />
+            </Form.Item>
+          </div>
+          <Space wrap>
             <Button type="primary" htmlType="submit" loading={saving} disabled={!draft || configChanged}>保存并应用</Button>
             {draft && !configChanged && <Button onClick={() => { clearDraft(); setSaveError(null); }}>放弃草稿</Button>}
           </Space>

@@ -1,4 +1,6 @@
 .overview-page {
+  container: dsp-overview / inline-size;
+  scrollbar-gutter: stable;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -170,6 +172,7 @@
 }
 
 .overview-throughput-card .ant-card-body {
+  container: dsp-throughput / inline-size;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -337,32 +340,65 @@
   vector-effect: non-scaling-stroke;
 }
 
-@media (max-width: 1200px) {
+/* 保留同一批卡片、键盘焦点和刷新状态，仅切换为一组紧凑的行。 */
+.overview-page .ant-card-body::before,
+.overview-page .ant-card-body::after {
+  display: none;
+}
+
+@container dsp-overview (max-width: 840px) {
   .overview-summary-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .overview-summary-grid .overview-stat-card {
+    border-radius: 0;
+  }
+
+  .overview-stat-card:first-child {
+    border-start-start-radius: var(--dsp-radius-lg);
+    border-start-end-radius: var(--dsp-radius-lg);
+  }
+
+  .overview-stat-card:last-child {
+    border-end-start-radius: var(--dsp-radius-lg);
+    border-end-end-radius: var(--dsp-radius-lg);
+  }
+
+  .overview-stat-card + .overview-stat-card {
+    border-top-width: 0;
+  }
+
+  .overview-stat-card:focus-visible {
+    z-index: 1;
+    outline-offset: -2px;
+  }
+
+  .overview-stat-card .ant-card-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(72px, 1fr) minmax(116px, 1fr);
+    align-items: center;
+    min-height: 0;
+    padding: 8px 12px;
+  }
+
+  .overview-stat-card-head {
+    flex-direction: row-reverse;
+    justify-content: flex-end;
+  }
+
+  .overview-stat-card-footer {
+    justify-content: flex-end;
+  }
+
+  .overview-stat-card .ant-statistic {
+    min-width: 0;
+    text-align: right;
   }
 }
 
-@media (max-width: 900px) {
-  .overview-summary-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .overview-throughput-summary {
-    grid-template-columns: repeat(2, minmax(140px, 220px));
-  }
-
-  .overview-throughput-note {
-    grid-column: 1 / -1;
-    max-width: none;
-    padding-top: 8px;
-    padding-inline-start: 0;
-    border-top: 1px solid var(--dsp-divider);
-    border-inline-start: 0;
-  }
-}
-
-@media (max-width: 600px) {
+@container dsp-overview (max-width: 580px) {
   .overview-header-actions {
     width: 100%;
     justify-content: space-between;
@@ -372,30 +408,122 @@
     align-items: flex-start;
   }
 
-  .overview-summary-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .overview-runtime-grid {
+    gap: 0;
     grid-template-columns: minmax(0, 1fr);
+    border: 1px solid var(--dsp-divider);
+    border-radius: var(--dsp-radius-lg);
+    background: var(--dsp-surface);
   }
 
-  .overview-throughput-chart {
-    height: 166px;
+  .overview-runtime-grid .overview-runtime-card {
+    border: 0;
+    background: transparent;
   }
 
+  .overview-runtime-card + .overview-runtime-card {
+    border-top: 1px solid var(--dsp-divider);
+    border-radius: 0;
+  }
+
+  .overview-runtime-card .ant-card-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    min-height: 0;
+    gap: 4px 12px;
+    padding: 12px;
+  }
+
+  .overview-runtime-card-head {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .overview-runtime-card .ant-statistic {
+    grid-area: 1 / 2 / 3;
+    white-space: nowrap;
+  }
+
+  .overview-section-heading > div:first-child {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+@container dsp-overview (max-width: 396px) {
+  .overview-stat-card .ant-card-body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    row-gap: 2px;
+  }
+
+  .overview-stat-card-footer {
+    justify-content: flex-start;
+  }
+
+  .overview-stat-card .ant-statistic {
+    grid-area: 1 / 2 / 3;
+  }
+
+  .overview-throughput-card .ant-card-head-wrapper {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-block: 8px;
+  }
+
+  .overview-throughput-card .ant-card-head-title {
+    white-space: normal;
+    flex-basis: auto;
+  }
+}
+
+@container dsp-throughput (max-width: 660px) {
   .overview-throughput-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+    gap: 12px;
+  }
+
+  .overview-throughput-note {
+    grid-column: 1 / -1;
+    max-width: none;
+    padding: 8px 0 0;
+    border-top: 1px solid var(--dsp-divider);
+    border-inline-start: 0;
+  }
+}
+
+@container dsp-throughput (max-width: 410px) {
+  .overview-throughput-chart {
+    height: 166px;
   }
 
   .overview-throughput-x-tick--middle {
     display: none;
   }
 
-  .overview-section-heading > div:first-child {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
+  .overview-throughput-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .overview-throughput-summary .ant-statistic {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 12px;
+  }
+}
+
+/* 旧版宿主没有容器查询时仍能收拢网格。 */
+@supports not (container-type: inline-size) {
+  @media (max-width: 900px) {
+    .overview-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .overview-throughput-summary { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  @media (max-width: 600px) {
+    .overview-summary-grid,
+    .overview-runtime-grid { grid-template-columns: minmax(0, 1fr); }
+    .overview-throughput-x-tick--middle { display: none; }
   }
 }

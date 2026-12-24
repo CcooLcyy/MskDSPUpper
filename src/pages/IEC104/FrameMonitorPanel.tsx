@@ -238,7 +238,7 @@ function FrameMonitor({ connId, connName, linkStatus }: { connId: number; connNa
       },
     },
     {
-      title: '操作', width: 72,
+      title: '操作', width: 72, fixed: 'right',
       render: (_value, row) => row.direction && <Button size="small" type="link" onClick={() => setSelectedFrame(row)}>详情</Button>,
     },
   ], []);

@@ -1,7 +1,8 @@
-.security-admin { display: grid; gap: 12px; margin-top: 16px; min-width: 0; }
+.security-admin { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 16px; min-width: 0; }
 .security-admin .ant-tabs-nav { margin-bottom: 0; }
 .security-admin-panel { min-width: 0; }
 .security-admin-panel > .ant-card-body { padding: 16px; }
+.security-admin-panel .ant-table-cell { overflow-wrap: anywhere; }
 .security-admin h3 { margin: 0; font: var(--dsp-section-title); }
 .security-admin-initialize { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--dsp-divider); }
 .security-admin-initialize p { margin: 4px 0 0; color: var(--dsp-muted); font-size: 14px; }
@@ -32,4 +33,13 @@
 .security-tunnel-connection { flex: 1; font-size: 12px; }
 .security-tunnel-connection .ant-tag { margin: 0; }
 .security-tunnel-connection > span:last-child { color: var(--dsp-muted); border-top: 1px solid var(--dsp-divider); padding-top: 8px; }
-@media (max-width: 600px) { .security-admin-session, .security-admin-initialize { align-items: flex-start; flex-direction: column; } .security-admin-panel > .ant-card-body { padding: 12px; } }
+@container security-login (max-width: 600px) {
+  .security-admin-session, .security-admin-initialize { align-items: flex-start; flex-direction: column; gap: 12px; }
+  .security-admin-panel > .ant-card-body { padding: 12px; }
+  .security-admin-toolbar { gap: 8px; }
+}
+
+@container security-login (max-width: 440px) {
+  .security-tunnel-link { flex-direction: column; padding: 12px; }
+  .security-tunnel-connection { width: 100%; justify-items: center; }
+}

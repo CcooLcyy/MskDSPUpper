@@ -1,4 +1,5 @@
 .calc-page {
+  container: calc-page / inline-size;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -38,6 +39,20 @@
   min-width: 0;
   max-width: 100%;
   flex-wrap: wrap;
+}
+
+.calc-page-header .ant-space-item,
+.calc-group-toolbar .ant-space-item,
+.calc-editor-footer .ant-space-item,
+.calc-expression-points .ant-space-item {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.calc-group-actions {
+  margin-inline-start: auto;
+  justify-content: flex-end;
 }
 
 .calc-group-toolbar .ant-tag {
@@ -191,6 +206,14 @@
 .calc-expression-points {
   display: flex;
   margin-top: 8px;
+}
+
+.calc-expression-points .ant-btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .calc-operand-editor > *,
@@ -424,11 +447,7 @@
   }
 }
 
-@media (max-width: 760px) {
-  .calc-page {
-    gap: 12px;
-  }
-
+@container calc-page (max-width: 760px) {
   .calc-group-toolbar {
     gap: 8px;
     padding: 12px;
@@ -438,12 +457,74 @@
     padding: 16px 12px;
   }
 
-  .calc-items-table .ant-table-cell {
-    padding-inline: 8px;
+  /* 复用原表格行和展开的编辑器，窄栏下把去向放在公式后。 */
+  .calc-items-table table,
+  .calc-items-table .ant-table-tbody,
+  .calc-items-table .ant-table-placeholder,
+  .calc-items-table .ant-table-placeholder > .ant-table-cell,
+  .calc-items-table .ant-table-expanded-row,
+  .calc-items-table .ant-table-expanded-row > .ant-table-cell {
+    display: block;
+    width: 100%;
+  }
+
+  .calc-items-table colgroup {
+    display: none;
+  }
+
+  .calc-items-table .ant-table-thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .calc-items-table .ant-table-tbody > tr.ant-table-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "name state actions"
+      "formula formula formula"
+      "output output output";
+    align-items: center;
+    gap: 4px 8px;
+    padding: 12px;
+    border-bottom: 1px solid var(--dsp-divider);
+  }
+
+  .calc-items-table .ant-table-tbody > tr.ant-table-row > .ant-table-cell {
+    display: block;
+    min-width: 0;
+    height: auto;
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .calc-items-table .calc-name-cell { grid-area: name; }
+  .calc-items-table .calc-state-cell { grid-area: state; }
+  .calc-items-table .calc-actions-cell { grid-area: actions; }
+  .calc-items-table .calc-formula-cell { grid-area: formula; }
+  .calc-items-table .calc-output-cell { grid-area: output; }
+
+  .calc-items-table .calc-output-cell::before {
+    content: "结果去向";
+    color: var(--dsp-muted);
+    font: var(--dsp-caption);
+    margin-inline-end: 8px;
+  }
+
+  .calc-output-cell > .ant-typography {
+    vertical-align: middle;
+    font: var(--dsp-caption);
+  }
+
+  .calc-items-table .calc-output-cell > .ant-typography {
+    max-width: calc(100% - 60px);
   }
 }
 
-@media (max-width: 480px) {
+@container calc-page (max-width: 480px) {
   .calc-page-header,
   .calc-editor-head {
     gap: 8px;
@@ -459,5 +540,22 @@
 
   .calc-group-toolbar .ant-select {
     width: 100% !important;
+  }
+
+  .calc-group-toolbar > .ant-space:first-child > .ant-space-item:first-child {
+    width: 100%;
+  }
+
+  .calc-items-table .ant-table-tbody > tr.ant-table-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name state"
+      "formula formula"
+      "output output"
+      "actions actions";
+  }
+
+  .calc-actions-cell {
+    text-align: end;
   }
 }

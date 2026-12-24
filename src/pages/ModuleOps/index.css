@@ -35,6 +35,7 @@
 
 .module-ops-connection-actions {
   margin-left: auto;
+  max-width: 100%;
 }
 
 .module-ops-connection-actions .ant-tag,
@@ -58,19 +59,51 @@
   max-width: 100%;
 }
 
-@media (max-width: 760px) {
-  .module-ops-connection-controls {
-    flex-basis: 100%;
+@container dsp-workspace (max-width: 1080px) {
+  .module-ops-connection-bar {
+    gap: 8px;
   }
 
-  .module-ops-address-label {
-    display: none;
+  .module-ops-connection-controls {
+    flex: 1 1 380px;
+  }
+
+  .module-ops-connection-actions {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+
+  .module-ops-connection-actions .ant-tag {
+    margin-inline-end: auto;
   }
 
   .module-ops-address-input,
   .module-ops-device-select {
-    flex: 1 1 180px;
+    flex: 1 1 160px;
+    min-width: 0;
     width: auto;
+  }
+}
+
+@container dsp-workspace (max-width: 680px) {
+  .module-ops-address-label {
+    display: none;
+  }
+
+  .module-ops-connection-controls {
+    flex-basis: 300px;
+  }
+}
+
+@container dsp-workspace (max-width: 520px) {
+  .module-ops-connection-actions,
+  .module-ops-connection-controls {
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+
+  .module-ops-connection-actions .ant-tag {
+    margin-inline-end: 0;
   }
 }
 
@@ -86,6 +119,10 @@
   flex-shrink: 0;
 }
 
+.module-ops-list-card .ant-card-head-title {
+  white-space: normal;
+}
+
 .module-ops-list-card > .ant-card-body {
   display: flex;
   flex: 1 1 auto;
@@ -97,6 +134,7 @@
 }
 
 .module-ops-table-scroll {
+  scrollbar-gutter: stable;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -108,7 +146,8 @@
   padding: 16px;
 }
 
-.module-ops-table-scroll .ant-descriptions-item-content {
+.module-ops-table-scroll .ant-descriptions-item-content,
+.module-ops-table-scroll .ant-table-cell {
   overflow-wrap: anywhere;
 }
 
@@ -127,6 +166,16 @@
 
 .config-backup-drawer .ant-drawer-body {
   font-variant-numeric: tabular-nums;
+}
+
+.config-backup-drawer .ant-space,
+.config-backup-drawer .ant-space-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.config-backup-drawer .ant-table-cell {
+  overflow-wrap: anywhere;
 }
 
 .config-backup-drawer details {

@@ -1,4 +1,4 @@
-.security-login-page {
+.security-access-page.security-login-page {
   /* 528px 减去卡片边框及两侧 16px 留白，表单可用宽度约 494px。 */
   --security-form-width: 528px;
   display: flex;
@@ -6,7 +6,7 @@
   justify-content: center;
   min-height: 100%;
   padding: var(--dsp-page-padding);
-  container-name: security-login;
+  container: security-login / inline-size;
 }
 
 .security-login-page .security-login-frame {

@@ -1,6 +1,13 @@
-/* 普通弹窗共用外壳；确认框保留图标、正文和按钮的紧凑布局。 */
-.ant-modal:not(.ant-modal-confirm) .ant-modal-container,
-.ant-modal:not(.ant-modal-confirm) .ant-modal-content {
+/* 跨页面共用可用高度。居中的弹窗仍由组件定位，自定义大编辑器保留宽度。 */
+.ant-modal-wrap:not(.ant-modal-centered) .ant-modal {
+  top: 24px;
+  margin-block: 0;
+}
+
+.ant-modal:not(.ant-modal-confirm) :is(.ant-modal-container, .ant-modal-content) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 48px);
   padding: 0;
   overflow: hidden;
   border-radius: var(--dsp-radius-lg);
@@ -11,6 +18,7 @@
   margin: 0;
   padding: 16px 48px 14px 20px;
   border-bottom: 1px solid var(--dsp-divider);
+  overflow-wrap: anywhere;
 }
 
 .ant-modal:not(.ant-modal-confirm) .ant-modal-close {
@@ -19,8 +27,15 @@
 }
 
 .ant-modal:not(.ant-modal-confirm) .ant-modal-body {
+  container: dsp-modal / inline-size;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   padding: 16px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  scroll-padding-block: 16px;
 }
 
 .ant-modal:not(.ant-modal-confirm) .ant-modal-footer {
@@ -30,20 +45,63 @@
   border-top: 1px solid var(--dsp-divider);
 }
 
-/* 大型编辑器各自保留宽高和内容编排，共用可滚动正文。 */
-:is(.control-config-modal, .iec104-config-modal, .modbus-config-modal, .dlt645-config-modal, .orchestrator-editor-modal) .ant-modal-container {
+/* 普通确认框的按钮在正文内部，单独约束消息区域。 */
+.ant-modal-confirm .ant-modal-confirm-body-wrapper {
   display: flex;
   flex-direction: column;
-  max-height: calc(100dvh - 48px);
+  max-height: calc(100dvh - 96px);
 }
 
-:is(.control-config-modal, .iec104-config-modal, .modbus-config-modal, .dlt645-config-modal, .orchestrator-editor-modal) .ant-modal-body {
-  flex: 1 1 auto;
+.ant-modal-confirm .ant-modal-confirm-body {
+  min-height: 0;
   overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.ant-modal-confirm .ant-modal-confirm-btns {
+  flex: none;
+}
+
+.ant-modal .ant-modal-footer:has(> .ant-btn),
+.ant-modal-confirm .ant-modal-confirm-btns {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ant-modal :is(.ant-modal-footer, .ant-modal-confirm-btns) > .ant-btn + .ant-btn {
+  margin-inline-start: 0;
+}
+
+:is(.control-config-modal, .iec104-config-modal, .modbus-config-modal, .dlt645-config-modal, .orchestrator-editor-modal) .ant-modal-body,
+.ant-modal-body:has(.dsp-secondary-actions) {
   scrollbar-gutter: stable;
 }
 
-@media (max-width: 760px) {
+/* 只调整并列字段，不改变控件内部栅格、列表操作列或隐藏的表单项。 */
+@container dsp-modal (max-width: 560px) {
+  .ant-row:not(.ant-form-item-row, .ant-row-no-wrap) > .ant-col:not(.ant-col-0):has(> .ant-form-item) {
+    flex: 0 0 100%;
+    max-width: 100%;
+  }
+
+  .ant-form-item .ant-form-item-label > label {
+    white-space: normal;
+    height: auto;
+  }
+
+  .ant-form-item .ant-form-item-control-input-content > :is(.ant-select, .ant-input-number, .ant-picker, .ant-space) {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 760px), (max-height: 620px) {
+  .ant-modal-wrap:not(.ant-modal-centered) .ant-modal {
+    top: 8px;
+  }
+
   .ant-modal:not(.ant-modal-confirm) .ant-modal-header {
     padding: 14px 48px 12px 16px;
   }
@@ -56,7 +114,13 @@
     padding: 10px 16px;
   }
 
-  :is(.control-config-modal, .iec104-config-modal, .modbus-config-modal, .dlt645-config-modal, .orchestrator-editor-modal) .ant-modal-container {
-    max-height: calc(100dvh - 16px);
+  .ant-modal .ant-modal-footer > .ant-space {
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .ant-modal:not(.ant-modal-confirm) :is(.ant-modal-container, .ant-modal-content) {
+    max-height: calc(100dvh - 32px);
   }
 }

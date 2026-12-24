@@ -41,13 +41,14 @@ function Iec104PointTable({
     return () => observer.disconnect();
   }, []);
 
+  const selectionFixed = Boolean(columns[0]?.fixed);
   const rowSelection = useMemo<TableRowSelection<Iec104Point> | undefined>(() => selectionEnabled ? {
     columnWidth: SELECTION_COLUMN_WIDTH,
-    fixed: 'left',
+    fixed: selectionFixed,
     selectedRowKeys: selectedTags,
     preserveSelectedRowKeys: true,
     onChange: (keys) => onSelectionChange(keys.map(String)),
-  } : undefined, [onSelectionChange, selectedTags, selectionEnabled]);
+  } : undefined, [onSelectionChange, selectedTags, selectionEnabled, selectionFixed]);
   const scroll = useMemo(() => ({
     // 虚拟表格按列宽预留横向空间，避免窄窗口将选择列挤压到剩余宽度。
     x: Math.max(runtime ? 1100 : 1170, columns.reduce(

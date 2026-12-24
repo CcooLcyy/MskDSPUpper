@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Button, Input, Segmented, Space, Table, Tag, Typography } from 'antd';
 import {
@@ -7,6 +7,7 @@ import {
 } from '../../utils/config-backup-history';
 import { backupError } from '../../utils/config-restore-receipt';
 import { platformDeviceLabel, type PlatformDeviceIdentity } from '../../utils/platform-device-identity';
+import { observeInlineSize } from '../layout/observe-size';
 
 interface BackupDevice extends PlatformDeviceIdentity {
   last_backup_at_ms: number;
@@ -29,6 +30,10 @@ interface HistoryProps {
 interface DeviceList { devices: BackupDevice[]; has_more: boolean }
 interface VersionList { records: BackupVersion[]; has_more: boolean }
 
+function backupContents(row: BackupVersion) {
+  return <span>{row.section_count} 项 · {(row.byte_count / 1024).toFixed(1)} KiB</span>;
+}
+
 function DeviceLabel({ device }: { device: BackupDevice | BackupVersion }) {
   return <div>
     <div>{platformDeviceLabel(device)} {device.retired && <Tag>已注销</Tag>}</div>
@@ -40,6 +45,11 @@ export default function BackupHistory({
   page, onPage, targetId, hasBackup, disabled, waiting, previewing, previewLabel, onPreview,
 }: HistoryProps) {
   const [result, setResult] = useState<{ page: BackupPage; data?: DeviceList | VersionList; error?: string }>();
+  const region = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  useLayoutEffect(() => {
+    if (region.current) return observeInlineSize(region.current, width => setCompact(width < 650));
+  }, []);
   useEffect(() => {
     let current = true;
     const pending = page.kind === 'devices'
@@ -61,7 +71,7 @@ export default function BackupHistory({
   const back = page.kind === 'versions' ? page.back : undefined;
   const offset = page.query.offset;
 
-  return <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+  return <Space ref={region} orientation="vertical" size="middle" style={{ width: '100%' }}>
     {targetId && <Segmented<'local' | 'replacement'> aria-label="备份范围" disabled={disabled}
       options={[{ label: '本机备份', value: 'local' }, { label: '换机恢复', value: 'replacement' }]}
       value={local ? 'local' : 'replacement'}
@@ -82,26 +92,31 @@ export default function BackupHistory({
     {current?.error ? <Alert showIcon type="error" title={current.error}
       action={<Button size="small" disabled={disabled} onClick={() => onPage({ ...page })}>重试</Button>} />
       : page.kind === 'devices' ? <Table<BackupDevice>
-        size="small" pagination={false} loading={!data} rowKey="device_id" scroll={{ x: 650 }}
+        size="small" pagination={false} loading={!data} rowKey="device_id" tableLayout="fixed"
         dataSource={data && 'devices' in data ? data.devices : []}
         locale={{ emptyText: page.query.search ? '没有匹配的原设备' : '暂无可查看备份的原设备' }}
         columns={[
-          { title: '原设备', render: (_, row) => <DeviceLabel device={row} /> },
-          { title: '最近备份', width: 205, render: (_, row) => new Date(row.last_backup_at_ms).toLocaleString() },
-          { title: '备份数', width: 90, align: 'right', render: (_, row) => row.backup_count + ' 份' },
+          { title: '原设备', render: (_, row) => <>
+            <DeviceLabel device={row} />
+            {compact && <Typography.Text type="secondary">
+              最近备份 {new Date(row.last_backup_at_ms).toLocaleString()} · {row.backup_count} 份
+            </Typography.Text>}
+          </> },
+          { title: '最近备份', hidden: compact, width: 205, render: (_, row) => new Date(row.last_backup_at_ms).toLocaleString() },
+          { title: '备份数', hidden: compact, width: 90, align: 'right', render: (_, row) => row.backup_count + ' 份' },
           { title: '操作', width: 104, render: (_, row) => <Button size="small" disabled={disabled}
             onClick={() => onPage(backupVersions(row.device_id, page))}>查看备份</Button> },
         ]} /> : <Table<BackupVersion>
-        size="small" pagination={false} loading={!data || previewing} rowKey="snapshot_id" scroll={{ x: 600 }}
+        size="small" pagination={false} loading={!data || previewing} rowKey="snapshot_id" tableLayout="fixed"
         dataSource={records} locale={{ emptyText: '暂无备份版本' }}
         columns={[
           { title: '备份时间', render: (_, row, index) => <Space wrap>
             <span title={row.snapshot_id}>{new Date(row.created_at_ms).toLocaleString()}</span>
             {!offset && index === 0 && <Tag color="success">最新</Tag>}
+            {compact && <Typography.Text type="secondary">{viaLabel(row.via)} · {backupContents(row)}</Typography.Text>}
           </Space> },
-          { title: '上传方式', width: 130, render: (_, row) => viaLabel(row.via) },
-          { title: '备份内容', width: 176, align: 'right', render: (_, row) =>
-            <span>{row.section_count} 项 · {(row.byte_count / 1024).toFixed(1)} KiB</span> },
+          { title: '上传方式', hidden: compact, width: 130, render: (_, row) => viaLabel(row.via) },
+          { title: '备份内容', hidden: compact, width: 176, align: 'right', render: (_, row) => backupContents(row) },
           { title: '恢复', width: 104, render: (_, row) => <Button size="small" disabled={!targetId || disabled || waiting}
             onClick={() => onPreview(row)}>{previewLabel}</Button> },
         ]} />}

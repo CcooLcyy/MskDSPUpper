@@ -55,14 +55,15 @@ export default function ManualSimulationEditor({ connName, points, snapshot, loa
       />
       <Space style={{ marginBottom: 12 }} wrap>
         <Input.Search aria-label="搜索模拟点" placeholder="搜索 Tag、IOA（十进制或 0x 十六进制）" allowClear
-          style={{ width: 360 }} value={search} onChange={(event) => setSearch(event.target.value)} disabled={loading} />
+          style={{ width: 'min(360px, 100cqi)' }} value={search} onChange={(event) => setSearch(event.target.value)} disabled={loading} />
         <Typography.Text>已选 {selectedKeys.length} / {rows.length} 点</Typography.Text>
       </Space>
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
       <Table<ManualSimulationDraft>
-        size="small" rowKey="tag" dataSource={visibleRows} scroll={{ x: 720, y: 400 }}
+        size="small" rowKey="tag" dataSource={visibleRows} scroll={{ x: 704, y: 'min(44dvh, 400px)' }}
         pagination={{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: [20, 50, 100], showTotal: (total) => `共 ${total} 点` }}
         rowSelection={{
+          fixed: true,
           selectedRowKeys: selectedKeys, preserveSelectedRowKeys: true,
           getCheckboxProps: () => ({ disabled: loading }),
           onChange: (keys) => {
@@ -72,7 +73,7 @@ export default function ManualSimulationEditor({ connName, points, snapshot, loa
           },
         }}
         columns={[
-          { title: 'IOA', dataIndex: 'ioa', width: 100 },
+          { title: 'IOA', dataIndex: 'ioa', width: 100, fixed: 'left' },
           { title: 'Tag', dataIndex: 'tag', width: 250 },
           { title: '类型', width: 90, render: (_, row) => row.point_type === 2 ? '遥信' : '遥测' },
           { title: '临时模拟值', width: 220, render: (_, row) => row.point_type === 2

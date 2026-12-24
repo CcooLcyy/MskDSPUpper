@@ -4,6 +4,8 @@ import { DeleteOutlined, DownloadOutlined, FileOutlined, FolderOutlined, ReloadO
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
+import ResponsiveActions from '../../components/layout/ResponsiveActions';
+import { observeInlineSize } from '../../components/layout/observe-size';
 import RemoteFilePreview from './RemoteFilePreview';
 
 type EntryKind = 'directory' | 'file' | 'symlink' | 'other';
@@ -103,6 +105,11 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [pathInput, setPathInput] = useState('');
   const [directoryError, setDirectoryError] = useState('');
+  const filesRegion = useRef<HTMLElement>(null);
+  const [compactFiles, setCompactFiles] = useState(true);
+  useLayoutEffect(() => {
+    if (filesRegion.current) return observeInlineSize(filesRegion.current, width => setCompactFiles(width < 640));
+  }, []);
   const [directoryBusy, setDirectoryBusy] = useState(false);
   const [preview, setPreview] = useState<PreviewSelection | null>(null);
   const [activeOperation, setActiveOperation] = useState<ActiveOperation | null>(null);
@@ -235,7 +242,7 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
     if (!operationToken.current && !deleteTarget) void readDirectory(path);
   }
 
-  return <section aria-label="远程文件浏览">
+  return <section ref={filesRegion} className="dsp-action-region remote-ops-files" aria-label="远程文件浏览">
     <form className="remote-ops-controls" onSubmit={event => {
       event.preventDefault();
       if (!listBusy && pathInput.trim()) openDirectory(pathInput);
@@ -246,10 +253,12 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
         disabled={listBusy} onChange={event => setPathInput(event.target.value)} />
       <Button htmlType="submit" disabled={!pathInput.trim() || listBusy} loading={directoryBusy}>打开目录</Button>
       <Button icon={<ReloadOutlined />} disabled={listBusy} onClick={() => openDirectory(listing?.path ?? null)}>刷新</Button>
-      <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
-        onClick={() => { if (listing) void upload(listing.path, false); }}>上传文件</Button>
-      <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
-        onClick={() => { if (listing) void upload(listing.path, true); }}>上传文件夹</Button>
+      <ResponsiveActions label="上传" size="middle" breakpoint={760}>
+        <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
+          onClick={() => { if (listing) void upload(listing.path, false); }}>上传文件</Button>
+        <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
+          onClick={() => { if (listing) void upload(listing.path, true); }}>上传文件夹</Button>
+      </ResponsiveActions>
     </form>
     {listing && <Typography.Text className="remote-ops-current-path" type="secondary">当前目录 {listing.path}</Typography.Text>}
     {download && !downloadInPreview && <DownloadStatus transfer={download} />}
@@ -258,7 +267,7 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
     </Typography.Text>}
     {!feedbackInPreview && feedback}
     {directoryError && <Alert className="remote-ops-alert" type="error" showIcon title={directoryError} />}
-    <Table<DirectoryEntry> key={listing?.path ?? ''} className="remote-ops-list" size="small" rowKey="name" loading={directoryBusy}
+    <Table<DirectoryEntry> key={listing?.path ?? ''} className="remote-ops-list" size="small" rowKey="name" loading={directoryBusy} tableLayout="fixed"
       dataSource={listing?.entries ?? []} pagination={{ defaultPageSize: 50, showSizeChanger: false, hideOnSinglePage: true }}
       components={fileTableComponents}
       onRow={(entry): RemoteFileRowProps => {
@@ -276,22 +285,25 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
         {
           title: '名称', dataIndex: 'name',
           render: (name: string, entry) => {
-            if (!listing || (entry.kind !== 'directory' && entry.kind !== 'file')) return name;
+            const meta = compactFiles && <Typography.Text type="secondary" className="remote-ops-file-meta">
+              {entryKinds[entry.kind]} · 修改时间 {entry.modified_at === null ? '—' : dateFormat.format(entry.modified_at * 1000)}
+            </Typography.Text>;
+            if (!listing || (entry.kind !== 'directory' && entry.kind !== 'file')) return <>{name}{meta}</>;
             const isDirectory = entry.kind === 'directory';
             const path = joinPath(listing.path, name);
-            return <Button type="link" icon={isDirectory ? <FolderOutlined /> : <FileOutlined />}
+            return <><Button type="link" icon={isDirectory ? <FolderOutlined /> : <FileOutlined />}
               disabled={listBusy} aria-label={`${isDirectory ? '打开' : '预览'} ${name}`}
               title={isDirectory ? '打开文件夹，右键查看更多操作' : '预览文件，右键查看更多操作'}
               onClick={() => {
                 if (isDirectory) openDirectory(path);
                 else if (!operationToken.current) setPreview({ path, entry });
-              }}>{name}</Button>;
+              }}>{name}</Button>{meta}</>;
           },
         },
-        { title: '类型', dataIndex: 'kind', width: 100, render: (kind: EntryKind) => entryKinds[kind] },
+        { title: '类型', dataIndex: 'kind', hidden: compactFiles, width: 100, render: (kind: EntryKind) => entryKinds[kind] },
         { title: '大小', dataIndex: 'size', width: 120, align: 'right', render: (size: number | null) =>
           size === null ? '—' : <span title={`${size.toLocaleString('zh-CN')} B`}>{formatSize(size)}</span> },
-        { title: '修改时间', dataIndex: 'modified_at', width: 180, render: (mtime: number | null) => mtime === null ? '—' : dateFormat.format(mtime * 1000) },
+        { title: '修改时间', dataIndex: 'modified_at', hidden: compactFiles, width: 180, render: (mtime: number | null) => mtime === null ? '—' : dateFormat.format(mtime * 1000) },
       ]} />
     {visible && <RemoteFilePreview sessionId={sessionId}
       target={preview && { path: preview.path, name: preview.entry.name }}

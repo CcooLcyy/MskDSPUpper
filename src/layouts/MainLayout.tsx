@@ -299,7 +299,7 @@ const MainLayout: React.FC = () => {
           />
         </div>
       </Sider>
-      <Layout style={{ minWidth: 0, minHeight: 0 }}>
+      <Layout className="main-layout-workbench" style={{ minWidth: 0, minHeight: 0 }}>
         <Header className="main-layout-header">
           <div className={`protocol-header-main${suppressHeaderTitle ? ' is-protocol' : ''}`}>
             {!suppressHeaderTitle ? (
@@ -317,13 +317,14 @@ const MainLayout: React.FC = () => {
             {isDataBusPage ? <DataBusHeaderViewSwitcher /> : null}
             {isSoftwareUpdatePage ? <SoftwareUpdateHeaderViewSwitcher /> : null}
           </div>
-          <Space className="main-layout-header-actions" size={12} align="center">
+          <Space className="main-layout-header-actions" size={12} align="center" wrap>
             <LowerUpdateDeploymentHeader />
             <OfflineModeControls />
             <PlatformAccountControl />
           </Space>
         </Header>
         <Content
+          className="main-layout-content"
           style={{
             padding: 0,
             overflow: contentOverflow,

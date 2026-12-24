@@ -905,11 +905,11 @@ const DataBus: React.FC = () => {
     .filter((row) => row.directionId === activeRouteDirectionId && row.kind === routeBatchMode)
     .map((row) => [row.id, row.status])), [activeRouteDirectionId, draftRouteStatuses, routeBatchMode]);
   const pairColumns: ColumnsType<(typeof currentPairs)[number]> = [
-    { title: '序号', width: 60, render: (_, __, index) => index + 1 },
+    { title: '序号', width: 60, fixed: 'left', render: (_, __, index) => index + 1 },
     { title: '源点位', dataIndex: 'sourceTag', render: (tag?: string) => tag || <Text type="secondary">待选择</Text> },
     { title: '目标点位', dataIndex: 'destinationTag', render: (tag?: string) => tag || <Text type="secondary">待选择</Text> },
     { title: '校验结果', width: 120, render: (_, pair) => pairStatusTag(currentStatuses.get(pair.id)) },
-    { title: '操作', width: 70, render: (_, pair) => <Button type="text" danger size="small" onClick={() => { if (activeRouteDirection) updateActiveDirection(removeDraftPair(activeRouteDirection, pair.kind, pair.id)); }}>移除</Button> },
+    { title: '操作', width: 70, fixed: 'right', render: (_, pair) => <Button type="text" danger size="small" onClick={() => { if (activeRouteDirection) updateActiveDirection(removeDraftPair(activeRouteDirection, pair.kind, pair.id)); }}>移除</Button> },
   ];
 
   const deleteRouteBatch = useCallback(async (routesToDelete: DcRoute[], successText: string) => {
@@ -963,14 +963,22 @@ const DataBus: React.FC = () => {
     });
   }, [deleteRouteBatch, modal, visibleRoutes]);
 
+  const renderRealtimeEndpoint = (id: number, tag: string) => {
+    const connection = connections.find((item) => item.conn_id === id);
+    return <div className="data-bus-realtime-endpoint">
+      <Text strong>{tag}</Text>
+      <Text type="secondary">{connection ? `${connection.module_name}/${connection.conn_name} · 编号 ${id}` : `连接_${id}`}</Text>
+    </div>;
+  };
+
   const realtimeColumns: ColumnsType<DcPointUpdate & { key: string }> = [
-    { title: '来源', key: 'source', width: 270, render: (_, item) => { const conn = connections.find((c) => c.conn_id === item.src_conn_id); return <Text>{conn ? `${conn.module_name}/${conn.conn_name}` : `连接_${item.src_conn_id}`} : {item.src_tag}</Text>; } },
-    { title: '', key: 'direction', width: 42, align: 'center', render: () => <Text type="secondary">→</Text> },
-    { title: '目标', key: 'destination', width: 270, render: (_, item) => { const conn = connections.find((c) => c.conn_id === item.dst_conn_id); return <Text>{conn ? `${conn.module_name}/${conn.conn_name}` : `连接_${item.dst_conn_id}`} : {item.dst_tag}</Text>; } },
-    { title: '当前值', key: 'value', align: 'right', width: 120, render: (_, item) => formatPointValue(item.value) },
-    { title: '数据时间', key: 'timestamp', width: 150, render: (_, item) => <Text className="data-bus-timestamp">{formatTimestamp(item.ts_ms)}</Text> },
-    { title: '新鲜度', key: 'age', align: 'right', width: 96, render: (_, item) => formatAge(item.ts_ms) },
-    { title: '质量', key: 'quality', width: 90, render: (_, item) => { const quality = QUALITY_MAP[item.quality] ?? QUALITY_MAP[0]; return <Tag color={quality.color}>{quality.label}</Tag>; } },
+    { title: '来源', key: 'source', className: 'realtime-source', render: (_, item) => renderRealtimeEndpoint(item.src_conn_id, item.src_tag) },
+    { title: '', key: 'direction', className: 'realtime-direction', width: 42, align: 'center', render: () => <Text type="secondary">→</Text> },
+    { title: '目标', key: 'destination', className: 'realtime-destination', render: (_, item) => renderRealtimeEndpoint(item.dst_conn_id, item.dst_tag) },
+    { title: '当前值', key: 'value', className: 'realtime-value', align: 'right', width: 120, render: (_, item) => <span>{formatPointValue(item.value)}</span> },
+    { title: '数据时间', key: 'timestamp', className: 'realtime-timestamp', width: 150, render: (_, item) => <Text className="data-bus-timestamp">{formatTimestamp(item.ts_ms)}</Text> },
+    { title: '新鲜度', key: 'age', className: 'realtime-age', align: 'right', width: 96, render: (_, item) => formatAge(item.ts_ms) },
+    { title: '质量', key: 'quality', className: 'realtime-quality', width: 90, render: (_, item) => { const quality = QUALITY_MAP[item.quality] ?? QUALITY_MAP[0]; return <Tag color={quality.color}>{quality.label}</Tag>; } },
   ];
 
   const filteredRealtimeData = useMemo(() => realtimeUpdates
@@ -1097,6 +1105,7 @@ const DataBus: React.FC = () => {
     {contextHolder}
     {dataRouter && <RouteSubmitGuard submitting={routeSubmitting} />}
     {view === 'config' ? <ResizableSplit
+      collapsible={false}
       className={`data-bus-config-grid${catalogCollapsed ? ' is-catalog-collapsed' : ''}`}
       defaultSize={400}
       minSize={340}
@@ -1105,7 +1114,7 @@ const DataBus: React.FC = () => {
     >
       <div style={{ minHeight: 0 }}>{connectionPanel}</div>
       <Card className="data-bus-route-card" size="small" styles={{ body: { padding: 0 } }}
-        title={<Space size={8}>
+        title={<Space wrap size={8}>
           {catalogCollapsed && <Button type="text" size="small" title="展开连接目录" aria-label="展开连接目录" icon={<MenuUnfoldOutlined />} onClick={toggleCatalog} />}
           <span>路由配置</span>{(routesReady || visibleRoutes.length > 0) && <Tag color="blue">{visibleRoutes.length}</Tag>}
           {retainedRoute && <Tag color="warning">未保存 · 草稿已暂存</Tag>}
@@ -1189,9 +1198,12 @@ const DataBus: React.FC = () => {
       <div className="route-filter-toolbar">
         <Select disabled={!connectionsReady} value={monitorConnId} onChange={setMonitorConnId} style={{ width: 220 }} options={[{ value: 'all', label: '全部连接' }, ...connections.map((conn) => ({ value: conn.conn_id, label: `${conn.module_name}/${conn.conn_name}` }))]} />
         <Input className="route-filter-search" allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} prefix={<SearchOutlined />} placeholder="筛选标签或连接编号" value={monitorSearch} onChange={(event) => setMonitorSearch(event.target.value)} style={{ maxWidth: 320 }} />
-        {showRealtimeTable && <Text type="secondary" className="route-filter-count">共 {filteredRealtimeData.length} 条快照</Text>}
+        {showRealtimeTable && <Text type="secondary" className="route-filter-count">显示 {filteredRealtimeData.length} / 共 {realtimeUpdates.length} 条快照</Text>}
       </div>
-      {showRealtimeTable && <Table rowKey="key" columns={realtimeColumns} dataSource={filteredRealtimeData} pagination={false} size="middle" scroll={{ x: 1100, y: 'calc(100vh - 290px)' }} locale={{ emptyText: connections.length ? '暂无最新值，请确认目标连接已启动并产生数据' : '暂无已注册连接' }} />}
+      {showRealtimeTable && <div className="data-bus-realtime-table">
+        <Table rowKey="key" tableLayout="fixed" columns={realtimeColumns} dataSource={filteredRealtimeData}
+          pagination={false} size="middle" locale={{ emptyText: connections.length ? '暂无最新值，请确认目标连接已启动并产生数据' : '暂无已注册连接' }} />
+      </div>}
     </Card>}
     <Modal
       title={<Space>批量新增路由{routeDirty && <Tag color="warning">未保存 · 草稿已暂存</Tag>}</Space>}
@@ -1218,7 +1230,7 @@ const DataBus: React.FC = () => {
           {bidirectionalRouteCount + selfRouteCount > 0 && <Tag color="red">冲突 {bidirectionalRouteCount + selfRouteCount} 条</Tag>}
           {incompletePairCount > 0 && <Tag color="orange">未配对 {incompletePairCount} 个</Tag>}
         </div>
-        <Space>{routeDirty && <Button disabled={routeSubmitting} onClick={() => setRouteModalOpen(false)}>暂存并收起</Button>}<CancelBtn /><OkBtn /></Space>
+        <Space wrap>{routeDirty && <Button disabled={routeSubmitting} onClick={() => setRouteModalOpen(false)}>暂存并收起</Button>}<CancelBtn /><OkBtn /></Space>
       </div>}
     >
       <ConfigProvider componentDisabled={routeSubmitting}>
@@ -1411,9 +1423,11 @@ const DataBus: React.FC = () => {
             <div className="route-custom-header"><Text strong>源点位</Text><span className="route-pair-arrow">→</span><Text strong>目标点位</Text><span /></div>
             {customMappings.map((mapping) => {
               return <div className="route-custom-row" key={mapping.id}>
-              <Select showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.sourceTag} placeholder="选择源标签" options={sourceCandidates.options} onChange={(value) => updateCustomMapping(mapping.id, 'sourceTag', value)} disabled={routeSubmitting || !routeSourceTags.length} optionFilterProp="label" />
-              <span className="route-pair-arrow">→</span>
-              <Select showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.destinationTag} placeholder="选择目标标签" options={destinationCandidates.options} onChange={(value) => updateCustomMapping(mapping.id, 'destinationTag', value)} disabled={routeSubmitting || !routeDestinationTags.length} optionFilterProp="label" />
+              <span className="route-custom-label" aria-hidden>源</span>
+              <Select aria-label="源点位" showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.sourceTag} placeholder="选择源标签" options={sourceCandidates.options} onChange={(value) => updateCustomMapping(mapping.id, 'sourceTag', value)} disabled={routeSubmitting || !routeSourceTags.length} optionFilterProp="label" />
+              <span className="route-pair-arrow" aria-hidden>→</span>
+              <span className="route-custom-label" aria-hidden>目标</span>
+              <Select aria-label="目标点位" showSearch allowClear={{ clearIcon: <CloseCircleFilled aria-label="清空" /> }} value={mapping.destinationTag} placeholder="选择目标标签" options={destinationCandidates.options} onChange={(value) => updateCustomMapping(mapping.id, 'destinationTag', value)} disabled={routeSubmitting || !routeDestinationTags.length} optionFilterProp="label" />
               <Button type="text" danger title="删除映射行" aria-label="删除映射行" icon={<DeleteOutlined aria-hidden />} onClick={() => removeCustomMapping(mapping.id)} />
             </div>;
             })}

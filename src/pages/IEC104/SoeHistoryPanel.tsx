@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
+import ResponsiveActions from '../../components/layout/ResponsiveActions';
+import { pointTableWidth, useProtocolLayout } from '../../components/protocol/use-protocol-layout';
 import { Button, Card, Input, InputNumber, Select, Space, Statistic, Table, Typography, message } from 'antd';
 import { DownloadOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
@@ -164,22 +166,29 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady })
     }
   }, [buildQuery, connName, exportRows, messageApi]);
 
+  const { measure, leading, secondary } = useProtocolLayout();
   const columns = useMemo<ColumnsType<Iec104SoeRecord>>(() => [
-    { title: '事件序号', dataIndex: 'event_sequence', key: 'sequence', width: 110 },
-    { title: 'IOA', dataIndex: 'ioa', key: 'ioa', width: 90 },
+    { title: '事件序号', dataIndex: 'event_sequence', key: 'sequence', width: 110, fixed: leading },
+    { title: 'IOA', dataIndex: 'ioa', key: 'ioa', width: 90, fixed: secondary },
     { title: '名称', key: 'name', width: 180, ellipsis: true, render: (_value: unknown, row: Iec104SoeRecord) => getPointName(row.ioa) },
     { title: '状态', dataIndex: 'state', key: 'state', width: 90, render: (value: boolean) => stateLabel(value) },
     { title: '事件时标（北京时间）', dataIndex: 'ts_ms', key: 'ts', width: 210, render: (value: number) => formatBeijingTime(value) },
     { title: '品质', dataIndex: 'quality', key: 'quality', width: 90, render: (value: number) => qualityLabel(value) },
     { title: '确认状态', dataIndex: 'acknowledged', key: 'ack', width: 110, render: (value: boolean) => value ? <Text type="success">已确认</Text> : <Text type="warning">未确认</Text> },
-  ], [getPointName]);
+  ], [getPointName, leading, secondary]);
 
   if (!connName) return <Card title="SOE 历史" size="small"><Text type="secondary">请先从左侧选择连接。</Text></Card>;
 
   return <>
     {contextHolder}
-    <Card title={<Space><span>SOE 历史</span><Text type="secondary">{connName}</Text></Space>} size="small" bordered className="protocol-soe-card"
-      extra={<Space><Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button><Button size="small" icon={<DownloadOutlined />} disabled={rows.length === 0} onClick={() => exportRows(rows, `iec104-soe-${connName}-当前页.csv`)}>导出当前页</Button><Button size="small" icon={<DownloadOutlined />} loading={loading} disabled={totalCount === 0} onClick={() => void exportAll()}>导出全部</Button></Space>}
+    <Card title={<Space wrap><span>SOE 历史</span><Text type="secondary">{connName}</Text></Space>} size="small" bordered className="protocol-soe-card"
+      extra={<Space wrap>
+        <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button>
+        <ResponsiveActions>
+          <Button size="small" icon={<DownloadOutlined />} disabled={rows.length === 0} onClick={() => exportRows(rows, `iec104-soe-${connName}-当前页.csv`)}>导出当前页</Button>
+          <Button size="small" icon={<DownloadOutlined />} loading={loading} disabled={totalCount === 0} onClick={() => void exportAll()}>导出全部</Button>
+        </ResponsiveActions>
+      </Space>}
     >
       <Space wrap style={{ marginBottom: 12 }}>
         <Input aria-label="开始时间（北京时间）" type="datetime-local" size="small" value={startInput} onChange={(event) => setStartInput(event.target.value)} />
@@ -193,12 +202,15 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady })
         error={error} hasData={rows.length > 0} lastRefreshAt={lastRefreshAt}
         onRetry={() => void load(failedCursor.current)}
       >
-        <Space size={24} style={{ marginBottom: 12 }}>
+        <Space wrap size={[24, 8]} style={{ marginBottom: 12 }}>
           <Statistic title="缓存总数" value={totalCount} suffix="条" />
           <Statistic title="未确认" value={unacknowledgedCount} suffix="条" />
           <Text type="secondary">每 5 秒自动刷新{lastRefreshAt ? ` · 最近 ${formatBeijingTime(lastRefreshAt)}` : ''}</Text>
         </Space>
-        <Table<Iec104SoeRecord> rowKey="event_sequence" size="small" loading={loading} columns={columns} dataSource={rows} pagination={false} scroll={{ x: 940 }} locale={{ emptyText: '暂无 SOE 记录' }} />
+        <div ref={measure} className="protocol-table-scroll protocol-table-fill">
+          <Table<Iec104SoeRecord> rowKey="event_sequence" size="small" loading={loading} columns={columns} dataSource={rows} pagination={false}
+            scroll={{ x: pointTableWidth(columns), y: '100%' }} locale={{ emptyText: '暂无 SOE 记录' }} />
+        </div>
         {hasMore ? <Button type="link" size="small" disabled={loading} onClick={() => void load(rows[rows.length - 1]?.event_sequence)}>加载更早记录</Button> : null}
       </ProtocolReadBoundary>
     </Card>

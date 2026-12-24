@@ -1,4 +1,4 @@
-.security-operator { display: grid; gap: 12px; min-width: 0; margin-top: 16px; }
+.security-operator { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; margin-top: 16px; container: security-operator / inline-size; }
 .security-operator .ant-tabs-nav { margin-bottom: 0; }
 .security-operator-panel { min-width: 0; }
 .security-operator-panel > .ant-card-body { padding: 16px; }
@@ -9,4 +9,19 @@
 .security-operator-fields label { display: grid; gap: 8px; min-width: 0; }
 .security-operator-fields label > span { font-size: 14px; }
 .security-operator-fields .ant-select { width: 100%; }
-@media (max-width: 600px) { .security-operator-fields { grid-template-columns: minmax(0, 1fr); } .security-operator-panel > .ant-card-body { padding: 12px; } }
+@container security-operator (max-width: 600px) {
+  .security-operator-panel > .ant-card-body { padding: 12px; }
+  .security-operator-toolbar { align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
+  .security-operator-toolbar .ant-space { flex-wrap: wrap; }
+  .security-operator-panel .ant-table .ant-table-cell.security-operator-identity { position: static; }
+  .security-operator-panel .security-operator-identity::after { display: none; }
+}
+
+@container security-operator (max-width: 440px) {
+  .security-operator-panel .ant-table .ant-table-cell.security-operator-actions { position: static; }
+  .security-operator-panel .security-operator-actions::after { display: none; }
+}
+
+@container dsp-modal (max-width: 560px) {
+  .security-operator-fields { grid-template-columns: minmax(0, 1fr); }
+}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Button,
   Card,
@@ -27,10 +27,21 @@ import RemoteAccessPanel from '../../components/remote/RemoteAccessPanel';
 import DevicePlatformAccessCard from '../../components/remote/DevicePlatformAccessCard';
 import ModuleOpsMaintenance from '../../components/remote/ModuleOpsMaintenance';
 import ConfigBackup from '../../components/remote/ConfigBackup';
+import { observeWidthBreakpoints } from '../../components/layout/observe-size';
 
 const { Text } = Typography;
 
 const DEFAULT_MANAGER_ADDR = '127.0.0.1:17000';
+
+const tableBreakpoints = { status: 368, version: 540, library: 700, details: 760, address: 920, dependencies: 1140 };
+
+function renderDependencies(dependencies: ModuleInfo['dependencies']) {
+  return dependencies.length > 0 ? dependencies.map((dependency) => (
+    <Tag key={dependency.module_name} color="blue">
+      {dependency.module_name} {dependency.version_range}
+    </Tag>
+  )) : <Text type="secondary">无</Text>;
+}
 
 type RefreshOptions = {
   address?: string;
@@ -61,6 +72,13 @@ const ModuleOps: React.FC = () => {
   const [platformConnectionKey, setPlatformConnectionKey] = useState(0);
   const [platformConfigReady, setPlatformConfigReady] = useState(false);
   const [messageApi, contextHolder] = message.useMessage();
+  const tableRegion = useRef<HTMLDivElement>(null);
+  const [tableWidth, setTableWidth] = useState(0);
+  useLayoutEffect(() => {
+    if (tableRegion.current) {
+      return observeWidthBreakpoints(tableRegion.current, Object.values(tableBreakpoints), setTableWidth);
+    }
+  }, []);
   const managerAddrValidation = validateManagerAddress(managerAddr);
   const managerAddrError = managerAddrValidation.ok ? null : managerAddrValidation.error;
 
@@ -230,18 +248,34 @@ const ModuleOps: React.FC = () => {
     [connected, loading, messageApi, refresh],
   );
 
+  // 模块名、状态和启停始终保留，收起的字段可在同一行展开核对。
+  const inlineStatus = tableWidth < tableBreakpoints.status;
+  const showVersion = tableWidth >= tableBreakpoints.version;
+  const showLibrary = tableWidth >= tableBreakpoints.library;
+  const showAddress = tableWidth >= tableBreakpoints.address;
+  const showDependencies = tableWidth >= tableBreakpoints.dependencies;
+  const renderStatus = (record: ModuleInfo) => {
+    if (record.manifest_error) return <Tag color="error">不可用</Tag>;
+    return isRunning(record.module_name)
+      ? <Tag color="success">运行中</Tag>
+      : <Tag color="default">已停止</Tag>;
+  };
   const columns: ColumnsType<ModuleInfo> = [
     {
       title: '模块名',
       dataIndex: 'module_name',
       key: 'module_name',
-      width: 160,
-      render: (name: string) => <Text strong>{name}</Text>,
+      fixed: inlineStatus ? false : 'left',
+      render: (name: string, record) => <>
+        <Text strong>{name}</Text>
+        {inlineStatus && <div>{renderStatus(record)}</div>}
+      </>,
     },
     {
       title: '模块版本',
       dataIndex: 'version',
       key: 'version',
+      hidden: !showVersion,
       width: 120,
       render: (version: ModuleInfo['version']) => version?.version || '-',
     },
@@ -249,43 +283,28 @@ const ModuleOps: React.FC = () => {
       title: '库名',
       dataIndex: 'lib_name',
       key: 'lib_name',
+      hidden: !showLibrary,
       width: 160,
     },
     {
       title: '依赖',
       dataIndex: 'dependencies',
       key: 'dependencies',
+      hidden: !showDependencies,
       width: 220,
-      render: (dependencies: ModuleInfo['dependencies']) =>
-        dependencies.length > 0 ? (
-          dependencies.map((dependency) => (
-            <Tag key={dependency.module_name} color="blue">
-              {dependency.module_name} {dependency.version_range}
-            </Tag>
-          ))
-        ) : (
-          <Text type="secondary">无</Text>
-        ),
+      render: renderDependencies,
     },
     {
       title: '状态',
       key: 'status',
-      width: 120,
-      render: (_: unknown, record: ModuleInfo) => {
-        if (record.manifest_error) {
-          return <Tag color="error">不可用</Tag>;
-        }
-
-        return isRunning(record.module_name) ? (
-          <Tag color="success">运行中</Tag>
-        ) : (
-          <Tag color="default">已停止</Tag>
-        );
-      },
+      hidden: inlineStatus,
+      width: 96,
+      render: (_, record) => renderStatus(record),
     },
     {
       title: 'gRPC 地址',
       key: 'grpc_addr',
+      hidden: !showAddress,
       width: 220,
       render: (_: unknown, record: ModuleInfo) => {
         const info = getRunningInfo(record.module_name);
@@ -302,7 +321,8 @@ const ModuleOps: React.FC = () => {
     {
       title: '操作',
       key: 'action',
-      width: 180,
+      width: 104,
+      fixed: 'right',
       render: (_: unknown, record: ModuleInfo) => {
         if (record.manifest_error) {
           return <Text type="secondary">manifest 错误</Text>;
@@ -378,8 +398,8 @@ const ModuleOps: React.FC = () => {
           if (connectionInitialized.current) void refresh();
           else { setLoading(true); void readInitialConnection(); }
         }} />
-      <Card title={<Space>模块列表{hasSnapshot && !connected && <Tag color="warning">上次读取，当前未连接</Tag>}</Space>} size="small" bordered className="module-ops-list-card">
-        <div className="module-ops-table-scroll">
+      <Card title={<Space wrap>模块列表{hasSnapshot && !connected && <Tag color="warning">上次读取，当前未连接</Tag>}</Space>} size="small" bordered className="module-ops-list-card">
+        <div className="module-ops-table-scroll" ref={tableRegion}>
           {!hasSnapshot && !loading && !connectionError && <Text type="secondary">请选择设备并连接，或刷新当前连接的模块列表。</Text>}
           {hasSnapshot && <Table
             locale={{ emptyText: '当前设备暂无模块' }}
@@ -388,27 +408,38 @@ const ModuleOps: React.FC = () => {
             dataSource={modules}
             pagination={false}
             size="small"
-            scroll={{ x: 1180 }}
+            tableLayout="fixed"
+            scroll={{ x: inlineStatus ? 272 : tableBreakpoints.status }}
             expandable={{
+              fixed: inlineStatus ? false : 'left',
+              columnWidth: 36,
               expandedRowRender: (record) => {
                 const info = getRunningInfo(record.module_name);
-
-                if (!info) {
-                  return <Text type="secondary">模块未运行</Text>;
-                }
+                const listVersion = record.version?.version || '-';
+                const runningVersion = info?.version?.version || '-';
 
                 return (
-                  <Descriptions size="small" column={2}>
-                    <Descriptions.Item label="内部 gRPC (unix socket)">
+                  <Descriptions size="small" column={tableWidth >= tableBreakpoints.details ? 2 : 1}>
+                    {!info && <Descriptions.Item label="状态">
+                      <Text type="secondary">模块未运行</Text>
+                    </Descriptions.Item>}
+                    {info && <Descriptions.Item label="内部 gRPC (unix socket)">
                       {info.inner_grpc_server || '-'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="外部 gRPC (TCP)">
+                    </Descriptions.Item>}
+                    {info && <Descriptions.Item label="外部 gRPC (TCP)">
                       {info.outer_grpc_server || '-'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="模块版本">
-                      {info.version?.version || '-'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="库名">{info.lib_name}</Descriptions.Item>
+                    </Descriptions.Item>}
+                    <Descriptions.Item label="模块版本">{info ? runningVersion : listVersion}</Descriptions.Item>
+                    {!showVersion && info && listVersion !== runningVersion && (
+                      <Descriptions.Item label="模块列表版本">{listVersion}</Descriptions.Item>
+                    )}
+                    <Descriptions.Item label="库名">{info?.lib_name ?? record.lib_name}</Descriptions.Item>
+                    {!showLibrary && info && info.lib_name !== record.lib_name && (
+                      <Descriptions.Item label="模块列表库名">{record.lib_name}</Descriptions.Item>
+                    )}
+                    {!showDependencies && <Descriptions.Item label="依赖">
+                      <Space wrap size={4}>{renderDependencies(record.dependencies)}</Space>
+                    </Descriptions.Item>}
                   </Descriptions>
                 );
               },

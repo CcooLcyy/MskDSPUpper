@@ -1541,7 +1541,8 @@ const AGC: React.FC = () => {
     {
       title: '类型',
       key: 'kind',
-      width: 180,
+      fixed: 'left',
+      width: 144,
       render: (_, record) => DEFAULT_POINT_KIND_LABELS[record.kind] ?? record.name ?? '未知',
     },
     {
@@ -1782,7 +1783,7 @@ const AGC: React.FC = () => {
         {groupView.ready && <RemoteReadState compact label="AGC 自动调试状态" loading={tuningReading}
           error={tuningReadError} stale={!!tuningStatus} onRetry={refreshTuning} />}
         <Form form={tuningForm} layout="vertical" size="small" onFinish={() => void handleStartTuning()}>
-          <Space wrap align="start" style={{ width: '100%' }}>
+          <Space className="agc-tuning-grid" wrap align="start" style={{ width: '100%' }}>
             <Form.Item
               name="target_lower_kw_decimal"
               label="目标下限(kW)"
@@ -1827,7 +1828,7 @@ const AGC: React.FC = () => {
               <InputNumber min={3} style={{ width: 130 }} />
             </Form.Item>
           </Space>
-          <Space>
+          <Space wrap>
             <Button type="primary" htmlType="submit" loading={tuningAction === 'start'} disabled={!groupView.ready || tuningReading || !!tuningReadError || tuningAction !== null || tuningStatus?.state === 2}>
               启动调试
             </Button>
@@ -2054,7 +2055,7 @@ const AGC: React.FC = () => {
             <ControlMappingsEditor mapping={mappings} fields={commandMappingFields}
               groupName={watchedGroup?.group_name ?? ''} title="指令来源" embedded showLocalTags={false}
               description="接收外部总控指令；多个来源可能覆盖同一输入值。修改只在保存控制组时生效。" />
-            <div style={{ display: 'flex', gap: 16 }}>
+            <div className="control-config-fields">
               <div style={{ width: 260 }}>
                 <Form.Item name={['p_cmd', 'mode']} label="指令模式" tooltip={PARAMETER_HELP.control.commandMode}>
                   <Select
@@ -2127,7 +2128,7 @@ const AGC: React.FC = () => {
             <Collapse ghost activeKey={advancedCommandKeys}
               onChange={(keys) => setAdvancedCommandKeys(Array.isArray(keys) ? keys : [keys])}
               items={[{ key: 'command', label: '高级：内部点名与工程量换算', forceRender: true, children: (
-            <div style={{ display: 'flex', gap: 16 }}>
+            <div className="control-config-fields">
               <div style={{ flex: 1 }}>
                 <Form.Item
                   name={['p_cmd', 'signal', 'tag']}

@@ -36,7 +36,11 @@
 }
 
 .remote-ops-workspace {
-  min-height: 280px;
+  min-height: clamp(208px, 50dvh, 280px);
+}
+
+.remote-ops-tabs .ant-tabs-tabpane-active:has(> .remote-ops-files) {
+  scrollbar-gutter: stable;
 }
 
 .remote-ops-workspace > .ant-card-body > .remote-ops-alert:first-child {
@@ -88,8 +92,20 @@
 }
 
 .remote-ops-path {
-  flex: 1 1 220px;
+  flex: 1 1 150px;
+  min-width: 0;
   width: auto;
+}
+
+.remote-ops-files {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.remote-ops-file-meta.ant-typography {
+  display: block;
+  margin-top: 4px;
+  font: var(--dsp-caption);
 }
 
 .remote-ops-current-path {
@@ -129,7 +145,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  height: min(70vh, 920px);
+  height: clamp(180px, min(70dvh, 100dvh - 164px), 920px);
 }
 
 .remote-ops-preview pre {
@@ -162,4 +178,21 @@
 
 .remote-ops-log-warning {
   color: var(--dsp-warning);
+}
+
+@container dsp-workspace (max-width: 568px) {
+  .remote-ops-files .remote-ops-path {
+    flex-basis: calc(100% - 124px);
+  }
+}
+
+@media (max-height: 640px) {
+  .remote-ops-page {
+    gap: 8px;
+    padding-block-start: 8px;
+  }
+
+  .remote-ops-tabs > .ant-tabs-nav {
+    margin-bottom: 8px;
+  }
 }

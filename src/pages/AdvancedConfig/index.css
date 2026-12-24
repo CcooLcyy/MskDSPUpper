@@ -1,3 +1,7 @@
+.main-layout-content:has(.advanced-config-page) {
+  scrollbar-gutter: stable;
+}
+
 .advanced-config-page {
   display: flex;
   flex-direction: column;
@@ -46,7 +50,27 @@
 }
 
 .advanced-config-action-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(176px, 100%), 1fr));
+  gap: 8px;
   margin-top: 16px;
+}
+
+.advanced-config-page .ant-space-item,
+.advanced-config-page .ant-space {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@container dsp-workspace (max-width: 680px) {
+  .advanced-config-section,
+  .advanced-config-cached-package {
+    padding: 12px;
+  }
+
+  .advanced-config-parameter-grid {
+    gap: 12px;
+  }
 }
 
 .advanced-config-background-download,

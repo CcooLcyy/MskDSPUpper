@@ -75,13 +75,20 @@
 }
 
 .control-config-modal .control-config-grid--overview {
-  grid-template-columns: minmax(0, 1fr) 220px;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 32%);
 }
 
 .control-config-modal .control-config-grid--overview-triple {
-  grid-template-columns: minmax(0, 1fr) 220px 220px;
+  grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(0, 1fr));
 }
 
+.control-config-modal .control-config-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 188px), 1fr));
+  gap: 12px 16px;
+}
+
+.control-config-modal .control-config-fields > div,
 .control-config-modal .control-config-grid > div {
   width: auto !important;
   min-width: 0;
@@ -331,24 +338,57 @@
   min-width: 0;
 }
 
-@media (max-width: 760px) {
+.agc-tuning-grid.ant-space {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 152px), 1fr));
+  gap: 0 12px;
+}
+
+.agc-tuning-grid .ant-input-number {
+  width: 100% !important;
+}
+
+.control-group-modal .control-group-member__summary > *,
+.control-config-modal .ant-space-item,
+.agc-tuning-grid .ant-space-item {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.control-group-modal .control-group-member__weight,
+.agc-member-modal__footer > .ant-space,
+.control-config-modal .ant-card-head-wrapper {
+  flex-wrap: wrap;
+}
+
+.control-config-modal .ant-card-head-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.control-config-modal .ant-card-extra {
+  max-width: 100%;
+}
+
+@media (max-width: 760px), (max-height: 620px) {
   .control-group-modal .control-group-tabs > .ant-tabs-nav {
     top: -14px;
   }
+}
 
-  .avc-signal-fields__row,
-  .agc-group-modal :is(.ant-collapse-content-box, .ant-collapse-body) > div {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+@media (max-width: 760px) {
   .control-config-modal {
     width: calc(100vw - 16px) !important;
     max-width: calc(100vw - 16px);
     margin: 8px auto;
   }
+}
 
-  .control-config-modal .ant-modal-container,
-  .control-config-modal .ant-modal-content {
-    max-height: calc(100dvh - 16px);
+@container dsp-modal (max-width: 760px) {
+  .avc-signal-fields__row,
+  .agc-group-modal :is(.ant-collapse-content-box, .ant-collapse-body) > div {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .control-config-modal .control-config-section .ant-card-body {
@@ -367,21 +407,9 @@
   .control-config-modal .control-config-section--members .ant-table-body {
     max-height: 240px;
   }
-
-  .control-config-modal .ant-form > div[style*="display: flex"],
-  .control-config-modal .ant-card-body > div[style*="display: flex"] {
-    flex-wrap: wrap;
-  }
-
-  .control-config-modal .ant-form > div[style*="display: flex"] > div,
-  .control-config-modal .ant-card-body > div[style*="display: flex"] > div {
-    flex: 1 1 180px !important;
-    width: auto !important;
-    min-width: 0;
-  }
 }
 
-@media (max-width: 520px) {
+@container dsp-modal (max-width: 520px) {
   .avc-signal-fields__row,
   .agc-group-modal :is(.ant-collapse-content-box, .ant-collapse-body) > div {
     grid-template-columns: minmax(0, 1fr);
@@ -397,15 +425,16 @@
     gap: 0;
   }
 
-  .agc-member-editor__heading,
-  .agc-member-modal__footer {
+  .agc-member-editor__heading {
     align-items: flex-start;
     flex-wrap: wrap;
   }
+}
 
-  .control-config-modal .ant-form > div[style*="display: flex"] > div,
-  .control-config-modal .ant-card-body > div[style*="display: flex"] > div {
-    flex-basis: 100% !important;
+@media (max-width: 520px) {
+  .agc-member-modal__footer {
+    align-items: flex-start;
+    flex-wrap: wrap;
   }
 
   .control-config-modal .ant-modal-footer .ant-btn {

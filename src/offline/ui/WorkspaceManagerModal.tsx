@@ -8,6 +8,8 @@ import { api as tauriApi } from '../../adapters/tauri.ts';
 import { useAppMode } from '../app-mode-context.ts';
 import { deleteWorkspaceFile } from '../workspace/store.ts';
 import { WORKSPACE_FILE_EXTENSION, type OfflineWorkspace } from '../workspace/types.ts';
+import ResponsiveActions from '../../components/layout/ResponsiveActions';
+import { observeInlineSize } from '../../components/layout/observe-size';
 
 const { Text } = Typography;
 
@@ -69,6 +71,10 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
   const [newName, setNewName] = useState('');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [compactList, setCompactList] = useState(true);
+  const listRegion = useCallback((element: HTMLDivElement | null) => {
+    if (element) return observeInlineSize(element, width => setCompactList(width < 580));
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -216,16 +222,24 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
       dataIndex: 'file_name',
       key: 'file_name',
       render: (fileName: string, record) => (
-        <Space size={8} wrap>
-          <Text strong style={{ overflowWrap: 'anywhere' }}>{fileName}</Text>
-          {record.file_path === workspaceFilePath ? <Tag color="gold">当前</Tag> : null}
-        </Space>
+        <div style={{ overflowWrap: 'anywhere' }}>
+          <Space size={8} wrap>
+            <Text strong>{fileName}</Text>
+            {record.file_path === workspaceFilePath ? <Tag color="gold">当前</Tag> : null}
+          </Space>
+          {compactList && <div>
+            <Text type="secondary" style={{ font: 'var(--dsp-caption)' }}>
+              修改时间 {formatTime(record.updated_at_ms)} · {formatSize(record.size_bytes)}
+            </Text>
+          </div>}
+        </div>
       ),
     },
     {
       title: '修改时间',
       dataIndex: 'updated_at_ms',
       key: 'updated_at_ms',
+      hidden: compactList,
       width: 180,
       render: (value: number) => <Text type="secondary">{formatTime(value)}</Text>,
     },
@@ -233,6 +247,7 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
       title: '大小',
       dataIndex: 'size_bytes',
       key: 'size_bytes',
+      hidden: compactList,
       width: 100,
       align: 'right',
       render: (value: number) => <Text type="secondary">{formatSize(value)}</Text>,
@@ -240,7 +255,7 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
     {
       title: '操作',
       key: 'action',
-      width: 160,
+      width: 132,
       render: (_: unknown, record) => (
         <Space size={8}>
           <Button size="small" onClick={() => void handleOpen(record.file_path)} loading={busy}>
@@ -261,8 +276,8 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
   ];
 
   return (
-    <Modal open={isOpen} title="离线工作区" width={760} onCancel={onClose} footer={null}>
-      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <Modal open={isOpen} title="离线工作区" width={900} onCancel={onClose} footer={null}>
+      <div ref={listRegion} style={{ display: 'grid', gap: 16, gridTemplateColumns: 'minmax(0, 1fr)' }}>
         <div style={{ overflowWrap: 'anywhere' }}>
           <Text type="secondary">当前工作区：</Text>
           <Text strong>{workspace?.workspace_name ?? '未打开'}</Text>
@@ -273,34 +288,38 @@ const WorkspaceManagerModal: React.FC<WorkspaceManagerModalProps> = ({ open: isO
           </div>
         </div>
 
-        <Space wrap>
-          <Input
-            placeholder="新工作区名称"
-            value={newName}
-            onChange={(event) => setNewName(event.target.value)}
-            style={{ width: 200 }}
-          />
-          <Button onClick={handleNew}>新建</Button>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <Space.Compact style={{ flex: '1 1 232px', minWidth: 0 }}>
+            <Input
+              placeholder="新工作区名称"
+              value={newName}
+              onChange={(event) => setNewName(event.target.value)}
+              style={{ minWidth: 0 }}
+            />
+            <Button onClick={handleNew}>新建</Button>
+          </Space.Compact>
           <Button onClick={() => void handleSelectFile()} loading={busy}>打开文件…</Button>
           <Button onClick={() => void handleSaveAs()} loading={busy}>另存为…</Button>
           <Button onClick={handleImportExistingConfig} loading={busy}>导入现有配置…</Button>
-          <Button onClick={() => void refresh()} loading={loading}>刷新列表</Button>
-          <Button icon={<FolderOpenOutlined />} onClick={() => void handleOpenWorkspaceDirectory()}>
-            打开工作区目录
-          </Button>
-        </Space>
+          <ResponsiveActions size="middle" breakpoint={820}>
+            <Button onClick={() => void refresh()} loading={loading}>刷新列表</Button>
+            <Button icon={<FolderOpenOutlined />} onClick={() => void handleOpenWorkspaceDirectory()}>
+              打开工作区目录
+            </Button>
+          </ResponsiveActions>
+        </div>
 
         <Table
           rowKey="file_path"
           size="small"
           columns={columns}
           dataSource={files}
-          scroll={{ x: 620 }}
+          tableLayout="fixed"
           loading={loading}
           pagination={false}
           locale={{ emptyText: '工作区目录下暂无文件' }}
         />
-      </Space>
+      </div>
     </Modal>
   );
 };

@@ -670,9 +670,9 @@ const ControlOrchestratorPage: React.FC = () => {
   const boolValueInput = (value: string, onChange: (value: string) => void, label: string) => <Select aria-label={label} value={value === 'true' || value === '1' ? 'true' : 'false'} options={[{ value: 'true', label: '真（置位）' }, { value: 'false', label: '假（复位）' }]} onChange={onChange} />;
   const pendingNotice = pendingBinding && <Alert type="error" showIcon title={`编排“${pendingBinding.config.sequence_name}”已保存，自动路由未同步`} description={<><div>{pendingBinding.reason}</div><div>可重试路由同步，或编辑本编排修正触发源点及目标后重新保存。重试仅同步已保存的配置，当前草稿需重新保存。恢复前不能执行或删除编排。</div></>} action={<Button loading={retrying} disabled={!listReady || (busy && !retrying)} onClick={() => void retryBinding()}>重试路由同步</Button>} />;
   const columns: ColumnsType<ControlOrchestratorWorkflowConfig> = [
-    { title: '编排名称', dataIndex: 'sequence_name', render: (value: string) => <Text strong>{value}</Text> },
-    { title: '步骤数', align: 'right', render: (_, record) => record.steps.length },
-    { title: '触发方式', render: (_, record) => record.trigger ? '源点自动触发／手工执行' : '仅手工执行' },
+    { title: '编排名称', dataIndex: 'sequence_name', fixed: 'left', width: 144, render: (value: string) => <Text strong>{value}</Text> },
+    { title: '步骤数', width: 80, align: 'right', render: (_, record) => record.steps.length },
+    { title: '触发方式', width: 176, render: (_, record) => record.trigger ? '源点自动触发／手工执行' : '仅手工执行' },
     { title: '步骤摘要', render: (_, record) => record.steps.map((step) => step.step_name).join(' → ') },
   ];
   const needsTriggerValue = selected?.steps.some((step) => step.use_trigger_value);

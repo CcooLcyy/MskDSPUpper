@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert, Button, Card, DatePicker, Flex, Segmented, Select, Space, Spin, Table, Tag, Typography } from 'antd';
 import type { TableColumnsType } from 'antd';
 import { Link } from 'react-router-dom';
@@ -6,11 +6,15 @@ import { api } from '../../adapters';
 import type { DeviceAlarm, DeviceAlarmPage } from '../../adapters/alarms';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import RemoteReadState from '../../components/RemoteReadState';
+import { observeWidthBreakpoints } from '../../components/layout/observe-size';
 import { useAppMode } from '../../offline/app-mode-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import './index.css';
 
 const PAGE_SIZE = 30;
 const REFRESH_INTERVAL_MS = 5000;
+const tableBreakpoints = { status: 348, kind: 520, count: 600, opened: 760, latest: 940, closed: 1100 };
+
 const pageStyle = { minWidth: 0, margin: 'var(--dsp-page-padding)' };
 const protocolOptions = [
   { label: '全部协议', value: '' },
@@ -59,6 +63,13 @@ function DeviceAlarms() {
   const ackInFlight = useRef(false);
   const [ackError, setAckError] = useState('');
   const target = useRef<string | null>(null);
+  const tableRegion = useRef<HTMLDivElement>(null);
+  const [tableWidth, setTableWidth] = useState(0);
+  useLayoutEffect(() => {
+    if (tableRegion.current) {
+      return observeWidthBreakpoints(tableRegion.current, Object.values(tableBreakpoints), setTableWidth);
+    }
+  }, []);
 
   const beforeId = cursors.at(-1) ?? null;
   const [from, to] = range;
@@ -153,22 +164,31 @@ function DeviceAlarms() {
     }
   }
 
+  // 保留链路、告警类型、状态和确认入口。次要时间、次数可从行详情核对。
+  const inlineStatus = tableWidth < tableBreakpoints.status;
+  const inlineKind = tableWidth < tableBreakpoints.kind;
+  const showCount = tableWidth >= tableBreakpoints.count;
+  const showOpened = tableWidth >= tableBreakpoints.opened;
+  const showLatest = tableWidth >= tableBreakpoints.latest;
+  const showClosed = tableWidth >= tableBreakpoints.closed;
   const columns: TableColumnsType<DeviceAlarm> = [
     {
-      title: '链路 / 协议', width: 165,
+      title: '链路 / 协议', fixed: inlineStatus ? false : 'left',
       render: (_, alarm) => <Space direction="vertical" size={0}>
         <Typography.Text strong>{alarm.connection}</Typography.Text>
         <Typography.Text type="secondary">{protocolOptions.find(({ value }) => value === alarm.module)?.label ?? alarm.module}</Typography.Text>
+        {inlineKind && <Typography.Text>{alarmKinds[alarm.kind] ?? '未知告警'}</Typography.Text>}
+        {inlineStatus && renderStatus(alarm)}
       </Space>,
     },
-    { title: '告警类型', width: 130, render: (_, alarm) => alarmKinds[alarm.kind] ?? '未知告警' },
-    { title: '状态', width: 95, render: (_, alarm) => renderStatus(alarm) },
-    { title: '发生时间', width: 155, render: (_, alarm) => formatTime(alarm.opened_at_ms) },
-    { title: '最近异常', width: 155, render: (_, alarm) => formatTime(alarm.last_at_ms) },
-    ...(view === 'history' ? [{ title: '结束时间', width: 155, render: (_: unknown, alarm: DeviceAlarm) => formatTime(alarm.closed_at_ms) }] : []),
-    { title: '次数', dataIndex: 'occurrences', width: 70, align: 'right' },
+    { title: '告警类型', hidden: inlineKind, width: 120, render: (_, alarm) => alarmKinds[alarm.kind] ?? '未知告警' },
+    { title: '状态', hidden: inlineStatus, width: 84, render: (_, alarm) => renderStatus(alarm) },
+    { title: '发生时间', hidden: !showOpened, width: 155, render: (_, alarm) => formatTime(alarm.opened_at_ms) },
+    { title: '最近异常', hidden: !showLatest, width: 155, render: (_, alarm) => formatTime(alarm.last_at_ms) },
+    { title: '结束时间', hidden: view !== 'history' || !showClosed, width: 155, render: (_, alarm) => formatTime(alarm.closed_at_ms) },
+    { title: '次数', hidden: !showCount, dataIndex: 'occurrences', width: 64, align: 'right' },
     {
-      title: '确认情况', width: 180,
+      title: '确认情况', key: 'acknowledgement', fixed: 'right', width: showOpened ? 156 : 112,
       render: (_, alarm) => alarm.acknowledged_at_ms
         ? <Space direction="vertical" size={0}>
             <Typography.Text>{alarm.acknowledged_by}</Typography.Text>
@@ -179,8 +199,8 @@ function DeviceAlarms() {
     },
   ];
 
-  return <Card size="small" style={pageStyle}>
-    <Flex vertical gap={16}>
+  return <Card size="small" className="alerts-logs-page" style={pageStyle}>
+    <Flex ref={tableRegion} vertical gap={16}>
       <Flex align="center" justify="space-between" gap={12} wrap>
         <Space wrap>
           <Segmented<'current' | 'history'> value={view} options={[
@@ -191,7 +211,7 @@ function DeviceAlarms() {
         </Space>
         {isPlatformDesktop() && <Link to="/remote-ops">远程运维 · 查看原始日志</Link>}
       </Flex>
-      <Space wrap>
+      <div className="alerts-logs-filters">
         <Select aria-label="筛选协议" value={protocol} options={protocolOptions} style={{ minWidth: 130 }}
           onChange={(value) => { setProtocol(value); setCursors([]); setAckError(''); }} />
         <DatePicker.RangePicker showTime placeholder={['发生起始时间', '发生截止时间']}
@@ -204,19 +224,25 @@ function DeviceAlarms() {
             setAckError('');
           }} />
         <Button disabled={queryBusy} loading={reading} onClick={refreshAlarms}>刷新</Button>
-      </Space>
+      </div>
       {queryError?.code === 'unsupported' && !reading
         ? <Alert showIcon type="warning" title="当前下位机版本暂不支持告警日志" />
         : <RemoteReadState label="告警日志" loading={!latest || (reading && !!queryError)}
             error={queryError?.message} stale={!!visiblePage} onRetry={refreshAlarms} />}
       {ackError && <Alert showIcon type="error" title="确认告警失败" description={ackError} />}
       {visiblePage && <Table<DeviceAlarm> key={JSON.stringify(query)} rowKey="id" size="small" columns={columns}
-        dataSource={visiblePage.alarms} pagination={false} scroll={{ x: 'max-content' }}
+        dataSource={visiblePage.alarms} pagination={false} tableLayout="fixed" scroll={{ x: inlineStatus ? 264 : tableBreakpoints.status }}
         locale={{ emptyText: view === 'current' ? '没有符合条件的当前告警' : '没有符合条件的告警记录' }}
-        expandable={{ expandedRowRender: (alarm) => {
+        expandable={{ fixed: inlineStatus ? false : 'left', columnWidth: 36, expandedRowRender: (alarm) => {
           const logFile = logFiles.get(alarm.module);
           return <Flex vertical gap={4} style={{ overflowWrap: 'anywhere' }}>
             <Typography.Text>告警编号 {alarm.id}</Typography.Text>
+            {(!showLatest || (view === 'history' && !showClosed)) && <Flex gap="4px 16px" wrap>
+              {!showOpened && <Typography.Text>发生时间 {formatTime(alarm.opened_at_ms)}</Typography.Text>}
+              {!showLatest && <Typography.Text>最近异常 {formatTime(alarm.last_at_ms)}</Typography.Text>}
+              {view === 'history' && !showClosed && <Typography.Text>结束时间 {formatTime(alarm.closed_at_ms)}</Typography.Text>}
+              {!showCount && <Typography.Text>次数 {alarm.occurrences}</Typography.Text>}
+            </Flex>}
             <Typography.Text>{alarm.detail || '无详细信息'}</Typography.Text>
             {logFile && <Typography.Text type="secondary">原始日志 <Typography.Text code copyable>{logFile}</Typography.Text></Typography.Text>}
           </Flex>;

@@ -180,8 +180,8 @@ export function Iec104BatchRouteModal({
   const deviceColumns: ColumnsType<(typeof deviceRows)[number]> = [
     { title: '顺序', key: 'position', width: 90, render: (_, { position }) => position + 1 },
     {
-      title: '源连接', key: 'connection', ellipsis: true,
-      render: (_, { connection, position }) => <Space size={8}>
+      title: '源连接', key: 'connection',
+      render: (_, { connection, position }) => <Space wrap size={8}>
         <span>{connectionLabel(connection)}</span>
         {position === 0 && <Tag>样板</Tag>}
       </Space>,
@@ -212,7 +212,7 @@ export function Iec104BatchRouteModal({
       </Space> : '—',
     },
     {
-      title: '调整顺序', key: 'order', width: 104,
+      title: '调整顺序', key: 'order', fixed: 'right', width: 104,
       render: (_, { connection, position }) => position > 0 && <Space size={4}>
         <Button type="text" size="small" aria-label={`上移 ${connection.conn_name}`} icon={<ArrowUpOutlined />}
           disabled={submitting || position === 1} onClick={() => moveDevice(position, -1)} />
@@ -223,14 +223,14 @@ export function Iec104BatchRouteModal({
   ];
   const detailColumns: ColumnsType<Iec104BatchRow> = [
     {
-      title: '源连接', key: 'connection', ellipsis: true,
+      title: '源连接', key: 'connection',
       render: (_, { connId }) => {
         const connection = connectionsById.get(connId);
         return connection ? connectionLabel(connection) : connId;
       },
     },
-    { title: '源点', dataIndex: 'sourceTag', ellipsis: true },
-    { title: '104 点', dataIndex: 'targetTag', ellipsis: true, render: (tag) => tag ?? '—' },
+    { title: '源点', dataIndex: 'sourceTag' },
+    { title: '104 点', dataIndex: 'targetTag', render: (tag) => tag ?? '—' },
     { title: 'IOA', dataIndex: 'ioa', width: 165, render: formatIoa },
     {
       title: '结果', dataIndex: 'status', width: 128,
@@ -242,6 +242,7 @@ export function Iec104BatchRouteModal({
 
   return <Modal
     title="按设备批量映射到 IEC104"
+    className="route-batch-modal"
     open
     width={1000}
     style={{ top: 24 }}

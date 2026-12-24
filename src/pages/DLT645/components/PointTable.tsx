@@ -26,6 +26,8 @@ import type { ColumnsType } from 'antd/es/table';
 import type { DcSourcePointUpdate, Dlt645Point, Dlt645Block, Dlt645BlockItem } from '../../../adapters';
 import { resolveDlt645EngineeringDecimalText } from '../dlt645-decimal';
 import { describeDlt645Bool } from '../dlt645-form-rules';
+import ResponsiveActions from '../../../components/layout/ResponsiveActions';
+import { pointTableWidth, useProtocolLayout } from '../../../components/protocol/use-protocol-layout';
 import { formatDecimalDisplay } from '../../../utils/realtime-value';
 import {
   type ProtocolRealtimeCellRevision,
@@ -100,6 +102,7 @@ const PointTable: React.FC<Props> = ({
 }) => {
   const [tableView, setTableView] = useState<PointTableView>('config');
   const [filterExpanded, setFilterExpanded] = useState(false);
+  const { measure, compact, leading, secondary, trailing } = useProtocolLayout();
   const [tagSearch, setTagSearch] = useState('');
   const [diSearch, setDiSearch] = useState('');
   const [dataTypeFilter, setDataTypeFilter] = useState<number>();
@@ -170,11 +173,11 @@ const PointTable: React.FC<Props> = ({
       title: '标签',
       dataIndex: 'tag',
       key: 'tag',
-      width: 140,
-      fixed: 'left' as const,
+      width: compact ? 120 : 140,
+      fixed: leading,
       render: renderTag,
     };
-    const diColumn = { title: 'DI', dataIndex: 'di', key: 'di', width: 120, fixed: 'left' as const };
+    const diColumn = { title: 'DI', dataIndex: 'di', key: 'di', width: 120, fixed: secondary };
     const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80, align: 'right' as const };
     const bitPositionColumn = {
       title: '遥信解析',
@@ -246,7 +249,7 @@ const PointTable: React.FC<Props> = ({
       title: '操作',
       key: 'action',
       width: 112,
-      fixed: 'right' as const,
+      fixed: trailing,
       render: (_value: unknown, record: Dlt645Point) => {
         const originalIndex = points.indexOf(record);
         if (originalIndex < 0) {
@@ -318,8 +321,8 @@ const PointTable: React.FC<Props> = ({
       title: '标签',
       dataIndex: 'tag',
       key: 'tag',
-      width: 140,
-      fixed: 'left' as const,
+      width: compact ? 120 : 140,
+      fixed: leading,
       render: renderTag,
     };
     const dataLengthColumn = { title: '数据长度', dataIndex: 'data_len', key: 'data_len', width: 80, align: 'right' as const };
@@ -410,7 +413,7 @@ const PointTable: React.FC<Props> = ({
       dataIndex: 'block_di',
       key: 'block_di',
       width: 120,
-      fixed: 'left' as const,
+      fixed: leading,
       render: (value: string) => <Text strong>{value}</Text>,
     };
     const dataLengthColumn = { title: '块数据长度', dataIndex: 'block_data_len', key: 'block_data_len', width: 100, align: 'right' as const };
@@ -425,7 +428,7 @@ const PointTable: React.FC<Props> = ({
       title: '操作',
       key: 'action',
       width: 80,
-      fixed: 'right' as const,
+      fixed: trailing,
       render: (_value: unknown, record: Dlt645Block) => {
         const originalIndex = blocks.indexOf(record);
         if (originalIndex < 0) {
@@ -476,7 +479,7 @@ const PointTable: React.FC<Props> = ({
       dataSource={visibleBlockItems(record)}
       pagination={false}
       size="small"
-      scroll={{ x: tableView === 'runtime' ? 650 : 850 }}
+      scroll={{ x: pointTableWidth(blockItemColumns) }}
       locale={{ emptyText: hasFilters ? '没有符合当前筛选条件的子项' : '暂无子项' }}
     />
   );
@@ -514,8 +517,8 @@ const PointTable: React.FC<Props> = ({
   ) : <Text type="secondary">请先选择连接</Text>;
 
   const loading = pointsLoading || (tableView === 'runtime' && realtimeLoading);
-  const pointScrollX = tableView === 'runtime' ? 820 : 1210;
-  const blockScrollX = tableView === 'runtime' ? 440 : 500;
+  const pointScrollX = pointTableWidth(pointColumns);
+  const blockScrollX = pointTableWidth(blockColumns, 48);
   const dataTypeOptions = Object.entries(DATA_TYPE_LABELS).map(([value, label]) => ({ value: Number(value), label }));
   const accessOptions = Object.entries(ACCESS_MODE_LABELS).map(([value, label]) => ({ value: Number(value), label }));
   const tabItems = [
@@ -524,7 +527,7 @@ const PointTable: React.FC<Props> = ({
       label: `单点配置 (${points.length})`,
       children: (
         <div className="protocol-tabs-pane">
-          <div className="protocol-table-scroll">
+          <div className="protocol-table-scroll protocol-table-fill">
             <Table<Dlt645Point>
               rowKey={(record, index) => `${record.tag}-${record.di}-${index ?? 0}`}
               columns={pointColumns}
@@ -532,7 +535,7 @@ const PointTable: React.FC<Props> = ({
               loading={loading}
               pagination={false}
               size="small"
-              scroll={{ x: pointScrollX }}
+              scroll={{ x: pointScrollX, y: '100%' }}
               locale={{ emptyText: pointEmptyText }}
             />
           </div>
@@ -544,7 +547,7 @@ const PointTable: React.FC<Props> = ({
       label: `数据块配置 (${blocks.length})`,
       children: (
         <div className="protocol-tabs-pane">
-          <div className="protocol-table-scroll">
+          <div className="protocol-table-scroll protocol-table-fill">
             <Table<Dlt645Block>
               rowKey={(record, index) => `${record.block_di}-${index ?? 0}`}
               columns={blockColumns}
@@ -552,8 +555,8 @@ const PointTable: React.FC<Props> = ({
               loading={loading}
               pagination={false}
               size="small"
-              scroll={{ x: blockScrollX }}
-              expandable={{ expandedRowRender: expandedBlockRow }}
+              scroll={{ x: blockScrollX, y: '100%' }}
+              expandable={{ expandedRowRender: expandedBlockRow, columnWidth: 48 }}
               locale={{ emptyText: blockEmptyText }}
             />
           </div>
@@ -569,14 +572,14 @@ const PointTable: React.FC<Props> = ({
           <span>点表配置 (Tag -&gt; DI)</span>
           {selectedConn ? (
             <Text type="secondary">
-              显示 {visiblePoints.length}/{points.length} 个点位 · {visibleBlocks.length}/{blocks.length} 个数据块
+              {selectedConn} · 显示 {visiblePoints.length}/{points.length} 个点位 · {visibleBlocks.length}/{blocks.length} 个数据块
             </Text>
           ) : null}
         </Space>
       )}
       size="small"
       bordered
-      className="protocol-point-card"
+      className="protocol-point-card dsp-action-region"
       extra={(
         <div className="dlt645-point-toolbar" role="toolbar" aria-label="点表工具栏">
           <div className="dlt645-point-toolbar-main">
@@ -622,16 +625,18 @@ const PointTable: React.FC<Props> = ({
                 删除全部点位
               </Button>
             </Popconfirm>
-            <Button size="small" icon={<PlusOutlined />} onClick={onAddBlock} disabled={!selectedConn || actionsDisabled}>
-              添加数据块
-            </Button>
           </Space>
           <Space className="dlt645-point-primary-actions dlt645-point-toolbar__group" size={8} wrap>
-            {onApplyTemplate && tableView === 'config' && (
-              <Button size="small" icon={<FolderOpenOutlined />} onClick={onApplyTemplate} disabled={actionsDisabled}>
-                应用模板
+            <ResponsiveActions breakpoint={880}>
+              <Button size="small" icon={<PlusOutlined />} onClick={onAddBlock} disabled={!selectedConn || actionsDisabled}>
+                添加数据块
               </Button>
-            )}
+              {onApplyTemplate && tableView === 'config' && (
+                <Button size="small" icon={<FolderOpenOutlined />} onClick={onApplyTemplate} disabled={actionsDisabled}>
+                  应用模板
+                </Button>
+              )}
+            </ResponsiveActions>
             <Button
               type="primary"
               size="small"
@@ -695,7 +700,9 @@ const PointTable: React.FC<Props> = ({
           </Button>
         </div>
       ) : null}
-      <Tabs className="app-view-tabs" items={tabItems} size="small" />
+      <div className="dlt645-point-tabs" ref={measure}>
+        <Tabs className="app-view-tabs" items={tabItems} size="small" />
+      </div>
     </Card>
   );
 };

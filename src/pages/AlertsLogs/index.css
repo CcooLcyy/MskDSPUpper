@@ -1,0 +1,36 @@
+.main-layout-content:has(.alerts-logs-page) {
+  scrollbar-gutter: stable;
+}
+
+.alerts-logs-page {
+  overflow-wrap: anywhere;
+}
+
+.alerts-logs-page .ant-table-cell .ant-space {
+  max-width: 100%;
+}
+
+.alerts-logs-page .ant-table-cell .ant-tag {
+  margin-inline-end: 0;
+}
+
+.alerts-logs-filters {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 400px) max-content;
+  gap: 8px;
+}
+
+.alerts-logs-filters .ant-picker {
+  width: 100%;
+  min-width: 0;
+}
+
+@container dsp-workspace (max-width: 600px) {
+  .alerts-logs-filters {
+    grid-template-columns: minmax(0, 1fr) max-content;
+  }
+
+  .alerts-logs-filters .ant-select {
+    grid-column: 1 / -1;
+  }
+}

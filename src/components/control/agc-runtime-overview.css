@@ -1,4 +1,5 @@
 .agc-runtime-overview {
+  container: control-overview / inline-size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -11,6 +12,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.agc-runtime-overview > * {
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .agc-runtime-heading,
 .agc-runtime-section-heading {
   display: flex;
@@ -21,9 +28,17 @@
 }
 
 .agc-runtime-heading > *,
-.agc-runtime-heading .ant-space-item {
+.agc-runtime-heading .ant-space,
+.agc-runtime-heading .ant-space-item,
+.control-runtime-status .ant-space-item {
   min-width: 0;
   max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.agc-runtime-heading > .ant-space {
+  margin-inline-start: auto;
+  justify-content: flex-end;
 }
 
 .agc-runtime-heading .ant-typography {
@@ -58,9 +73,27 @@
 
 .agc-runtime-power-value {
   margin: 8px 0;
+  min-width: 0;
+  max-width: 100%;
   font: var(--dsp-page-title);
   font-variant-numeric: tabular-nums;
   color: var(--dsp-text);
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.agc-runtime-power-value > .ant-tag {
+  margin-inline-end: 0;
+}
+
+.agc-runtime-power-range {
+  white-space: normal;
+  overflow-wrap: normal;
+}
+
+.agc-runtime-power-range > bdi {
+  white-space: nowrap;
 }
 
 .agc-runtime-power-value > span:not(.ant-tag) {
@@ -88,6 +121,20 @@
 
 .agc-runtime-members {
   min-width: 0;
+}
+
+.agc-runtime-members .ant-table-cell,
+.control-runtime-status .ant-table-cell,
+.control-strategy-split .protocol-table-scroll .ant-table-cell {
+  overflow-wrap: anywhere;
+}
+
+.control-strategy-split .protocol-point-card > .ant-card-body {
+  overflow: auto;
+}
+
+.control-strategy-split .protocol-table-scroll {
+  min-height: 160px;
 }
 
 .agc-runtime-members .ant-table-cell {
@@ -144,15 +191,141 @@
   border-radius: var(--dsp-radius-lg);
 }
 
-@media (max-width: 760px) {
-  .agc-runtime-overview,
-  .agc-runtime-power-card {
-    padding: 12px;
+/* 右栏宽度由导航和控制组目录共同决定，拖动分隔条也会切换呈现。 */
+@container control-overview (max-width: 695px) {
+  .agc-runtime-power-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    border: 1px solid var(--dsp-divider);
+    border-radius: var(--dsp-radius-lg);
+    background: var(--dsp-surface);
   }
 
-  .agc-runtime-power-grid,
+  .agc-runtime-power-card {
+    display: grid;
+    grid-template-columns: minmax(112px, 1fr) minmax(152px, 1.5fr) minmax(104px, 1fr);
+    gap: 4px 12px;
+    align-items: center;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .agc-runtime-power-card + .agc-runtime-power-card {
+    border-top: 1px solid var(--dsp-divider);
+  }
+
+  .agc-runtime-power-value {
+    margin: 0;
+    text-align: end;
+    font-size: 18px;
+    line-height: 24px;
+  }
+
+  /* 超长读数从左端开始滚动，先露出负号和整数位。 */
+  .agc-runtime-power-value:not(.agc-runtime-power-range) {
+    display: flex;
+    align-items: baseline;
+    justify-content: safe flex-end;
+    column-gap: 4px;
+  }
+
+  .agc-runtime-power-card > .ant-typography:last-child {
+    text-align: end;
+  }
+
   .agc-runtime-point-details {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container control-overview (max-width: 435px) {
+  /* 展开入口与成员列合计 220px，窄栏要给横向浏览的测量列留出空间。 */
+  .agc-runtime-members .ant-table .ant-table-cell.ant-table-cell-fix-start {
+    position: static;
+  }
+
+  .agc-runtime-members .ant-table-cell-fix-start::after {
+    display: none;
+  }
+
+  .agc-runtime-power-card {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+    gap: 4px 8px;
+  }
+
+  .agc-runtime-power-card > .ant-typography:last-child {
+    grid-column: 1 / -1;
+    text-align: start;
+  }
+
+  .agc-runtime-power-value {
+    font-size: 16px;
+    line-height: 22px;
+  }
+}
+
+@container control-overview (max-width: 285px) {
+  .agc-runtime-power-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agc-runtime-power-value {
+    text-align: start;
+  }
+
+  .agc-runtime-power-value:not(.agc-runtime-power-range) {
+    justify-content: flex-start;
+  }
+}
+
+@container dsp-pane (max-width: 728px) {
+  .agc-runtime-overview {
+    padding: 12px;
     gap: 12px;
+  }
+}
+
+.avc-voltage-chart,
+.avc-voltage-chart > .ant-space-item,
+.avc-voltage-policy-body > .ant-space-item,
+.avc-voltage-policy-body .ant-space {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.avc-voltage-chart__plot {
+  width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+}
+
+.avc-voltage-chart__plot svg {
+  display: block;
+  width: 100%;
+  min-width: 720px;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.avc-voltage-policy-body {
+  width: 100%;
+  overflow-wrap: anywhere;
+  container: voltage-policy / inline-size;
+}
+
+@container voltage-policy (max-width: 560px) {
+  .avc-voltage-chart__limits,
+  .avc-voltage-policy-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+    width: 100%;
+  }
+
+  .avc-voltage-chart__limits .ant-select,
+  .avc-voltage-chart__limits .ant-input-affix-wrapper {
+    width: 100% !important;
+    min-width: 0 !important;
   }
 }

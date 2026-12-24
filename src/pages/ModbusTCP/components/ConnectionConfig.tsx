@@ -1,4 +1,5 @@
 import React from 'react';
+import { useProtocolLayout } from '../../../components/protocol/use-protocol-layout';
 import { Alert, Button, Card, Descriptions, Popconfirm, Space, Tag, Typography } from 'antd';
 import { DisconnectOutlined, EditOutlined, LinkOutlined } from '@ant-design/icons';
 import CapabilityGate from '../../../offline/ui/CapabilityGate.tsx';
@@ -39,6 +40,7 @@ const ConnectionConfig: React.FC<Props> = ({
   onStart,
   onStop,
 }) => {
+  const { measure, detailColumns } = useProtocolLayout();
   const config = link?.config;
   const tcp = config?.tcp;
   const state = STATE_MAP[link?.state ?? 0] ?? STATE_MAP[0];
@@ -99,8 +101,8 @@ const ConnectionConfig: React.FC<Props> = ({
       ) : null}
     >
       {config ? (
-        <>
-          <Descriptions size="small" column={{ xs: 1, sm: 2, lg: 3 }} colon={false}>
+        <div ref={measure}>
+          <Descriptions size="small" column={detailColumns} colon={false}>
             <Descriptions.Item label="目标地址">{tcp ? `${tcp.host}:${tcp.port}` : '-'}</Descriptions.Item>
             <Descriptions.Item label="Unit ID">{tcp?.unit_id ?? '-'}</Descriptions.Item>
             <Descriptions.Item label="连接编号">{link?.conn_id || '-'}</Descriptions.Item>
@@ -144,7 +146,7 @@ const ConnectionConfig: React.FC<Props> = ({
               description={link.last_error}
             />
           ) : null}
-        </>
+        </div>
       ) : (
         <div className="modbus-connection-empty">
           <Text type="secondary">请从左侧选择连接，或新建一条连接。</Text>

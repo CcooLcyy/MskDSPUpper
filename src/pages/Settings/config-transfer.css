@@ -24,6 +24,42 @@
   overflow-wrap: anywhere;
 }
 
+.config-transfer-layout,
+.config-transfer-modes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+.config-transfer-modes {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 224px), 1fr));
+  gap: 12px;
+}
+
+@container dsp-modal (min-width: 680px) {
+  .config-transfer-layout[data-with-mode='true'] {
+    grid-template-columns: minmax(224px, 32%) minmax(0, 1fr);
+  }
+
+  .config-transfer-layout[data-with-mode='true'] .config-transfer-list {
+    max-height: 52dvh;
+    padding-inline-end: 4px;
+    overflow-y: auto;
+  }
+}
+
+@container dsp-workspace (max-width: 680px) {
+  .settings-page .ant-descriptions-item-label {
+    width: 104px;
+  }
+
+  .settings-page .ant-descriptions-item-label,
+  .settings-page .ant-descriptions-item-content {
+    padding-inline: 8px;
+  }
+}
+
 .config-transfer-heading.ant-typography {
   display: block;
   margin-bottom: 12px;

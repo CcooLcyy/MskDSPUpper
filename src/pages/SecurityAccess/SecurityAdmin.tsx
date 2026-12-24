@@ -197,10 +197,10 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
     {page === 'certificates' && <Card className="security-admin-panel">
       <div className="security-admin-initialize"><div><h3>初始化网关</h3><p>导出证书申请文件时准备 SM2 密钥；已有密钥继续使用。</p></div><Button type="primary" disabled={blocked} onClick={exportCsr}>导出 SM2 CSR</Button></div>
       <div className="security-admin-toolbar"><h3>证书管理</h3><Space wrap><Button disabled={blocked} onClick={() => run(refresh)}>刷新证书列表</Button><Button type="primary" disabled={blocked} onClick={() => setImportOpen(true)}>导入证书</Button></Space></div>
-      <Table<Certificate> size="small" rowKey={item => `${item.certificate_type}:${item.name}`} dataSource={certificates} pagination={false} scroll={{ x: 600 }} locale={{ emptyText: listed ? '装置未返回证书记录' : '请刷新证书列表' }} columns={[
-        { title: '证书名称', dataIndex: 'name', ellipsis: true },
+      <Table<Certificate> size="small" rowKey={item => `${item.certificate_type}:${item.name}`} dataSource={certificates} pagination={false} scroll={{ x: 460 }} locale={{ emptyText: listed ? '装置未返回证书记录' : '请刷新证书列表' }} columns={[
+        { title: '证书名称', dataIndex: 'name', width: 172 },
         { title: '类别', dataIndex: 'certificate_type', render: type => CERTIFICATE_TYPES[type]?.label ?? `未知类别 ${type}` },
-        { title: '操作', width: 140, render: (_, certificate) => <Space size="small"><Button size="small" disabled={blocked} onClick={() => exportCertificate(certificate)}>导出</Button><Popconfirm title={`删除证书 ${certificate.name}？`} description="删除会影响装置使用该证书的业务。" okText="删除" cancelText="取消" disabled={blocked} onConfirm={() => deleteCertificate(certificate)}><Button size="small" danger disabled={blocked}>删除</Button></Popconfirm></Space> },
+        { title: '操作', width: 140, fixed: 'right', render: (_, certificate) => <Space size="small"><Button size="small" disabled={blocked} onClick={() => exportCertificate(certificate)}>导出</Button><Popconfirm title={`删除证书 ${certificate.name}？`} description="删除会影响装置使用该证书的业务。" okText="删除" cancelText="取消" disabled={blocked} onConfirm={() => deleteCertificate(certificate)}><Button size="small" danger disabled={blocked}>删除</Button></Popconfirm></Space> },
       ]} />
     </Card>}
     {importOpen && <Modal title="导入证书" open onCancel={() => { if (!blocked) setImportOpen(false); }} closable={!blocked} mask={{ closable: !blocked }} okText="选择文件并导入" cancelText="取消" confirmLoading={busy === 'foreground'} okButtonProps={{ disabled: blocked }} cancelButtonProps={{ disabled: blocked }} onOk={() => importCertificate(certificateType)}>
@@ -221,16 +221,16 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
         </Space>
       </div>
       {tunnelRead === 'failed' && tunnels.length > 0 && <Alert type="warning" showIcon title="刷新失败，以下为上次读取的快照，当前状态未确认。" />}
-      {view === 'list' ? <Table<VerticalSecurityTunnelStatus> size="small" rowKey="id" dataSource={tunnels} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: 1320 }} locale={{ emptyText: tunnelEmpty }} rowSelection={{ type: 'radio', selectedRowKeys: selectedTunnel === null ? [] : [selectedTunnel], onChange: keys => setSelectedTunnel(keys.length ? Number(keys[0]) : null), getCheckboxProps: () => ({ disabled: blocked || tunnelRead !== 'ready' }) }} columns={[
-        { title: 'ID', dataIndex: 'id', width: 65 },
+      {view === 'list' ? <Table<VerticalSecurityTunnelStatus> size="small" rowKey="id" dataSource={tunnels} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: 1320 }} locale={{ emptyText: tunnelEmpty }} rowSelection={{ type: 'radio', fixed: true, selectedRowKeys: selectedTunnel === null ? [] : [selectedTunnel], onChange: keys => setSelectedTunnel(keys.length ? Number(keys[0]) : null), getCheckboxProps: () => ({ disabled: blocked || tunnelRead !== 'ready' }) }} columns={[
+        { title: 'ID', dataIndex: 'id', width: 65, fixed: 'left' },
         { title: '状态', dataIndex: 'state', width: 115, render: stateTag },
         { title: '热备', dataIndex: 'hot_state', width: 90, render: hotState },
         { title: '本端地址', dataIndex: 'local_ip', width: 145 },
         { title: '对端地址', dataIndex: 'peer_ip', width: 145 },
-        { title: '加密次数', dataIndex: 'encrypt_count', width: 130 },
-        { title: '解密次数', dataIndex: 'decrypt_count', width: 130 },
-        { title: '加密错误次数', dataIndex: 'encrypt_errors', width: 115 },
-        { title: '解密错误次数', dataIndex: 'decrypt_errors', width: 115 },
+        { title: '加密次数', dataIndex: 'encrypt_count', align: 'right', width: 130 },
+        { title: '解密次数', dataIndex: 'decrypt_count', align: 'right', width: 130 },
+        { title: '加密错误次数', dataIndex: 'encrypt_errors', align: 'right', width: 115 },
+        { title: '解密错误次数', dataIndex: 'decrypt_errors', align: 'right', width: 115 },
         { title: '算法', dataIndex: 'algorithm', width: 100, render: value => value || '未提供' },
         { title: '错误信息', dataIndex: 'error_info', width: 180, render: value => value || '未提供' },
       ]} /> : tunnels.length === 0 ? <Empty description={tunnelEmpty} /> : <div className="security-tunnel-diagram">{tunnels.map(tunnel => <button key={tunnel.id} type="button" className={`security-tunnel-link${selectedTunnel === tunnel.id ? ' is-selected' : ''}`} aria-label={`隧道 ${tunnel.id} 图示`} aria-pressed={selectedTunnel === tunnel.id} disabled={blocked || tunnelRead !== 'ready'} onClick={() => setSelectedTunnel(tunnel.id)}><span className="security-tunnel-endpoint"><strong>本端</strong><span>{tunnel.local_ip}</span></span><span className="security-tunnel-connection"><strong>隧道 {tunnel.id}</strong>{stateTag(tunnel.state)}<span>{hotState(tunnel.hot_state)} →</span></span><span className="security-tunnel-endpoint"><strong>对端</strong><span>{tunnel.peer_ip}</span></span></button>)}</div>}

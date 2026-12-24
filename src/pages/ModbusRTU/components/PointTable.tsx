@@ -30,6 +30,8 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import type { DcSourcePointUpdate, ModbusPoint, ModbusReadPlan } from '../../../adapters';
 import { useConfigDraft } from '../../../drafts/config-drafts';
+import ResponsiveActions from '../../../components/layout/ResponsiveActions';
+import { pointTableWidth, useProtocolLayout } from '../../../components/protocol/use-protocol-layout';
 import {
   type ProtocolRealtimeCellRevision,
   renderProtocolRealtimeQualityCell,
@@ -196,6 +198,7 @@ const PointTable: React.FC<Props> = ({
   const [tableView, setTableView] = useState<PointTableView>('config');
   const [showAdvancedConfig, setShowAdvancedConfig] = useState(false);
   const [filterExpanded, setFilterExpanded] = useState(false);
+  const { measure, compact, leading, trailing } = useProtocolLayout();
   const savedReadPlan = useMemo<ModbusReadPlan>(
     () => ({
       mode: readPlan?.mode || 1,
@@ -373,8 +376,8 @@ const PointTable: React.FC<Props> = ({
       title: '标签',
       dataIndex: 'tag',
       key: 'tag',
-      width: 140,
-      fixed: 'left' as const,
+      width: compact ? 120 : 140,
+      fixed: leading,
       render: (value: string) => tableView === 'runtime'
         ? <span key={value} ref={observeTag} data-realtime-tag={value}><Text strong>{value}</Text></span>
         : <Text strong>{value}</Text>,
@@ -383,14 +386,14 @@ const PointTable: React.FC<Props> = ({
       title: '功能码',
       dataIndex: 'function',
       key: 'function',
-      width: 200,
+      width: compact ? 164 : 200,
       render: (value: number) => FUNCTION_CODE_LABELS[value] ?? '未指定',
     };
     const addressColumn = {
       title: '地址',
       dataIndex: 'address',
       key: 'address',
-      width: 100,
+      width: compact ? 80 : 100,
       sorter: (left: ModbusPoint, right: ModbusPoint) => left.address - right.address,
     };
     const registerCountColumn = { title: '寄存器数', dataIndex: 'reg_count', key: 'reg_count', width: 90, align: 'right' as const };
@@ -487,7 +490,7 @@ const PointTable: React.FC<Props> = ({
       title: '操作',
       key: 'action',
       width: onWrite ? 166 : 112,
-      fixed: 'right' as const,
+      fixed: trailing,
       render: (_value: unknown, record: ModbusPoint) => {
         const originalIndex = points.indexOf(record);
         if (originalIndex < 0) {
@@ -543,7 +546,7 @@ const PointTable: React.FC<Props> = ({
         realtimeTimestampColumn,
         realtimeQualityColumn,
         ...(onWrite ? [{
-          title: '操作', key: 'write', width: 76, fixed: 'right' as const,
+          title: '操作', key: 'write', width: 76, fixed: trailing,
           render: (_: unknown, record: ModbusPoint) => writeButton(record),
         }] : []),
       ];
@@ -563,6 +566,9 @@ const PointTable: React.FC<Props> = ({
     ];
   }, [
     actionsDisabled,
+    compact,
+    leading,
+    trailing,
     runtimeRunning,
     onWrite,
     observeTag,
@@ -599,7 +605,7 @@ const PointTable: React.FC<Props> = ({
     <Text type="secondary">请先选择连接</Text>
   );
 
-  const readPlanScrollX = tableView === 'runtime' ? 1080 : (showAdvancedConfig ? 1390 : 870);
+  const readPlanScrollX = pointTableWidth(columns);
   const getReadPlanMaxStart = (quantity: number): number => Math.max(
     getMinimumAddress(addressBase),
     MODBUS_MAX_ADDRESS - Math.max(quantity, 1) + 1,
@@ -620,7 +626,7 @@ const PointTable: React.FC<Props> = ({
       )}
       size="small"
       bordered
-      className="protocol-point-card"
+      className="protocol-point-card dsp-action-region"
       extra={(
         <Space wrap>
           <Segmented<PointTableView>
@@ -632,21 +638,6 @@ const PointTable: React.FC<Props> = ({
             ]}
             onChange={setTableView}
           />
-          <span
-            className={`modbus-point-advanced-toggle-slot${tableView === 'config' ? '' : ' is-hidden'}`}
-            aria-hidden={tableView !== 'config'}
-          >
-            <Button
-              type="text"
-              size="small"
-              tabIndex={tableView === 'config' ? undefined : -1}
-              disabled={tableView !== 'config'}
-              icon={showAdvancedConfig ? <EyeInvisibleOutlined /> : <EyeOutlined />}
-              onClick={() => setShowAdvancedConfig((visible) => !visible)}
-            >
-              {showAdvancedConfig ? '隐藏工程量/字节序' : '显示工程量/字节序'}
-            </Button>
-          </span>
           <Button
             size="small"
             icon={<FilterOutlined />}
@@ -673,7 +664,19 @@ const PointTable: React.FC<Props> = ({
               删除全部点位
             </Button>
           </Popconfirm>
-          {onApplyTemplate && <Button size="small" icon={<FolderOpenOutlined />} disabled={!selectedConn || actionsDisabled} onClick={onApplyTemplate}>应用模板</Button>}
+          <ResponsiveActions breakpoint={880}>
+            {tableView === 'config' && (
+              <Button
+                type="text"
+                size="small"
+                icon={showAdvancedConfig ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+                onClick={() => setShowAdvancedConfig((visible) => !visible)}
+              >
+                {showAdvancedConfig ? '隐藏工程量/字节序' : '显示工程量/字节序'}
+              </Button>
+            )}
+            {onApplyTemplate && <Button size="small" icon={<FolderOpenOutlined />} disabled={!selectedConn || actionsDisabled} onClick={onApplyTemplate}>应用模板</Button>}
+          </ResponsiveActions>
           <Button
             type="primary"
             size="small"
@@ -942,7 +945,7 @@ const PointTable: React.FC<Props> = ({
           </div>
         ) : null}
       </div> : null}
-      <div className="protocol-table-scroll">
+      <div ref={measure} className="protocol-table-scroll protocol-table-fill">
         <Table<ModbusPoint>
           columns={columns}
           dataSource={visiblePoints}
@@ -950,7 +953,7 @@ const PointTable: React.FC<Props> = ({
           pagination={false}
           size="small"
           rowKey={(record) => record.tag}
-          scroll={{ x: readPlanScrollX }}
+          scroll={{ x: readPlanScrollX, y: '100%' }}
           locale={{
             emptyText: tableEmptyText,
           }}

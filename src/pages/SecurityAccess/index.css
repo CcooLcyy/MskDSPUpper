@@ -10,7 +10,7 @@
 .security-login-mode-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-width: 0; }
 .security-login-context > span { font-size: 14px; }
 .security-login-fields { display: grid; gap: 16px; }
-.security-login-fields label { display: grid; gap: 8px; font-size: 14px; }
+.security-login-fields label { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; font-size: 14px; }
 .security-login-fields .ant-select { width: 100%; }
 .security-login-role-hint { font: var(--dsp-caption); }
 .security-login-actions { margin-top: 16px; }
@@ -23,7 +23,7 @@
 .security-login-certificate .ant-space-compact .ant-btn { flex-shrink: 0; }
 .security-login-advanced { margin: 0 0 16px; }
 .security-login-advanced[open] summary { margin-bottom: 16px; }
-.security-login-session { display: grid; grid-template-columns: auto 1fr; gap: 12px 16px; margin: 16px 0; }
+.security-login-session { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px 16px; margin: 16px 0; }
 .security-login-session dt { color: var(--dsp-muted); }
 .security-login-session dd { margin: 0; overflow-wrap: anywhere; }
 .security-login-custom-certificate[open] > summary { margin-bottom: 16px; }
@@ -98,4 +98,16 @@
   .security-access-path li::after { display: none; }
   .security-access-path dl { grid-template-columns: minmax(0,1fr); gap: 12px; }
 }
-@media (max-width: 520px) { .security-access-device-picker { min-width: 0; width: 100%; flex-basis: 100%; } .security-login-mode-controls { width: 100%; } .security-access-step { grid-template-columns: 16px minmax(0,1fr); } .security-access-step > span:last-child { grid-column: 2; } }
+@container security-workbench (max-width: 520px) {
+  .security-access-device-picker { min-width: 0; width: 100%; flex-basis: 100%; max-width: none; }
+  .security-access-step { grid-template-columns: 16px minmax(0,1fr); }
+  .security-access-step > span:last-child { grid-column: 2; }
+  .security-access-check-controls .ant-space,
+  .security-access-columns .ant-card-head-wrapper { flex-wrap: wrap; gap: 8px; }
+  .security-access-columns .ant-card-head-wrapper { padding-block: 8px; }
+}
+
+@container dsp-modal (max-width: 520px) {
+  .security-path-result .security-access-step { grid-template-columns: 16px minmax(0,1fr); }
+  .security-path-result .security-access-step > span:last-child { grid-column: 2; }
+}

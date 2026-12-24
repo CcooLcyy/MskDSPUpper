@@ -106,22 +106,9 @@ const ConfigSectionPickerModal: React.FC<ConfigSectionPickerModalProps> = ({
       onCancel={onCancel}
       onOk={onConfirm}
     >
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 16,
-          alignItems: 'flex-start',
-        }}
-      >
+      <div className="config-transfer-layout" data-with-mode={hasImportModeSelector}>
         {hasImportModeSelector ? (
-          <div
-            style={{
-              flex: '0 0 280px',
-              width: 280,
-              maxWidth: '100%',
-            }}
-          >
+          <div>
             <Text strong className="config-transfer-heading">
               {importModeTitle ?? '导入方式'}
             </Text>
@@ -130,19 +117,14 @@ const ConfigSectionPickerModal: React.FC<ConfigSectionPickerModalProps> = ({
               onChange={(event) => onImportModeChange(event.target.value as ConfigImportMode)}
               style={{ width: '100%' }}
             >
-              <Space direction="vertical" size={12} style={{ width: '100%' }}>
+              <div className="config-transfer-modes">
                 {importModeOptions.map((option) => renderImportModeOption(option, importMode))}
-              </Space>
+              </div>
             </Radio.Group>
           </div>
         ) : null}
 
-        <div
-          style={{
-            flex: hasImportModeSelector ? '1 1 520px' : '1 1 100%',
-            minWidth: 0,
-          }}
-        >
+        <div>
           <Space wrap style={{ marginBottom: 12 }}>
             <Button size="small" onClick={() => onChange(enabledKeys)} disabled={enabledKeys.length === 0}>
               全选
@@ -152,13 +134,7 @@ const ConfigSectionPickerModal: React.FC<ConfigSectionPickerModalProps> = ({
             </Button>
           </Space>
 
-          <div
-            style={{
-              maxHeight: hasImportModeSelector ? '52vh' : 'none',
-              overflowY: hasImportModeSelector ? 'auto' : 'visible',
-              paddingRight: hasImportModeSelector ? 4 : 0,
-            }}
-          >
+          <div className="config-transfer-list">
             <Checkbox.Group
               style={{ width: '100%' }}
               value={selectedKeys}

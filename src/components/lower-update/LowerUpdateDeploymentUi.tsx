@@ -83,7 +83,7 @@ export function LowerUpdateDeploymentHeader() {
     : task.alreadyCurrent && succeeded ? '已是指定版本' : task.stage === 'remote_unknown' || task.stage === 'waiting_reconnect' ? task.status : STAGE_LABELS[task.stage];
 
   return (
-    <Button size="small" icon={icon} onClick={openDetails} title={`目标下位机：${task.remoteTarget ? `${task.remoteTarget.device_id} · ${task.remoteTarget.endpoint}` : task.uploadAccount}`}>
+    <Button className="lower-update-status" size="small" icon={icon} onClick={openDetails} title={`目标下位机：${task.remoteTarget ? `${task.remoteTarget.device_id} · ${task.remoteTarget.endpoint}` : task.uploadAccount}`}>
       下位机更新 · {label}
     </Button>
   );
@@ -224,6 +224,7 @@ function LowerUpdateDeploymentTaskUi() {
               <Alert type="warning" title={missing ? '原任务不存在。结束前将再次核验原设备无安装任务且业务容器正常运行，并备份本地记录。结束会阻止原任务后续提交；不安装、不删除设备包或恢复材料，也不代表旧版本升级成功。' : task.stage === 'rollback_failed' ? '自动回退失败，原任务和恢复材料已保留。请人工检查设备后查询原任务，不能继续新建更新。' : '每次恢复只查询一次，执行中可稍后再次查询。出现通信错误请先检查具体原因；不要重复安装。首次恢复前请先在「模块运维」选择原平台设备，再打开「远程运维」连接 SSH 并记录设备指纹。'} />
               <Select
                 aria-label="原任务恢复连接方式"
+                style={{ width: '100%' }}
                 value={recoveryMode}
                 disabled={isRunning}
                 options={[{ value: 'platform', label: '平台远程' }, { value: 'direct', label: '直连' }]}
@@ -253,12 +254,14 @@ function LowerUpdateDeploymentTaskUi() {
               }}>核验并结束本地记录</Button> : null}
             </Space>
           ) : null}
-          {!task.remoteTarget ? <Space wrap>
+          {!task.remoteTarget ? <div style={{
+            display: 'grid', gap: 8, gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))',
+          }}>
             <Button size="small" icon={<ReloadOutlined />} disabled={!failed || isRunning} onClick={() => void retryTask('retry')}>重试流程</Button>
             <Button size="small" icon={<UploadOutlined />} disabled={isRunning} onClick={() => void retryTask('reupload')}>重新上传并安装</Button>
             <Button size="small" icon={<ReloadOutlined />} disabled={!task.uploadResult || isRunning} onClick={() => void retryTask('reinstall')}>重新安装</Button>
             <Button size="small" icon={<SafetyCertificateOutlined />} disabled={!task.installResult?.success || isRunning} onClick={() => void retryTask('reverify')}>重新确认镜像</Button>
-          </Space> : null}
+          </div> : null}
           <div style={{ width: '100%' }}>
             <Text type="secondary">安装输出</Text>
             <Input.TextArea aria-label="安装标准输出" style={logStyle} value={task.taskLog || task.installResult?.stdout || '-'} readOnly autoSize={{ minRows: 2, maxRows: 6 }} />

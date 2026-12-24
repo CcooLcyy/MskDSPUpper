@@ -10,6 +10,7 @@ import type { PlatformTemplateEntry, PlatformTemplateSummary } from './catalog-c
 import { isTemplateWritePoint } from './model';
 import { applyConnectionTemplateChanges, parseTemplateBindings, planConnectionTemplateChanges, positiveRevision } from './bindings';
 import type { TemplateBindings, TemplateCommit } from './bindings';
+import { pointTableWidth, useProtocolLayout } from '../../components/protocol/use-protocol-layout';
 import './templates.css';
 interface Props {
   open: boolean;
@@ -98,6 +99,7 @@ export default function TemplateModal({
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [pointSearch, setPointSearch] = useState('');
+  const { measure, compact, leading } = useProtocolLayout();
   const [manufacturer, setManufacturer] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
   const [refresh, setRefresh] = useState(0);
@@ -283,7 +285,8 @@ export default function TemplateModal({
   const columns: ColumnsType<PreviewRow> = [{
     title: '标签（现场 → 平台）',
     dataIndex: 'tag',
-    width: 210,
+    width: compact ? 144 : 210,
+    fixed: leading,
     render: (value, row) => <Tooltip title={row.detail}><span>{value}</span></Tooltip>
   }, {
     title: '地址（现场 → 平台）',
@@ -369,7 +372,7 @@ export default function TemplateModal({
             setRequestedRevision('');
             setVersionInput('');
           }}><strong>{item.name}</strong><small>{item.models.join(' / ')}</small><small>版本 {item.revision} · {item.point_count} 个点位</small></button>)}{!filtered.length && !loading && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="平台暂无可用模板" />}</div>
-  </aside><section className="mt-detail">{loading ? <Spin tip="正在获取平台点表…"><div style={{
+  </aside><section ref={measure} className="mt-detail">{loading ? <Spin tip="正在获取平台点表…"><div style={{
             height: 100
           }} /></Spin> : entry ? <>
    <div className="mt-heading"><div>{isHistorical && <Tag color="orange">历史版本 {entry.summary.revision} · 当前版本 {summary?.revision}</Tag>}<Title level={5}>{entry.template.name}</Title><Text type="secondary">平台版本 {entry.summary.revision} · {entry.template.protocol_version} · {entry.template.models.join(' / ')}</Text></div><Button size="small" onClick={() => modal.info({
@@ -384,9 +387,11 @@ export default function TemplateModal({
    <Input prefix={<SearchOutlined />} aria-label="搜索点位" placeholder="搜索点位名称、地址或变更字段" value={pointSearch} onChange={event => setPointSearch(event.target.value)} allowClear />
    <div className="mt-selection"><Text>共 {planResult.rows.length} 个点位 · 已添加 {planResult.rows.filter(row => row.applied).length} 个 · 请手动选择变更</Text><Button size="small" disabled={disabled} onClick={() => setSelected([])}>清空选择</Button></div>
    <div className="mt-table-area"><Table<PreviewRow> rowKey="id" size="small" columns={columns} dataSource={rows} pagination={false} scroll={{
-              x: 1000,
+              x: pointTableWidth(columns, 40),
               y: '100%'
             }} rowSelection={{
+              columnWidth: 40,
+              fixed: !!leading,
               selectedRowKeys: selected.filter(id => !planResult.rows.find(row => row.id === id)?.applied),
               preserveSelectedRowKeys: true,
               onChange: keys => setSelected(keys.map(String)),
