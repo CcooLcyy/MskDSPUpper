@@ -104,7 +104,7 @@ async fn security_login_maintenance_cancellation_drops_pending_request_without_t
 
 #[tokio::test]
 async fn security_login_maintenance_renews_during_handshake_and_until_probe_drops_stream() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Instant)>();
     let mut calls = 0;
     let (failed_at, guard) = before_connect_with(false, move || {
         calls += 1;
