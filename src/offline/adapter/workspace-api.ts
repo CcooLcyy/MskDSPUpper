@@ -103,6 +103,7 @@ export const WORKSPACE_OVERRIDE_METHODS = [
   'applyModbusRtuTemplate',
   'applyModbusTcpTemplate',
 
+  'prepareLowerBackupCollection',
   'reconnectLowerUpdateRuntime',
   'setManagerAddr',
   'getModuleInfo',
@@ -300,6 +301,7 @@ const UNSUPPORTED_METHODS = [
   'avcSetRemoteOperation',
   'executeAgvcSetpoint',
   'modbusRtuWritePoint',
+  'prepareLowerBackupCollection',
   'reconnectLowerUpdateRuntime',
   'iec61850ImportScl',
   'iec61850ListModels',
@@ -441,6 +443,7 @@ function workspaceOverrides(): OverriddenApi {
     applyModbusRtuTemplate: async () => unsupported('applyModbusRtuTemplate')(),
     applyModbusTcpTemplate: async () => unsupported('applyModbusTcpTemplate')(),
 
+    prepareLowerBackupCollection: async () => unsupported('prepareLowerBackupCollection')(),
     reconnectLowerUpdateRuntime: async () => unsupported('reconnectLowerUpdateRuntime')(),
     setManagerAddr: async (): Promise<void> => {
       console.info('[离线工作区] 已忽略设置 ModuleManager 地址：离线模式不连接下位机');

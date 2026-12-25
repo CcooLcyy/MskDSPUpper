@@ -103,11 +103,13 @@ test('workspace adapter lists only known tauri api methods', () => {
 test('runtime control and unsupported methods are overridden', () => {
   const overrides = extractStringArray(adapterSource, 'WORKSPACE_OVERRIDE_METHODS');
   const unsupported = extractStringArray(adapterSource, 'UNSUPPORTED_METHODS');
+  assert.ok(unsupported.has('prepareLowerBackupCollection'), '离线工作区必须阻止下发纵密采集资料');
   assert.ok(unsupported.has('reconnectLowerUpdateRuntime'), '离线工作区必须明确拒绝业务连接恢复，避免连接真实下位机');
   for (const method of ['agcSetRemoteOperation', 'avcSetRemoteOperation', 'executeAgvcSetpoint', 'modbusRtuWritePoint', 'listAlarms', 'acknowledgeAlarm']) {
     assert.ok(unsupported.has(method), `离线工作区必须明确拒绝 ${method}`);
   }
   const required = [
+    'prepareLowerBackupCollection',
     'reconnectLowerUpdateRuntime',
     'iec104ListLinkChanges',
     'modbusRtuListLinkChanges',

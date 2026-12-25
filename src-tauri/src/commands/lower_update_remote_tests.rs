@@ -193,6 +193,7 @@ fn password_handler() -> (PasswordSshHandler, oneshot::Receiver<()>) {
     let (sender, receiver) = oneshot::channel();
     let handler = PasswordSshHandler {
         host: "127.0.0.1".into(), port: 22, remote: None, recovery_trust: None,
+        strict_known_host: false,
         trust_error: Arc::new(parking_lot::Mutex::new(None)), auth_transport_lost: Some(sender),
     };
     (handler, receiver)

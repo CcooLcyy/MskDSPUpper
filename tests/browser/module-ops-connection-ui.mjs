@@ -155,7 +155,8 @@ try {
           ...(state.targetCoverage ?? state.coverage),
           key: { device_id: state.targetId ?? 'fixture-device', generation: state.generation ?? '12',
             remote: state.remote, revision: '1', session: '2' },
-          has_backup: Boolean(state.backedUp || state.confirmation), synchronized: Boolean(state.backedUp || state.confirmation),
+          has_backup: Boolean(state.backedUp || state.confirmation),
+          synchronized: state.synchronized ?? Boolean(state.backedUp || state.confirmation),
           last_request_id: state.lastId ?? state.confirmation?.request_id,
           last_backup_at_ms: state.backedUp ? 1730000000000 : null, last_via: state.backedUp ? 'direct' : null,
         };
@@ -608,6 +609,35 @@ try {
   await open();
   await page.evaluate(() => {
     const mock = window.__moduleOpsMock;
+    mock.backedUp = true;
+    mock.coverage.device_state = 'unconfigured';
+  });
+  await page.getByRole('button', { name: '配置备份', exact: true }).click();
+  await drawer.getByText('DSP 业务已备份 · 附加配置未采集完整', { exact: true }).waitFor();
+  await drawer.getByText(/目标采集情况.*六个地址已读取.*纵密采集尚未就绪/).waitFor();
+  await drawer.getByText(/自动准备采集资料.*无需.*登录/).waitFor();
+  assert.equal(await drawer.getByText(/单独授权|重新授权|登录纵密后/).count(), 0);
+  await page.evaluate(() => {
+    const mock = window.__moduleOpsMock;
+    mock.targetCoverage = { ...mock.coverage, device_state: 'ready' };
+    mock.synchronized = false;
+  });
+  await drawer.getByRole('button', { name: '刷新状态和历史' }).click();
+  await drawer.getByText(/目标采集情况.*纵密配置已读取/).waitFor();
+  await drawer.getByRole('row').filter({ hasText: /六个地址已读取.*纵密采集尚未就绪/ }).waitFor();
+  await preview.click();
+  await drawer.getByText(/来源采集情况.*纵密采集尚未就绪/).waitFor();
+  assert.equal(await dispatch.isEnabled(), true);
+  assert.equal(await vertical.isDisabled(), true);
+  assert.equal(await apply.isEnabled(), true);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.confirmation), undefined);
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  results.push('首次采集无需用户登录，目标就绪后旧备份仍不允许纵密覆盖，调度和业务可选');
+
+  await open();
+  await page.evaluate(() => {
+    const mock = window.__moduleOpsMock;
     Object.assign(mock, {
       backedUp: true, rejectBeforeWrite: true, targetCoverage: { ...mock.coverage, device_state: 'unauthorized' },
       coverage: { schema_version: 1, address_state: '', device_state: '' },
@@ -615,7 +645,9 @@ try {
   });
   await page.getByRole('button', { name: '配置备份', exact: true }).click();
   await drawer.getByRole('row').filter({ hasText: '旧版仅支持 DSP 业务恢复' }).waitFor();
-  await drawer.getByText(/核对.*凭据.*证书.*重新授权/).waitFor();
+  await drawer.getByText(/目标采集情况.*纵密采集认证暂停/).waitFor();
+  await drawer.getByText(/核对.*账号.*证书.*避免反复登录/).waitFor();
+  assert.equal(await drawer.getByText(/重新授权|等待下次采集/).count(), 0);
   await preview.click();
   assert.equal(await dispatch.isDisabled(), true);
   assert.equal(await vertical.isDisabled(), true);

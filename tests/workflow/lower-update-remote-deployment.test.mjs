@@ -8,7 +8,7 @@ const image = `sha256:${'a'.repeat(64)}`;
 function input() {
   return {
     manifest: {
-      schema_version: 1, product: 'mskdsp', channel: 'ci', platform: 'linux-x64', version: '1',
+      schema_version: 1, product: 'mskdsp', channel: 'ci', platform_package_id: 'platform-pkg', platform: 'linux-x64', version: '1',
       image_id: image, asset: { name: 'pkg', size: 10, sha256: 'c'.repeat(64) }, source: {}, checksum: {},
     },
     packageResult: { package_name: 'pkg', package_path: 'C:/pkg', downloaded_bytes: 10, sha256: 'c'.repeat(64) },
@@ -38,6 +38,7 @@ function fixture(overrides = {}) {
     },
     install: async () => { throw Error('不得同步安装'); },
     cleanup: async () => { throw Error('不得清理回退材料'); },
+    prepareCollection: async request => { calls.push(['collection', request]); return true; },
     saveConnection: async () => {}, credentialRevision: () => 0, sleep: async () => {},
     reconnectRuntime: async request => { calls.push(['reconnect', request]); return true; },
     preflightTask: async request => { calls.push(['preflight', request]); },
@@ -83,6 +84,39 @@ test('远程更新及恢复查询成功后自动恢复业务连接', async () =>
   const recovered = fixture({ loadPending: () => uncertain.saved() });
   await recovered.controller.resumeRemote({ method: 'password', password: 'new-secret' }, 'new-sudo');
   assert.deepEqual(recovered.calls.find(([name]) => name === 'reconnect')[1], request);
+  assert.equal(recovered.calls.some(([name]) => name === 'collection'), false);
+});
+
+test('同一进程恢复查询也只读，不能用恢复凭据补写采集资料', async () => {
+  let ready = false;
+  const f = fixture({ queryTask: async request => {
+    if (!ready) throw Error('设备离线');
+    return status(request);
+  } });
+  await f.controller.start(input());
+  assert.equal(f.controller.getSnapshot().task.stage, 'remote_unknown');
+  ready = true;
+  await f.controller.resumeRemote({ method: 'password', password: 'recovery-secret' }, 'recovery-sudo');
+  assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+  await f.controller.retry('reconnect');
+  assert.equal(f.calls.some(([name]) => name === 'collection'), false);
+});
+
+test('远程同版本下发可准备资料，失败不创建或恢复宿主机任务', async () => {
+  const f = fixture({
+    queryRuntime: async () => ({ exists: true, running: true, image_id: image }),
+    prepareCollection: async request => {
+      f.calls.push(['collection', request]);
+      throw Error('模拟采集敏感信息');
+    },
+  });
+  await f.controller.start(input());
+  assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+  assert.deepEqual(f.calls.filter(([name]) => name === 'collection').map(([, request]) => request),
+    [{ ...input().connection, package_name: 'pkg', expected_image_id: image }]);
+  assert.match(f.controller.getSnapshot().task.collectionWarning, /纵密采集资料.*未确认/);
+  assert.doesNotMatch(JSON.stringify(f.controller.getSnapshot()), /模拟采集敏感信息|secret/);
+  assert.equal(f.calls.some(([name]) => ['persist', 'upload', 'submit', 'query'].includes(name)), false);
 });
 
 // 验证远程更新已成功时重连耗尽不重新查询已清除的任务，且可单独重试连接。
@@ -100,6 +134,7 @@ test('远程连接恢复失败不丢失已确认成功结果', async () => {
   await f.controller.retry('reconnect');
   assert.equal(f.controller.getSnapshot().task.runtimeRefreshError, null);
   assert.equal(f.calls.filter(([name]) => name === 'submit').length, 1);
+  assert.equal(f.calls.filter(([name]) => name === 'collection').length, 1);
 });
 
 // 验证提交回执丢失后只查询原任务，且目标固定、持久记录没有凭据。
@@ -117,6 +152,9 @@ test('远程回执丢失后恢复原任务并固定目标', async () => {
   assert.equal(submits.length, 1);
   assert.equal(submits[0][1].remote_target.device_id, 'device-a');
   assert.equal(f.calls.find(call => call[0] === 'query')[1].operation_id, submits[0][1].operation_id);
+  assert.deepEqual(f.calls.filter(([name]) => name === 'collection').map(([, request]) => request),
+    [{ ...input().connection, package_name: 'pkg', expected_image_id: image }]);
+  assert.ok(f.calls.findIndex(([name]) => name === 'collection') > f.calls.findIndex(([name]) => name === 'query'));
   assert.ok(f.calls.findIndex(call => call[0] === 'persist') < f.calls.findIndex(call => call[0] === 'submit'));
   const text = JSON.stringify(f.calls.filter(call => call[0] === 'persist'));
   assert.ok(!text.includes('secret'));
@@ -174,6 +212,7 @@ test('自动回退成功和失败单独呈现', async () => {
     const f = fixture({ queryTask: async request => ({ ...status(request, phase), log_tail: 'sudo-secret' }) });
     await f.controller.start(input());
     assert.equal(f.controller.getSnapshot().task.stage, phase === 'failed' ? 'install_failed' : phase);
+    assert.equal(f.calls.some(([name]) => name === 'collection'), false);
     if (phase === 'rollback_failed') {
       assert.ok(f.saved());
       await assert.rejects(f.controller.start(input()), /原任务/);
@@ -202,11 +241,14 @@ test('明确任务不存在保留原记录且不重新提交', async () => {
 });
 
 // 验证成功状态必须同时有匹配的实际镜像，错误响应保留待查询身份。
-test('成功状态实际镜像不一致时结果待确认', async () => {
-  const f = fixture({ queryTask: async request => ({ ...status(request), actual_image_id: `sha256:${'b'.repeat(64)}` }) });
-  await f.controller.start(input());
-  assert.equal(f.controller.getSnapshot().task.stage, 'remote_unknown');
-  assert.ok(f.saved());
+test('成功状态任务或镜像不一致时结果待确认，不准备采集资料', async () => {
+  for (const key of ['operation_id', 'expected_image_id', 'actual_image_id']) {
+    const f = fixture({ queryTask: async request => ({ ...status(request), [key]: `sha256:${'b'.repeat(64)}` }) });
+    await f.controller.start(input());
+    assert.equal(f.controller.getSnapshot().task.stage, 'remote_unknown');
+    assert.equal(f.calls.some(([name]) => name === 'collection'), false);
+    assert.ok(f.saved());
+  }
 });
 
 // 验证本地记录只按白名单重建，非法或包含临时隧道身份的记录不能启动更新。
@@ -928,6 +970,7 @@ test('直连确认原任务成功后释放记录，不依赖平台或重连当�
   assert.equal(f.controller.getSnapshot().hasPendingRemote, false);
   assert.match(f.controller.getSnapshot().task.runtimeRefreshMessage, /直连.*平台.*刷新/);
   assert.equal(f.calls.some(([name]) => name === 'reconnect'), false);
+  assert.equal(f.calls.some(([name]) => name === 'collection'), false);
 });
 
 test('直连停止或35秒超时后旧结果不能影响新平台路径查询或清除记录', async () => {
@@ -954,6 +997,7 @@ test('直连停止或35秒超时后旧结果不能影响新平台路径查询或
     assert.deepEqual(f.controller.getSnapshot(), snapshot);
     assert.equal(requests[1].recovery_direct_account, undefined);
     assert.equal(f.calls.some(([name]) => name === 'persist'), false);
+    assert.equal(f.calls.some(([name]) => name === 'collection'), false);
     resolvePlatform(status(pendingRecord(), 'installing'));
     await second;
     assert.equal(f.controller.getSnapshot().hasPendingRemote, true);

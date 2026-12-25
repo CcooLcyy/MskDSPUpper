@@ -1361,6 +1361,8 @@ export const browserApi: typeof tauriApi = {
       stderr: '',
     };
   },
+  // 浏览器开发模式不接触真实设备，也不模拟采集资料已就绪。
+  prepareLowerBackupCollection: async (): Promise<boolean> => false,
   cleanupLowerUpdatePackages: async (request: LowerUpdateInstallRequest): Promise<LowerUpdatePackageCleanupResult> => {
     if (browserRunningLowerImageId.trim().toLowerCase() !== request.expected_image_id.trim().toLowerCase()) {
       throw new Error('目标机运行镜像与期望构建不一致，已停止清理历史安装包');

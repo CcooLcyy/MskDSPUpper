@@ -29,11 +29,12 @@ import type { LowerUpdateTaskArchive } from './lower-update-archive';
 import { normalizeLowerUpdateRecoveryOptions } from './lower-update-recovery.ts';
 
 export type LowerUpdateDeploymentStage =
-  | 'checking' | 'uploading' | 'installing' | 'verifying' | 'cleaning' | 'reconnecting' | 'succeeded'
+  | 'checking' | 'uploading' | 'installing' | 'verifying' | 'cleaning' | 'reconnecting' | 'preparing_collection' | 'succeeded'
   | 'remote_unknown' | 'waiting_reconnect' | 'rolling_back' | 'rolled_back' | 'rollback_failed'
   | 'task_missing' | 'task_closed'
   | 'check_failed' | 'upload_failed' | 'install_failed' | 'verify_failed' | 'image_mismatch';
 export type LowerUpdateDeploymentRetryMode = 'retry' | 'reupload' | 'reinstall' | 'reverify' | 'reconnect';
+type CompletionOrigin = 'deployment' | 'query';
 
 export interface LowerUpdateDeploymentInput {
   manifest: LowerUpdateManifest;
@@ -82,6 +83,7 @@ export interface LowerUpdateDeploymentTask {
   cleanupError: string | null;
   alreadyCurrent: boolean;
   connectionWarning: string | null;
+  collectionWarning?: string;
   runtimeRefreshMessage: string;
   runtimeRefreshError: string | null;
 }
@@ -122,6 +124,7 @@ export interface LowerUpdateDeploymentOperations {
   upload(request: LowerUpdateUploadRequest, progress: (value: LowerUpdateUploadProgress) => void): Promise<LowerUpdateUploadResult>;
   install(request: LowerUpdateInstallRequest): Promise<LowerUpdateInstallResult>;
   cleanup(request: LowerUpdateInstallRequest): Promise<LowerUpdatePackageCleanupResult>;
+  prepareCollection(request: LowerUpdateInstallRequest): Promise<boolean>;
   saveConnection(snapshot: ReturnType<typeof snapshotLowerUpdateConnection>, revision: number): Promise<void>;
   credentialRevision(account: string): number;
   reconnectRuntime(request: LowerUpdateReconnectRequest): Promise<boolean>;
@@ -131,7 +134,7 @@ export interface LowerUpdateDeploymentOperations {
   log?(message: string): void;
 }
 
-const runningStages = new Set<LowerUpdateDeploymentStage>(['checking', 'uploading', 'installing', 'verifying', 'cleaning', 'reconnecting', 'waiting_reconnect', 'rolling_back']);
+const runningStages = new Set<LowerUpdateDeploymentStage>(['checking', 'uploading', 'installing', 'verifying', 'cleaning', 'reconnecting', 'preparing_collection', 'waiting_reconnect', 'rolling_back']);
 const observationStopped = Symbol('原任务本地观测已停止');
 const remoteTerminalPhases = new Set<LowerUpdateTaskStatus['phase']>(['succeeded', 'rolled_back', 'rollback_failed', 'failed']);
 const tunnelInterruptedMarker = 'LOWER_UPDATE_TUNNEL_INTERRUPTED:';
@@ -141,6 +144,7 @@ const rawErrorText = (error: unknown): string => error instanceof Error ? error.
 export function createLowerUpdateDeploymentController(operations: LowerUpdateDeploymentOperations) {
   let snapshot: LowerUpdateDeploymentSnapshot = { task: null, isRunning: false, detailOpen: false, resultOpen: false, canStopWaiting: false, hasPendingRemote: false };
   let privateInput: LowerUpdateDeploymentInput | null = null;
+  let collectionAttempted = false;
   const loadedPending = operations.loadPending?.();
   let pendingRemote = readLowerUpdatePendingTask(loadedPending);
   let runtimeTarget: LowerUpdateReconnectRequest | null = pendingRemote ? {
@@ -184,7 +188,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
   };
   const connection = () => {
     const value = privateInput!.connection;
-    return { ...value, auth: { ...value.auth } };
+    return structuredClone(value);
   };
   const installRequest = (): LowerUpdateInstallRequest => ({
     ...connection(), package_name: privateInput!.packageResult.package_name,
@@ -233,12 +237,30 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
     update({ runtimeRefreshMessage: '更新已完成，业务连接暂未恢复，可单独重试连接', runtimeRefreshError: lastError });
   };
 
-  const finishSucceeded = async (changes: Partial<LowerUpdateDeploymentTask> = {}): Promise<void> => {
+  const finishSucceeded = async (origin: CompletionOrigin, changes: Partial<LowerUpdateDeploymentTask> = {}): Promise<void> => {
     await restoreRuntime(changes);
-    finish({ stage: 'succeeded', status: snapshot.task!.alreadyCurrent ? '已是最新' : '升级完成', progress: 100, error: null });
+    // 只接受本次主动部署的原始连接，恢复查询、重新确认和单独重连均不得补写资料。
+    let collectionWarning: string | undefined;
+    if (origin === 'deployment' && privateInput && !collectionAttempted) {
+      collectionAttempted = true;
+      const { manifest } = privateInput;
+      if (manifest.local_import || typeof manifest.platform_package_id !== 'string' || !manifest.platform_package_id.trim()) {
+        collectionWarning = '已跳过纵密采集资料准备。此功能需要带平台包 ID 的平台安装包。';
+      } else {
+        update({ stage: 'preparing_collection', status: '正在准备纵密采集资料', progress: 99 });
+        let prepared = false;
+        try {
+          prepared = (await operations.prepareCollection(installRequest())) === true;
+        } catch {
+          // 保留升级结果，禁止将设备返回的异常正文送入日志、结果或恢复记录。
+        }
+        if (!prepared) collectionWarning = '纵密采集资料准备结果未确认，请在「配置备份」查看采集状态。';
+      }
+    }
+    finish({ stage: 'succeeded', status: snapshot.task!.alreadyCurrent ? '已是最新' : '升级完成', progress: 100, error: null, collectionWarning });
   };
 
-  const verifyAndCleanup = async (): Promise<void> => {
+  const verifyAndCleanup = async (origin: CompletionOrigin): Promise<void> => {
     update({ stage: 'verifying', status: '镜像确认中', progress: 85, actualImageId: '-', verificationMessage: '等待下位机容器恢复', cleanupMessage: '等待运行镜像确认' });
     await operations.sleep(5000);
     let lastError: unknown = new Error('无法确认运行镜像');
@@ -266,7 +288,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
           update({ cleanupMessage: `清理失败，可重新确认镜像后重试：${detail}`, cleanupError: detail });
           operations.log?.('下位机升级已完成，历史安装包清理失败');
         }
-        await finishSucceeded();
+        await finishSucceeded(origin);
         return;
       } catch (error) {
         lastError = error;
@@ -286,7 +308,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
     sudo_password: privateInput?.connection.sudo_password ?? recoveredCredentials!.sudo_password,
   });
   const remoteRecoveryRequest = (options: LowerUpdateRecoveryOptions): LowerUpdateTaskCloseRequest => ({ ...remoteRequest(), ...options });
-  const applyRemoteStatus = async (result: LowerUpdateTaskStatus, recoveryOptions: LowerUpdateRecoveryOptions): Promise<boolean> => {
+  const applyRemoteStatus = async (result: LowerUpdateTaskStatus, recoveryOptions: LowerUpdateRecoveryOptions, origin: CompletionOrigin): Promise<boolean> => {
     if (result.operation_id !== pendingRemote!.operation_id || compareLowerUpdateImages(result.expected_image_id, pendingRemote!.expected_image_id) !== 'same') throw new Error('远程任务编号或期望镜像不一致，已停止接收结果');
     if (result.phase === 'succeeded' && compareLowerUpdateImages(result.actual_image_id, pendingRemote!.expected_image_id) !== 'same') throw new Error('宿主机返回成功，但实际运行镜像不匹配，保留原任务待确认');
     const terminal = remoteTerminalPhases.has(result.phase);
@@ -306,7 +328,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
       if (result.phase === 'succeeded' && recoveryOptions.recovery_direct_account) {
         finish({ ...changes, stage: 'succeeded', status: '升级完成', progress: 100,
           runtimeRefreshMessage: '已通过直连确认原任务成功；平台业务连接请恢复后手动刷新', runtimeRefreshError: null });
-      } else if (result.phase === 'succeeded') await finishSucceeded(changes);
+      } else if (result.phase === 'succeeded') await finishSucceeded(origin, changes);
       else finish(changes);
     } else update(changes);
     return terminal;
@@ -336,7 +358,8 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
       return result as T;
     } finally { cancelTimeout(); }
   };
-  const observeRemote = async (once = false, recoveryOptions: LowerUpdateRecoveryOptions = {}): Promise<void> => {
+  const observeRemote = async (origin: CompletionOrigin, recoveryOptions: LowerUpdateRecoveryOptions = {}): Promise<void> => {
+    const once = origin === 'query';
     let stop = () => {};
     const interrupted = new Promise<typeof observationStopped>(resolve => { stop = () => resolve(observationStopped); });
     const observation: Observation = { id: ++observationSequence, interrupted, stop };
@@ -375,7 +398,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
         // 终态消费会写本地恢复记录；关闭停止入口后才能进入该异步事务。
         if (remoteTerminalPhases.has(result.phase)) publish({ canStopWaiting: false });
         if (!isCurrentObservation(observation)) return;
-        if (await applyRemoteStatus(result, recoveryOptions)) return;
+        if (await applyRemoteStatus(result, recoveryOptions, origin)) return;
         if (!isCurrentObservation(observation)) return;
         if (once) {
           const phases: Partial<Record<LowerUpdateTaskStatus['phase'], string>> = {
@@ -425,7 +448,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
       if (await finishRejectedRemote(error)) return;
       operations.log?.(`远程更新提交回执暂未确认，继续查询原任务：${errorText(error)}`);
     }
-    await observeRemote();
+    await observeRemote('deployment');
   };
   if (pendingRemote) {
     snapshot = { task: { id: pendingRemote.operation_id, operationId: pendingRemote.operation_id, remoteTarget: { ...pendingRemote.remote_target },
@@ -440,7 +463,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
     try {
       validate();
       if (mode === 'reverify') {
-        await verifyAndCleanup();
+        await verifyAndCleanup('query');
         return;
       }
       update({ stage: 'checking', status: '检查设备架构', devicePlatform: undefined, deviceArchitecture: undefined, verificationMessage: '正在核对设备与安装包架构' });
@@ -456,10 +479,10 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
         update({ alreadyCurrent: true });
         // 普通重试保留成功安装上下文，允许继续补齐失败的镜像确认或清理。
         if (mode === 'retry' && snapshot.task!.installResult?.success) {
-          await verifyAndCleanup();
+          await verifyAndCleanup('query');
           return;
         }
-        await finishSucceeded({ verificationMessage: '目标机已运行待下发构建，无需重复安装', cleanupMessage: '已跳过重复上传和安装，未执行历史包清理' });
+        await finishSucceeded(mode === 'start' ? 'deployment' : 'query', { verificationMessage: '目标机已运行待下发构建，无需重复安装', cleanupMessage: '已跳过重复上传和安装，未执行历史包清理' });
         return;
       }
       if (privateInput!.connection.remote_target) {
@@ -520,7 +543,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
         return;
       }
       await persistConnection();
-      await verifyAndCleanup();
+      await verifyAndCleanup(result.package_name === privateInput!.packageResult.package_name ? 'deployment' : 'query');
     } catch (error) {
       const stage = snapshot.task!.stage;
       const detail = errorText(error);
@@ -567,6 +590,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
       if (invalidPending) throw new Error('原任务恢复记录无效，已停止新建更新任务，请检查本地恢复记录');
       if (pendingRemote) throw new Error('请先恢复查询原任务，结果未确认前不能创建新任务');
       privateInput = structuredClone(input);
+      collectionAttempted = false;
       privateInput.connection.upload_account = privateInput.connection.upload_account.trim();
       privateInput.connection.install_dir = privateInput.connection.install_dir.trim().replace(/\/+$/, '') || '/';
       credentialRevision = operations.credentialRevision(lowerUpdateConnectionCredentialKey(privateInput.connection));
@@ -596,7 +620,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
       if (privateInput) { privateInput.connection.auth = { ...auth }; privateInput.connection.sudo_password = sudoPassword; }
       update({ stage: 'waiting_reconnect', status: '正在恢复查询原任务', error: null, devicePlatform: undefined, deviceArchitecture: undefined });
       publish({ detailOpen: true, resultOpen: false });
-      await observeRemote(true, recoveryOptions);
+      await observeRemote('query', recoveryOptions);
     },
     stopObservingRemote(): void {
       if (!snapshot.canStopWaiting || !activeObservation) return;
@@ -658,7 +682,7 @@ export function createLowerUpdateDeploymentController(operations: LowerUpdateDep
       if (mode === 'reconnect') {
         if (!runtimeTarget || snapshot.task?.stage !== 'succeeded') throw new Error('请先确认更新成功，再重试业务连接');
         publish({ detailOpen: true, resultOpen: false });
-        await finishSucceeded();
+        await finishSucceeded('query');
         return;
       }
       if (snapshot.task?.remoteTarget) throw new Error('远程更新请恢复查询原任务；已结束任务需明确开始新的更新，不能重新安装原任务');

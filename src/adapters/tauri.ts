@@ -258,6 +258,8 @@ export const api = {
   closeLowerUpdateTask: (request: LowerUpdateTaskCloseRequest) => invoke<void>('close_lower_update_task', { request }),
   installLowerUpdatePackage: (request: LowerUpdateInstallRequest) =>
     invoke<LowerUpdateInstallResult>('install_lower_update_package', { request }),
+  prepareLowerBackupCollection: (request: LowerUpdateInstallRequest) =>
+    invoke<boolean>('prepare_lower_backup_collection', { request }),
   cleanupLowerUpdatePackages: (request: LowerUpdateInstallRequest) =>
     invoke<LowerUpdatePackageCleanupResult>('cleanup_lower_update_packages', { request }),
   getLowerUpdateRuntimeInfo: (request: LowerUpdateRuntimeInfoRequest) =>

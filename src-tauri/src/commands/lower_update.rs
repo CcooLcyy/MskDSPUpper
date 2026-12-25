@@ -8,6 +8,10 @@ use std::{
 };
 
 use super::lower_update_runtime;
+#[path = "lower_update_collection.rs"]
+pub(crate) mod collection;
+#[path = "lower_update_collection_transport.rs"]
+mod collection_transport;
 #[path = "lower_update_delta.rs"]
 mod delta;
 #[path = "lower_update_vertical_security_network.rs"]
@@ -234,6 +238,9 @@ pub struct LowerUpdateCachedPackageDto {
     pub package_path: String,
     pub package_size: u64,
     pub sha256: String,
+    // 仅在本次缓存校验中提取，不能从外部清单或前端填写。
+    #[serde(skip)]
+    collector_digest: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Clone, PartialEq, Eq)]
@@ -541,6 +548,7 @@ pub(super) struct LowerUpdateUploadTarget {
     port: u16,
     remote: Option<RemoteUpdateIdentity>,
     recovery_trust: Option<RecoverySshIdentity>,
+    strict_known_host: bool,
 }
 
 #[derive(Clone)]
@@ -563,6 +571,7 @@ struct PasswordSshHandler {
     port: u16,
     remote: Option<RemoteUpdateIdentity>,
     recovery_trust: Option<RecoverySshIdentity>,
+    strict_known_host: bool,
     trust_error: Arc<parking_lot::Mutex<Option<String>>>,
     auth_transport_lost: Option<oneshot::Sender<()>>,
 }
@@ -636,16 +645,15 @@ impl russh::client::Handler for PasswordSshHandler {
             return Ok(true);
         }
         match russh::keys::check_known_hosts(&self.host, self.port, server_public_key) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
+            Ok(known) => collection::accept_direct_host(known, self.strict_known_host, || {
                 russh::keys::known_hosts::learn_known_hosts(
                     &self.host,
                     self.port,
                     server_public_key,
                 )
                 .map_err(russh::Error::from)?;
-                Ok(true)
-            }
+                Ok(())
+            }),
             Err(error) => Err(error.into()),
         }
     }
@@ -752,6 +760,7 @@ async fn connect_password_ssh_with_socket(
     let (lost_tx, lost_rx) = oneshot::channel();
     let handler = PasswordSshHandler {
         host: target.host.clone(), port: target.port, remote: target.remote.clone(),
+        strict_known_host: target.strict_known_host,
         recovery_trust: target.recovery_trust.clone(), trust_error: trust_error.clone(),
         auth_transport_lost: Some(lost_tx),
     };
@@ -1059,8 +1068,7 @@ async fn execute_certificate_ssh_command_observed(
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=10")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
+        .args(collection::host_key_options(target.strict_known_host))
         .arg(remote_target)
         .arg(remote_command)
         .kill_on_drop(true)
@@ -1586,6 +1594,7 @@ pub(super) fn parse_upload_account(value: &str) -> Result<LowerUpdateUploadTarge
         port,
         remote: None,
         recovery_trust: None,
+        strict_known_host: false,
     })
 }
 
@@ -2725,7 +2734,7 @@ async fn load_cached_package(
             package_metadata.len()
         ));
     }
-    let sha256 = compute_sha256(&package_path).await?;
+    let (sha256, collector_digest) = compute_package_identity(&package_path).await?;
     if !sha256.eq_ignore_ascii_case(&metadata.manifest.asset.sha256) {
         return Err(format!(
             "下位机更新缓存包校验失败: 期望 {}，实际 {}",
@@ -2740,6 +2749,7 @@ async fn load_cached_package(
         package_path: package_path.to_string_lossy().into_owned(),
         package_size: package_metadata.len(),
         sha256,
+        collector_digest,
     }))
 }
 
@@ -3342,11 +3352,27 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 async fn compute_sha256(path: &Path) -> Result<String, String> {
+    Ok(compute_package_identity(path).await?.0)
+}
+
+async fn compute_package_identity(path: &Path) -> Result<(String, Option<String>), String> {
     let mut file = fs::File::open(path)
         .await
         .map_err(|e| format!("打开下载文件失败: {e}"))?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut buffer = vec![0_u8; collection_transport::HEADER_LIMIT];
+    // 保存参与整包校验的原始头部的标识，防止部署阶段重开同名文件。
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let count = file.read(&mut buffer[filled..]).await
+            .map_err(|e| format!("读取安装包头失败: {e}"))?;
+        if count == 0 {
+            break;
+        }
+        filled += count;
+    }
+    hasher.update(&buffer[..filled]);
+    let collector = collection_transport::collector_digest(&buffer[..filled]).map(str::to_owned);
 
     loop {
         let read_bytes = file
@@ -3359,7 +3385,7 @@ async fn compute_sha256(path: &Path) -> Result<String, String> {
         hasher.update(&buffer[..read_bytes]);
     }
 
-    Ok(bytes_to_hex(&hasher.finalize()))
+    Ok((bytes_to_hex(&hasher.finalize()), collector))
 }
 
 fn progress_percent(downloaded_bytes: u64, total_bytes: u64) -> u8 {
@@ -3496,6 +3522,10 @@ pub async fn get_lower_update_runtime_info(
     request: LowerUpdateRuntimeInfoRequestDto,
 ) -> Result<LowerUpdateRuntimeInfoDto, String> {
     let started_at = Instant::now();
+    let deployment = collection::Deployment::begin(
+        &state, &request.upload_account, request.remote_target.as_ref(),
+        &request.auth, request.recovery_direct_account.as_deref(),
+    );
     let auth_method = auth_method(&request.auth);
     let identity = request
         .remote_target
@@ -3546,6 +3576,9 @@ pub async fn get_lower_update_runtime_info(
 
     match result {
         Ok(runtime) => {
+            if let Some(deployment) = deployment {
+                deployment.runtime(&state, &runtime);
+            }
             tracing::info!(
                 operation = "runtime",
                 auth_method,
@@ -6518,7 +6551,8 @@ mod tests {
         let platform_dir = temp.path().join("stable/linux-arm64");
         fs::create_dir_all(&platform_dir).expect("应能创建缓存目录");
         let package_path = platform_dir.join("mskdsp-lower.tar");
-        let package = test_compressed_package("verified-package");
+        let collector = "a".repeat(64);
+        let package = test_compressed_package(&format!("MSKDSP_COLLECTOR_V1={collector}"));
         fs::write(&package_path, &package).expect("应能写入缓存包");
         let sha256 = compute_sha256(&package_path)
             .await
@@ -6547,6 +6581,9 @@ mod tests {
         );
         assert_eq!(cached.package_size, package.len() as u64);
         assert_eq!(cached.sha256, sha256);
+        fs::write(&package_path, test_compressed_package("replaced")).unwrap();
+        assert_eq!(cached.collector_digest.as_deref(), Some(collector.as_str()));
+        assert!(serde_json::to_value(&cached).unwrap().get("collector_digest").is_none());
     }
 
     // 验证缓存包内容被篡改后不会恢复为可下发缓存。

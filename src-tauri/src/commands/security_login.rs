@@ -39,6 +39,9 @@ pub(crate) mod backup;
 #[path = "security_login_builtin.rs"]
 mod builtin;
 
+#[path = "security_login_collection.rs"]
+pub(super) mod collection;
+
 #[path = "security_login_sessions.rs"]
 mod sessions;
 

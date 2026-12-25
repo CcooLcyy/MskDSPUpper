@@ -32,6 +32,7 @@ const STAGE_LABELS: Record<DeploymentTask['stage'], string> = {
   verifying: '镜像确认中',
   cleaning: '历史包清理中',
   reconnecting: '恢复业务连接中',
+  preparing_collection: '准备纵密采集资料中',
   succeeded: '更新完成',
   check_failed: '下发前检查失败',
   upload_failed: '上传失败',
@@ -144,7 +145,7 @@ function LowerUpdateDeploymentTaskUi() {
         : missing || closed ? '未确认执行' : task.remoteTarget && task.operationId ? '由宿主机独立执行' : task.alreadyCurrent ? '已跳过' : '未执行';
   const verificationStatus = task.stage === 'verifying'
     ? '确认中'
-    : succeeded || task.stage === 'cleaning' || task.stage === 'reconnecting'
+    : succeeded || task.stage === 'cleaning' || task.stage === 'reconnecting' || task.stage === 'preparing_collection'
       ? '确认成功'
       : task.stage === 'image_mismatch'
         ? '构建不一致'
@@ -300,6 +301,7 @@ function LowerUpdateDeploymentTaskUi() {
           {task.cleanupError ? <Alert type="warning" title={task.cleanupError} style={wrapStyle} /> : null}
           {task.runtimeRefreshError ? <Alert type="warning" title="更新已确认成功，业务连接尚未恢复" description={task.runtimeRefreshError} style={wrapStyle} /> : null}
           {task.connectionWarning ? <Alert type="warning" title={task.connectionWarning} style={wrapStyle} /> : null}
+          {task.collectionWarning ? <Alert type="warning" title={task.collectionWarning} style={wrapStyle} /> : null}
         </Space>
       </Modal>
     </>

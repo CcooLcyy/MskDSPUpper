@@ -293,6 +293,9 @@ async fn invoke_helper(
     arguments: &[&str],
 ) -> Result<LowerUpdateTaskStatus, String> {
     let query = arguments.first() == Some(&"query");
+    let deployment = super::lower_update::collection::Deployment::begin(
+        state, upload_account, remote, auth, recovery_direct_account,
+    );
     let observer = task_observer(
         operation_id,
         if query {
@@ -358,6 +361,9 @@ async fn invoke_helper(
                 ));
             }
             let status = parse_status_observed(&output.stdout, operation_id, Some(&observer))?;
+            if let Some(deployment) = deployment {
+                deployment.task(state, &status);
+            }
             observer.stage("观测完成");
             Ok(status)
         },

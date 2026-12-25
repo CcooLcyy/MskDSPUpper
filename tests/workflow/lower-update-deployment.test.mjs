@@ -7,7 +7,7 @@ const expected = `sha256:${'a'.repeat(64)}`;
 const previous = `sha256:${'b'.repeat(64)}`;
 function input() {
   return {
-    manifest: { schema_version: 1, product: 'mskdsp', channel: 'ci', platform: 'linux-x64', version: '0.4.0', package_version: '0.4.0', image_id: expected, published_at: '', source: { repository: '', ref: '', sha: '' }, asset: { name: 'package', url: '', size: 10, sha256: 'c'.repeat(64) }, checksum: { name: '', url: '' } },
+    manifest: { schema_version: 1, product: 'mskdsp', channel: 'ci', platform_package_id: 'platform-pkg', platform: 'linux-x64', version: '0.4.0', package_version: '0.4.0', image_id: expected, published_at: '', source: { repository: '', ref: '', sha: '' }, asset: { name: 'package', url: '', size: 10, sha256: 'c'.repeat(64) }, checksum: { name: '', url: '' } },
     packageResult: { package_name: 'package', package_path: 'C:/package', downloaded_bytes: 10, sha256: 'c'.repeat(64) },
     connection: { upload_account: 'user@host:22', install_dir: '/home/user', auth: { method: 'password', password: 'ssh-secret' }, sudo_password: 'sudo-secret' },
     reuseSshPasswordForSudo: false, rememberPassword: true,
@@ -22,6 +22,7 @@ function fixture(overrides = {}) {
     upload: async (request, progress) => { calls.push(['upload', request]); progress({ percent: 50, uploaded_bytes: 5, total_bytes: 10, remote_path: '/home/user/package', stage: 'uploading', package_name: 'package' }); return { package_name: 'package', remote_path: '/home/user/package', uploaded_bytes: 10 }; },
     install: async (request) => { calls.push(['install', request]); return { success: true, already_current: false, exit_code: 0, stdout: '', stderr: '', command: 'install', remote_path: '/home/user/package', package_name: 'package' }; },
     cleanup: async (request) => { calls.push(['cleanup', request]); return { removed_files: 1, reclaimed_bytes: 123, remote_path: '/home/user/package' }; },
+    prepareCollection: async request => { calls.push(['collection', request]); return true; },
     saveConnection: async (snapshot, revision) => { calls.push(['save', snapshot, revision]); },
     credentialRevision: () => 7,
     reconnectRuntime: async request => { calls.push(['reconnect', request]); return true; },
@@ -61,6 +62,7 @@ test('开始和每种安装重试先检测固定连接，上传携带包平台�
     assert.equal(f.calls.filter(([name]) => name === 'architecture')[1][1].upload_account, 'user@host:22');
     await f.controller.retry('reverify');
     assert.equal(f.calls.filter(([name]) => name === 'architecture').length, 2);
+    assert.equal(f.calls.filter(([name]) => name === 'collection').length, 1);
   }
 });
 
@@ -132,6 +134,21 @@ test('ARM64 本地导入包和证书连接同样在上传前检测，固定结�
   assert.equal(f.controller.getSnapshot().task.devicePlatform, 'linux-arm64');
   assert.equal(f.calls.find(([name]) => name === 'upload')[1].platform, 'linux-arm64');
   assert.equal(f.controller.matchesArchitectureContext(value), false);
+  assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+  assert.equal(f.calls.some(([name]) => name === 'collection'), false);
+  assert.match(f.controller.getSnapshot().task.collectionWarning, /平台安装包/);
+});
+
+test('缺少有效平台包 ID 的旧缓存不下发采集资料', async () => {
+  for (const id of [undefined, ' ', 123]) {
+    const f = fixture();
+    const data = input();
+    data.manifest.platform_package_id = id;
+    await f.controller.start(data);
+    assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+    assert.equal(f.calls.some(([name]) => name === 'collection'), false);
+    assert.match(f.controller.getSnapshot().task.collectionWarning, /平台安装包/);
+  }
 });
 
 // 验证更新完成先恢复业务连接，且传入连接目标不包含 SSH 或 sudo 凭据。
@@ -148,13 +165,86 @@ test('更新成功后先自动重连再显示最终结果', { timeout: 5000 }, a
   assert.equal(f.controller.getSnapshot().task.stage, 'reconnecting');
   assert.equal(f.controller.getSnapshot().isRunning, true);
   assert.equal(f.controller.getSnapshot().resultOpen, false);
+  assert.equal(f.calls.some(([name]) => name === 'collection'), false);
   await assert.rejects(f.controller.start(input()), /已有下位机更新任务/);
   assert.deepEqual(f.calls.find(([name]) => name === 'reconnect')[1], { upload_account: 'user@host:22' });
   assert.ok(f.calls.findIndex(([name]) => name === 'reconnect') > f.calls.findIndex(([name]) => name === 'cleanup'));
   release(); await pending;
   assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+  assert.deepEqual(f.calls.filter(([name]) => name === 'collection').map(([, request]) => request),
+    [f.calls.find(([name]) => name === 'install')[1]]);
   assert.equal(f.controller.getSnapshot().task.runtimeRefreshError, null);
   assert.match(f.controller.getSnapshot().task.runtimeRefreshMessage, /已.*刷新/);
+});
+
+test('采集准备未确认或异常不影响下发结果，不能泄漏原文、自动重试或随重连重放', async () => {
+  for (const response of [false, '模拟敏感正文', new Error('模拟敏感正文 ssh-secret sudo-secret')]) {
+    let attempts = 0;
+    const f = fixture({ prepareCollection: async () => {
+      attempts++;
+      if (response instanceof Error) throw response;
+      return response;
+    } });
+    await f.controller.start(input());
+    const task = f.controller.getSnapshot().task;
+    assert.equal(task.stage, 'succeeded');
+    assert.equal(task.error, null);
+    assert.match(task.collectionWarning, /纵密采集资料.*未确认.*配置备份/);
+    assert.match(task.cleanupMessage, /已删除/);
+    assert.match(task.runtimeRefreshMessage, /已自动恢复连接/);
+    assert.doesNotMatch(JSON.stringify([task, f.calls.filter(([name]) => name === 'log')]), /模拟敏感正文|secret/);
+    await f.controller.retry('reconnect');
+    await f.controller.retry('reverify');
+    assert.equal(attempts, 1);
+    assert.equal(f.controller.getSnapshot().task.collectionWarning, undefined);
+  }
+});
+
+test('同一构建主动下发仅为原目标准备采集资料，新任务独立处理', async () => {
+  const f = fixture({ queryRuntime: async () => ({ exists: true, running: true, image_id: expected }) });
+  const data = input();
+  const first = f.controller.start(data);
+  data.connection.upload_account = 'another@host:22';
+  await first;
+  await f.controller.start(data);
+  assert.deepEqual(f.calls.filter(([name]) => name === 'collection').map(([, request]) => request),
+    [input(), data].map(value => ({ ...value.connection, package_name: 'package', expected_image_id: expected })));
+  assert.equal(f.calls.some(([name]) => ['install', 'cleanup', 'upload'].includes(name)), false);
+});
+
+test('同一任务再次执行安装也不能自动重复准备采集资料', async () => {
+  let queries = 0;
+  const f = fixture({ queryRuntime: async () => ({ exists: true, running: true, image_id: ++queries % 2 ? previous : expected }) });
+  await f.controller.start(input());
+  await f.controller.retry('reinstall');
+  assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+  assert.equal(f.calls.filter(([name]) => name === 'install').length, 2);
+  assert.equal(f.calls.filter(([name]) => name === 'collection').length, 1);
+});
+
+test('安装回执包名与原包不一致时禁止下发采集资料', async () => {
+  const f = fixture({ install: async () => ({
+    success: true, already_current: false, exit_code: 0, stdout: '', stderr: '',
+    command: 'install', remote_path: '/home/user/other', package_name: 'other',
+  }) });
+  await f.controller.start(input());
+  assert.equal(f.calls.some(([name]) => name === 'collection'), false);
+});
+
+test('准备采集资料期间仍占用部署任务，避免切换目标或重复提交', { timeout: 5000 }, async () => {
+  let release;
+  let reached;
+  const gate = new Promise(resolve => { release = resolve; });
+  const preparing = new Promise(resolve => { reached = resolve; });
+  const f = fixture({ prepareCollection: async () => { reached(); await gate; return true; } });
+  const pending = f.controller.start(input());
+  await preparing;
+  assert.equal(f.controller.getSnapshot().task.stage, 'preparing_collection');
+  assert.equal(f.controller.getSnapshot().isRunning, true);
+  await assert.rejects(f.controller.start(input()), /已有下位机更新任务/);
+  release();
+  await pending;
+  assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
 });
 
 // 验证短暂重连故障自动重试，耗尽后仍保留更新成功，并允许单独恢复连接。
@@ -230,6 +320,7 @@ test('更新未确认成功时不执行成功后的业务重连', async () => {
     const f = fixture(overrides);
     await f.controller.start(input());
     assert.equal(f.calls.some(([name]) => name === 'reconnect'), false);
+    assert.equal(f.calls.some(([name]) => name === 'collection'), false);
     await assert.rejects(f.controller.retry('reconnect'), /确认更新成功/);
   }
 });
@@ -484,6 +575,7 @@ test('镜像不一致和六次查询失败均保留历史包', async () => {
   await mismatch.controller.start(input());
   assert.equal(mismatch.controller.getSnapshot().task.stage, 'image_mismatch');
   assert.equal(mismatch.calls.some(([name]) => name === 'cleanup'), false);
+  assert.equal(mismatch.calls.some(([name]) => name === 'collection'), false);
   let count = 0;
   const failed = fixture({ queryRuntime: async () => { count += 1; if (count > 1) throw new Error('容器未恢复'); return { exists: true, running: true, image_id: previous, container_name: 'mskdsp' }; } });
   await failed.controller.start(input());
@@ -491,6 +583,18 @@ test('镜像不一致和六次查询失败均保留历史包', async () => {
   assert.equal(failed.controller.getSnapshot().task.stage, 'verify_failed');
   assert.deepEqual(failed.calls.filter(([name]) => name === 'sleep').map(([, duration]) => duration), [5000, 3000, 3000, 3000, 3000, 3000]);
   assert.equal(failed.calls.some(([name]) => name === 'cleanup'), false);
+  assert.equal(failed.calls.some(([name]) => name === 'collection'), false);
+});
+
+test('仅重新确认先前未确认的运行镜像不触发采集资料写入', async () => {
+  let image = previous;
+  const f = fixture({ queryRuntime: async () => ({ exists: true, running: true, image_id: image }) });
+  await f.controller.start(input());
+  assert.equal(f.controller.getSnapshot().task.stage, 'image_mismatch');
+  image = expected;
+  await f.controller.retry('reverify');
+  assert.equal(f.controller.getSnapshot().task.stage, 'succeeded');
+  assert.equal(f.calls.some(([name]) => name === 'collection'), false);
 });
 
 // 验证清理失败不改变升级成功，重新确认时只执行验证和清理。

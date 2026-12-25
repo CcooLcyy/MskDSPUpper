@@ -48,6 +48,8 @@ function createApplicationController(): LowerUpdateDeploymentController {
     upload: api.uploadLowerUpdatePackage,
     install: api.installLowerUpdatePackage,
     cleanup: api.cleanupLowerUpdatePackages,
+    // 按调用时的工作区分发，防止部署期间切到离线后仍写入设备。
+    prepareCollection: (request) => api.prepareLowerBackupCollection(request),
     reconnectRuntime: async (request) => {
       const refreshed = await api.reconnectLowerUpdateRuntime(request);
       if (refreshed) notifyManagerRuntimeRefreshed();

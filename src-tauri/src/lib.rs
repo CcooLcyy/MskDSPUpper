@@ -308,6 +308,7 @@ pub fn run() {
                 commands::lower_update_task::close_lower_update_task,
                 commands::lower_update_task::get_lower_update_task,
                 commands::lower_update::cleanup_lower_update_packages,
+                commands::lower_update::collection::prepare_lower_backup_collection,
                 commands::lower_update::deploy_vertical_security_script,
                 commands::lower_update::get_vertical_security_status,
                 commands::lower_update::get_vertical_security_network,
