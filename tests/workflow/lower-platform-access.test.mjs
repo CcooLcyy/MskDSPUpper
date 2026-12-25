@@ -103,6 +103,59 @@ test('设备接入状态读取失败时不再确认上一次的身份，恢复�
 const preset = () => ({ interface_name: 'eth0.102', gateway: '192.168.2.1', dns_servers: [] });
 const legacyNetwork = () => ({ interface_name: 'eth0.105', gateway: '192.168.5.1', dns_servers: ['8.8.8.8'] });
 
+test('仅保存平台参数时保留网络，出口不可用也能备案且刷新不会撤销保存回执', async () => {
+  for (const device_architecture of ['arm64', 'x64']) {
+    let current = status({ device_architecture, enabled: false, device_id: '', token_configured: false,
+      network_config: legacyNetwork(), network_applied: false, network_error: '普通出口不可用' });
+    let request;
+    const controller = createPlatformAccessController({
+      read: async () => current,
+      save: async value => {
+        request = value;
+        current = { ...current, enabled: true, device_id: value.device_id, token_configured: true, revision: '9007199254740994' };
+        return current;
+      },
+    });
+    await controller.read();
+    controller.update({ enabled: true, device_id: 'registered', device_token: 'once-only' });
+    await controller.save('platform');
+    assert.equal('network_config' in request, false);
+    assert.equal(request.expected_revision, '9007199254740993');
+    assert.equal(request.device_id, 'registered');
+    assert.equal(request.device_token, 'once-only');
+    assert.equal(controller.getSnapshot().form.device_token, '');
+    assert.equal(controller.getSnapshot().savedWithNetwork, false);
+    await controller.refreshRuntime();
+    assert.equal(controller.getSnapshot().saved, true);
+    assert.deepEqual(controller.getSnapshot().status.network_config, legacyNetwork());
+  }
+});
+
+test('仅保存平台参数仍核验设备身份、令牌状态、修订和当前连接', async () => {
+  const initial = status({ network_config: preset() });
+  for (const patch of [{ device_id: 'other' }, { token_configured: false }, { enabled: false },
+    { revision: '9007199254740992' }, { ssh_port: 2222 }, { ssh_enabled: false }, { platform_target: 'other:50000' },
+    { network_config: legacyNetwork() },
+    { manager_address: 'other:17000' }, { connection_generation: '5' }, { device_architecture: 'x64' }]) {
+    const controller = createPlatformAccessController({ read: async () => initial, save: async () => ({ ...initial, ...patch }) });
+    await controller.read();
+    await controller.save('platform');
+    assert.equal(controller.getSnapshot().saved, false);
+    assert.equal(controller.getSnapshot().needsReload, true);
+  }
+  assert.throws(() => platformAccessRequest(initial, form({ device_id: 'new-id' }), 'platform'), /新令牌/);
+  const controller = createPlatformAccessController({
+    read: async () => initial,
+    save: async request => ({ ...initial, device_id: request.device_id }),
+  });
+  await controller.read();
+  await controller.save('platform');
+  assert.equal(controller.getSnapshot().saved, true, '重复保存相同配置可以沿用原修订');
+  controller.update({ device_id: 'new-id', device_token: 'fixture' });
+  await controller.save('platform');
+  assert.equal(controller.getSnapshot().needsReload, true, '变更身份却仍回读旧修订时不能宣布成功');
+});
+
 test('supported devices always submit the fixed 102 preset with existing DNS regardless of prior config', () => {
   for (const previous of [legacyNetwork(), { interface_name: '', gateway: '', dns_servers: [] }, preset()]) {
     const request = platformAccessRequest(status({ network_config: previous }), form({ enabled: false }));

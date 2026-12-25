@@ -1,4 +1,5 @@
 pub mod commands;
+mod field_relay;
 pub mod grpc;
 pub mod logging;
 pub mod login_gate;
@@ -54,6 +55,11 @@ pub fn run() {
     }
     let app_state = AppState::new("127.0.0.1:17000".to_string(), runtime_paths);
     let gate_auth = app_state.platform_auth.clone();
+    let relay_monitor = field_relay::run_monitor(
+        app_state.field_relay.clone(),
+        app_state.conn_manager.clone(),
+        app_state.platform_auth.clone(),
+    );
     let backup_monitor = commands::config_backup::run_monitor(
         app_state.backups.clone(),
         app_state.conn_manager.clone(),
@@ -72,6 +78,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .setup(move |_| {
+            tauri::async_runtime::spawn(relay_monitor);
             tauri::async_runtime::spawn(backup_monitor);
             tauri::async_runtime::spawn(frame_monitor);
             let cache_root = startup_cache_root.clone();
@@ -121,6 +128,8 @@ pub fn run() {
                 commands::lower_update_reconnect::reconnect_lower_update_runtime,
                 commands::platform_access::get_lower_platform_access_config,
                 commands::platform_access::set_lower_platform_access_config,
+                field_relay::set_field_relay_monitor,
+                field_relay::get_field_relay_status,
                 commands::config_backup::set_config_backup_monitor,
                 commands::config_backup::get_config_backup_target,
                 commands::config_backup::list_config_backups,
@@ -346,6 +355,7 @@ pub fn run() {
         if matches!(event, tauri::RunEvent::Exit) {
             use tauri::Manager;
             let state = handle.state::<AppState>();
+            state.field_relay.enable(None);
             tauri::async_runtime::block_on(state.platform_auth.shutdown());
             tracing::info!("上位机进程退出");
         }

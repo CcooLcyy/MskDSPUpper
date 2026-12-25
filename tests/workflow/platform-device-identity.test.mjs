@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { matchesPlatformDevice, platformDeviceLabel, sameDevicePlatform } from '../../src/utils/platform-device-identity.ts';
+import { matchesPlatformDevice, platformDeviceLabel, remoteAccessSource, sameDevicePlatform } from '../../src/utils/platform-device-identity.ts';
 
 const device = { device_id: 'device-A-001', display_name: '测试一站', device_sn: '00042-X' };
+
+test('远程来源由平台当前在线记录决定，兼容旧设备列表，离线时不显示历史来源', () => {
+  assert.equal(remoteAccessSource({ online: true }), '远程模块');
+  assert.equal(remoteAccessSource({ online: true, via_relay: false }), '远程模块');
+  assert.equal(remoteAccessSource({ online: true, via_relay: true }), '上位机中继');
+  assert.equal(remoteAccessSource({ online: false, via_relay: true }), '离线');
+});
 
 test('名称与铭牌编号一起显示，保留前导零并兼容旧版目录', () => {
   assert.equal(platformDeviceLabel(device), '测试一站 · 00042-X');

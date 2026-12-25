@@ -47,6 +47,7 @@ fn fixed_device_never_falls_back_to_another_available_ssh_device() {
         allow_ssh,
         services: vec!["ssh".into()],
         device_sn: String::new(),
+        via_relay: false,
         agent_version: "test".into(),
     };
     let devices = vec![
@@ -76,6 +77,7 @@ async fn vertical_security_deploy_requires_the_active_module_ops_target() {
         allow_ssh: true,
         services: vec!["ssh".into()],
         device_sn: String::new(),
+        via_relay: false,
         agent_version: "test".into(),
     };
     let selected = RemoteConnection::new(device, auth.clone()).unwrap();
@@ -136,6 +138,7 @@ async fn invalidated_remote_connection_is_rejected_before_ssh_dial() {
         allow_ssh: true,
         services: vec!["ssh".into()],
         device_sn: String::new(),
+        via_relay: false,
         agent_version: "test".into(),
     };
     let connection = RemoteConnection::new(device, auth).unwrap();
@@ -166,7 +169,7 @@ fn ssh_protocol_errors_are_recorded_as_permanent_before_tunnel_classification() 
 #[test]
 fn offline_device_is_retryable_only_with_existing_ssh_authorization() {
     for allow_ssh in [true, false] {
-        let device = remote_access::RemoteDevice { device_id:"original".into(), device_sn: String::new(), display_name:"原设备".into(), online:false, allow_grpc:true, allow_ssh, services:vec!["ssh".into()], agent_version:"test".into() };
+        let device = remote_access::RemoteDevice { device_id:"original".into(), device_sn: String::new(), display_name:"原设备".into(), online:false, allow_grpc:true, allow_ssh, services:vec!["ssh".into()], via_relay:false, agent_version:"test".into() };
         let error = match authorized_update_device(vec![device], "original") { Err(error) => error, Ok(_) => panic!("离线设备必须等待或拒绝") };
         assert_eq!(error.contains(remote_access::UPDATE_TUNNEL_INTERRUPTED), allow_ssh);
     }

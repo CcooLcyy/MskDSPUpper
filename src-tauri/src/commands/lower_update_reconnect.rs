@@ -81,6 +81,7 @@ pub async fn reconnect_lower_update_runtime(
         super::iec104_monitor_session::runtime_ready(&state, refreshed);
         if !state.conn_manager.is_remote() {
             state.backups.ready(refreshed);
+            state.field_relay.ready(&state.conn_manager, refreshed);
         }
     }
     match &result {
@@ -143,6 +144,7 @@ mod tests {
                 allow_ssh: true,
                 services: vec![],
                 device_sn: String::new(),
+                via_relay: false,
                 agent_version: "test".into(),
             },
             auth,

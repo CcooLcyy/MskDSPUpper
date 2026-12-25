@@ -36,6 +36,7 @@ import {createRoot} from 'react-dom/client';
 import {MemoryRouter} from 'react-router-dom';
 import ModuleOps from ${JSON.stringify('/@fs/' + component)};
 import {ConfigBackupMonitor} from ${JSON.stringify('/@fs/' + root + '/src/components/remote/ConfigBackupMonitor.tsx')};
+import {FieldRelayMonitor} from ${JSON.stringify('/@fs/' + root + '/src/components/remote/FieldRelayMonitor.tsx')};
 import {Iec104FrameMonitorSession} from ${JSON.stringify('/@fs/' + root + '/src/components/remote/Iec104FrameMonitorSession.tsx')};
 import {AppModeContext} from ${JSON.stringify('/@fs/' + root + '/src/offline/app-mode-context.ts')};
 import {PlatformAuthContext} from ${JSON.stringify('/@fs/' + root + '/src/auth/platform-auth-context.ts')};
@@ -50,6 +51,7 @@ function Fixture(){
   const platformAuth = { snapshot: { phase: 'authenticated', owner, endingSession, settings: { grpc_endpoint: endpoint }, status: {username:owner, connection_state:'online', expires_at:expires} } };
   return <PlatformAuthContext.Provider value={platformAuth as any}><AppModeContext.Provider value={{...context,mode} as any}>
     <ConfigBackupMonitor />
+    <FieldRelayMonitor />
     <Iec104FrameMonitorSession />
     <button onClick={()=>setShown(false)}>卸载测试页面</button>
     <button onClick={()=>setMode('offline')}>测试进入离线工作区</button>
@@ -92,6 +94,7 @@ try {
     const state = window.__moduleOpsMock = {
       mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false, directId: '',
       lookups: [], replies: [], backupQueries: [], deviceQueries: [], frameSwitches: [],
+      relaySwitches: [], relayState: 'relaying', platformWrites: [], revision: 1,
       coverage: { schema_version: 2, address_state: 'ready', device_state: 'ready' },
       devices: [
         { device_id: 'fixture-device', display_name: '测试远程设备', device_sn: '00042-X', online: true, allow_grpc: true, allow_ssh: false, services: ['ModuleManager'] },
@@ -114,6 +117,12 @@ try {
       invoke: async (command, args) => {
         state.calls.push(command);
         if (command === 'set_config_backup_monitor') state.monitor = args.enabled;
+        if (command === 'set_field_relay_monitor') state.relaySwitches.push(args.enabled);
+        if (command === 'get_field_relay_status') return {
+          state: state.directId ? state.relayState : 'unregistered', device_id: state.directId,
+          manager_address: state.addresses.at(-1), connection_generation: state.relayGeneration ?? '1', message: '',
+          config_revision: state.relayRevision ?? String(state.revision),
+        };
         if (command === 'set_iec104_frame_monitor_enabled') state.frameSwitches.push(args.enabled);
         if (command === 'remote_connection_status') return {
           remote: state.remote, device_id: state.remote ? state.selected : null, active: state.remote,
@@ -188,11 +197,21 @@ try {
           if (state.failDirectory) throw new Error('无设备列表权限');
           return state.devices;
         }
-        if (command === 'get_lower_platform_access_config') return {
-          device_id: state.directId, platform_target: '60.208.15.90:50000', enabled: true, online: false,
-          manager_address: state.addresses.at(-1), connection_generation: '1', revision: '1',
-          token_configured: true, ssh_enabled: true, ssh_port: 10022, last_error: '',
-        };
+        if (command === 'get_lower_platform_access_config' || command === 'set_lower_platform_access_config') {
+          if (command === 'set_lower_platform_access_config') {
+            state.platformWrites.push({ network: 'network_config' in args.request, id: args.request.device_id, enabled: args.request.enabled });
+            state.directId = args.request.device_id;
+            state.revision += 1;
+            if (args.request.network_config) state.network = args.request.network_config;
+          }
+          return {
+            device_id: state.directId, platform_target: '60.208.15.90:50000', enabled: Boolean(state.directId), online: false,
+            manager_address: state.addresses.at(-1), connection_generation: '1', revision: String(state.revision),
+            token_configured: Boolean(state.directId), ssh_enabled: true, ssh_port: 10022, last_error: '',
+            device_architecture: 'arm64', network_config: state.network ?? { interface_name: '', gateway: '', dns_servers: [] },
+            network_applied: Boolean(state.network),
+          };
+        }
         if (command === 'get_running_module_info') {
           if (state.mode === 'pending') return new Promise((resolve, reject) => state.pending.push({ resolve, reject, value: [info()] }));
           return [info()];
@@ -300,6 +319,34 @@ try {
 
   await open();
   const directSummary = page.locator('.device-platform-access-summary');
+  await directSummary.getByText('待备案或补充凭据', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '平台配置', exact: true }).click();
+  await page.getByRole('switch', { name: '启用设备平台接入', exact: true }).click();
+  await page.getByLabel('平台设备 ID', { exact: true }).fill('fixture-device');
+  await page.getByLabel('新设备令牌', { exact: true }).fill('fixture-only');
+  await page.getByRole('button', { name: '保存平台参数', exact: true }).click();
+  await page.getByText('平台参数已持久保存', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.platformWrites), [{ network: false, id: 'fixture-device', enabled: true }]);
+  await page.keyboard.press('Escape');
+  await directSummary.getByText('本机中继', { exact: true }).waitFor();
+  await page.evaluate(() => { window.__moduleOpsMock.relayGeneration = '0'; });
+  await directSummary.getByText('本机中继', { exact: true }).waitFor({ state: 'hidden' });
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { relayGeneration: '1', relayState: 'other_relay' }); });
+  await directSummary.getByText('其他电脑中继', { exact: true }).waitFor();
+  await page.evaluate(() => { window.__moduleOpsMock.relayRevision = '1'; });
+  await directSummary.getByText('其他电脑中继', { exact: true }).waitFor({ state: 'hidden' });
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { relayRevision: '2', relayState: 'direct' }); });
+  await directSummary.getByText('远程模块在线', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.platformWrites.length), 1);
+  await page.getByRole('button', { name: '平台配置', exact: true }).click();
+  await page.getByRole('button', { name: '保存并应用 684 出口', exact: true }).click();
+  await page.getByText('配置已持久保存并应用', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.network), {
+    interface_name: 'eth0.102', gateway: '192.168.2.1', dns_servers: [],
+  });
+  results.push('无模块备案仅保存身份，显示本机中继，拒绝旧连接状态，自动展示远程模块恢复');
+
+  await open();
   await directSummary.getByText('未配置设备 ID', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.includes('remote_list_devices')), false);
   await page.evaluate(() => { window.__moduleOpsMock.directId = 'fixture-offline'; });
@@ -335,6 +382,7 @@ try {
   results.push('直连切换账号丢弃旧授权列表，跨平台不查询他方目录');
 
   await open();
+  await page.evaluate(() => { window.__moduleOpsMock.devices[0].via_relay = true; });
   await page.getByText('平台远程', { exact: true }).click();
   await page.getByLabel('平台远程设备', { exact: true }).click();
   const search = page.locator('.module-ops-device-select input');
@@ -348,6 +396,7 @@ try {
   await page.waitForFunction(() => window.__moduleOpsMock.calls.includes('remote_select_device'));
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.selected), 'fixture-device');
   await page.locator('.module-ops-connection-actions').getByText(/测试远程设备 · 00042-X/).waitFor();
+  await page.locator('.module-ops-connection-actions').getByText(/上位机中继/).waitFor();
   results.push('按名称、铭牌编号和完整 ID 搜索，连接仍使用原设备 ID');
   await page.getByRole('button', { name: '配置备份', exact: true }).click();
   await drawer.getByText(/尚无首份备份/).first().waitFor();
@@ -669,16 +718,23 @@ try {
   await settle(true);
   assert.equal(await page.locator('.module-ops-page').count(), 0);
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.monitor), true);
+  const relaySwitches = () => page.evaluate(() => window.__moduleOpsMock.relaySwitches);
+  const beforeRelay = await relaySwitches();
+  assert.equal(beforeRelay.at(-1), true, '离开模块运维不应停止自动中继');
   await page.getByRole('button', { name: '测试更新登录期限' }).click();
   await page.evaluate(() => new Promise(requestAnimationFrame));
   assert.deepEqual(await frameSwitches(), beforeUnmount, '离开模块运维和刷新登录期限不应重建报文监看');
   await page.getByRole('button', { name: '测试进入离线工作区' }).click();
   await page.waitForFunction(() => window.__moduleOpsMock.monitor === false);
+  await page.waitForFunction(() => window.__moduleOpsMock.relaySwitches.at(-1) === false);
   await page.waitForFunction(() => window.__moduleOpsMock.frameSwitches.at(-1) === false);
   await page.getByRole('button', { name: '测试切回在线' }).click();
   await page.waitForFunction(() => window.__moduleOpsMock.frameSwitches.at(-1) === true);
+  await page.waitForFunction(() => window.__moduleOpsMock.relaySwitches.at(-1) === true);
   await page.getByRole('button', { name: '测试退出登录' }).click();
   await page.waitForFunction(() => window.__moduleOpsMock.frameSwitches.at(-1) === false);
+  await page.waitForFunction(() => window.__moduleOpsMock.relaySwitches.at(-1) === false);
+  assert.deepEqual((await relaySwitches()).slice(beforeRelay.length), [false, true, false]);
   assert.deepEqual((await frameSwitches()).slice(beforeUnmount.length), [false, true, false]);
   results.push('报文监看与页面无关，离线时关闭，切回在线恢复，退出登录再次关闭');
   assert.equal(await page.locator('.ant-message').count(), 0);

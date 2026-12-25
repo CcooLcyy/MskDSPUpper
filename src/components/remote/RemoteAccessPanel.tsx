@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { changeModuleOpsConnection } from '../../utils/module-ops-connection';
-import { deviceNumberLabel, matchesPlatformDevice, platformDeviceLabel } from '../../utils/platform-device-identity';
+import { deviceNumberLabel, matchesPlatformDevice, platformDeviceLabel, remoteAccessSource } from '../../utils/platform-device-identity';
 import RemoteReadState from '../RemoteReadState';
 import { usePlatformDevices } from './usePlatformDevices';
 
@@ -134,11 +134,12 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
               options={devices.map(d => ({
                 device: d,
                 value: d.device_id,
-                title: `${platformDeviceLabel(d)} · ID：${d.device_id} · ${d.online ? '在线' : '离线'}`,
+                title: `${platformDeviceLabel(d)} · ID：${d.device_id} · ${remoteAccessSource(d)}`,
                 label: <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                   <Badge status={d.online ? 'success' : 'error'} aria-label={d.online ? '在线' : '离线'} style={{ flexShrink: 0 }} />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.display_name.trim() || d.device_id}</span>
                   <span style={{ flexShrink: 0 }}>{deviceNumberLabel(d)}</span>
+                  <span style={{ flexShrink: 0, fontSize: 12 }}>{remoteAccessSource(d)}</span>
                 </span>,
               }))} />
             <Button disabled={busy} loading={list.loading} onClick={list.retry}>刷新设备</Button>
@@ -149,7 +150,8 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
         <Tag title={sameSession && status.device_id ? `设备 ID：${status.device_id}` : undefined}
           color={statusError || (status.remote && list.error) ? 'warning' : status.remote ? (remoteStatusValid ? 'blue' : 'red') : 'default'}>
           {statusError ? '连接状态未知' : !hasStatus || (desktop && status.session !== session) ? '正在确认连接方式' : status.remote
-            ? `当前：${currentLabel}${list.error ? '（设备状态未知）' : remoteStatusValid ? '' : '（离线或连接失效）'}`
+            ? `当前：${currentLabel}${list.error ? '（设备状态未知）' : !remoteStatusValid ? '（离线或连接失效）'
+              : connectedDevice ? ' · ' + remoteAccessSource(connectedDevice) : ''}`
             : '当前：直连'}
         </Tag>
         {actions}

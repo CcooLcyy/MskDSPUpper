@@ -219,6 +219,9 @@ pub async fn set_manager_addr(
     if reset_runtime && !address_changed {
         state.conn_manager.clear_runtime_cache();
     }
+    if reset_runtime {
+        state.field_relay.invalidate_old_runtime(&state.conn_manager);
+    }
     tracing::info!(
         manager_addr = %normalized_addr,
         address_changed,
@@ -260,6 +263,7 @@ pub async fn get_running_module_info(
     super::iec104_monitor_session::runtime_ready(&state, generation);
     if !state.conn_manager.is_remote() && generation == state.conn_manager.runtime_generation() {
         state.backups.ready(generation);
+        state.field_relay.ready(&state.conn_manager, generation);
     }
     let filtered = infos
         .into_iter()

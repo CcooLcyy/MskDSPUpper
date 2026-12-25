@@ -7,8 +7,14 @@ export interface PlatformDeviceIdentity {
 
 export interface PlatformDevice extends PlatformDeviceIdentity {
   online: boolean;
+  via_relay?: boolean;
   allow_grpc: boolean;
   allow_ssh: boolean;
+}
+
+export function remoteAccessSource(device: Pick<PlatformDevice, 'online' | 'via_relay'>): string {
+  if (!device.online) return '离线';
+  return device.via_relay ? '上位机中继' : '远程模块';
 }
 
 export function deviceNumberLabel(device: PlatformDeviceIdentity): string {

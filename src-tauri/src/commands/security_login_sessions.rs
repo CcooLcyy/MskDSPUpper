@@ -580,6 +580,7 @@ mod tests {
             allow_ssh: true,
             services: vec!["vertical-security".into()],
             device_sn: String::new(),
+            via_relay: false,
             agent_version: "fixture".into(),
         }, auth).unwrap();
         let bound_device = Arc::downgrade(&remote);

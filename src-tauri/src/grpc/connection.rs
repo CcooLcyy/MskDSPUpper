@@ -477,6 +477,7 @@ mod tests {
                 allow_ssh: true,
                 services: vec!["ModuleManager".into()],
                 device_sn: String::new(),
+                via_relay: false,
                 agent_version: "test".into(),
             },
             Arc::new(PlatformAuthManager::test_session(

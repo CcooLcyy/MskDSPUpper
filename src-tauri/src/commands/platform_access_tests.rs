@@ -163,6 +163,30 @@ fn request(status: &PlatformAccessDto) -> PlatformAccessWriteDto {
 }
 
 #[tokio::test]
+async fn identity_save_omits_network_even_when_arm_exit_is_unavailable() {
+    let (conn, manager, _server) = manager().await;
+    {
+        let mut state = manager.state.lock();
+        state.device_architecture = "arm64".into();
+        state.network_error = "普通出口不可用".into();
+        state.network_config = Some(service::OrdinaryNetworkConfig {
+            interface_name: "eth0.105".into(),
+            gateway: "192.168.5.1".into(),
+            dns_servers: vec![],
+        });
+    }
+    let mut update = request(&read(&conn).await.unwrap());
+    update.device_id = "registered".into();
+    update.device_token = "fixture".into();
+    let saved = write(&conn, update).await.unwrap();
+    assert_eq!(saved.device_id, "registered");
+    assert!(saved.enabled && saved.token_configured);
+    assert!(!saved.network_applied);
+    assert_eq!(saved.network_config.unwrap().gateway, "192.168.5.1");
+    assert!(manager.requests.lock()[0].network_config.is_none());
+}
+
+#[tokio::test]
 async fn real_manager_rpc_preserves_empty_token_and_exact_revision_without_secret_readback() {
     let (conn, manager, _server) = manager().await;
     let status = read(&conn).await.unwrap();
@@ -237,6 +261,7 @@ async fn remote_mode_is_rejected_without_contacting_lower_manager() {
             allow_ssh: false,
             services: vec!["ModuleManager".into()],
             device_sn: String::new(),
+            via_relay: false,
             agent_version: "test".into(),
         },
         auth,

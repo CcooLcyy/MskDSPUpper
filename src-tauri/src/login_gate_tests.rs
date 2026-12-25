@@ -58,6 +58,8 @@ fn native_ipc_rejects_configuration_before_login_and_after_revocation() {
         "set_config_backup_monitor",
         "set_iec104_frame_monitor_enabled",
         "iec104_read_frame_history",
+        "set_field_relay_monitor",
+        "get_field_relay_status",
         "list_config_backups",
         "list_config_backup_devices",
         "get_config_backup_target",

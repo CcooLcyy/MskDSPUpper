@@ -385,6 +385,7 @@ async fn security_login_flow_activation_revokes_inflight_import() {
                     allow_ssh: true,
                     services: vec!["vertical-security".into()],
                     device_sn: String::new(),
+                    via_relay: false,
                     agent_version: "fixture".into(),
                 },
                 auth,

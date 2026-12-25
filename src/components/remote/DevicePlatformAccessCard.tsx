@@ -6,6 +6,7 @@ import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { useCapability } from '../../offline/use-capability';
 import { platformDeviceLabel, sameDevicePlatform } from '../../utils/platform-device-identity';
 import { usePlatformDevices } from './usePlatformDevices';
+import { useFieldRelayStatus } from './useFieldRelayStatus';
 import { createPlatformAccessController, FACTORY_PLATFORM_TARGET, isOrdinaryNetworkApplied, normalizeDeviceArchitecture, ordinaryNetworkPreset, type PlatformAccessRequest, type PlatformAccessStatus } from '../../utils/lower-platform-access';
 import './DevicePlatformAccessCard.css';
 
@@ -37,6 +38,8 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
   const [controller] = useState(() => createPlatformAccessController(api));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   const { form, status } = state;
+  const current = desktop && ready && canRead && state.statusCurrent ? status : null;
+  const relay = useFieldRelayStatus(current, connectionKey);
   const disabled = !desktop || !ready || !canRead || !canWrite || !status || state.loading || state.saving || state.needsReload;
   const connectionStatus = !status ? '未读取' : !status.enabled ? '未启用' : status.online ? '在线' : status.last_error ? '连接异常' : '正在连接';
   const connectionColor = status?.online ? 'green' : status?.enabled ? 'orange' : 'default';
@@ -44,6 +47,10 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
   const fixedNetwork = ordinaryNetworkPreset();
   const architecture = normalizeDeviceArchitecture(status?.device_architecture);
   const networkApplied = isOrdinaryNetworkApplied(status);
+  const networkLabel = !status ? '未读取' : !networkSupported ? '当前下位机不支持' : !architecture ? '仅保存平台参数'
+    : networkApplied ? '已应用' : architecture === 'arm64' && !status.network_config?.interface_name ? '未配置 684 出口' : '待应用';
+  const notice = state.error ? `配置操作：${state.error}` : relay?.note
+    || (!relay?.online && current?.last_error ? `下位机主动接入：${current.last_error}` : '');
   const architectureLabel = !status ? '未读取' : architecture === 'arm64' ? 'ARM64（DSP 设备）'
     : architecture === 'x64' ? 'x64（测试环境）' : status.device_architecture ? `${status.device_architecture}（未知架构）` : '未报告架构';
 
@@ -65,17 +72,18 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
       <div className="device-platform-access-summary-row">
         <Space size={8} wrap>
           <Typography.Text strong>平台接入</Typography.Text>
-          {ready && status && state.statusCurrent && <DirectDeviceIdentity status={status} connectionKey={connectionKey} />}
-          <Typography.Text type="secondary">{status ? status.enabled ? '已启用' : '已停用' : '启用状态未读取'}</Typography.Text>
-          <Tag color={connectionColor}>{connectionStatus}</Tag>
+          {current && <DirectDeviceIdentity status={current} connectionKey={connectionKey} />}
+          <Typography.Text type="secondary">{current ? current.enabled ? '已启用' : '已停用' : '启用状态未读取'}</Typography.Text>
+          {relay ? <Tag color={relay.color}>{relay.label}</Tag>
+            : <Tag color={current ? connectionColor : 'default'}>{current ? `下位机主动接入 · ${connectionStatus}` : '远程状态未读取'}</Tag>}
         </Space>
         <Button icon={<SettingOutlined />} onClick={openConfiguration}>平台配置</Button>
       </div>
-      {(state.error || status?.last_error) && <Typography.Paragraph
+      {notice && <Typography.Paragraph
         className="device-platform-access-summary-error"
         type={state.error ? 'danger' : 'warning'}
         ellipsis={{ rows: 1, tooltip: true }}
-      >{state.error ? `配置操作：${state.error}` : `平台连接：${status?.last_error}`}</Typography.Paragraph>}
+      >{notice}</Typography.Paragraph>}
     </Card>
     <Drawer
       title="设备平台接入配置"
@@ -85,28 +93,33 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
       rootClassName="device-platform-access-drawer"
       destroyOnHidden={false}
       footer={<div className="device-platform-access-footer">
-        <Typography.Text type="secondary">配置保存在下位机，保存后立即生效。</Typography.Text>
+        <Typography.Text type="secondary">仅保存平台参数会保留下位机现有网络。配置断电后保留。</Typography.Text>
         <Space wrap>
           <Button loading={state.loading} disabled={!desktop || !ready || !canRead || state.saving} onClick={() => void controller.read()}>重新读取</Button>
-          <Button type="primary" loading={state.saving} disabled={disabled} onClick={() => void controller.save()}>保存并应用</Button>
+          {architecture && networkSupported && <Button disabled={disabled} onClick={() => void controller.save('platform-and-network')}>
+            {architecture === 'arm64' ? '保存并应用 684 出口' : '保存并使用系统网络'}
+          </Button>}
+          <Button type="primary" loading={state.saving} disabled={disabled} onClick={() => void controller.save('platform')}>保存平台参数</Button>
         </Space>
       </div>}
     >
       <Typography.Paragraph type="secondary">
-        出厂前通过直连保存。配置在断电、重启及软件升级后自动保留，下位机会重新接入平台，无需重建容器。
+        请先在平台备案并授权，填入设备 ID 和令牌，启用平台接入。远程模块离线时，已登录且直连设备的上位机会自动中继。模块恢复后自动切回。
       </Typography.Paragraph>
       {!desktop || !canRead ? <Alert type="info" title="请通过桌面上位机直连设备后配置平台接入" showIcon /> : <>
         <Descriptions size="small" column={1} className="device-platform-access-details">
           <Descriptions.Item label="平台地址">{FACTORY_PLATFORM_TARGET}</Descriptions.Item>
           <Descriptions.Item label="当前现场设备">{status?.manager_address ?? '请先连接并读取配置'}</Descriptions.Item>
           <Descriptions.Item label="设备架构">{architectureLabel}</Descriptions.Item>
-          <Descriptions.Item label="平台连接状态"><Tag color={connectionColor}>{connectionStatus}</Tag></Descriptions.Item>
+          <Descriptions.Item label="当前远程通路">{relay ? <Tag color={relay.color}>{relay.label}</Tag> : '暂未核实'}</Descriptions.Item>
+          <Descriptions.Item label="下位机主动接入">{current ? <Tag color={connectionColor}>{connectionStatus}</Tag> : '未读取'}</Descriptions.Item>
           <Descriptions.Item label="已有设备令牌">{status ? status.token_configured ? '已配置（不显示明文）' : '未配置' : '未读取'}</Descriptions.Item>
         </Descriptions>
         <div className="device-platform-access-messages">
           {state.error && <Alert type="error" title={state.error} showIcon />}
-          {state.saved && <Alert type="success" title={architecture && networkSupported ? '配置已持久保存并应用' : '平台参数已持久保存'} description="平台连接状态会持续刷新，是否连接成功请以当前状态为准。" showIcon />}
-          {status?.last_error && <Alert type="warning" title="平台连接异常" description={status.last_error} showIcon />}
+          {state.saved && <Alert type="success" title={state.savedWithNetwork ? '配置已持久保存并应用' : '平台参数已持久保存'} description="平台连接状态会持续刷新，是否连接成功请以当前状态为准。" showIcon />}
+          {relay?.note && <Alert type="info" title={relay.note} showIcon />}
+          {current?.last_error && <Alert type="warning" title="下位机主动接入异常" description={current.last_error} showIcon />}
           {status?.network_error && <Alert type="error" title="普通外网出口异常" description={status.network_error} showIcon />}
         </div>
         <Form layout="vertical" className="device-platform-access-form">
@@ -130,9 +143,9 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
           </Form.Item>
           <Typography.Title level={5} className="device-platform-access-section-title">设备普通外网出口</Typography.Title>
           <Typography.Paragraph type="secondary">
-            {architecture === 'arm64' ? '普通 IPv4 外网固定通过 102 口连接 684；关闭平台接入后仍有效。纵密业务网络由纵密页面独立维护。'
-              : architecture === 'x64' ? '测试环境沿用服务器现有网络；保存时清理本功能可能遗留的 DSP 出口配置。'
-                : '设备架构确认后才能自动配置普通外网出口。当前仅保存平台参数。'}
+            {architecture === 'arm64' ? '仅在使用 684 时选择“保存并应用 684 出口”。普通 IPv4 外网将通过 102 口连接 684，关闭平台接入后仍有效。纵密业务网络由纵密页面独立维护。'
+              : architecture === 'x64' ? '选择“保存并使用系统网络”将清理本功能可能遗留的 DSP 出口配置，沿用服务器现有网络。'
+                : '确认设备架构后才可配置普通外网出口。当前仅保存平台参数。'}
           </Typography.Paragraph>
           {status && !networkSupported && <Alert className="device-platform-access-network-notice" type="info" showIcon
             title="当前下位机不支持普通外网出口配置，请升级下位机。已有平台设置仍可保存。" />}
@@ -143,12 +156,10 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
             {architecture === 'arm64' && <Descriptions.Item label="固定 IPv4 网关">{fixedNetwork.gateway}</Descriptions.Item>}
             {architecture === 'x64' && <Descriptions.Item label="普通外网出口">使用服务器现有网络</Descriptions.Item>}
             <Descriptions.Item label="DNS">沿用设备已有 DNS</Descriptions.Item>
-            <Descriptions.Item label="普通出口状态">{!status ? '未读取' : !networkSupported ? '当前下位机不支持' : !architecture ? '仅保存平台参数' : networkApplied ? '已应用' : '待应用'}</Descriptions.Item>
+            <Descriptions.Item label="普通出口状态">{networkLabel}</Descriptions.Item>
             <Descriptions.Item label="设备当前源地址">{status?.network_source_address || '--'}</Descriptions.Item>
           </Descriptions>
-          <Typography.Paragraph type="secondary">{architecture && networkSupported
-            ? `点击下方“保存并应用”时自动${architecture === 'arm64' ? '应用固定出口' : '切换为服务器现有网络'}。已应用表示出口配置完成，外网是否可达仍需联调验证。`
-            : '点击下方“保存并应用”只保存平台参数。'}</Typography.Paragraph>
+          <Typography.Paragraph type="secondary">上位机中继使用电脑现有网络，无需改动下位机普通外网出口。</Typography.Paragraph>
           <Typography.Title level={5} className="device-platform-access-section-title">远程 SSH</Typography.Title>
           <Form.Item label="允许远程 SSH">
             <Switch checked={form.ssh_enabled} disabled={disabled} onChange={ssh_enabled => controller.update({ ssh_enabled })} aria-label="允许远程 SSH" />

@@ -13,7 +13,7 @@ use tauri::State;
 use tonic::Code;
 
 const PLATFORM_TARGET: &str = "60.208.15.90:50000";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Serialize)]

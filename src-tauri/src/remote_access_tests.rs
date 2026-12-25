@@ -238,7 +238,7 @@ async fn device_list_reconnects_once_for_transport_only() {
 #[tokio::test]
 async fn device_list_keeps_nameplate_separate_from_connection_identity() {
     let devices = vec![
-        Device { device_id: "field-a".into(), device_sn: "00042-X".into(), ..Default::default() },
+        Device { device_id: "field-a".into(), device_sn: "00042-X".into(), online: true, via_relay: true, ..Default::default() },
         Device { device_id: "field-b".into(), ..Default::default() },
     ];
     let (endpoint, _, _server) = platform_with_devices(0, devices).await;
@@ -246,8 +246,10 @@ async fn device_list_keeps_nameplate_separate_from_connection_identity() {
     let values = serde_json::to_value(list_devices(&auth).await.unwrap()).unwrap();
     assert_eq!(values[0]["device_id"], "field-a");
     assert_eq!(values[0]["device_sn"], "00042-X");
+    assert_eq!(values[0]["via_relay"], true);
     assert_eq!(values[1]["device_id"], "field-b");
     assert_eq!(values[1]["device_sn"], "");
+    assert_eq!(values[1]["via_relay"], false);
 }
 
 #[test]
@@ -285,6 +287,7 @@ pub(crate) fn device() -> RemoteDevice {
         allow_ssh: true,
         services: vec!["ModuleManager".into(), "ssh".into()],
         device_sn: String::new(),
+        via_relay: false,
         agent_version: "test".into(),
     }
 }
@@ -298,6 +301,7 @@ fn vertical_device(id: &str) -> Device {
         allow_ssh: true,
         services: vec!["ModuleManager".into(), "vertical-security".into()],
         device_sn: String::new(),
+        via_relay: false,
         agent_version: "test".into(),
     }
 }

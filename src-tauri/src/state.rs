@@ -9,6 +9,7 @@ pub struct AppState {
     pub settings_store: Arc<AppSettingsStore>,
     pub app_updates: Arc<crate::commands::app_update::AppUpdateStore>,
     pub platform_auth: Arc<crate::platform_auth::PlatformAuthManager>,
+    pub(crate) field_relay: Arc<crate::field_relay::FieldRelayMonitor>,
     pub(crate) backups: Arc<crate::commands::config_backup::BackupTasks>,
     pub remote_ssh: Arc<crate::commands::remote::RemoteSshManager>,
     pub security_login: Arc<crate::commands::security_login::SecurityLoginManager>,
@@ -23,6 +24,7 @@ impl AppState {
         ));
         Self {
             security_login: Arc::default(),
+            field_relay: Arc::default(),
             iec104_frames: Arc::default(),
             remote_ssh: Arc::new(crate::commands::remote::RemoteSshManager::new(
                 runtime_paths.data_dir().join("remote-ssh-hosts.json"),
