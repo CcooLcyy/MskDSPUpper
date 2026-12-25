@@ -12,6 +12,8 @@ use super::lower_update_runtime;
 pub(crate) mod collection;
 #[path = "lower_update_collection_transport.rs"]
 mod collection_transport;
+#[path = "lower_update_verified_collection.rs"]
+pub(super) mod verified_collection;
 #[path = "lower_update_delta.rs"]
 mod delta;
 #[path = "lower_update_vertical_security_network.rs"]

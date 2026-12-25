@@ -268,9 +268,9 @@ impl Job<'_> {
         if !valid_id(&status.device_id) || (!id.is_empty() && status.device_id != id) {
             return Err(CHANGED);
         }
-        if self.context.session.endpoint.trim_end_matches('/')
-            != format!("http://{}", status.platform_target)
-        {
+        if !crate::remote_access::same_device_platform(
+            &self.context.session.endpoint, &status.platform_target,
+        ) {
             return Err("登录平台与下位机接入平台不同，已停止备份");
         }
         if !valid_content(&status.sha256, status.byte_count, status.schema_version)

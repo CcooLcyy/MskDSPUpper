@@ -180,12 +180,18 @@ impl From<Device> for RemoteDevice {
 }
 
 fn validate_remote_endpoint(endpoint: &str) -> Result<()> {
-    let endpoint =
-        crate::platform_software::validate_endpoint(endpoint).map_err(|error| anyhow!(error))?;
-    if !endpoint.starts_with("http://") {
-        bail!("远程访问使用现有 HTTP gRPC 入口");
-    }
+    crate::platform_software::validate_endpoint(endpoint).map_err(|error| anyhow!(error))?;
     Ok(())
+}
+
+// 仅固定现场平台的 HTTPS 人员入口与原 DSP 入口等价，其他地址仍逐字匹配。
+pub(crate) const FIELD_TLS_ORIGIN: &str = "https://60.208.15.90";
+
+pub(crate) fn same_device_platform(endpoint: &str, target: &str) -> bool {
+    let origin = endpoint.trim_end_matches('/');
+    !target.is_empty() && (origin == format!("http://{target}")
+        || (target == "60.208.15.90:50000"
+            && matches!(origin, FIELD_TLS_ORIGIN | "https://60.208.15.90:443")))
 }
 
 pub(crate) async fn client(endpoint: &str) -> Result<RemoteAccessServiceClient<Channel>> {
@@ -195,11 +201,16 @@ pub(crate) async fn client(endpoint: &str) -> Result<RemoteAccessServiceClient<C
 pub(crate) async fn platform_channel(endpoint: &str) -> Result<Channel> {
     validate_remote_endpoint(endpoint)?;
     // 在上位机到平台这一段发 HTTP/2 PING。业务隧道本身不注入探测字节。
-    let endpoint_builder = Endpoint::from_shared(endpoint.to_string())?
+    let mut endpoint_builder = Endpoint::from_shared(endpoint.to_string())?
         .connect_timeout(Duration::from_secs(10))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(true);
+    if endpoint.starts_with("https://") {
+        endpoint_builder = endpoint_builder.tls_config(
+            tonic::transport::ClientTlsConfig::new().with_native_roots(),
+        )?;
+    }
     Ok(endpoint_builder.connect().await?)
 }
 pub(crate) fn authorized<T>(body: T, token: &str) -> Result<Request<T>> {

@@ -577,9 +577,25 @@ async fn security_login_flow_initializes_before_authenticated_and_closes_on_logo
     assert_eq!(response.device_version.as_deref(), Some("V1.1.fixture"));
     assert!(response.steps.iter().all(|step| step.state == "success"));
     assert!(response.challenge_id.is_none());
-    let id = response.session_id.unwrap();
+    assert!(vault::verified(&manager, &request(), &response));
+    let mut response = response;
+    response.steps[3].id = "authenticate";
+    assert!(!vault::verified(&manager, &request(), &response));
+    response.steps[3].id = "initialize";
+    response.legacy_compatibility = true;
+    assert!(!vault::verified(&manager, &request(), &response));
+    response.legacy_compatibility = false;
+    assert!(vault::verified(&manager, &request(), &response));
+    let ipc = serde_json::to_string(&response).unwrap();
+    assert!(!ipc.contains("verified_proof"));
+    assert!(!ipc.contains(response.verified_proof.as_ref().unwrap().as_str()));
+    let mut changed = request();
+    changed.role = 2;
+    assert!(!vault::verified(&manager, &changed, &response));
+    let id = response.session_id.clone().unwrap();
     assert!(manager.connection_active(&id));
     manager.close_session(&id).unwrap();
+    assert!(!vault::verified(&manager, &request(), &response));
     assert!(!manager.connection_active(&id));
     server.await.unwrap();
 }
@@ -605,6 +621,7 @@ async fn security_login_flow_failed_initialization_has_no_identity() {
     )
     .await;
     assert_eq!(response.code, "initialization_failed");
+    assert!(!vault::verified(&manager, &request(), &response));
     assert!(response.session_id.is_none());
     assert_eq!(response.steps[3].state, "failed");
     assert!(manager.inner.lock().connections.is_empty());

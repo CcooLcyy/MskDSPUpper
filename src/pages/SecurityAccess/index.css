@@ -13,6 +13,13 @@
 .security-login-fields label { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; font-size: 14px; }
 .security-login-fields .ant-select { width: 100%; }
 .security-login-role-hint { font: var(--dsp-caption); }
+.security-login-credentials { margin-top: 12px; display: grid; gap: 8px; }
+.security-login-credentials p { margin: 0; line-height: 18px; }
+.security-login-options, .security-login-credential-status { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.security-login-credential-status { font: var(--dsp-caption); color: var(--dsp-muted); }
+.security-login-credential-status span[role="status"] { flex: 1 1 200px; overflow-wrap: anywhere; }
+.security-login-workbench > .security-login-credential-status { margin-block: 8px 16px; }
+.security-login-options .ant-btn, .security-login-credential-status .ant-btn { padding-inline: 0; }
 .security-login-actions { margin-top: 16px; }
 .security-login-capability { margin: 12px 0 0; color: var(--dsp-muted); font: var(--dsp-caption); }
 .security-login-certificate { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--dsp-divider); }

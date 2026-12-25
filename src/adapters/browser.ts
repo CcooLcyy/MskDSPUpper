@@ -93,6 +93,10 @@ import type {
   VerticalSecurityAccessPathResult,
   VerticalSecurityLoginRequest,
   VerticalSecurityOneClickLoginRequest,
+  VerticalSecurityManualLoginRequest,
+  VerticalSecurityCredentialRequest,
+  VerticalSecurityCredentialResetRequest,
+  VerticalSecurityCredentialStatus,
   VerticalSecurityLoginResult,
   VerticalSecurityActivationFileKind,
   VerticalSecurityActivationExportRequest,
@@ -2271,6 +2275,18 @@ export const browserApi: typeof tauriApi = {
     device_version: null,
     steps: [],
   }),
+  loginVerticalSecurityManual: async (request: VerticalSecurityManualLoginRequest): Promise<VerticalSecurityLoginResult> => {
+    void request;
+    throw new Error('浏览器模式不能登录纵密装置，请使用桌面版上位机。');
+  },
+  getVerticalSecurityCredentialStatus: async (request: VerticalSecurityCredentialRequest): Promise<VerticalSecurityCredentialStatus> => {
+    void request;
+    return { state: 'unavailable', message: '浏览器模式无法读取纵密凭据状态。', binding: null, revision: null, device_id: null };
+  },
+  resetVerticalSecurityCredentials: async (request: VerticalSecurityCredentialResetRequest): Promise<VerticalSecurityCredentialStatus> => {
+    void request;
+    throw new Error('浏览器模式不能清除纵密绑定，请使用桌面版上位机。');
+  },
   loginVerticalSecurityOneClick: async (request: VerticalSecurityOneClickLoginRequest): Promise<VerticalSecurityLoginResult> => ({
     request_id: request.request_id,
     state: 'unsupported',

@@ -77,7 +77,8 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
-        .setup(move |_| {
+        .setup(move |app| {
+            tauri::async_runtime::spawn(commands::security_login::vault::monitor(app.handle().clone()));
             tauri::async_runtime::spawn(relay_monitor);
             tauri::async_runtime::spawn(backup_monitor);
             tauri::async_runtime::spawn(frame_monitor);
@@ -294,6 +295,9 @@ pub fn run() {
                 commands::security_login::configure_vertical_security_certificate_profile,
                 commands::security_login::login_vertical_security,
                 commands::security_login::login_vertical_security_one_click,
+                commands::security_login::login_vertical_security_manual,
+                commands::security_login::vault::get_vertical_security_credential_status,
+                commands::security_login::vault::reset_vertical_security_credentials,
                 commands::security_login::export_vertical_security_activation,
                 commands::security_login::import_vertical_security_activation,
                 commands::security_login::cancel_vertical_security_login,

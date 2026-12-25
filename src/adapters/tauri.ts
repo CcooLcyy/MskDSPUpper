@@ -88,6 +88,10 @@ import type {
   VerticalSecurityAccessPathResult,
   VerticalSecurityLoginRequest,
   VerticalSecurityOneClickLoginRequest,
+  VerticalSecurityManualLoginRequest,
+  VerticalSecurityCredentialRequest,
+  VerticalSecurityCredentialResetRequest,
+  VerticalSecurityCredentialStatus,
   VerticalSecurityLoginResult,
   VerticalSecurityActivationFileKind,
   VerticalSecurityActivationExportRequest,
@@ -317,6 +321,12 @@ export const api = {
     invoke<VerticalSecurityLoginResult>('login_vertical_security', { request }),
   loginVerticalSecurityOneClick: (request: VerticalSecurityOneClickLoginRequest) =>
     invoke<VerticalSecurityLoginResult>('login_vertical_security_one_click', { request }),
+  loginVerticalSecurityManual: (request: VerticalSecurityManualLoginRequest) =>
+    invoke<VerticalSecurityLoginResult>('login_vertical_security_manual', { request }),
+  getVerticalSecurityCredentialStatus: (request: VerticalSecurityCredentialRequest) =>
+    invoke<VerticalSecurityCredentialStatus>('get_vertical_security_credential_status', { request }),
+  resetVerticalSecurityCredentials: (request: VerticalSecurityCredentialResetRequest) =>
+    invoke<VerticalSecurityCredentialStatus>('reset_vertical_security_credentials', { request }),
   cancelVerticalSecurityLogin: (requestId: string) =>
     invoke<void>('cancel_vertical_security_login', { requestId }),
   exportVerticalSecurityActivation: (challengeId: string, request: VerticalSecurityActivationExportRequest) =>

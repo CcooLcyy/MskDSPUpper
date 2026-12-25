@@ -135,7 +135,7 @@ impl<'a> Exclusive<'a> {
             password: MANAGED_PASSWORD.into(),
         };
         // 只走普通登录的单次认证分支。默认凭据、改密、激活、账号切换均不在此流程执行。
-        let result = run_login_exclusive(state, request, false, &self.authentication).await?;
+        let result = run_login_exclusive(state, request, super::LoginPurpose::Restore, &self.authentication).await?;
         let mut session = Session {
             state,
             binding,

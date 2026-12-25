@@ -18,6 +18,10 @@ const auth = (request, changes = {}) => ({
 });
 const deferred = () => { let resolve; let reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const environments = new WeakSet();
+const bound = {
+  state: 'saved', message: '已同步本角色的登录凭据', device_id: 'dsp-a',
+  binding: '9007199254740993', revision: '9007199254740994.7',
+};
 
 // 执行真实页面处理器，只替换渲染、共享会话及设备边界；不连接真实设备。
 async function fixture(t, options = {}) {
@@ -36,15 +40,28 @@ async function fixture(t, options = {}) {
   let cursor = 0;
   let pendingEffects = [];
   const target = options.target ?? { mode: 'direct', connectionRevision: 0 };
-  let retained = auth({ request_id: 'retained', mode: target.mode, device_id: target.deviceId, role: options.role ?? 2 });
+  let retained = options.loggedOut ? null : auth({ request_id: 'retained', mode: target.mode, device_id: target.deviceId, role: options.role ?? 2 });
   const listeners = new Set();
   const calls = [];
   const api = {
-    getVerticalSecurityLoginCapabilities: async () => ({ direct_available: true, remote_available: true }),
+    getVerticalSecurityLoginCapabilities: async () => ({ direct_available: true, remote_available: true, password_change_available: true }),
     getVerticalSecurityCertificateProfile: async () => ({ configured: true, source: 'builtin' }),
     getVerticalSecurityLoginLocks: async () => options.locks ?? [],
     logoutVerticalSecurity: async id => { calls.push(['logout', id]); await options.logout?.(id); },
     loginVerticalSecurityOneClick: async request => { calls.push(['login', request]); return options.login ? options.login(request) : auth(request); },
+    loginVerticalSecurityManual: async ({ password, ...request }) => {
+      calls.push(['manual', request]);
+      return options.manual ? options.manual(request, password) : auth(request);
+    },
+    getVerticalSecurityCredentialStatus: async request => options.status ? options.status(request) : bound,
+    resetVerticalSecurityCredentials: async request => {
+      calls.push(['reset', request]);
+      return options.reset ? options.reset(request) : { ...bound, state: 'missing', message: '已清除原绑定', binding: null };
+    },
+    changeVerticalSecurityPassword: async ({ challenge_id, new_password }) => {
+      calls.push(['change', challenge_id]);
+      return options.change ? options.change(new_password) : { changed: true };
+    },
     cancelVerticalSecurityLogin: async id => { calls.push(['cancel', id]); },
     runVerticalSecurityAdmin: async request => {
       calls.push(['admin', request]);
@@ -72,7 +89,7 @@ async function fixture(t, options = {}) {
     useLayoutEffect(effect, deps) { react.useEffect(effect, deps); },
   };
   const element = (type, props) => ({ type, props: props ?? {} });
-  const widgets = Object.fromEntries(['Alert', 'Badge', 'Button', 'Card', 'Input', 'Select', 'Space', 'Tag'].map(name => [name, name]));
+  const widgets = Object.fromEntries(['Alert', 'Badge', 'Button', 'Card', 'Input', 'Modal', 'Select', 'Space', 'Tag'].map(name => [name, name]));
   widgets.Form = Object.assign('Form', { Item: 'FormItem' });
   widgets.Input = Object.assign('Input', { Password: 'InputPassword' });
   widgets.Space = Object.assign('Space', { Compact: 'SpaceCompact' });
@@ -105,6 +122,9 @@ async function fixture(t, options = {}) {
   const walk = node => Array.isArray(node) ? node.flatMap(walk) : node && typeof node === 'object' ? [node, ...walk(node.props?.children), ...walk(node.props?.extra)] : [];
   const nodes = () => walk(tree);
   const find = type => nodes().find(node => node.type === type);
+  const label = name => nodes().find(node => node.props['aria-label'] === name)?.props;
+  const button = name => nodes().find(node => node.type === 'Button' && [node.props.children].flat().includes(name))?.props;
+  const input = (name, value) => { label(name).onChange({ target: { value } }); render(); };
   const settle = async () => { await new Promise(setImmediate); render(); };
   t.after(() => {
     const previousWindow = globalThis.window;
@@ -114,10 +134,233 @@ async function fixture(t, options = {}) {
     finally { globalThis.window = previousWindow; globalThis.document = previousDocument; }
   });
   render(); await settle();
-  return { calls, render, nodes, find, settle, auth, session, retained: () => retained,
+  return { calls, render, nodes, find, settle, label, button, input, auth, session, retained: () => retained,
     unmount: () => { for (const effect of effects.values()) effect.cleanup?.(); effects.clear(); },
   };
 }
+
+const enterManual = (f, value = 'fixture-input') => {
+  f.button('手动输入密码').onClick(); f.render();
+  assert.equal(f.button('使用密码登录').disabled, true);
+  f.input('纵密密码', value);
+};
+
+test('凭据状态暂不可用时仍默认一键登录，直连请求不带密码、设备号或自动切号标记', async t => {
+  const f = await fixture(t, { loggedOut: true, status: () => { throw Error('fixture-only'); } });
+  assert.equal(f.label('纵密密码'), undefined);
+  assert.equal(f.button('登录纵密').disabled, false);
+  assert.equal(f.button('已更换纵密').disabled, true);
+  f.button('登录纵密').onClick(); await f.settle();
+  assert.deepEqual(f.calls.map(([name]) => name), ['login']);
+  assert.deepEqual(Object.keys(f.calls[0][1]).sort(), ['connection_revision', 'mode', 'request_id', 'role']);
+  assert.ok(f.retained());
+});
+
+test('手动登录仅提交一次，输入随角色、收起、提交和失败清空，错误不回显输入', async t => {
+  const pending = deferred();
+  let received = false;
+  const f = await fixture(t, { loggedOut: true, manual: (_request, value) => { received = value === 'fixture-input'; return pending.promise; } });
+  enterManual(f);
+  f.label('纵密登录角色').onChange(2); f.render();
+  assert.equal(f.label('纵密密码').value, '');
+  f.input('纵密密码', 'fixture-input');
+  f.button('返回一键登录').onClick(); f.render();
+  assert.equal(f.label('纵密密码'), undefined);
+  enterManual(f);
+  const submit = f.button('使用密码登录').onClick;
+  submit(); submit(); f.render();
+  assert.equal(received, true);
+  assert.equal(f.label('纵密密码').value, '');
+  assert.equal(f.calls[0][1].role, 2);
+  assert.deepEqual(Object.keys(f.calls[0][1]).sort(), ['connection_revision', 'mode', 'request_id', 'role']);
+  pending.reject(Error('fixture-input')); await f.settle();
+  assert.equal(f.nodes().some(node => String(node.props.title).includes('fixture-input')), false);
+  assert.equal(f.button('使用密码登录').disabled, true);
+  assert.equal(f.retained(), null);
+  assert.deepEqual(f.calls.map(([name]) => name), ['manual']);
+});
+
+test('手动登录绑定远程目标与连接版本，完整登录后才进入工作台，同步期间只刷新状态', async t => {
+  let refresh;
+  let synced = false;
+  const queries = [];
+  const target = { mode: 'remote', deviceId: 'dsp-a', connectionRevision: 7 };
+  const f = await fixture(t, { loggedOut: true, target, status: request => {
+    queries.push(request);
+    return synced ? bound : { ...bound, state: 'pending', message: '等待同步' };
+  } });
+  window.setInterval = callback => { refresh = callback; return 1; };
+  enterManual(f);
+  f.button('使用密码登录').onClick(); await f.settle(); await f.settle();
+  assert.ok(f.find('SecurityAdmin'));
+  assert.equal('password' in f.retained(), false);
+  assert.equal(f.button('已更换纵密'), undefined);
+  assert.equal(f.calls[0][1].device_id, target.deviceId);
+  assert.equal(f.calls[0][1].connection_revision, target.connectionRevision);
+  assert.ok(queries.length >= 2);
+  synced = true; await refresh(); await f.settle();
+  assert.ok(f.nodes().some(node => node.props.children === bound.message));
+  for (const query of queries) assert.deepEqual(query, { mode: 'remote', device_id: 'dsp-a', connection_revision: 7, role: 1 });
+  assert.deepEqual(f.calls.map(([name]) => name), ['manual']);
+  f.button('退出纵密登录').onClick(); await f.settle();
+  assert.ok(f.button('登录纵密'));
+  assert.equal(f.label('纵密密码'), undefined);
+});
+
+test('手动登录成功但无法核实平台版本时仍能操作，单独提示未记住本次密码', async t => {
+  const notice = '本次未记住密码，原记录保留。';
+  const f = await fixture(t, {
+    loggedOut: true, manual: request => auth(request, { credential_notice: notice }),
+  });
+  enterManual(f);
+  f.button('使用密码登录').onClick(); await f.settle();
+  assert.ok(f.find('SecurityAdmin'));
+  assert.ok(f.nodes().some(node => node.props.title === notice && node.props.type === 'warning'));
+  assert.equal('password' in f.retained(), false);
+  assert.deepEqual(f.calls.map(([name]) => name), ['manual']);
+});
+
+test('手动登录遇到锁定、初始化不完整或取消后迟到的结果，均不保留会话、不自动重试', async t => {
+  for (const outcome of ['locked', 'incomplete', 'cancelled']) {
+    const pending = deferred();
+    const f = await fixture(t, { loggedOut: true, manual: () => pending.promise });
+    enterManual(f); f.button('使用密码登录').onClick(); f.render();
+    if (outcome === 'cancelled') { f.button('取消登录').onClick(); await f.settle(); }
+    pending.resolve(auth(f.calls[0][1], outcome === 'locked'
+      ? { state: 'failed', code: 'account_locked', session_id: null, lock_seconds: 60 }
+      : outcome === 'incomplete' ? { steps: [] } : {}));
+    await f.settle();
+    assert.equal(f.retained(), null);
+    assert.equal(f.label('纵密密码').value, '');
+    assert.deepEqual(f.calls.map(([name]) => name), outcome === 'locked' ? ['manual'] : outcome === 'cancelled' ? ['manual', 'cancel', 'logout'] : ['manual', 'logout']);
+    if (outcome === 'locked') {
+      f.input('纵密密码', 'fixture-input');
+      assert.equal(f.button('使用密码登录').disabled, true);
+      f.button('返回一键登录').onClick(); f.render();
+      assert.equal(f.button('登录纵密').disabled, true);
+    }
+    f.unmount();
+  }
+});
+
+const changeRequired = (request, code) => auth(request, {
+  state: 'password_change_required', code, session_id: null, challenge_id: 'change-fixture',
+  steps: loginState.LOGIN_STAGES.map(stage => ({ ...stage, state: stage.id === 'initialize' ? 'pending' : 'success' })),
+});
+
+test('一键复用的密码过期时保留本次挑战，人工确认改密后切换手动输入且不自动登录', async t => {
+  const f = await fixture(t, { loggedOut: true, login: request => changeRequired(request, 'password_expired') });
+  f.button('登录纵密').onClick(); await f.settle();
+  assert.equal(f.find('Modal').props.okText, '确认修改密码');
+  assert.equal(f.retained(), null);
+  f.input('纵密新密码', 'Fixture-1');
+  f.input('确认纵密新密码', 'Fixture-1');
+  f.find('Modal').props.onOk(); await f.settle();
+  assert.deepEqual(f.calls.map(([name]) => name), ['login', 'change']);
+  assert.equal(f.label('纵密密码').value, '');
+  assert.equal(f.retained(), null);
+  f.unmount();
+});
+
+test('手动初始或过期密码须二次确认，修改后由用户重新输入登录，不自动复用旧输入', async t => {
+  for (const code of ['default_password', 'password_expired']) {
+    const f = await fixture(t, { loggedOut: true, manual: request => changeRequired(request, code) });
+    enterManual(f); f.button('使用密码登录').onClick(); await f.settle();
+    assert.equal(f.find('Modal').props.okText, '确认修改密码');
+    assert.equal(f.label('纵密密码').value, '');
+    assert.equal(f.retained(), null);
+    f.input('纵密新密码', 'Fixture-1');
+    f.input('确认纵密新密码', 'Fixture-2');
+    f.find('Modal').props.onOk(); f.render();
+    assert.deepEqual(f.calls.map(([name]) => name), ['manual']);
+    f.input('纵密新密码', 'Fixture-1');
+    f.input('确认纵密新密码', 'Fixture-1');
+    const confirm = f.find('Modal').props.onOk;
+    confirm(); confirm(); await f.settle();
+    assert.deepEqual(f.calls.slice(1), [['change', 'change-fixture']]);
+    assert.equal(f.find('Modal'), undefined);
+    assert.equal(f.label('纵密密码').value, '');
+    assert.ok(f.nodes().some(node => String(node.props.title).includes('新密码重新登录')));
+    f.unmount();
+  }
+});
+
+test('手动改密取消或切换连接时仅关闭挑战，激活成功也必须重新登录', async t => {
+  for (const outcome of ['cancel', 'switch', 'activate']) {
+    const f = await fixture(t, { loggedOut: true, manual: request => outcome !== 'activate' ? changeRequired(request, 'password_expired') : auth(request, {
+      state: 'activation_required', code: 'license_required', session_id: null, challenge_id: 'license-fixture',
+      activation_serial: 'fixture', username: null, role: null,
+      steps: loginState.LOGIN_STAGES.map(stage => ({ ...stage, state: ['connect', 'tls'].includes(stage.id) ? 'success' : 'pending' })),
+    }) });
+    enterManual(f); f.button('使用密码登录').onClick(); await f.settle();
+    if (outcome === 'activate') f.find('SecurityActivation').props.onActivated();
+    else {
+      f.input('纵密新密码', 'Fixture-1');
+      if (outcome === 'cancel') f.find('Modal').props.onCancel();
+      else f.render({ connectionRevision: 2 });
+    }
+    await f.settle();
+    assert.equal(f.find('Modal'), undefined);
+    assert.equal(f.find('SecurityActivation'), undefined);
+    assert.equal(f.retained(), null);
+    assert.deepEqual(f.calls.slice(1), outcome === 'activate' ? [] : [['cancel', 'change-fixture']]);
+    f.unmount();
+  }
+});
+
+test('改密结果不明时清空输入和临时连接，不展示异常原文或再次提交密码', async t => {
+  const f = await fixture(t, {
+    loggedOut: true, manual: request => changeRequired(request, 'default_password'),
+    change: () => { throw Error('fixture-transport-detail'); },
+  });
+  enterManual(f); f.button('使用密码登录').onClick(); await f.settle();
+  f.input('纵密新密码', 'Fixture-1'); f.input('确认纵密新密码', 'Fixture-1');
+  f.find('Modal').props.onOk(); await f.settle();
+  assert.equal(f.find('Modal'), undefined);
+  assert.equal(f.label('纵密密码').value, '');
+  assert.equal(f.retained(), null);
+  assert.deepEqual(f.calls.map(([name]) => name), ['manual', 'change', 'cancel']);
+  assert.ok(f.nodes().some(node => String(node.props.title).includes('未确认改密结果')));
+  assert.equal(f.nodes().some(node => String(node.props.title).includes('fixture-transport-detail')), false);
+});
+
+test('清除原绑定须明确确认，沿用已核对的目标、绑定与版本，不能重复提交', async t => {
+  const f = await fixture(t, { loggedOut: true });
+  enterManual(f);
+  f.button('已更换纵密').onClick(); f.render();
+  assert.equal(f.label('纵密密码').value, '');
+  assert.equal(f.button('使用密码登录').disabled, true);
+  f.find('Modal').props.onCancel(); f.render();
+  assert.deepEqual(f.calls, []);
+  f.button('已更换纵密').onClick(); f.render();
+  const dialog = f.find('Modal').props;
+  assert.equal(dialog.okText, '清除原绑定');
+  dialog.onOk(); dialog.onOk(); await f.settle();
+  assert.deepEqual(f.calls, [['reset', { mode: 'direct', connection_revision: 0, role: 1,
+    binding: bound.binding, revision: bound.revision, expected_device_id: bound.device_id }]]);
+  assert.equal(f.find('Modal'), undefined);
+});
+
+test('无可信目标或绑定时不可清除，角色与连接切换后拒绝迟到查询和旧确认', async t => {
+  for (const invalid of [
+    { binding: null }, { revision: '' }, { device_id: 'dsp-b' }, { state: 'unavailable' },
+    { state: 'pending' }, { state: 'unbound' }, { state: 'secure_channel_required' }, { state: 'unknown' },
+  ]) {
+    const f = await fixture(t, { loggedOut: true, target: { mode: 'remote', deviceId: 'dsp-a', connectionRevision: 1 }, status: () => ({ ...bound, ...invalid }) });
+    assert.equal(f.button('已更换纵密').disabled, true);
+    f.unmount();
+  }
+  const pending = deferred();
+  const f = await fixture(t, { loggedOut: true, status: request => request.role === 1 ? pending.promise : bound });
+  f.label('纵密登录角色').onChange(2); f.render(); await f.settle();
+  pending.resolve({ ...bound, binding: null }); await f.settle();
+  assert.equal(f.button('已更换纵密').disabled, false);
+  f.button('已更换纵密').onClick(); f.render();
+  const confirm = f.find('Modal').props.onOk;
+  f.render({ connectionRevision: 2 }); await f.settle(); confirm();
+  assert.equal(f.find('Modal'), undefined);
+  assert.deepEqual(f.calls, []);
+});
 
 test('四页完成回调前不切号；完成后依次退出操作员、认证管理员、发送一次重启并清理会话', async t => {
   const f = await fixture(t);
@@ -128,6 +371,7 @@ test('四页完成回调前不切号；完成后依次退出操作员、认证�
   assert.deepEqual(f.calls.map(call => call[0]), ['logout', 'login', 'admin', 'logout']);
   assert.equal(f.calls[0][1], 'secure-session');
   assert.equal(f.calls[1][1].role, 1);
+  assert.equal(f.calls[1][1].restart_after_login, true);
   assert.deepEqual(f.calls[2][1], { session_id: 'admin-session', action: 'reboot_device' });
   assert.equal(f.retained(), null);
   assert.equal(f.find('SecurityAdmin'), undefined);

@@ -45,6 +45,9 @@ mod builtin;
 #[path = "security_login_collection.rs"]
 pub(super) mod collection;
 
+#[path = "security_login_vault.rs"]
+pub(crate) mod vault;
+
 #[path = "security_login_sessions.rs"]
 mod sessions;
 
@@ -108,6 +111,40 @@ pub struct OneClickLoginRequest {
     device_id: Option<String>,
     connection_revision: u64,
     role: u8,
+    #[serde(default)]
+    restart_after_login: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualLoginRequest {
+    request_id: String,
+    mode: LoginMode,
+    device_id: Option<String>,
+    connection_revision: u64,
+    role: u8,
+    password: String,
+}
+
+impl Drop for ManualLoginRequest {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginPurpose {
+    Legacy,
+    Manual,
+    OneClick,
+    Restart,
+    Restore,
+}
+
+impl LoginPurpose {
+    fn remember(self) -> bool {
+        matches!(self, Self::Manual | Self::OneClick)
+    }
 }
 
 fn automatic_account(role: u8) -> Option<(&'static str, &'static str)> {
@@ -179,6 +216,11 @@ pub struct LoginStep {
 }
 #[derive(Serialize)]
 pub struct LoginResult {
+    // 仅 Rust 在完整会话建立后接收本次实际使用的认证值，绝不进入 IPC。
+    #[serde(skip)]
+    verified_proof: Option<Zeroizing<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_notice: Option<&'static str>,
     request_id: String,
     state: &'static str,
     code: &'static str,
@@ -201,6 +243,8 @@ pub struct LoginResult {
 impl LoginResult {
     fn new(request: &LoginRequest) -> Self {
         Self {
+            verified_proof: None,
+            credential_notice: None,
             request_id: request.request_id.clone(),
             state: "failed",
             code: "not_started",
@@ -271,6 +315,7 @@ struct LoginInner {
 }
 #[derive(Default)]
 pub struct SecurityLoginManager {
+    vault: vault::Queue,
     inner: Mutex<LoginInner>,
     // 完整认证流程独占，包括换密码、重连和手动认证入口。
     authentication: tokio::sync::Mutex<()>,
@@ -412,6 +457,20 @@ fn encode_login(
     input.extend_from_slice(username.as_bytes());
     input.extend_from_slice(password.as_bytes());
     let hash = Zeroizing::new(sm3_hex(&input));
+    encode_proof(username, &hash, role)
+}
+
+fn encode_proof(
+    username: &str,
+    hash: &str,
+    role: u8,
+) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    if !(1..=3).contains(&role) || username.is_empty() || username.len() > 32
+        || !username.is_ascii() || username.bytes().any(|b| b.is_ascii_control())
+        || !vault::valid_proof(hash)
+    {
+        return Err("纵密认证资料格式无效");
+    }
     let mut packet = Zeroizing::new(Vec::with_capacity(13 + username.len() + hash.len()));
     packet.extend_from_slice(&12_i32.to_be_bytes());
     packet.extend_from_slice(&(username.len() as i32).to_be_bytes());
@@ -923,7 +982,6 @@ where
             Err(message) => result.failure(2, "challenge_unavailable", message),
         }
     } else {
-        drop(credentials.old_digest);
         let info = match tokio::time::timeout(
             Duration::from_secs(12),
             protocol::initialize(&mut stream, &credentials.username, credentials.role),
@@ -957,6 +1015,7 @@ where
                 result.success_step(3, "已读取固定账号与版本资料，并确认当前账号角色");
                 result.state = "authenticated";
                 result.code = "authenticated";
+                result.verified_proof = Some(credentials.old_digest);
                 result.message = "已登录纵密装置，只读初始化完成".into();
                 result.username = Some(credentials.username);
                 result.role = Some(credentials.role);
@@ -1152,6 +1211,7 @@ async fn connect_and_authenticate(
     profile: Arc<LoadedProfile>,
     packet: Zeroizing<Vec<u8>>,
     credentials: AuthenticationContext,
+    reuse: Option<(&AppState, &LoginRequest, &vault::Plan)>,
 ) -> LoginResult {
     let account = AccountKey::from_result(&result, &credentials.username, credentials.remote.as_deref());
     if let Some(seconds) = manager.account_lock_seconds(&account) {
@@ -1192,6 +1252,11 @@ async fn connect_and_authenticate(
         phase = "authenticate",
         "纵密证书验证通过，开始单次身份认证"
     );
+    if let Some((state, request, plan)) = reuse {
+        if !plan.still_authorized(state, request).await {
+            return result.failure(2, "credential_changed", "设备、授权或凭据版本未确认，未发送已保存的密码");
+        }
+    }
     // TLS 建连可能耗时，发送凭据前再次核对单调时钟锁定记录。
     if let Some(seconds) = manager.account_lock_seconds(&account) {
         return lockout::locked_result(result, seconds);
@@ -1373,7 +1438,30 @@ pub async fn login_vertical_security(
     state: tauri::State<'_, AppState>,
     request: LoginRequest,
 ) -> Result<LoginResult, String> {
-    run_login(&state, request, false).await
+    run_login(&state, request, LoginPurpose::Legacy).await
+}
+
+#[tauri::command]
+pub async fn login_vertical_security_manual(
+    state: tauri::State<'_, AppState>,
+    mut request: ManualLoginRequest,
+) -> Result<LoginResult, String> {
+    let (username, _) = automatic_account(request.role)
+        .ok_or_else(|| "手动登录仅支持系统管理员和安全操作员".to_string())?;
+    run_login(
+        &state,
+        LoginRequest {
+            request_id: std::mem::take(&mut request.request_id),
+            mode: request.mode,
+            device_id: request.device_id.take(),
+            connection_revision: request.connection_revision,
+            username: username.into(),
+            password: std::mem::take(&mut request.password),
+            role: request.role,
+        },
+        LoginPurpose::Manual,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1394,7 +1482,7 @@ pub async fn login_vertical_security_one_click(
             password: password.into(),
             role: request.role,
         },
-        true,
+        if request.restart_after_login { LoginPurpose::Restart } else { LoginPurpose::OneClick },
     )
     .await
 }
@@ -1416,7 +1504,7 @@ impl Drop for LoginConnectionCleanup<'_> {
 async fn run_login(
     state: &AppState,
     request: LoginRequest,
-    automatic: bool,
+    purpose: LoginPurpose,
 ) -> Result<LoginResult, String> {
     let authentication = match state.security_login.authentication.try_lock() {
         Ok(guard) => guard,
@@ -1428,25 +1516,25 @@ async fn run_login(
             ));
         }
     };
-    run_login_exclusive(state, request, automatic, &authentication).await
+    run_login_exclusive(state, request, purpose, &authentication).await
 }
 
 // 多角色恢复在整个操作期间持有认证锁，复用手动登录的单次请求及账号锁定检查。
 async fn run_login_exclusive(
     state: &AppState,
     mut request: LoginRequest,
-    automatic: bool,
+    purpose: LoginPurpose,
     _authentication: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<LoginResult, String> {
     tracing::info!("开始独立纵密登录请求");
     let manager = &state.security_login;
     let mut result = LoginResult::new(&request);
-    let packet = match encode_login(&request.username, &request.password, request.role) {
+    let mut packet = match encode_login(&request.username, &request.password, request.role) {
         Ok(packet) => packet,
         Err(message) => return Ok(result.failure(2, "invalid_credentials", message)),
     };
-    let default_password = protocol::default_password(&request.username, &request.password);
-    let old_digest = protocol::password_digest(&request.username, &request.password);
+    let mut default_password = protocol::default_password(&request.username, &request.password);
+    let mut old_digest = protocol::password_digest(&request.username, &request.password);
     request.password.zeroize();
     let (cancellation, _guard) = match manager.begin(&request.request_id) {
         Ok(started) => started,
@@ -1489,6 +1577,25 @@ async fn run_login_exclusive(
             return Ok(result.failure(0, "remote_device_unavailable", message));
         }
         tracing::info!(device_id = %remote.device.device_id, "开始通过模块运维选中的 DSP 登录纵密装置");
+    }
+    let plan = tokio::select! { biased;
+        _ = wait_canceled(cancellation.clone()) => return Ok(cancelled),
+        _ = wait_target_change(target_changes.as_ref()) => return Ok(stale_target()),
+        plan = vault::prepare(state, &request, purpose) => match plan {
+            Ok(plan) => plan,
+            Err(message) => return Ok(result.failure(2, "credential_unavailable", message)),
+        }
+    };
+    // 记住的值与手动输入都只认证一次。拒绝后不再切回初始密码流程。
+    let reused = plan.as_ref().and_then(|item| item.reusable());
+    let automatic = matches!(purpose, LoginPurpose::OneClick | LoginPurpose::Restart) && reused.is_none();
+    if let Some(proof) = reused {
+        packet = match encode_proof(&request.username, proof, request.role) {
+            Ok(packet) => packet,
+            Err(message) => return Ok(result.failure(2, "invalid_credentials", message)),
+        };
+        old_digest = Zeroizing::new(proof.to_owned());
+        default_password = false;
     }
     let account = AccountKey::from_result(&result, &request.username, remote.as_deref());
     let _account_guard = match manager.begin_account_authentication(account) {
@@ -1555,7 +1662,7 @@ async fn run_login_exclusive(
                 None => std::future::pending().await,
             }
         } => Ok(remote_disconnected()),
-        response = async {
+        mut response = async {
             if automatic {
                 let (_, default) = automatic_account(request.role).expect("一键角色已校验");
                 run_automatic_login(manager, default, |password| {
@@ -1579,11 +1686,13 @@ async fn run_login_exclusive(
                             remote,
                             target_changes,
                         };
-                        connect_and_authenticate(manager, attempt_result, profile, packet, credentials).await
+                        connect_and_authenticate(manager, attempt_result, profile, packet, credentials, None).await
                     }
                 }).await
             } else {
-                connect_and_authenticate(manager, result, profile, packet, credentials).await
+                let reuse = plan.as_ref().filter(|item| item.reusable().is_some())
+                    .map(|item| (state, &request, item));
+                connect_and_authenticate(manager, result, profile, packet, credentials, reuse).await
             }
         } => {
             tracing::info!(code = response.code, state = response.state, "纵密登录尝试结束");
@@ -1594,6 +1703,22 @@ async fn run_login_exclusive(
             } else if remote.as_ref().is_some_and(|remote| !remote.active()) {
                 Ok(remote_disconnected())
             } else {
+                if purpose.remember() && response.state == "authenticated" {
+                    response.credential_notice = Some("登录成功，未能确认设备绑定或平台版本。本次未记住密码，原记录保留。");
+                }
+                if let Some(plan) = plan {
+                    vault::finish(state, &request, purpose, &mut response, plan, &cancellation).await;
+                }
+                response.verified_proof.take();
+                if *cancellation.borrow() {
+                    return Ok(cancelled);
+                }
+                if target_changed(target_changes.as_ref()) {
+                    return Ok(stale_target());
+                }
+                if remote.as_ref().is_some_and(|remote| !remote.active()) {
+                    return Ok(remote_disconnected());
+                }
                 cleanup.armed = false;
                 Ok(response)
             }

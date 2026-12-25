@@ -302,6 +302,7 @@ mod tests {
                 remote: None,
                 target_changes: None,
             },
+            None,
         ).await;
         assert_eq!(retry.code, "account_locked");
         assert!(matches!(retry.lock_seconds, Some(1..=60)));

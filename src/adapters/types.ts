@@ -356,7 +356,31 @@ export type VerticalSecurityLoginRequest = VerticalSecurityLoginTarget & {
 export type VerticalSecurityOneClickLoginRequest = VerticalSecurityLoginTarget & {
   request_id: string;
   role: 1 | 2;
+  restart_after_login?: boolean;
 };
+
+export type VerticalSecurityCredentialRequest = VerticalSecurityLoginTarget & {
+  role: 1 | 2;
+};
+
+export type VerticalSecurityManualLoginRequest = VerticalSecurityCredentialRequest & {
+  request_id: string;
+  password: string;
+};
+
+export type VerticalSecurityCredentialResetRequest = VerticalSecurityCredentialRequest & {
+  binding: string;
+  revision: string;
+  expected_device_id: string;
+};
+
+export interface VerticalSecurityCredentialStatus {
+  state: 'unknown' | 'missing' | 'saved' | 'pending' | 'rejected' | 'conflict' | 'unavailable' | 'unbound' | 'secure_channel_required';
+  message: string;
+  binding: string | null;
+  revision: string | null;
+  device_id: string | null;
+}
 
 export interface VerticalSecurityLoginLock {
   mode: VerticalSecurityAccessMode;
@@ -373,6 +397,7 @@ export interface VerticalSecurityLoginStep {
 }
 
 export interface VerticalSecurityLoginResult {
+  credential_notice?: string;
   request_id: string;
   state: 'authenticated' | 'password_change_required' | 'activation_required' | 'failed' | 'unsupported' | 'unverified_response';
   code: string;

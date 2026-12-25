@@ -2,6 +2,9 @@ import type {
   VerticalSecurityAccessMode,
   VerticalSecurityBuiltinCertificateMode,
   VerticalSecurityCertificateProfile,
+  VerticalSecurityCredentialRequest,
+  VerticalSecurityCredentialResetRequest,
+  VerticalSecurityCredentialStatus,
   VerticalSecurityLoginCapabilities,
   VerticalSecurityLoginRequest,
   VerticalSecurityLoginResult,
@@ -10,6 +13,16 @@ import type {
 
 export type LoginIdentity = Omit<VerticalSecurityLoginRequest, 'password'>;
 export type ActivationChallenge = { challengeId: string; serial: string };
+
+export function credentialResetRequest(
+  target: VerticalSecurityCredentialRequest,
+  status: VerticalSecurityCredentialStatus | null,
+): VerticalSecurityCredentialResetRequest | null {
+  if (!status || !['saved', 'missing', 'rejected', 'conflict'].includes(status.state)
+    || !status.device_id?.trim() || !status.binding?.trim() || !status.revision?.trim()
+    || (target.mode === 'remote' && target.device_id !== status.device_id)) return null;
+  return { ...target, binding: status.binding, revision: status.revision, expected_device_id: status.device_id };
+}
 
 export function getOneClickLoginUsername(role: VerticalSecurityOneClickLoginRequest['role']): string {
   return role === 1 ? 'admin' : 'secure';

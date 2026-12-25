@@ -30,7 +30,10 @@ export function matchesPlatformDevice(device: PlatformDeviceIdentity, search: st
   return [device.display_name, device.device_sn, device.device_id].some(value => value?.toLowerCase().includes(query));
 }
 
-/** 下位机平台接入使用固定的明文 gRPC 地址，授权目录必须来自该端点。 */
+/** 与后端相同，仅允许已登记的 HTTPS 入口代表固定的现场平台。 */
 export function sameDevicePlatform(endpoint: string | undefined, target: string): boolean {
-  return Boolean(target) && endpoint?.replace(/\/$/, '') === `http://${target}`;
+  const origin = endpoint?.replace(/\/$/, '');
+  return Boolean(target) && (origin === `http://${target}`
+    || (target === '60.208.15.90:50000'
+      && (origin === 'https://60.208.15.90' || origin === 'https://60.208.15.90:443')));
 }

@@ -110,13 +110,15 @@ fn main() {
     let agent_protocol = agent_root.join("platform/v1/agent.proto");
     let remote_protocol = agent_root.join("platform/v1/remote.proto");
     let backup_protocol = agent_root.join("platform/v1/backup.proto");
+    let vertical_protocol = agent_root.join("platform/v1/vertical_credentials.proto");
     println!("cargo:rerun-if-changed={}", agent_protocol.display());
     println!("cargo:rerun-if-changed={}", remote_protocol.display());
     println!("cargo:rerun-if-changed={}", backup_protocol.display());
+    println!("cargo:rerun-if-changed={}", vertical_protocol.display());
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&[agent_protocol, remote_protocol, backup_protocol], &[agent_root])
+        .compile_protos(&[agent_protocol, remote_protocol, backup_protocol, vertical_protocol], &[agent_root])
         .expect("生成平台账号与连接协议失败");
 
     // 本机维护口协议只在上下位机间使用，不修改平台账号、设备及备份服务。

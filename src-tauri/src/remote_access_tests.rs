@@ -491,7 +491,7 @@ async fn vertical_management_drain_distinguishes_orderly_close_and_revocation() 
 }
 
 #[test]
-fn remote_control_uses_existing_http_endpoint_and_rejects_other_schemes_or_invalid_urls() {
+fn remote_control_accepts_validated_http_and_https_endpoints_only() {
     for endpoint in [
         "http://60.208.15.90:50000",
         "http://example.com:50000",
@@ -499,11 +499,13 @@ fn remote_control_uses_existing_http_endpoint_and_rejects_other_schemes_or_inval
         "http://localhost:50000",
         "http://127.0.0.1:50000",
         "http://[::1]:50000",
+        "https://example.com:50000",
+        "https://60.208.15.90",
     ] {
         validate_remote_endpoint(endpoint).unwrap();
     }
     for endpoint in [
-        "https://example.com:50000",
+        "https://name:password@example.com",
         "http://name:password@localhost:50000",
         "file:///tmp/socket",
         "http://example.com/rpc",
@@ -513,6 +515,19 @@ fn remote_control_uses_existing_http_endpoint_and_rejects_other_schemes_or_inval
     ] {
         assert!(validate_remote_endpoint(endpoint).is_err());
     }
+}
+
+#[test]
+fn only_the_registered_tls_origin_can_represent_the_existing_field_platform() {
+    let target = "60.208.15.90:50000";
+    for origin in ["http://60.208.15.90:50000", "https://60.208.15.90", "https://60.208.15.90:443/"] {
+        assert!(same_device_platform(origin, target));
+        assert!(!same_device_platform(origin, "other:50000"));
+    }
+    for origin in ["https://60.208.15.90:50000", "https://60.208.15.90.example", "http://60.208.15.90"] {
+        assert!(!same_device_platform(origin, target));
+    }
+    assert!(!same_device_platform("http://", ""));
 }
 
 #[tokio::test]

@@ -198,9 +198,7 @@ fn check_config(status: &PlatformAccessStatus, endpoint: &str) -> Outcome<()> {
     if !status.enabled {
         return Err((Phase::Disabled, "DSP 已停用平台接入"));
     }
-    if status.platform_target.is_empty()
-        || endpoint.trim_end_matches('/') != format!("http://{}", status.platform_target)
-    {
+    if !crate::remote_access::same_device_platform(endpoint, &status.platform_target) {
         return Err((Phase::Mismatch, "登录平台与 DSP 接入平台不同"));
     }
     Ok(())

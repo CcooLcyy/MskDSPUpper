@@ -29,6 +29,11 @@ test('直连仅匹配下位机实际指向的同一平台，禁止跨端点套�
   const target = '60.208.15.90:50000';
   assert.equal(sameDevicePlatform('http://' + target, target), true);
   assert.equal(sameDevicePlatform('http://' + target + '/', target), true);
+  for (const secure of ['https://60.208.15.90', 'https://60.208.15.90:443/']) {
+    assert.equal(sameDevicePlatform(secure, target), true);
+    assert.equal(sameDevicePlatform(secure, 'other:50000'), false);
+  }
+  assert.equal(sameDevicePlatform('https://60.208.15.90.example', target), false);
   for (const other of [undefined, '', 'http://60.208.15.90:50001', 'http://other:50000', 'https://' + target, 'http://' + target + '/other']) {
     assert.equal(sameDevicePlatform(other, target), false);
   }
