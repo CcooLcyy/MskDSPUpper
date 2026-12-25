@@ -23,6 +23,9 @@ use zeroize::{Zeroize, Zeroizing};
 #[path = "security_login_tunnels.rs"]
 mod tunnels;
 
+#[path = "security_login_maintenance.rs"]
+mod maintenance;
+
 #[path = "security_login_admin.rs"]
 mod admin;
 pub use admin::{AdminRequest, AdminResult};
@@ -969,7 +972,7 @@ where
 
 // 登录与连通检查共用此建连入口，证书候选选择结束前不发送账号。
 struct ManagementConnection {
-    stream: tokio_native_tls::TlsStream<tokio::net::TcpStream>,
+    stream: maintenance::ProtectedStream<tokio_native_tls::TlsStream<tokio::net::TcpStream>>,
     tunnel: Option<VerticalSecurityTunnel>,
     group: Option<&'static str>,
     legacy_compatibility: bool,
@@ -1020,7 +1023,7 @@ async fn connect_management_via(
         ));
     }
     // 在此阶段尚未发送任何账号材料；候选切换只处理 TLS 证书阶段失败。
-    let (index, (stream, tunnel)) = match select_tls_candidate(active.len(), |index| {
+    let handshake = select_tls_candidate(active.len(), |index| {
         let connector = active[index].connector.clone();
         let server_name = active[index].server_name.clone();
         let group = active[index].group.unwrap_or("custom");
@@ -1063,16 +1066,16 @@ async fn connect_management_via(
             }
             outcome
         }
-    })
-    .await
-    {
+    });
+    let (selection, guard) = maintenance::before_connect(remote.is_some(), handshake).await?;
+    let (index, (stream, tunnel)) = match selection {
         Ok(selection) => selection,
         Err(error) => {
             return Err(ManagementError { tcp_connected: error.is_tls(), step_index: if error.is_tls() { 1 } else { 0 }, code: error.code(), message: error.message().into() });
         }
     };
     Ok(ManagementConnection {
-        stream,
+        stream: guard.attach(stream),
         tunnel,
         group: active[index].group,
         legacy_compatibility: active[index].legacy_compatibility,

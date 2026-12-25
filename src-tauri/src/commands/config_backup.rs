@@ -202,8 +202,45 @@ struct Job<'a> {
     platform: BackupServiceClient<Channel>,
 }
 
+// 状态说明只用于当前目标。重复、未知或与本次快照不一致的值不向界面或日志转发。
+fn vertical_reason(
+    status: &BackupStatus,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Option<&'static str> {
+    if status.schema_version != 2 || status.device_state != "unauthorized" {
+        return None;
+    }
+    let reasons = metadata.get_all("x-mskdsp-vertical-reason");
+    let mut entries = reasons.iter();
+    let value = entries.next()?.to_str().ok()?;
+    if entries.next().is_some() {
+        return None;
+    }
+    [
+        "tls_certificate_failed",
+        "tls_handshake_failed",
+        "credentials_rejected",
+        "account_locked",
+        "authentication_uncertain",
+        "license_required",
+        "password_expired",
+    ]
+    .into_iter()
+    .find(|reason| *reason == value)
+}
+
 impl Job<'_> {
     async fn probe(&mut self, expected: &str, prepare_restore: bool) -> Outcome<BackupStatus> {
+        self.probe_with_reason(expected, prepare_restore)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    async fn probe_with_reason(
+        &mut self,
+        expected: &str,
+        prepare_restore: bool,
+    ) -> Outcome<(BackupStatus, Option<&'static str>)> {
         self.context.verify()?;
         let remote = self
             .context
@@ -215,7 +252,7 @@ impl Job<'_> {
             return Err(CHANGED);
         }
         let id = remote.unwrap_or(expected);
-        let status = self
+        let (metadata, status, _) = self
             .relay
             .get_backup_status(BackupProbe {
                 device_id: id.into(),
@@ -223,7 +260,7 @@ impl Job<'_> {
             })
             .await
             .map_err(|err| Step::Probe.error(err))?
-            .into_inner();
+            .into_parts();
         self.context.verify()?;
         if status.device_id.is_empty() {
             return Err("请先为下位机配置平台接入和设备 ID");
@@ -246,7 +283,8 @@ impl Job<'_> {
         {
             return Err(INVALID);
         }
-        Ok(status)
+        let reason = vertical_reason(&status, &metadata);
+        Ok((status, reason))
     }
 
     async fn head(&mut self, device_id: &str) -> Outcome<Option<BackupRecord>> {

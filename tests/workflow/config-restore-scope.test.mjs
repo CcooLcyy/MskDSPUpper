@@ -51,14 +51,57 @@ test('自动采集尚未就绪时无需登录，认证暂停时提示核对资�
   const paused = { ...ready, device_state: 'unauthorized' };
   assert.equal(captureSummary(pending), '六个地址已读取 · 纵密采集尚未就绪');
   assert.match(captureAdvice(pending), /上位机.*下发平台安装包.*自动准备采集资料.*无需.*登录.*采集服务/);
+  assert.match(captureAdvice(pending), /刷新.*只查询.*不触发采集/);
+  assert.match(captureAdvice(pending), /下位机直传.*上位机代传.*同一份.*采集结果/);
   assert.match(captureSummary(paused), /纵密采集认证暂停/);
   assert.match(captureAdvice(paused), /核对.*账号.*证书.*避免反复登录/);
   assert.match(captureAdvice(paused), /新装置.*初始密码.*License.*备份.*不会.*改密.*激活/);
+  assert.match(captureAdvice(paused), /退出工作台不会恢复采集/);
   assert.match(captureAdvice(paused), /管理员.*解除认证暂停/);
   for (const state of [pending, paused]) {
     assert.doesNotMatch(captureAdvice(state), /授权|填写|重试|登录纵密后/);
   }
-  assert.doesNotMatch(captureAdvice(paused), /等待下次采集/);
+  assert.doesNotMatch(captureAdvice(paused), /等待下次采集|自动恢复/);
+});
+
+test('当前目标按已知原因提示认证暂停，不展示原始代码或引导重复认证', () => {
+  const reasons = [
+    ['tls_certificate_failed', /证书校验失败.*有效期/],
+    ['tls_handshake_failed', /TLS 握手失败.*管理通路/],
+    ['credentials_rejected', /装置拒绝.*凭据.*核对账号/],
+    ['account_locked', /账号已锁定.*解除锁定/],
+    ['authentication_uncertain', /无法确认.*认证结果.*核实装置状态/],
+    ['license_required', /激活.*纵密 → 登录.*License.*备份不会自动激活/],
+    ['password_expired', /密码已过期.*纵密 → 登录.*备份不会自动改密/],
+  ];
+  for (const [device_reason, message] of reasons) {
+    const advice = captureAdvice({ ...ready, device_state: 'unauthorized', device_reason });
+    assert.match(advice, message);
+    assert.match(advice, /退出工作台不会恢复采集.*管理员.*原 DSP.*解除认证暂停/);
+    assert.doesNotMatch(advice, /重试|重新登录|自动恢复|再次登录/);
+    assert.equal(advice.includes(device_reason), false);
+  }
+});
+
+test('缺失、未知和异常原因保持通用提示，旧版及其他状态忽略原因', () => {
+  const paused = { ...ready, device_state: 'unauthorized' };
+  for (const device_reason of [null, '', '未知敏感提示', 'account_locked\n不可展示', '__proto__', ['license_required']]) {
+    assert.equal(captureAdvice({ ...paused, device_reason }), captureAdvice(paused));
+  }
+  for (const status of [{ ...paused, schema_version: 1 }, ready, { ...ready, device_state: 'busy' }]) {
+    assert.equal(captureAdvice({ ...status, device_reason: 'license_required' }), captureAdvice(status));
+  }
+});
+
+test('仅认证暂停原因变化只更新目标提示，历史摘要、恢复范围和预演仍一致', () => {
+  const before = { ...ready, device_state: 'unauthorized', device_reason: 'credentials_rejected' };
+  const after = { ...before, device_reason: 'account_locked' };
+  assert.notEqual(captureAdvice(before), captureAdvice(after));
+  assert.equal(captureSummary(before), captureSummary(after));
+  assert.equal(captureIncomplete(before), captureIncomplete(after));
+  assert.deepEqual(scopeLimits(ready, before), scopeLimits(ready, after));
+  assert.deepEqual(scopeLimits(before, ready), scopeLimits(after, ready));
+  assert.equal(previewMatches({ ...before, ...defaultScope }, after, defaultScope), true);
 });
 
 test('区分维护避让和装置不可达，不要求打断现有维护会话', () => {
@@ -66,7 +109,9 @@ test('区分维护避让和装置不可达，不要求打断现有维护会话',
   assert.match(advice('unavailable'), /供电.*纵密访问通路/);
   assert.match(captureSummary({ ...ready, device_state: 'busy' }), /纵密采集已避让/);
   assert.match(advice('busy'), /等待维护或升级结束/);
-  assert.doesNotMatch(advice('busy'), /退出|断开|重启/);
+  assert.match(advice('busy'), /若.*工作台.*完成后.*退出纵密登录.*切页.*保留登录/);
+  assert.match(advice('busy'), /自动恢复采集.*人工暂停.*单独解除/);
+  assert.doesNotMatch(advice('busy'), /立即退出|请退出|断开|重启|重试|反复登录|当前有人登录/);
   assert.equal(advice('ready'), '');
   assert.equal(captureAdvice(legacy), '');
   assert.match(captureAdvice({ ...ready, address_state: 'error' }), /业务地址/);

@@ -25,15 +25,29 @@ fn security_login_one_click_accounts_and_request_are_fixed() {
 // 只有明确凭据拒绝会触发第二次认证；锁定、未知、网络失败均仅执行一次。
 #[tokio::test]
 async fn security_login_one_click_fallback_is_bounded_and_rejections_are_distinct() {
-    for code in ["credentials_rejected", "account_locked", "invalid_response", "authentication_timeout", "connection_failed"] {
+    for code in [
+        "credentials_rejected", "account_locked", "invalid_response", "authentication_timeout",
+        "connection_failed", "maintenance_busy", "maintenance_unavailable", "maintenance_rejected",
+        "maintenance_invalid", "maintenance_expired",
+    ] {
         let manager = SecurityLoginManager::default();
         let mut passwords = Vec::new();
         let response = run_automatic_login(&manager, "Nari.6712", |password| {
             passwords.push(password);
-            std::future::ready(result().failure(2, code, "测试认证失败"))
+            std::future::ready(if code.starts_with("maintenance_") {
+                LoginResult::new(&request()).failure(0, code, "未能确认采集让行")
+            } else {
+                result().failure(2, code, "测试认证失败")
+            })
         }).await;
         assert_eq!(response.code, code);
         assert!(response.session_id.is_none());
+        if code.starts_with("maintenance_") {
+            assert_eq!(response.steps[0].id, "connect");
+            assert_eq!(response.steps[0].state, "failed");
+            assert_eq!(response.steps[0].message, response.message);
+            assert!(response.steps[1..].iter().all(|step| step.state == "pending"));
+        }
         if code == "credentials_rejected" {
             assert_eq!(passwords, ["Nari.6712", MANAGED_PASSWORD]);
         } else {

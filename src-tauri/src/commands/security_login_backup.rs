@@ -76,6 +76,17 @@ impl Binding {
     }
 }
 
+fn login_failure(role: u8, code: &str, message: String) -> String {
+    // 采集让行未确认时未发送纵密账号，保留连接失败原文。
+    if code.starts_with("maintenance_") {
+        return message;
+    }
+    let role_name = if role == 1 { "系统管理员" } else { "安全操作员" };
+    format!(
+        "纵密{role_name}认证未完成，{message}。请先在纵密工作台完成首次登录或处理账号状态，再退出工作台重试"
+    )
+}
+
 // 不借用前台连接。读取也会改变操作员会话内的草稿版本，不能让后台读取使草稿失效。
 struct Exclusive<'a> {
     authentication: MutexGuard<'a, ()>,
@@ -132,15 +143,7 @@ impl<'a> Exclusive<'a> {
             id: String::new(),
         };
         if result.state != "authenticated" {
-            let role_name = if role == 1 {
-                "系统管理员"
-            } else {
-                "安全操作员"
-            };
-            return Err(format!(
-                "纵密{role_name}认证未完成，{}。请先在纵密工作台完成首次登录或处理账号状态，再退出工作台重试",
-                result.message
-            ));
+            return Err(login_failure(role, result.code, result.message));
         }
         if result.role != Some(role)
             || result.mode != mode

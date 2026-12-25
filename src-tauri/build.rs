@@ -118,4 +118,14 @@ fn main() {
         .build_client(true)
         .compile_protos(&[agent_protocol, remote_protocol, backup_protocol], &[agent_root])
         .expect("生成平台账号与连接协议失败");
+
+    // 本机维护口协议只在上下位机间使用，不修改平台账号、设备及备份服务。
+    let local_root = PathBuf::from("proto-local");
+    let maintenance = local_root.join("VerticalMaintenance.proto");
+    println!("cargo:rerun-if-changed={}", maintenance.display());
+    tonic_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .compile_protos(&[maintenance], &[local_root])
+        .expect("生成纵密维护保护协议失败");
 }

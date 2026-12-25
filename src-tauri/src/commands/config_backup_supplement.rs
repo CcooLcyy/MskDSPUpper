@@ -7,7 +7,7 @@ use crate::remote_access::protocol::RestoreSupplementRequest;
 use ring::{aead, hmac};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{future::Future, path::Path};
 use zeroize::Zeroizing;
 
 const LIMIT: usize = 2 * 32 * 1024 * 1024 + 1024 + 16;
@@ -238,24 +238,32 @@ async fn current<'a>(state: &'a AppState, target: &TargetKey) -> Outcome<Context
     Ok(context)
 }
 
+// 记录实际进入的阶段。取消执行或超时不会抹掉已经发生的维护操作。
+#[derive(Default)]
+pub(super) struct Progress {
+    pub(super) done: Vec<&'static str>,
+    pub(super) dispatch_write_pending: bool,
+    pub(super) vertical_started: bool,
+}
+
 async fn execute(
     state: &AppState,
     target: &TargetKey,
     plans: Plans,
-    done: &mut Vec<&'static str>,
-    refresh: &mut bool,
+    progress: &mut Progress,
 ) -> Result<(), String> {
     let remote = target.remote.then_some(target.device_id.as_str());
     if let Some(plan) = plans.dispatch {
         let context = current(state, target).await?;
-        *refresh = !plan.changes.is_empty();
+        // 部署中断时也可能已写入，保持原来的即时刷新策略。
+        progress.dispatch_write_pending = !plan.changes.is_empty();
         let deployed = dispatch::apply(state, remote, plan)
             .await
             .map_err(|reason| format!("调度专网核对或部署失败，{reason}"))?;
         if context.verify().is_err() {
             current(state, target).await?;
         }
-        done.push(if deployed {
+        progress.done.push(if deployed {
             "专网脚本已部署，获取 PPP 地址后自动生效"
         } else {
             "调度拨号已核对，未改写地址脚本"
@@ -263,14 +271,15 @@ async fn execute(
     }
     if let Some(plan) = plans.vertical {
         let context = current(state, target).await?;
-        *refresh = true;
+        // 在进入装置操作前设置。即使写入失败、计时到期或先部署了专网，也要等保护结束。
+        progress.vertical_started = true;
         let changed = vertical::apply(state, remote, plan)
             .await
             .map_err(|reason| format!("纵密恢复未完成，{reason}"))?;
         if context.verify().is_err() {
             current(state, target).await?;
         }
-        done.push(if changed {
+        progress.done.push(if changed {
             "纵密已回读，请在系统管理员工作台确认重启装置"
         } else {
             "纵密配置和证书已核对"
@@ -279,9 +288,20 @@ async fn execute(
     Ok(())
 }
 
-async fn refresh_after_write(state: &AppState, target: &TargetKey) -> Result<(), String> {
-    current(state, target).await?;
-    dispatch::refresh(state, target.remote.then_some(target.device_id.as_str())).await
+pub(super) async fn refresh_dispatch(
+    state: &AppState,
+    target: &TargetKey,
+    trigger: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let context = current(state, target).await?;
+    trigger.await?;
+    // systemctl 启动成功时装置仍可能正在让行。专网写入只确认同一目标的六地址采集状态。
+    let mut job = context.job().await?;
+    let status = job.probe(&target.device_id, false).await?;
+    if status.schema_version != 2 || status.address_state != "ready" {
+        return Err("尚未确认专网六地址已重新采集".into());
+    }
+    Ok(())
 }
 
 // 只由首次人工确认的调用栈执行。结果查询永远只读，断线、超时、退出均不会隐式重放。
@@ -292,11 +312,10 @@ pub(super) async fn apply_once(
     receipt: &Path,
     id: &str,
 ) -> Report {
-    let mut done = Vec::new();
-    let mut refresh = false;
+    let mut progress = Progress::default();
     let outcome = timeout(
         Duration::from_secs(420),
-        execute(state, target, plans, &mut done, &mut refresh),
+        execute(state, target, plans, &mut progress),
     )
     .await;
     let error = match outcome {
@@ -304,32 +323,47 @@ pub(super) async fn apply_once(
         Ok(Err(reason)) => Some(reason),
         Err(_) => Some("扩展恢复超时".into()),
     };
-    if error.is_some() {
-        done.push("扩展恢复未完成，部分设置可能已写入，请核对现场状态，勿重复提交");
-    }
-    if refresh
-        && !matches!(
-            timeout(Duration::from_secs(110), refresh_after_write(state, target)).await,
-            Ok(Ok(()))
-        )
-    {
-        done.push("尚未确认重新采集，请稍后刷新备份状态");
-    }
-    let mut report = if error.is_some() {
-        Report::incomplete(done.join("。"))
-    } else {
-        Report {
-            state: "completed".into(),
-            message: done.join("。"),
+    let remote = target.remote.then_some(target.device_id.as_str());
+    let refresh = refresh_dispatch(state, target, dispatch::refresh(state, remote));
+    progress.finish(receipt, id, error, refresh).await
+}
+
+impl Progress {
+    pub(super) async fn finish(
+        self,
+        receipt: &Path,
+        id: &str,
+        error: Option<String>,
+        refresh: impl Future<Output = Result<(), String>>,
+    ) -> Report {
+        let mut done = self.done;
+        if error.is_some() {
+            done.push("扩展恢复未完成，部分设置可能已写入，请核对现场状态，勿重复提交");
         }
-    };
-    // 只持久化已完成的阶段和固定提示，不在回执中落盘远端错误。
-    let saved = report.save(receipt, id);
-    if let Some(reason) = error {
-        report.message.push_str(&format!("。{reason}"));
+        // 纵密连接退出后 DSP 还会继续保护一段时间。此时强制刷新可能把主快照写成 busy。
+        if self.vertical_started {
+            done.push("请等待纵密维护保护结束后的下一轮定时采集。尚未确认新备份，请稍后刷新备份状态");
+        } else if self.dispatch_write_pending
+            && !matches!(timeout(Duration::from_secs(110), refresh).await, Ok(Ok(())))
+        {
+            done.push("尚未确认专网六地址已重新采集，请稍后刷新备份状态");
+        }
+        let mut report = if error.is_some() {
+            Report::incomplete(done.join("。"))
+        } else {
+            Report {
+                state: "completed".into(),
+                message: done.join("。"),
+            }
+        };
+        // 只持久化已完成的阶段和固定提示，不在回执中落盘远端错误。
+        let saved = report.save(receipt, id);
+        if let Some(reason) = error {
+            report.message.push_str(&format!("。{reason}"));
+        }
+        if saved.is_err() {
+            report.message.push_str("。本机未能保存最新扩展回执");
+        }
+        report
     }
-    if saved.is_err() {
-        report.message.push_str("。本机未能保存最新扩展回执");
-    }
-    report
 }

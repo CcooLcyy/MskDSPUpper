@@ -11,6 +11,8 @@ pub struct TargetDto {
     schema_version: u32,
     address_state: String,
     device_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_reason: Option<&'static str>,
     pub(super) key: TargetKey,
     pub(super) has_backup: bool,
     synchronized: bool,
@@ -118,7 +120,7 @@ pub(super) async fn inspect(state: &AppState) -> Outcome<TargetDto> {
     let context = Context::capture(&state.conn_manager, &state.platform_auth)?;
     let _lock = state.backups.foreground(&context).await?;
     let mut job = context.job().await?;
-    let status = job.probe("", false).await?;
+    let (status, device_reason) = job.probe_with_reason("", false).await?;
     let latest = job.head(&status.device_id).await?;
     let last_request_id = recall(&state.backups.receipt(
         &context.session.endpoint,
@@ -126,10 +128,14 @@ pub(super) async fn inspect(state: &AppState) -> Outcome<TargetDto> {
         &status.device_id,
     ));
     context.verify()?;
+    if device_reason.is_some() {
+        tracing::debug!("当前设备已返回纵密采集暂停的分类提示");
+    }
     Ok(TargetDto {
         schema_version: status.schema_version,
         address_state: status.address_state.clone(),
         device_state: status.device_state.clone(),
+        device_reason,
         key: context.key(&status.device_id),
         has_backup: latest.is_some(),
         synchronized: synchronized(latest.as_ref(), &status)?,

@@ -11,7 +11,7 @@ import { startReadPolling } from '../../utils/read-polling';
 import { backupError, restoreBlocked, watchRestoreReceipt, type RestoreExtension, type RestoreReceipt, type RestoreResult } from '../../utils/config-restore-receipt';
 import {
   captureAdvice, captureIncomplete, captureSummary, defaultScope, previewMatches, scopeLimits,
-  type CaptureStatus, type RestoreScope,
+  type CaptureStatus, type RestoreScope, type TargetCaptureStatus,
 } from '../../utils/config-restore-scope';
 import BackupHistory from './BackupHistory';
 import RestoreChoices from './RestoreChoices';
@@ -26,7 +26,7 @@ interface TargetKey {
   device_id: string;
 }
 
-interface Target extends CaptureStatus {
+interface Target extends TargetCaptureStatus {
   key: TargetKey;
   has_backup: boolean;
   synchronized: boolean;
@@ -152,6 +152,10 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           // 目标首备完成只刷新本机历史，保留换机时的原设备与两级页码。
           setPage(previous => previous.kind === 'versions' && !previous.back
             ? backupVersions(next.key.device_id) : previous);
+        } else if (next.schema_version === 2 && next.device_state === 'unauthorized'
+          && next.device_reason !== target.device_reason) {
+          // 诊断与备份版本无关，保留原来的同步状态、回执及历史页。
+          setTarget({ ...target, device_reason: next.device_reason });
         }
       } catch (reason) {
         if (current && refreshAfterApply) setError(backupError(reason));

@@ -18,6 +18,8 @@ export function invalidateAccessCheck(): void {
 }
 
 export function reportLoginConnectionFailure(result: VerticalSecurityLoginResult): void {
+  // 协调采集失败时不能据此认定纵密通路已断开，也不应引导重新部署。
+  if (result.code?.startsWith('maintenance_')) return;
   if (result.mode === 'direct' && result.target_ip === '11.22.33.44'
     && result.steps.some(step => (step.id === 'connect' || step.id === 'tls') && step.state === 'failed')) {
     invalidateAccessCheck();

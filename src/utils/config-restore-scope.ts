@@ -5,6 +5,11 @@ export interface CaptureStatus {
   device_state: string;
 }
 
+/** 实时原因仅供当前目标提示，历史版本与预演不携带。 */
+export interface TargetCaptureStatus extends CaptureStatus {
+  device_reason?: string | null;
+}
+
 export interface RestoreScope {
   include_dispatch: boolean;
   include_vertical: boolean;
@@ -44,8 +49,21 @@ export function captureIncomplete(status: CaptureStatus) {
     || (status.address_state !== 'ready' && status.address_state !== 'missing'));
 }
 
+function authenticationAdvice(reason: TargetCaptureStatus['device_reason']) {
+  switch (reason) {
+    case 'tls_certificate_failed': return '纵密证书校验失败，请核对配套证书和有效期。';
+    case 'tls_handshake_failed': return '纵密 TLS 握手失败，请检查管理通路和证书兼容性。';
+    case 'credentials_rejected': return '纵密装置拒绝了采集凭据，请核对账号和认证资料，避免反复登录。';
+    case 'account_locked': return '纵密账号已锁定，请等待装置解除锁定，避免反复登录。';
+    case 'authentication_uncertain': return '无法确认纵密认证结果，请先核实装置状态，避免反复登录。';
+    case 'license_required': return '纵密装置需要激活，请在「纵密 → 登录」按提示导入 License。备份不会自动激活。';
+    case 'password_expired': return '纵密账号密码已过期，请在「纵密 → 登录」按装置提示处理。备份不会自动改密。';
+    default: return '请管理员核对账号和证书，避免反复登录。新装置如需修改初始密码或导入 License，请按「纵密 → 登录」提示操作。备份不会改密或激活。';
+  }
+}
+
 /** 仅针对当前目标。已归档的来源版本无法通过刷新补齐。 */
-export function captureAdvice(status: CaptureStatus) {
+export function captureAdvice(status: TargetCaptureStatus) {
   if (!captureIncomplete(status)) return '';
   const advice: string[] = [];
   if (status.address_state !== 'ready' && status.address_state !== 'missing') {
@@ -54,16 +72,16 @@ export function captureAdvice(status: CaptureStatus) {
   switch (status.device_state) {
     case 'ready': break;
     case 'unconfigured':
-      advice.push('新版上位机下发平台安装包时会自动准备采集资料，无需登录纵密。若多轮采集后仍未就绪，请检查 DSP 采集服务，确认已用新版上位机下发。');
+      advice.push('新版上位机下发平台安装包时自动准备采集资料，无需登录纵密。下位机直传与上位机代传使用同一份采集结果。刷新只查询状态，不触发采集。若持续未就绪，请检查 DSP 采集服务。');
       break;
     case 'unauthorized':
-      advice.push('请管理员核对账号和证书，避免反复登录。新装置如需修改初始密码或导入 License，请在「纵密 → 登录」按提示完成。备份不会自动改密或激活。确认两个角色均可用后，请管理员在原 DSP 解除认证暂停。');
+      advice.push(authenticationAdvice(status.device_reason), '退出工作台不会恢复采集。请管理员确认两个角色可用后，在原 DSP 解除认证暂停。');
       break;
     case 'unavailable':
       advice.push('请检查纵密装置供电和接线，在「纵密访问通路」检查管理连接。');
       break;
     case 'busy':
-      advice.push('本轮已跳过纵密装置读取。请等待维护或升级结束，若已暂停采集，请在恢复采集后查看结果。');
+      advice.push('请等待维护或升级结束。若使用纵密工作台，操作完成后点击「退出纵密登录」，切页仍保留登录。最后一个维护会话结束后会自动恢复采集，人工暂停须单独解除。');
       break;
     default:
       advice.push('请管理员检查目标 DSP 的纵密采集服务和装置状态。');

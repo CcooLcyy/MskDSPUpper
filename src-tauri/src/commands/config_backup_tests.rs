@@ -238,6 +238,7 @@ enum ApplyReply {
 #[derive(Default, Clone)]
 struct Fixture {
     status: Arc<Mutex<BackupStatus>>,
+    reasons: Arc<Mutex<Vec<&'static str>>>,
     latest: Arc<Mutex<Option<BackupRecord>>>,
     device_query: Arc<Mutex<Option<BackupDeviceQuery>>>,
     device_reply: Arc<Mutex<Option<BackupDeviceList>>>,
@@ -484,7 +485,11 @@ impl BackupRelayService for Fixture {
         if request.into_inner().prepare_restore {
             current.request_id = "f".repeat(32);
         }
-        Ok(Response::new(current))
+        let mut reply = Response::new(current);
+        for value in self.reasons.lock().iter() {
+            reply.metadata_mut().append("x-mskdsp-vertical-reason", value.parse().unwrap());
+        }
+        Ok(reply)
     }
     type ExportBackupStream = Frames;
     async fn export_backup(
@@ -838,6 +843,48 @@ async fn dropping_dispatch_after_preview_requires_new_confirmation_before_any_wr
     assert_eq!(service.writes.load(Ordering::SeqCst), 0);
     assert_eq!(service.lookups.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_inspection_exposes_one_recognized_reason_and_does_not_change_sync() {
+    let (state, service, server, _temporary) = fixture().await;
+    {
+        let mut current = service.status.lock();
+        current.schema_version = 2;
+        current.address_state = "ready".into();
+        current.device_state = "unauthorized".into();
+    }
+    *service.latest.lock() = Some(BackupRecord {
+        schema_version: 2,
+        address_state: "ready".into(),
+        device_state: "unauthorized".into(),
+        ..record()
+    });
+    for (values, expected) in [
+        (vec![], None),
+        (vec!["license_required"], Some("license_required")),
+        (vec!["password_expired"], Some("password_expired")),
+        (vec!["credentials_rejected"], Some("credentials_rejected")),
+        (vec!["account_locked"], Some("account_locked")),
+        (vec!["tls_certificate_failed"], Some("tls_certificate_failed")),
+        (vec!["tls_handshake_failed"], Some("tls_handshake_failed")),
+        (vec!["authentication_uncertain"], Some("authentication_uncertain")),
+        (vec!["hidden-credentials"], None),
+        (vec!["license_required", "license_required"], None),
+    ] {
+        *service.reasons.lock() = values;
+        let target = serde_json::to_value(inspect(&state).await.unwrap()).unwrap();
+        assert_eq!(target["device_reason"].as_str(), expected);
+        assert_eq!(target["synchronized"], true);
+        assert!(!target.to_string().contains("hidden-credentials"));
+    }
+    *service.latest.lock() = None;
+    *service.reasons.lock() = vec!["license_required"];
+    service.status.lock().device_state = "busy".into();
+    let target = serde_json::to_value(inspect(&state).await.unwrap()).unwrap();
+    assert!(target["device_reason"].is_null());
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
     server.abort();
 }
 
@@ -1356,6 +1403,109 @@ async fn cannot_apply_if_the_original_request_id_cannot_be_saved() {
         .err()
         .unwrap()
         .contains("未下发"));
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+// 首次确认的纵密阶段即使中途失败或超时，退出后的保护期也覆盖组合恢复中的专网写入。
+#[tokio::test]
+async fn vertical_operation_defers_recapture_in_both_result_and_saved_receipt() {
+    use supplement::{Progress, Report};
+    let temporary = tempfile::tempdir().unwrap();
+    let tasks = BackupTasks::new(temporary.path().to_path_buf());
+    let path = tasks.receipt("http://a", "user", "field");
+    for dispatch_changed in [false, true] {
+        for (index, error) in [None, Some("模拟纵密失败详情"), Some("扩展恢复超时")]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("{:032x}", index + if dispatch_changed { 3 } else { 0 });
+            let mut done = Vec::new();
+            if dispatch_changed {
+                done.push("专网脚本已部署");
+            }
+            if error.is_none() {
+                done.push("纵密已回读");
+            }
+            let progress = Progress {
+                dispatch_write_pending: dispatch_changed,
+                vertical_started: true,
+                done,
+            };
+            let report = progress
+                .finish(&path, &id, error.map(str::to_owned), async {
+                    panic!("纵密保护期间不能立即通过 SSH 重新采集");
+                })
+                .await;
+            let immediate = serde_json::to_value(report).unwrap();
+            let stored = serde_json::to_value(Report::read(&path, &id).unwrap()).unwrap();
+            for value in [&immediate, &stored] {
+                let message = value["message"].as_str().unwrap();
+                assert_eq!(
+                    value["state"],
+                    if error.is_some() { "incomplete" } else { "completed" }
+                );
+                assert_eq!(message.contains("专网脚本已部署"), dispatch_changed);
+                assert_eq!(message.contains("纵密已回读"), error.is_none());
+                assert!(message.contains("保护结束后") && message.contains("下一轮定时采集"));
+                assert!(message.contains("尚未确认") && message.contains("稍后刷新"));
+            }
+            if let Some(reason) = error {
+                assert!(immediate["message"].as_str().unwrap().contains(reason));
+                assert!(!stored["message"].as_str().unwrap().contains(reason));
+            } else {
+                assert_eq!(stored, immediate);
+            }
+        }
+    }
+}
+
+// 用原有回环 DSP 和平台确认检查发生在采集命令成功之后，只核对专网地址。
+#[tokio::test]
+async fn dispatch_only_recapture_requires_address_status_on_the_same_target() {
+    let (state, service, server, temporary) = fixture().await;
+    service.enable_dispatch_missing();
+    let target = inspect(&state).await.unwrap().key;
+    let path = temporary.path().join("dispatch.receipt");
+    let calls = AtomicUsize::new(0);
+    for (index, after) in ["ready", "missing", "error", "legacy", "target-changed"]
+        .into_iter()
+        .enumerate()
+    {
+        service.enable_dispatch_missing();
+        service.status.lock().address_state = "missing".into();
+        let refresh = supplement::refresh_dispatch(&state, &target, async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let mut status = service.status.lock();
+            status.device_state = "busy".into();
+            if after == "legacy" {
+                status.schema_version = 1;
+                status.address_state.clear();
+                status.device_state.clear();
+            } else if after == "target-changed" {
+                status.device_id = "different".into();
+                status.address_state = "ready".into();
+            } else {
+                status.address_state = after.into();
+            }
+            Ok(())
+        });
+        let progress = supplement::Progress {
+            dispatch_write_pending: true,
+            vertical_started: false,
+            done: vec!["专网脚本已部署"],
+        };
+        let id = format!("{index:032x}");
+        let result = serde_json::to_value(progress.finish(&path, &id, None, refresh).await).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), index + 1);
+        assert_eq!(result["state"], "completed");
+        let message = result["message"].as_str().unwrap();
+        assert_eq!(message.contains("尚未确认"), after != "ready");
+        assert!(!message.contains("纵密"));
+        let stored = serde_json::to_value(supplement::Report::read(&path, &id).unwrap()).unwrap();
+        assert_eq!(stored, result);
+    }
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
     assert_eq!(service.writes.load(Ordering::SeqCst), 0);
     server.abort();
 }

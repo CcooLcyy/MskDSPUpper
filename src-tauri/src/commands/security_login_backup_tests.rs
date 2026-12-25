@@ -208,6 +208,22 @@ fn security_backup_rejects_unverified_save_or_wrong_table() {
 }
 
 #[test]
+fn security_backup_maintenance_failure_keeps_original_message_for_both_roles() {
+    for role in [1, 2] {
+        for code in [
+            "maintenance_busy", "maintenance_unavailable", "maintenance_rejected",
+            "maintenance_invalid", "maintenance_expired",
+        ] {
+            let message = "无法确认纵密采集已让行，请稍后重试";
+            assert_eq!(login_failure(role, code, message.into()), message);
+        }
+        let account_error = login_failure(role, "credentials_rejected", "认证已拒绝".into());
+        assert!(account_error.contains("认证已拒绝"));
+        assert!(account_error.contains("处理账号状态"));
+    }
+}
+
+#[test]
 fn security_backup_exclusive_scope_respects_inflight_login_and_releases_on_drop() {
     let manager = SecurityLoginManager::default();
     let lock = manager.authentication.try_lock().unwrap();
