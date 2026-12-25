@@ -2,6 +2,7 @@ import type { ModbusPointTableSaveOptions } from './types';
 import { fullLinkSnapshot } from './display-snapshot.ts';
 import { validateAvcLocalVoltagePolicy } from '../utils/avc-local-voltage-policy.ts';
 import { calcUsesOperandList } from '../utils/calc-operands.ts';
+import { resolveIec104Mode } from '../utils/iec104-communication-mode.ts';
 import type { api as tauriApi } from './tauri';
 import { buildManualSimulationSnapshot } from '../pages/IEC104/manual-simulation.ts';
 import { createSimulationPeriodicMock } from '../pages/IEC104/simulation-periodic.ts';
@@ -751,6 +752,7 @@ function seedDemoData() {
   // transports, scalar points, block points, and cross-module routes.
   const iecConfig: Iec104LinkConfig = {
     conn_name: '调度中心-IEC104',
+    communication_mode: 0,
     role: 1,
     local: { ip: '0.0.0.0', port: 2404 },
     remote: { ip: '127.0.0.1', port: 2404 },
@@ -784,6 +786,7 @@ function seedDemoData() {
 
   const iecSecondaryConfig: Iec104LinkConfig = {
     conn_name: '变电站-IEC104',
+    communication_mode: 0,
     role: 2,
     local: { ip: '192.168.10.20', port: 2404 },
     remote: { ip: '192.168.10.11', port: 2404 },
@@ -1409,13 +1412,20 @@ export const browserApi: typeof tauriApi = {
   },
 
   iec104UpsertLink: async (config: Iec104LinkConfig, createOnly: boolean) =>
-    upsertByName(iec104Links, config.conn_name, createOnly, (connId, previous) => ({
-      config: { ...clone(config), soe_replay_enabled: config.soe_replay_enabled ?? false },
-      conn_id: connId,
-      state: previous?.state ?? IEC104_LINK_STATE.STOPPED,
-      connection_state: previous?.connection_state ?? 1,
-      last_error: '',
-    })),
+    upsertByName(iec104Links, config.conn_name, createOnly, (connId, previous) => {
+      const oldMode = previous?.config?.communication_mode;
+      const mode = resolveIec104Mode(config.communication_mode, oldMode);
+      if (previous && previous.state !== IEC104_LINK_STATE.STOPPED && mode !== (oldMode ?? 0)) {
+        throw new Error('请先手动停止链路，再切换通信模式。');
+      }
+      return {
+        config: { ...clone(config), communication_mode: mode, soe_replay_enabled: config.soe_replay_enabled ?? false },
+        conn_id: connId,
+        state: previous?.state ?? IEC104_LINK_STATE.STOPPED,
+        connection_state: previous?.connection_state ?? 1,
+        last_error: '',
+      };
+    }),
   iec104RenameLink: async (oldConnName: string, newConnName: string) => {
     const renamed = renameByName(iec104Links, oldConnName, newConnName);
     const table = iec104Tables.get(oldConnName);

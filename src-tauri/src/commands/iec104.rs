@@ -71,6 +71,8 @@ pub struct LinkConfigDto {
     pub require_peer_online: bool,
     #[serde(default)]
     pub soe_replay_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub communication_mode: Option<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -157,6 +159,7 @@ impl From<LinkConfig> for LinkConfigDto {
             point_with_time: config.point_with_time,
             require_peer_online: config.require_peer_online,
             soe_replay_enabled: config.soe_replay_enabled,
+            communication_mode: config.communication_mode,
         }
     }
 }
@@ -245,6 +248,7 @@ impl LinkConfigDto {
             point_with_time: self.point_with_time,
             require_peer_online: self.require_peer_online,
             soe_replay_enabled: self.soe_replay_enabled,
+            communication_mode: self.communication_mode,
         }
     }
 }
@@ -278,13 +282,15 @@ pub async fn iec104_upsert_link(
     create_only: bool,
 ) -> Result<LinkInfoDto, String> {
     let conn_name = config.conn_name.clone();
-    tracing::info!(protocol = "IEC104", conn_name = %conn_name, create_only, "开始保存协议连接配置");
+    tracing::info!(protocol = "IEC104", conn_name = %conn_name, create_only,
+        communication_mode = ?config.communication_mode, "开始保存协议连接配置");
     let client = Iec104Client::new(&state.conn_manager);
     let link = client
         .upsert_link(config.to_proto(), create_only)
         .await
         .map_err(|error| {
-            tracing::error!(protocol = "IEC104", conn_name = %conn_name, error = %error, "保存协议连接配置失败");
+            tracing::error!(protocol = "IEC104", conn_name = %conn_name,
+                code = ?error.downcast_ref::<tonic::Status>().map(tonic::Status::code), "保存协议连接配置失败");
             error.to_string()
         })?;
     tracing::info!(protocol = "IEC104", conn_name = %conn_name, "保存协议连接配置完成");
@@ -782,6 +788,21 @@ pub async fn iec104_query_soe(
 #[cfg(test)]
 mod link_config_tests {
     use super::{LinkConfig, LinkConfigDto};
+
+    // 旧备份不包含通信模式，不能在编辑或恢复时把“未指定”改成显式标准。
+    #[test]
+    fn communication_mode_round_trip_preserves_presence_and_old_backups() {
+        for mode in [None, Some(0), Some(1)] {
+            let dto = LinkConfigDto::from(LinkConfig {
+                communication_mode: mode,
+                ..Default::default()
+            });
+            let json = serde_json::to_value(dto).unwrap();
+            assert_eq!(json.get("communication_mode").cloned(), mode.map(serde_json::Value::from));
+            let restored: LinkConfigDto = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.to_proto().communication_mode, mode);
+        }
+    }
 
     #[test]
     fn peer_online_requirement_survives_round_trip_and_defaults_off_for_old_backups() {

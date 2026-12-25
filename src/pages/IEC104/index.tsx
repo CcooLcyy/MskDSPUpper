@@ -14,6 +14,7 @@ import {
   Modal,
   Popover,
   Popconfirm,
+  Radio,
   Row,
   Select,
   Space,
@@ -57,6 +58,7 @@ import { api } from '../../adapters';
 import { useProtocolLinks } from '../../components/protocol/use-protocol-links';
 import { useConfigDraft } from '../../drafts/config-drafts';
 import { useFormDraft } from '../../drafts/use-form-draft';
+import { useAppMode } from '../../offline/app-mode-context';
 import CapabilityGate from '../../offline/ui/CapabilityGate.tsx';
 import ProtocolConnectionList from '../../components/protocol/ProtocolConnectionList';
 import ResizableSplit from '../../components/layout/ResizableSplit';
@@ -120,6 +122,13 @@ import {
   generateBatchPoints,
   type BatchPointDraft,
 } from './batch-point';
+import {
+  CommunicationModeReadbackError,
+  IEC104_COMMUNICATION_MODES,
+  communicationModeLabel,
+  communicationModeLockReason,
+  saveIec104LinkWithMode,
+} from './communication-mode';
 import {
   POINT_TYPE_FLOAT, POINT_TYPE_LABELS, POINT_TYPE_SINGLE, canUseIec104Soe,
   planIec104BatchEdit, resolveIec104SoeEdit, type Iec104BatchEdit,
@@ -612,6 +621,8 @@ const isSimulationSupported = (config: Iec104LinkConfig | null | undefined): boo
 const readLinkChanges = (cursor: string) => api.iec104ListLinkChanges(cursor);
 
 const IEC104: React.FC = () => {
+  const { can, switching } = useAppMode();
+  const online = can('runtime.read');
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
   const [connectionPickerOpen, setConnectionPickerOpen] = useState(false);
   const [connectionDetailsOpen, setConnectionDetailsOpen] = useState(false);
@@ -716,7 +727,8 @@ const IEC104: React.FC = () => {
     readLinkChanges, 3000, setSelectedConn, writing, true,
   );
   const [linkModalOpen, setLinkModalOpen] = useState(false);
-  const [editingLink, setEditingLink] = useState<Iec104LinkConfig | null>(null);
+  const [editingLinkInfo, setEditingLinkInfo] = useState<Iec104LinkInfo | null>(null);
+  const editingLink = editingLinkInfo?.config ?? null;
   const [editingPointIndex, setEditingPointIndex] = useState<number | null>(null);
   const [importSourceConnId, setImportSourceConnId] = useState<string>();
   const [selectedImportEndpointValues, setSelectedImportEndpointValues] = useState<string[]>([]);
@@ -755,6 +767,12 @@ const IEC104: React.FC = () => {
   const selectedLink = links.find(
     (l) => l.config?.conn_name === selectedConn,
   ) ?? null;
+  const editingTargetChanged = editingLinkInfo !== null && (
+    selectedLink?.conn_id !== editingLinkInfo.conn_id || selectedConn !== editingLink?.conn_name
+  );
+  const modeLockReason = editingLink && communicationModeLockReason(
+    linksReady && !editingTargetChanged ? selectedLink : null, online,
+  );
   const pointTableOwner = usePointTableOwner(selectedConn, selectedLink?.conn_id, linkGeneration, pointLoadRequestRef);
   // 轮询可能自动选择其他连接，旧连接上的删除确认不能随新点表重新打开。
   const [pointDeleteConfirmMode, setPointDeleteConfirmMode] = usePointTableState<PointDeleteMode | null>(pointTableOwner, null);
@@ -1271,10 +1289,11 @@ const IEC104: React.FC = () => {
 
   const openCreateLink = useCallback(() => {
     if (linkAdvancedSettingsRef.current) linkAdvancedSettingsRef.current.open = false;
-    setEditingLink(null);
+    setEditingLinkInfo(null);
     linkFormDraft.begin(getIec104DraftKey('新增连接', null), null, {
       role: ROLE_SERVER,
       station_role: 2,
+      communication_mode: 0,
       ca: 1,
       oa: 0,
       local_ip: DEFAULT_SERVER_LOCAL_IP,
@@ -1302,11 +1321,12 @@ const IEC104: React.FC = () => {
     if (!selectedLink?.config) return;
     if (linkAdvancedSettingsRef.current) linkAdvancedSettingsRef.current.open = false;
     const c = selectedLink.config;
-    setEditingLink(c);
+    setEditingLinkInfo(selectedLink);
     linkFormDraft.begin(getIec104DraftKey('编辑连接', c.conn_name), c, {
       conn_name: c.conn_name,
       role: c.role,
       station_role: c.station_role,
+      communication_mode: c.communication_mode ?? 0,
       ca: c.ca,
       oa: c.oa,
       local_ip: c.local?.ip ?? '',
@@ -1385,7 +1405,7 @@ const IEC104: React.FC = () => {
   );
 
   const handleLinkSubmit = useCallback(async () => {
-    if (!linksReady) return;
+    if (!linksReady || switching || editingTargetChanged) return;
     if (linkSubmitting || linkFormDraft.stale) {
       return;
     }
@@ -1417,6 +1437,7 @@ const IEC104: React.FC = () => {
         conn_name: values.conn_name,
         role: values.role,
         station_role: values.station_role,
+        communication_mode: values.communication_mode ?? editingLink?.communication_mode ?? 0,
         ca: values.ca,
         oa: values.oa,
         local: isClientRole
@@ -1470,22 +1491,24 @@ const IEC104: React.FC = () => {
           }
         }
       };
-      const restartResult = createOnly
-        ? await runWithRuntimeRestart({
-          initialState: null,
-          stop: () => api.iec104StopLink(config.conn_name),
-          run: saveLink,
-          start: () => api.iec104StartLink(config.conn_name),
-          failOnRestartError: false,
-        })
-        : await runSelectedLinkStopped(saveLink, {
+      const restartResult = await saveIec104LinkWithMode({
+        original: editingLinkInfo,
+        config,
+        online,
+        getLink: (name) => api.iec104GetLink(name),
+        save: saveLink,
+        runWithRestart: (run, initialState) => runSelectedLinkStopped(run, {
+          initialState,
           originalConnName: oldConnName ?? config.conn_name,
           restartConnName: config.conn_name,
-        });
-      if (restartResult.restartError) {
+        }),
+      });
+      if (restartResult?.restartError) {
         messageApi.warning(`链路配置已保存，但重新启动失败: ${formatErrorText(restartResult.restartError)}`);
-      } else if (restartResult.stoppedBeforeRun) {
+      } else if (restartResult?.stoppedBeforeRun) {
         messageApi.success(renamed ? '链路已改名、更新并重新启动成功' : '链路已更新并重新启动成功');
+      } else if (!createOnly && !restartResult && online) {
+        messageApi.success(`已保存${communicationModeLabel(config.communication_mode)}，链路保持停止，请按需手动启动链路。`);
       } else {
         messageApi.success(createOnly ? '链路创建成功' : renamed ? '链路已改名并更新成功' : '链路更新成功');
       }
@@ -1494,6 +1517,11 @@ const IEC104: React.FC = () => {
       await refreshLinks();
       setSelectedConn(config.conn_name);
     } catch (e) {
+      if (e instanceof CommunicationModeReadbackError) {
+        messageApi.warning(e.message);
+        await refreshLinks();
+        return;
+      }
       if (renameCompleted) {
         try {
           await refreshLinks();
@@ -1504,7 +1532,7 @@ const IEC104: React.FC = () => {
         if (typeof connName === 'string' && connName) {
           const refreshed = await api.iec104GetLink(connName).catch(() => null);
           const currentConfig = refreshed?.config ?? (editingLink ? { ...editingLink, conn_name: connName } : null);
-          setEditingLink(currentConfig);
+          setEditingLinkInfo(refreshed ?? (editingLinkInfo && { ...editingLinkInfo, config: currentConfig }));
           linkFormDraft.move(getIec104DraftKey('编辑连接', connName), currentConfig);
           setSelectedConn(connName);
         }
@@ -1515,7 +1543,7 @@ const IEC104: React.FC = () => {
     } finally {
       setLinkSubmitting(false);
     }
-  }, [linksReady, setPoints, pointTableOwner, editingLink, linkForm, linkFormDraft, linkSubmitting, messageApi, refreshLinks, runSelectedLinkStopped]);
+  }, [linksReady, switching, editingTargetChanged, setPoints, pointTableOwner, editingLink, editingLinkInfo, online, linkForm, linkFormDraft, linkSubmitting, messageApi, refreshLinks, runSelectedLinkStopped]);
 
   const handleDeleteLink = useCallback(
     async (connName: string) => {
@@ -3332,6 +3360,7 @@ const IEC104: React.FC = () => {
                       <Descriptions.Item label="链路状态"><Tag color={stateInfo.color}>{stateInfo.label}</Tag></Descriptions.Item>
                       <Descriptions.Item label="TCP 会话"><Iec104ConnectionStatusDot color={getConnectionStateColor(selectedLink)} label={getConnectionStateLabel(selectedLink)} /></Descriptions.Item>
                       <Descriptions.Item label="站点角色">{getRoleLabel(selectedLink)}</Descriptions.Item>
+                      <Descriptions.Item label="通信模式">{communicationModeLabel(selectedLink.config.communication_mode)}</Descriptions.Item>
                       <Descriptions.Item label="公共地址 (CA)">{selectedLink.config.ca}</Descriptions.Item>
                       {selectedLink.config.role !== ROLE_CLIENT ? <Descriptions.Item label="本地端点">{formatEndpoint(selectedLink.config.local)}</Descriptions.Item> : null}
                       {selectedLink.config.role !== ROLE_SERVER ? <Descriptions.Item label="远程端点">{formatEndpoint(selectedLink.config.remote)}</Descriptions.Item> : null}
@@ -3737,7 +3766,7 @@ const IEC104: React.FC = () => {
         width={680}
         className="iec104-config-modal"
         cancelText={linkFormDraft.dirty ? '关闭并保留草稿' : '取消'}
-        okButtonProps={{ disabled: linkFormDraft.stale || !linksReady }}
+        okButtonProps={{ disabled: linkFormDraft.stale || !linksReady || switching || editingTargetChanged }}
         confirmLoading={linkSubmitting}
         maskClosable={!linkSubmitting}
         closable={!linkSubmitting}
@@ -3745,6 +3774,7 @@ const IEC104: React.FC = () => {
         destroyOnClose
       >
         {listReadError}
+        {editingTargetChanged && <Alert type="warning" showIcon title="原连接已变化，请关闭后重新编辑。" />}
         <Form
           form={linkForm}
           disabled={linkSubmitting}
@@ -3867,6 +3897,18 @@ const IEC104: React.FC = () => {
               </section>
               <section>
                 <Text type="secondary" className="iec104-link-advanced-title">链路控制</Text>
+                <Form.Item
+                  name="communication_mode"
+                  label="通信模式"
+                  tooltip="兼容模式允许单次 S 帧确认号越界，等待有效确认。遥控、遥调和超时处理保持不变。"
+                  extra={modeLockReason}
+                >
+                  <Radio.Group
+                    aria-label="通信模式"
+                    options={IEC104_COMMUNICATION_MODES}
+                    disabled={linkSubmitting || switching || Boolean(modeLockReason)}
+                  />
+                </Form.Item>
                 <Row gutter={16}>
                   <Col xs={12} sm={8}>
                     <Form.Item name="k" label="发送窗口（k）" tooltip={PARAMETER_HELP.iec104.apciK}>

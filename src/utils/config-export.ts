@@ -9,6 +9,7 @@ import { confirmedMqttConfig } from './mqtt-initialization';
 import { api } from '../adapters';
 import { AgcUpperLimitPolicy } from '../adapters/types';
 import { agcRefreshWarning } from './agc-refresh';
+import { checkIec104ImportModes } from './iec104-communication-mode';
 import type {
   AgcControlProfile,
   AgcGroupConfig,
@@ -22,6 +23,7 @@ import type {
   Dlt645MqttConfig,
   FullConfigExportSnapshot,
   Iec104LinkConfig,
+  Iec104LinkInfo,
   ModbusLinkConfig,
   ModbusMqttConfig,
   ModbusTcpLinkConfig,
@@ -1134,10 +1136,10 @@ async function syncIec104(
   snapshot: FullConfigExportSnapshot,
   mode: ConfigImportMode,
   warnings: string[],
+  currentLinks: Iec104LinkInfo[],
 ): Promise<void> {
   const replace = mode === 'replace';
   const targetNames = new Set(snapshot.config.iec104.links.map((task) => task.link.config.conn_name));
-  const currentLinks = await api.iec104ListLinks();
   const restartPlan = buildRuntimeRestartPlan(
     currentLinks
       .map((link) => ({
@@ -1729,7 +1731,9 @@ export async function applyConfigImport(
   const syncTasks: Promise<void>[] = [];
 
   if (desiredModules.has(MODULE_IEC104) && runningModules.has(MODULE_IEC104)) {
-    syncTasks.push(syncIec104(snapshot, mode, warnings));
+    const currentLinks = await api.iec104ListLinks();
+    checkIec104ImportModes(snapshot.config.iec104.links.map((task) => task.link.config), currentLinks);
+    syncTasks.push(syncIec104(snapshot, mode, warnings, currentLinks));
   } else if (desiredModules.has(MODULE_IEC104)) {
     warnings.push('IEC104 未运行，已跳过其链路导入');
   }

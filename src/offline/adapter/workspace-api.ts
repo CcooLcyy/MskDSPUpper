@@ -18,6 +18,7 @@
 import { api as tauriApi } from '../../adapters/tauri.ts';
 import { fullLinkSnapshot } from '../../adapters/display-snapshot.ts';
 import { calcUsesOperandList } from '../../utils/calc-operands.ts';
+import { resolveIec104Mode } from '../../utils/iec104-communication-mode.ts';
 import type {
   AgcControlProfile,
   AgcDefaultPointInfo,
@@ -460,6 +461,7 @@ function workspaceOverrides(): OverriddenApi {
 
         entry.link.config = {
           ...clone(entry.link.config), ...clone(config), soe_replay_enabled: config.soe_replay_enabled ?? false,
+          communication_mode: resolveIec104Mode(config.communication_mode, entry.link.config.communication_mode),
         };
         syncConnTags(workspace, MODULE_IEC104, config.conn_name, {
           module: 'IEC104',
@@ -1893,7 +1895,7 @@ function normalizeDlt645Block(block: Dlt645Block): Dlt645Block {
 /** 链路读取结果：state 恒为已停止（1）、last_error 恒为空串。 */
 function iec104LinkInfo(link: Iec104Link, connId: number): Iec104LinkInfo {
   return {
-    config: clone(link.link.config),
+    config: { ...clone(link.link.config), communication_mode: link.link.config.communication_mode ?? 0 },
     conn_id: connId,
     state: LINK_STATE_STOPPED,
     connection_state: IEC104_CONNECTION_STATE_DISCONNECTED,

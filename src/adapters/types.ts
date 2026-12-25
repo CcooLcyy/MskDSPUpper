@@ -583,6 +583,8 @@ export interface Iec104LinkConfig {
   require_peer_online?: boolean;
   /** 从站重连补传开关，缺省关闭。 */
   soe_replay_enabled?: boolean;
+  /** 0 标准，1 兼容。旧设备和旧配置可能缺少此字段。 */
+  communication_mode?: number | null;
 }
 
 /** 下位机已处理的连接记录数。读取持久化配置期间总数暂为 0。 */
