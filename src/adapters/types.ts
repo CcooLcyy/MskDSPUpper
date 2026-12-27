@@ -376,6 +376,8 @@ export type VerticalSecurityCredentialResetRequest = VerticalSecurityCredentialR
 
 export interface VerticalSecurityCredentialStatus {
   state: 'unknown' | 'missing' | 'saved' | 'pending' | 'rejected' | 'conflict' | 'unavailable' | 'unbound' | 'secure_channel_required';
+  local_verified?: boolean;
+  sync_pending?: boolean;
   message: string;
   binding: string | null;
   revision: string | null;

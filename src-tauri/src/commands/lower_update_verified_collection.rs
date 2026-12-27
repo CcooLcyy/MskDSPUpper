@@ -397,6 +397,7 @@ pub(crate) async fn deliver(
     connection_revision: u64,
     platform_generation: u64,
     data: &[u8],
+    still_current: impl Fn() -> bool + Sync,
 ) -> Result<&'static str, ()> {
     if !valid_record(device_id, data)
         || !state
@@ -416,12 +417,14 @@ pub(crate) async fn deliver(
     }
     let mut changed = selection.changes.clone();
     let selection = Arc::new(selection);
-    let active = || {
+    let connected = || {
         state
             .platform_auth
             .remote_generation_valid(platform_generation)
             && require_current(&selection).is_ok()
     };
+    // 在实际发送前复查两角色。轮询连接时不重复读取系统凭据库。
+    let active = || connected() && still_current();
     let operation = async {
         if !active() {
             return Err(());
@@ -483,7 +486,7 @@ pub(crate) async fn deliver(
         biased;
         _ = changed.changed() => Err(()),
         _ = async {
-            while active() {
+            while connected() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         } => Err(()),

@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "security_login_vault_local.rs"]
+mod local;
 #[path = "security_login_vault_platform.rs"]
 mod platform;
 #[path = "security_login_vault_queue.rs"]
@@ -28,7 +30,9 @@ type Outcome<T> = Result<T, Fault>;
 enum Fault {
     Unbound,
     Denied,
+    Revoked,
     Insecure,
+    DirectoryUnavailable,
     Conflict,
     Unavailable,
     Storage,
@@ -42,17 +46,21 @@ impl Fault {
                 "未核实直连 DSP 与纵密的配对关系，本次不读取或记住密码",
             ),
             Self::Denied => Status::new("unavailable", "请核对平台登录状态和本设备纵密维护权限"),
+            Self::Revoked => Status::new(
+                "unavailable",
+                "平台已确认设备不可用或缺少纵密维护权限，已停用本机旧凭据",
+            ),
             Self::Insecure => Status::new(
                 "secure_channel_required",
-                "密码不会经明文连接同步。请使用平台 HTTPS 入口重新登录",
+                "当前为 HTTP 连接，凭据仅在本机保存，使用 HTTPS 登录平台后自动补传",
             ),
             Self::Conflict => Status::new(
                 "conflict",
                 "设备绑定或密码版本已变化，请刷新后用当前密码手动登录",
             ),
-            Self::Unavailable => Status::new(
+            Self::Unavailable | Self::DirectoryUnavailable => Status::new(
                 "unavailable",
-                "暂时无法核实平台凭据，未尝试其他密码，可手动登录",
+                "平台凭据服务暂不可用，连接恢复后会自动重试同步",
             ),
             Self::Storage => Status::new(
                 "unavailable",
@@ -62,7 +70,7 @@ impl Fault {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 struct Version {
     generation: u64,
     revision: u64,
@@ -108,6 +116,8 @@ impl Record {
 pub struct Status {
     state: &'static str,
     message: String,
+    local_verified: bool,
+    sync_pending: bool,
     binding: Option<String>,
     revision: Option<String>,
     device_id: Option<String>,
@@ -118,6 +128,8 @@ impl Status {
         Self {
             state,
             message: message.into(),
+            local_verified: false,
+            sync_pending: false,
             binding: None,
             revision: None,
             device_id: None,
@@ -141,13 +153,37 @@ impl Status {
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum Action {
-    Save,
-    Reject,
-    Conflict,
-    Deliver,
+    Save,           // 已在本机完成认证，尚未收到平台回执
+    Reject,         // 已知平台版本的停用请求
+    Conflict,       // 禁止自动复用，等待人工核对
+    Deliver,        // 旧版交接通知、换代或失效通知，不含凭据
+    CachedDelivery, // 平台已确认，本机保留可复用值，尚待采集器交接
+    Cached,         // 已完成交接，不再上传或触发交接
+    Inactive,       // 装置明确拒绝或平台已停用
+    Revoked,        // 账号不再具有该设备维护权限
+    CheckRejected,  // 待核实被拒绝的是否正是平台当前版本，只保留本机对比摘要
 }
 
-// 只存在于当前人员的 Windows 凭据库；没有 Debug，绝不经过 Tauri IPC。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Newer {
+    id: String,
+    confirmed_at_ms: i64,
+    proof: String,
+}
+
+impl Drop for Newer {
+    fn drop(&mut self) {
+        self.proof.zeroize();
+    }
+}
+
+// 旧版 Save 可能已提交但尚未收到回执。保留原操作，用相同的请求 ID 核实。
+fn legacy_submitted() -> bool {
+    true
+}
+
+// 只存在于当前人员的 Windows 凭据库，没有 Debug，绝不经过 Tauri IPC。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -159,35 +195,16 @@ struct Entry {
     version: Version,
     confirmed_at_ms: i64,
     proof: String,
+    #[serde(default = "legacy_submitted")]
+    submitted: bool,
+    // 仅网络中已有一笔未决请求时需要，后续成功合并成最后一条。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<Newer>,
 }
 
 impl Drop for Entry {
     fn drop(&mut self) {
         self.proof.zeroize();
-    }
-}
-
-impl Entry {
-    fn valid(&self) -> bool {
-        self.version.generation > 0
-            && valid_id(&self.device)
-            && matches!(self.role, 1 | 2)
-            && hex_id(&self.owner, 64)
-            && hex_id(&self.id, 32)
-            && match self.action {
-                Action::Save => valid_proof(&self.proof) && self.confirmed_at_ms > 0,
-                Action::Reject => self.proof.is_empty() && self.version.revision > 0,
-                _ => self.proof.is_empty(),
-            }
-    }
-
-    fn slot(&self) -> String {
-        slot_id(&self.owner, &self.device, self.role)
-    }
-
-    fn transition(&mut self, action: Action) {
-        self.proof.zeroize();
-        self.action = action;
     }
 }
 
@@ -219,12 +236,16 @@ fn random_id() -> Outcome<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn owner_id(origin: &str, account: &str) -> String {
-    let stable = if remote_access::same_device_platform(origin, "60.208.15.90:50000") {
+fn stable_origin(origin: &str) -> &str {
+    if remote_access::same_device_platform(origin, "60.208.15.90:50000") {
         remote_access::FIELD_TLS_ORIGIN
     } else {
         origin
-    };
+    }
+}
+
+fn owner_id(origin: &str, account: &str) -> String {
+    let stable = stable_origin(origin);
     format!(
         "{:x}",
         Sha256::digest(format!("vertical/v1\n{stable}\n{account}"))
@@ -330,9 +351,12 @@ pub(super) struct Plan {
     login: Session,
     device: String,
     registration: u64,
-    _slot: Option<tokio::sync::OwnedMutexGuard<()>>,
     version: Version,
     proof: Option<Zeroizing<String>>,
+    // 自己实际用过的值才带本机验证 ID。仅从平台读取的值不自动成为本机缓存。
+    local_id: Option<String>,
+    prior_id: Option<String>,
+    access_epoch: u64,
     from_platform: bool,
     has_prior: bool,
 }
@@ -344,22 +368,60 @@ impl Plan {
 
     fn matches_record(&self, record: &Record) -> bool {
         self.version == record.version()
-            && (!self.from_platform
-                || record
-                    .proof
-                    .as_ref()
-                    .is_some_and(|p| Some(p.as_str()) == self.reusable()))
+            && self.from_platform
+            && record
+                .proof
+                .as_ref()
+                .is_some_and(|p| Some(p.as_str()) == self.reusable())
     }
 
-    // TLS 握手及前台让行可能等待数秒。仅复用已存密码时，发出前再核验授权和原设备版本。
+    fn matches_local(&self, item: &Entry) -> bool {
+        self.version.generation == item.version.generation
+            && item.local().is_some_and(|(id, proof)| {
+                self.local_id.as_deref() == Some(id) && self.reusable() == Some(proof)
+            })
+    }
+
+    fn accepts_receipt(&self, current: &Entry) -> bool {
+        self.version.generation == current.version.generation
+            && self.version.revision.checked_add(1) == Some(current.version.revision)
+            && self.prior_id.as_deref() == Some(current.latest_id())
+            && matches!(
+                current.action,
+                Action::Cached | Action::CachedDelivery | Action::Save | Action::Deliver
+            )
+    }
+
+    fn unchanged_access(&self, state: &AppState) -> bool {
+        state.security_login.vault.epoch(&self.login, &self.device) == self.access_epoch
+    }
+
+    // 证书握手后仍需重读 DSP 备案和本机记录。回执、交接只改状态，不改变验证 ID。
     pub(super) async fn still_authorized(&self, state: &AppState, request: &LoginRequest) -> bool {
         let target = Target::from_login(request);
+        if self.local_id.is_some() {
+            let Ok((device, registration)) = target.resolve(state, &self.login).await else {
+                return false;
+            };
+            return device == self.device
+                && registration == self.registration
+                && self.unchanged_access(state)
+                && state
+                    .security_login
+                    .vault
+                    .read(state, &self.login, &device, request.role)
+                    .is_ok_and(|(_, item)| item.is_some_and(|item| self.matches_local(&item)));
+        }
+        // 借用其他上位机同步的凭据时，仍须在线核实平台授权及版本。
         let checked = tokio::try_join!(
             target.resolve(state, &self.login),
             self.login.get(state, &self.device, request.role),
         );
         checked.is_ok_and(|((id, registration), record)| {
-            id == self.device && registration == self.registration && self.matches_record(&record)
+            id == self.device
+                && registration == self.registration
+                && self.unchanged_access(state)
+                && self.matches_record(&record)
         })
     }
 }
@@ -416,43 +478,72 @@ struct Lookup {
     login: Session,
     device: String,
     registration: u64,
-    slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+    baseline: Version,
+    access_epoch: u64,
     record: Option<Record>,
     local: Option<Entry>,
     fault: Option<Fault>,
 }
 
 impl Lookup {
-    async fn load(state: &AppState, target: &Target, reserve: bool) -> Outcome<Self> {
+    // Login 复用本机已验证值时只读本机凭据库和 DSP 备案。
+    // 状态查询、换机确认和首次获取他人同步的值走独立的在线核对。
+    async fn load(
+        state: &AppState,
+        target: &Target,
+        foreground: Option<LoginPurpose>,
+    ) -> Outcome<Self> {
         let login = Session::capture(state)?;
         let (device, registration) = target.resolve(state, &login).await?;
-        // 只等待同一账号、同一设备和同一角色的在途提交，不持有凭据库锁等待网络。
-        let slot = if reserve {
-            let key = slot_id(&login.owner, &device, target.role);
-            Some(state.security_login.vault.slot(&key).lock_owned().await)
-        } else {
-            None
-        };
-        let local = state
-            .security_login
-            .vault
-            .read(state, &login, &device, target.role)?;
+        let queue = &state.security_login.vault;
+        let access_epoch = queue.epoch(&login, &device);
+        let (baseline, local) = queue.read(state, &login, &device, target.role)?;
+        if foreground.is_some() && local.as_ref().is_some_and(Entry::local_decision) {
+            return Ok(Self {
+                login,
+                device,
+                registration,
+                baseline,
+                access_epoch,
+                record: None,
+                local,
+                fault: None,
+            });
+        }
+
         let (record, fault) = match login.get(state, &device, target.role).await {
             Ok(record) => (Some(record), None),
             Err(reason @ (Fault::Insecure | Fault::Unavailable)) => {
-                // 过渡期只在现有目录仍明确授权本设备时保留本机待传项，不通过旧通道发送认证值。
+                // 只有尚未取得本机凭据的首次登录和后台状态刷新才用目录核对授权。
+                // 网络超时不会撤销已经验证的本机身份，明文入口不传输纵密认证值。
                 let directory = tokio::time::timeout(
-                    Duration::from_secs(3),
+                    Duration::from_secs(2),
                     remote_access::list_devices(&state.platform_auth),
                 )
-                .await
-                .map_err(|_| Fault::Unavailable)?
-                .map_err(|_| Fault::Unavailable)?;
-                if !directory
-                    .iter()
-                    .any(|row| row.device_id == device && row.allow_ssh)
-                {
-                    return Err(Fault::Denied);
+                .await;
+                login.check(state)?;
+                match directory {
+                    Ok(Ok(rows)) => {
+                        if !rows
+                            .iter()
+                            .any(|row| row.device_id == device && row.allow_ssh)
+                        {
+                            queue.revoke(state, &login, &device)?;
+                            return Err(Fault::Revoked);
+                        }
+                        queue.directory_granted(
+                            state,
+                            &login,
+                            &device,
+                            target.role,
+                            access_epoch,
+                        )?;
+                    }
+                    _ if local.is_none() && foreground.is_some() => {
+                        // 现场首次使用仍可登录。没有可信权限时不取出或保存凭据。
+                        return Err(Fault::DirectoryUnavailable);
+                    }
+                    _ => {}
                 }
                 (None, Some(reason))
             }
@@ -462,54 +553,87 @@ impl Lookup {
         if state.conn_manager.connection_target().revision != target.connection_revision {
             return Err(Fault::Unbound);
         }
+        // 查询期间提交、撤权或换机均可能结束，不能用查询前的本机副本。
+        let (baseline, local) = queue.read(state, &login, &device, target.role)?;
+        if queue.epoch(&login, &device) != access_epoch {
+            return Err(Fault::Revoked);
+        }
         Ok(Self {
             login,
             device,
             registration,
-            slot,
+            baseline,
+            access_epoch,
             record,
             local,
             fault,
         })
     }
 
-    fn status(&self, state: &AppState) -> Status {
+    fn summary(&self) -> Status {
         let mut status = self
             .record
             .as_ref()
             .map(|record| Status::current(&self.device, record))
             .unwrap_or_else(|| self.fault.unwrap_or(Fault::Unavailable).status());
-        if let Some(item) = &self.local {
+        let Some(item) = &self.local else {
+            return status;
+        };
+        status.local_verified = item.local().is_some();
+        status.sync_pending = item.upload();
+        if status.local_verified {
+            if status.sync_pending {
+                status.state = "pending";
+                status.message = if !self.login.secure() {
+                    "已在本机加密保存。使用同一账号登录平台 HTTPS 入口后自动补传"
+                } else if self.fault.is_some() {
+                    "平台暂时不可用，连接恢复后自动补传"
+                } else {
+                    "正在优先同步至平台，不影响纵密操作"
+                }
+                .into();
+            } else {
+                status.state = if self.fault.is_some() {
+                    "unavailable"
+                } else {
+                    "saved"
+                };
+                status.message = if self.fault.is_some() {
+                    "上次已同步，暂时无法刷新平台状态"
+                } else {
+                    "本机验证成功，已同步至平台"
+                }
+                .into();
+            }
+        } else {
             match item.action {
-                Action::Save if !self.login.secure() => {
-                    status.message = "本次密码已验证，仅在本机加密待传。请使用平台 HTTPS 入口重新登录，系统会自动补传".into();
-                }
-                Action::Save => {
-                    status.state = "pending";
-                    status.message = "登录已验证，正在优先同步至平台。连接恢复后将自动补传".into();
-                }
-                Action::Reject => {
+                Action::Reject | Action::CheckRejected | Action::Inactive => {
                     status.state = "rejected";
-                    status.message = "已停止使用被拒绝或需修改的密码，正在同步停用状态".into();
+                    status.message = "原密码已停用，请手动输入当前密码".into();
                 }
                 Action::Conflict => {
                     status.state = "conflict";
-                    status.message =
-                        "密码版本冲突或本机记录已停用，请刷新后手动输入当前密码".into();
+                    status.message = "设备绑定或凭据版本已变化，请核对后手动登录".into();
                 }
-                Action::Deliver
-                    if state
-                        .security_login
-                        .vault
-                        .note(&self.login, &self.device)
-                        .is_none() =>
-                {
-                    status
-                        .message
-                        .push_str("。DSP 采集资料尚未确认更新，请核对维护连接");
-                }
-                Action::Deliver => {}
+                Action::Revoked => return Fault::Revoked.status(),
+                _ => {}
             }
+        }
+        status
+    }
+
+    fn status(&self, state: &AppState) -> Status {
+        let mut status = self.summary();
+        if self.local.as_ref().is_some_and(|item| item.delivery())
+            && state
+                .security_login
+                .vault
+                .note(&self.login, &self.device)
+                .is_none()
+        {
+            status
+                .message
+                .push_str("。DSP 采集资料尚未确认更新，请核对维护连接");
         }
         if let Some(record) = self
             .record
@@ -537,78 +661,85 @@ impl Lookup {
         status
     }
 
-    fn allow_manual_save(&self) -> bool {
-        // 未知代次时可以临时使用手动输入，不能把本机已有的操作改写成初代首次保存。
-        self.record.is_some() || self.local.is_none()
-    }
-
     fn plan(self, purpose: LoginPurpose) -> Outcome<Plan> {
-        let version = self
-            .record
-            .as_ref()
-            .map(Record::version)
-            .unwrap_or(Version::INITIAL);
+        let local = self.local.as_ref();
+        if local.is_some_and(|entry| entry.action == Action::Revoked) {
+            return Err(Fault::Revoked);
+        }
         let from_platform = self
             .record
             .as_ref()
             .is_some_and(|value| value.proof.is_some());
+        let version = local
+            .map(|entry| entry.version)
+            .or_else(|| self.record.as_ref().map(Record::version))
+            .unwrap_or(self.baseline);
         let mut plan = Plan {
             login: self.login,
             device: self.device,
             registration: self.registration,
             version,
-            _slot: self.slot,
             proof: None,
+            local_id: None,
             from_platform,
-            has_prior: from_platform
-                || self
-                    .local
-                    .as_ref()
-                    .is_some_and(|entry| entry.action == Action::Save),
+            prior_id: local.map(|entry| entry.latest_id().to_owned()),
+            access_epoch: self.access_epoch,
+            has_prior: from_platform || local.and_then(Entry::local).is_some(),
         };
         if purpose == LoginPurpose::Manual {
+            // 本次输入只能通过实际登录验证。保留基线，不加载密码，也不让失败输入改写原值。
             return Ok(plan);
         }
-        // 未知的设备代次不能当作初代。只允许人工验证后以初代空记录为条件排队。
-        if self.record.is_none() && (self.local.is_some() || plan.login.secure()) {
-            return Err(self.fault.unwrap_or(Fault::Unavailable));
-        }
-        if let Some(item) = self.local.as_ref() {
-            match item.action {
-                Action::Reject | Action::Conflict => return Err(Fault::Conflict),
-                Action::Save => {
-                    // 未获回执期间仅限同一人员、同一设备和未变化的基线。跨代绝不重放。
-                    if item.version != version {
-                        let equivalent = item.version.generation == version.generation
-                            && self
-                                .record
-                                .as_ref()
-                                .and_then(|r| r.proof.as_ref())
-                                .is_some_and(|p| p.as_str() == item.proof);
-                        if !equivalent {
-                            return Err(Fault::Conflict);
-                        }
-                    } else {
-                        plan.proof = Some(Zeroizing::new(item.proof.clone()));
-                        plan.from_platform = self
-                            .record
-                            .as_ref()
-                            .and_then(|r| r.proof.as_ref())
-                            .is_some_and(|p| p.as_str() == item.proof);
-                        return Ok(plan);
+        if let Some(item) = local {
+            if let Some((id, proof)) = item.local() {
+                if let Some(record) = &self.record {
+                    if item.version != record.version() && !item.may_be_accepted(record) {
+                        return Err(Fault::Conflict);
                     }
                 }
-                Action::Deliver => {}
+                plan.local_id = Some(id.to_owned());
+                plan.proof = Some(Zeroizing::new(proof.to_owned()));
+                plan.from_platform = matches!(item.action, Action::Cached | Action::CachedDelivery)
+                    || self
+                        .record
+                        .as_ref()
+                        .and_then(|r| r.proof.as_ref())
+                        .is_some_and(|p| p.as_str() == proof);
+                return Ok(plan);
+            }
+            // 旧交接通知没有认证值。换机后的空版本允许新装置的初次一键流程。
+            if item.action != Action::Deliver
+                || (self.record.is_none() && item.version.revision > 0)
+            {
+                return Err(Fault::Conflict);
             }
         }
         if let Some(record) = self.record {
             if record.version().revision > 0 && record.proof.is_none() {
                 return Err(Fault::Conflict);
             }
-            plan.from_platform = record.proof.is_some();
+            plan.version = record.version();
             plan.proof = record.proof;
         }
         Ok(plan)
+    }
+}
+
+// 只接收已成功读取的当前账号设备目录。断网、DSP 离线、缺少远程服务不构成撤权。
+pub(super) fn directory_denied(state: &AppState, remote: &remote_access::RemoteConnection) {
+    let Ok(login) = Session::capture(state) else {
+        return;
+    };
+    if remote.active()
+        && remote.endpoint == login.origin
+        && valid_id(&remote.device.device_id)
+        && state
+            .security_login
+            .vault
+            .revoke(state, &login, &remote.device.device_id)
+            .is_err()
+    {
+        tracing::warn!("纵密维护权限已变更，本机凭据停用状态未能持久保存");
     }
 }
 
@@ -620,18 +751,25 @@ pub(super) async fn prepare(
     if purpose == LoginPurpose::Legacy {
         return Ok(None);
     }
-    let lookup = Lookup::load(state, &Target::from_login(request), true).await;
+    let lookup = Lookup::load(state, &Target::from_login(request), Some(purpose)).await;
     match lookup {
-        Ok(lookup) if purpose == LoginPurpose::Manual && !lookup.allow_manual_save() => Ok(None),
+        Ok(lookup)
+            if purpose == LoginPurpose::Manual
+                && lookup
+                    .local
+                    .as_ref()
+                    .is_some_and(|item| item.action == Action::Revoked) =>
+        {
+            Ok(None)
+        }
         Ok(lookup) => lookup.plan(purpose).map(Some).map_err(|err| match err {
-            Fault::Conflict => "已停用旧密码或绑定有变化，请核实后手动输入当前密码",
-            Fault::Insecure => "待传密码需要通过平台 HTTPS 入口核对设备版本，请切换入口或手动登录",
-            _ => "无法确认已保存的纵密密码，未尝试其他密码，请手动登录",
+            Fault::Revoked => "平台已确认设备不可用或维护权限已撤销，未使用旧密码",
+            _ => "已停用旧密码或绑定有变化，请核实后手动输入当前密码",
         }),
-        // 现场独立维护不以平台存储成功为前提。没有可信目标时不能带出任何凭据。
         Err(Fault::Unbound) if request.mode == LoginMode::Direct => Ok(None),
         Err(_) if purpose == LoginPurpose::Manual => Ok(None),
-        Err(Fault::Denied) => Err("无法确认该设备的纵密维护权限，请重新登录平台"),
+        Err(Fault::DirectoryUnavailable) if purpose == LoginPurpose::OneClick => Ok(None),
+        Err(Fault::Denied | Fault::Revoked) => Err("无法确认该设备的纵密维护权限，请重新登录平台"),
         Err(_) => Err("无法核实设备和密码版本，请手动登录"),
     }
 }
@@ -685,6 +823,9 @@ pub(super) async fn finish(
             return;
         };
         (Action::Save, std::mem::take(&mut *value))
+    } else if let Some(proof) = plan.reusable() {
+        // 后台仅停用版本和值都与本次被拒记录一致的凭据。
+        (Action::CheckRejected, Entry::rejected_tag(proof))
     } else if plan.from_platform {
         (Action::Reject, String::new())
     } else {
@@ -699,24 +840,26 @@ pub(super) async fn finish(
         version: plan.version,
         confirmed_at_ms,
         proof,
+        submitted: false,
+        next: None,
     };
     let queue = &state.security_login.vault;
-    if queue.store(state, &plan.login, &item).is_err() {
+    if queue.store(state, &plan, item).is_err() {
         tracing::warn!("纵密凭据未能写入本机安全队列，不影响已建立的维护会话");
         queue.hint(
             &plan.login,
-            &item.device,
-            Some("本机凭据库不可用，未同步本次更新"),
+            &plan.device,
+            Some("本机保存未完成，请核对设备和平台凭据状态"),
         );
         if save {
-            response.credential_notice = Some("登录成功，本机凭据库不可用，本次未记住密码。");
+            response.credential_notice =
+                Some("登录成功，本次未能安全保存凭据，已建立的会话仍可使用。");
         }
     } else if save {
         response.credential_notice = None;
     } else if rejected {
         response.message = "装置明确拒绝了已记住的密码，已停用该版本，请手动输入当前密码".into();
     }
-    drop(plan._slot);
     queue.wake_upload();
 }
 
@@ -725,7 +868,7 @@ pub async fn get_vertical_security_credential_status(
     state: tauri::State<'_, AppState>,
     request: Target,
 ) -> Result<Status, String> {
-    Ok(match Lookup::load(&state, &request, false).await {
+    Ok(match Lookup::load(&state, &request, None).await {
         Ok(lookup) => lookup.status(&state),
         Err(error) => error.status(),
     })
@@ -764,7 +907,7 @@ pub async fn reset_vertical_security_credentials(
         connection_revision: request.connection_revision,
         role: request.role,
     };
-    let lookup = Lookup::load(&state, &target, false)
+    let lookup = Lookup::load(&state, &target, None)
         .await
         .map_err(|e| e.status().message)?;
     let current = lookup

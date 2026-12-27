@@ -148,12 +148,95 @@ const enterManual = (f, value = 'fixture-input') => {
 test('凭据状态暂不可用时仍默认一键登录，直连请求不带密码、设备号或自动切号标记', async t => {
   const f = await fixture(t, { loggedOut: true, status: () => { throw Error('fixture-only'); } });
   assert.equal(f.label('纵密密码'), undefined);
+  assert.ok(f.nodes().some(node => node.props.role === 'status' && node.props.className === 'security-login-sync-warning'));
+  assert.ok(!f.nodes().some(node => String(node.props.children).includes('fixture-only')));
   assert.equal(f.button('登录纵密').disabled, false);
   assert.equal(f.button('已更换纵密').disabled, true);
   f.button('登录纵密').onClick(); await f.settle();
   assert.deepEqual(f.calls.map(([name]) => name), ['login']);
   assert.deepEqual(Object.keys(f.calls[0][1]).sort(), ['connection_revision', 'mode', 'request_id', 'role']);
   assert.ok(f.retained());
+});
+
+test('本机已验证时 HTTP 待传和平台中断只提示，登录和工作台不等待同步，恢复后只刷新状态', async t => {
+  for (const state of ['secure_channel_required', 'pending', 'unavailable', 'saved']) {
+    const local = { ...bound, state, local_verified: true, sync_pending: true,
+      binding: null, revision: null, message: '平台待同步，仍可一键登录。' };
+    let status = local;
+    let refresh;
+    const f = await fixture(t, { loggedOut: true, status: () => status });
+    const sync = () => f.nodes().find(node => node.props.role === 'status')?.props;
+    assert.equal(sync().className, 'security-login-sync-warning');
+    assert.equal(sync().children, local.message);
+    assert.ok(f.nodes().some(node => node.props.children === '本机可一键登录'));
+    assert.equal(f.button('已更换纵密').disabled, true);
+    assert.equal(f.button('登录纵密').disabled, false);
+    window.setInterval = callback => { refresh = callback; return 1; };
+    f.button('登录纵密').onClick(); await f.settle(); await f.settle();
+    const session = f.retained();
+    assert.ok(session);
+    assert.equal(f.find('SecurityAdmin').props.disabled, false);
+    assert.equal(sync().className, 'security-login-sync-warning');
+    assert.equal(f.nodes().some(node => node.type === 'Alert' && node.props.type === 'error'), false);
+    status = { ...bound, local_verified: true, sync_pending: false };
+    await refresh(); await f.settle();
+    assert.equal(sync().children, bound.message);
+    assert.notEqual(sync().className, 'security-login-sync-warning');
+    assert.equal(f.retained(), session);
+    assert.equal(f.find('SecurityAdmin').props.disabled, false);
+    assert.deepEqual(f.calls.map(([name]) => name), ['login']);
+    assert.deepEqual(Object.keys(f.calls[0][1]).sort(), ['connection_revision', 'mode', 'request_id', 'role']);
+    f.unmount();
+  }
+});
+
+test('上一次状态查询迟迟未返回时可一键登录，旧状态不能覆盖当前会话', async t => {
+  const pending = deferred();
+  let first = true;
+  const f = await fixture(t, { loggedOut: true, status: () => {
+    if (!first) return bound;
+    first = false;
+    return pending.promise;
+  } });
+  assert.equal(f.button('登录纵密').disabled, false);
+  f.button('登录纵密').onClick(); await f.settle(); await f.settle();
+  assert.ok(f.find('SecurityAdmin'));
+  pending.resolve({ ...bound, state: 'pending', message: '旧会话待传', sync_pending: true });
+  await f.settle();
+  assert.ok(f.nodes().some(node => node.props.role === 'status' && node.props.children === bound.message));
+  assert.deepEqual(f.calls.map(([name]) => name), ['login']);
+});
+
+test('本机凭据准备失败与纵密实际拒绝分开显示，不自动重试', async t => {
+  for (const code of ['credential_unavailable', 'credential_changed', 'credentials_rejected']) {
+    const rejected = code === 'credentials_rejected';
+    const f = await fixture(t, { loggedOut: true, login: request => auth(request, {
+      state: 'failed', code, session_id: null, message: '测试反馈',
+      steps: loginState.LOGIN_STAGES.map(stage => ({ ...stage, message: '测试反馈',
+        state: stage.id === 'authenticate' ? 'failed'
+          : stage.id === 'initialize' || code === 'credential_unavailable' ? 'pending' : 'success' })),
+    }) });
+    f.button('登录纵密').onClick(); await f.settle();
+    const feedback = f.find('Alert').props;
+    assert.equal(feedback.type, rejected ? 'error' : 'warning');
+    assert.equal(feedback.title, rejected ? '纵密尚未登录' : '凭据核对未通过，未向纵密发送密码');
+    assert.equal(f.nodes().some(node => node.type === 'Badge' && node.props.status === 'error'), rejected);
+    assert.equal(f.nodes().some(node => node.type === 'span' && node.props.children === '未执行'), !rejected);
+    assert.equal(f.retained(), null);
+    assert.deepEqual(f.calls.map(([name]) => name), ['login']);
+    f.unmount();
+  }
+});
+
+test('装置账号锁定时本机已验证提示不覆盖锁定等待', async t => {
+  const f = await fixture(t, {
+    loggedOut: true, status: () => ({ ...bound, local_verified: true, sync_pending: true }),
+    locks: [{ mode: 'direct', device_id: null, username: 'admin', lock_seconds: 90 }],
+  });
+  assert.equal(f.nodes().some(node => node.props.children === '本机可一键登录'), false);
+  assert.equal(f.button('登录纵密').disabled, true);
+  f.button('登录纵密').onClick(); await f.settle();
+  assert.deepEqual(f.calls, []);
 });
 
 test('手动登录仅提交一次，输入随角色、收起、提交和失败清空，错误不回显输入', async t => {

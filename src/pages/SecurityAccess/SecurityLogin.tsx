@@ -33,7 +33,12 @@ const STATUS_UNAVAILABLE: VerticalSecurityCredentialStatus = {
   state: 'unavailable', message: '暂时无法读取凭据状态，仍可登录。', binding: null, revision: null, device_id: null,
 };
 
-// 登录完成后短暂跟进平台回执和采集交接。仍待同步时继续查询，不重新提交认证。
+function syncUnconfirmed(status: VerticalSecurityCredentialStatus | null) {
+  return status?.sync_pending || status?.state === 'pending' || status?.state === 'secure_channel_required'
+    || status?.state === 'unavailable';
+}
+
+// 只查询同步状态。补传由后台独立处理，登录、维护和退出均不等待这里的响应。
 function useCredentialStatus(
   mode: VerticalSecurityAccessMode, deviceId: string | undefined, connectionRevision: number,
   role: 1 | 2, sessionId: string | null | undefined, paused: boolean,
@@ -50,6 +55,7 @@ function useCredentialStatus(
     let reading = false;
     let followUps = sessionId || edition > 0 ? 4 : 0;
     let timer: number | undefined;
+    let interval = 0;
     const read = async () => {
       if (!current || reading) return;
       reading = true;
@@ -61,11 +67,14 @@ function useCredentialStatus(
       reading = false;
       if (!current) return;
       setSnapshot({ key, value });
-      if (value.state === 'pending' || followUps > 0) {
-        if (followUps > 0) followUps -= 1;
-        timer ??= window.setInterval(() => void read(), 5000);
+      // 快速跟进本次登录的回执，长期待传或平台不可用时降低频率，避免持续占用直连通道。
+      const next = followUps > 0 ? 5000 : syncUnconfirmed(value) ? 30000 : 0;
+      if (followUps > 0) followUps -= 1;
+      if (next !== interval) {
+        if (timer !== undefined) window.clearInterval(timer);
+        interval = next;
+        timer = next ? window.setInterval(() => void read(), next) : undefined;
       }
-      else if (timer !== undefined) window.clearInterval(timer);
     };
     void read();
     return () => { current = false; if (timer !== undefined) window.clearInterval(timer); };
@@ -551,8 +560,14 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
     finally { if (mountedRef.current && (generationRef.current === generation || sessionRef.current === null)) setLogoutBusy(false); }
   };
 
+  const credentialBlocked = result?.state === 'failed'
+    && (result.code === 'credential_unavailable' || result.code === 'credential_changed');
   const credentialSummary = <div className="security-login-credential-status">
-    <span role="status">{credentials.status?.message || (target && !accessBusy ? '正在读取凭据状态…' : '等待确认 DSP 连接。')}</span>
+    {!session && !manual && allowed && !locked && !accessBusy && accountLockSeconds === 0
+      && credentials.status?.local_verified && <Tag color="success">本机可一键登录</Tag>}
+    <span role="status" className={syncUnconfirmed(credentials.status) ? 'security-login-sync-warning' : undefined}>
+      {credentials.status?.message || (target && !accessBusy ? '正在读取凭据状态…' : '等待确认 DSP 连接。')}
+    </span>
     <Button size="small" type="link" disabled={!target || accessBusy || busy || autoRestartBusy || Boolean(resetRequest || changeChallenge || activation)}
       onClick={credentials.refresh}>刷新状态</Button>
   </div>;
@@ -594,7 +609,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
                 ref={node => { secretInputs.current[1] = node?.input ?? null; }} />
             </label>
           </div>}
-          <p className="security-login-hint">核实设备并完整登录后，才会自动记住该角色的密码。优先加密同步到平台，供已有该设备纵密操作权限的人员一键登录。</p>
+          <p className="security-login-hint">核实设备并登录成功后，本机会记住该角色的密码。后台加密同步到平台后，其他有该设备纵密操作权限的人员也可一键登录。</p>
         </div>
         <div className="security-login-actions">
           <Button type="primary" block icon={<LoginOutlined />} loading={busy}
@@ -628,10 +643,18 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
             title={seconds > 0 ? `纵密账号 ${lock.username} 已锁定，剩余 ${formatLockCountdown(seconds)}` : `纵密账号 ${lock.username} 的锁定等待时间已结束`}
             description={seconds > 0 ? '等待时间由纵密装置返回，期间不能再次提交该账号的登录请求。' : '可手动重新尝试登录，是否解锁以纵密装置应答为准。'} />;
         })}
-        {result && !session && result.state !== 'activation_required' && !(result.code === 'account_locked' && result.lock_seconds !== null && result.lock_seconds > 0) && <Alert className="security-access-notice" type={result.state === 'failed' ? 'error' : 'warning'} showIcon title={result.state === 'unverified_response' ? '装置应答尚未验证，未建立登录会话' : '纵密尚未登录'} description={<>{result.message}{result.code === 'account_locked' && result.lock_seconds === null && <p>装置未提供有效剩余时间，无法显示倒计时。</p>}{result.code === 'account_locked' && result.lock_seconds === 0 && <p>装置返回剩余 0 秒，可手动重新尝试登录。</p>}</>} />}
+        {result && !session && result.state !== 'activation_required' && !(result.code === 'account_locked' && result.lock_seconds !== null && result.lock_seconds > 0) && <Alert
+          className="security-access-notice" type={result.state === 'failed' && !credentialBlocked ? 'error' : 'warning'} showIcon
+          title={credentialBlocked ? '凭据核对未通过，未向纵密发送密码'
+            : result.state === 'unverified_response' ? '装置应答尚未验证，未建立登录会话' : '纵密尚未登录'}
+          description={<>{result.message}{result.code === 'account_locked' && result.lock_seconds === null && <p>装置未提供有效剩余时间，无法显示倒计时。</p>}{result.code === 'account_locked' && result.lock_seconds === 0 && <p>装置返回剩余 0 秒，可手动重新尝试登录。</p>}</>} />}
       </Card>
       <aside className="security-login-progress" aria-labelledby="security-login-progress-title"><h2 id="security-login-progress-title">登录进度</h2><div aria-live="polite">{LOGIN_STAGES.map(stage => {
         const step = result?.steps.find(item => item.id === stage.id);
+        if (stage.id === 'authenticate' && credentialBlocked) {
+          return <div className="security-access-step" key={stage.id}><Badge status="warning" />
+            <div><strong>{stage.name}</strong><p>凭据核对未通过</p></div><span>未执行</span></div>;
+        }
         return <div className="security-access-step" key={stage.id}><Badge status={step?.state === 'success' ? 'success' : step?.state === 'failed' ? 'error' : step?.state === 'unsupported' ? 'warning' : 'default'} /><div><strong>{stage.name}</strong><p>{step?.message || (busy ? '等待装置返回本次检查结果' : '尚未执行')}</p></div><span>{step?.state === 'success' ? '通过' : step?.state === 'failed' ? '失败' : step?.state === 'unsupported' ? '不支持' : '待确认'}</span></div>;
       })}</div>{certificateMatch ? <Alert className="security-access-notice" type={certificateMatch.legacy ? 'warning' : 'info'} showIcon title={certificateMatch.label} description={<>{certificateMatch.compatibility}{certificateMatch.legacy && <p>仅此固定纵密目标、精确配套旧证书允许受限日期与名称兼容；不代表账号已经通过认证。</p>}</>} /> : profile?.source === 'builtin' && <p className="security-login-hint">证书组别待 TLS 匹配确认。</p>}<p className="security-access-boundary">使用纵密装置账号与连接证书。网络检查与身份认证分别显示；ICMP 无响应不阻止尝试登录。</p></aside>
     </div>}

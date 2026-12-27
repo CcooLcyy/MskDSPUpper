@@ -81,7 +81,8 @@ impl Session {
     }
 
     pub(super) async fn get(&self, state: &AppState, device: &str, role: u8) -> Outcome<Record> {
-        bounded(async {
+        let access_epoch = state.security_login.vault.epoch(self, device);
+        let result = bounded(async {
             let mut client = self.client(state).await?;
             let request = self.request(
                 state,
@@ -99,7 +100,18 @@ impl Session {
             self.check(state)?;
             Ok(value)
         })
-        .await
+        .await;
+        match &result {
+            Ok(record) => {
+                state
+                    .security_login
+                    .vault
+                    .observe(state, self, device, record, access_epoch)?
+            }
+            Err(Fault::Revoked) => state.security_login.vault.revoke(state, self, device)?,
+            _ => {}
+        }
+        result
     }
 
     pub(super) async fn submit(&self, state: &AppState, item: &Entry) -> Outcome<()> {
@@ -172,7 +184,7 @@ impl Session {
         current: &Record,
         id: &str,
     ) -> Outcome<()> {
-        bounded(async {
+        let result = bounded(async {
             let mut client = self.client(state).await?;
             let request = self.request(
                 state,
@@ -199,11 +211,15 @@ impl Session {
                 0,
             )
         })
-        .await
+        .await;
+        if matches!(result, Err(Fault::Revoked)) {
+            state.security_login.vault.revoke(state, self, device)?;
+        }
+        result
     }
 }
 
-fn check_receipt(
+pub(super) fn check_receipt(
     receipt: &CredentialReceipt,
     device: &str,
     role: u8,
@@ -217,7 +233,8 @@ fn check_receipt(
         || receipt.binding_generation != generation
         || receipt.revision != revision
     {
-        return Err(Fault::Conflict);
+        // 不可信的回执既不能确认提交，也不能据此认定换机、停用本机已验证值。
+        return Err(Fault::Unavailable);
     }
     Ok(())
 }
@@ -228,10 +245,12 @@ async fn bounded<T>(operation: impl std::future::Future<Output = Outcome<T>>) ->
         .unwrap_or(Err(Fault::Unavailable))
 }
 
-fn classify(status: tonic::Status) -> Fault {
+pub(super) fn classify(status: tonic::Status) -> Fault {
     match status.code() {
-        Code::Unauthenticated | Code::PermissionDenied | Code::NotFound => Fault::Denied,
-        Code::Aborted | Code::AlreadyExists | Code::InvalidArgument => Fault::Conflict,
+        Code::Unauthenticated => Fault::Denied,
+        Code::PermissionDenied | Code::NotFound => Fault::Revoked,
+        // 服务端仅用 Aborted 表示绑定或版本已更新。参数错误或错误回执不证明本机凭据失效。
+        Code::Aborted => Fault::Conflict,
         _ => Fault::Unavailable,
     }
 }

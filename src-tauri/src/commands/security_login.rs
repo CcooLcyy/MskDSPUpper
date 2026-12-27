@@ -1375,7 +1375,11 @@ async fn validate_login_remote(state: &AppState, remote: &RemoteConnection) -> R
     if !remote.active() {
         return Err("模块运维的远程连接已失效，请重新连接 DSP");
     }
-    let device = devices.into_iter().find(|device| device.device_id == remote.device.device_id)
+    let device = devices.into_iter().find(|device| device.device_id == remote.device.device_id);
+    if device.as_ref().is_none_or(|row| !row.allow_ssh) {
+        vault::directory_denied(state, remote);
+    }
+    let device = device
         .ok_or("模块运维选中的 DSP 不可访问或已撤权")?;
     device.validate_vertical_security()?;
     Ok(device.display_name)
