@@ -154,8 +154,8 @@ const PointTable: React.FC<Props> = ({
   const single = usePointWindow(readPage, visiblePoints, filter, tab === 'points');
   const groups = usePointWindow(readBlockPage, visibleBlocks, filter, tab === 'blocks');
   const activePage = tab === 'points' ? single : groups;
-  const pointBody = usePointBodyHeight();
-  const blockBody = usePointBodyHeight();
+  const { height: pointBodyHeight, measure: measurePointBody } = usePointBodyHeight();
+  const { height: blockBodyHeight, measure: measureBlockBody } = usePointBodyHeight();
   useLayoutEffect(() => {
     if (!setRealtimeOrder) return;
     const opened = new Set(expanded);
@@ -543,7 +543,7 @@ const PointTable: React.FC<Props> = ({
       label: `单点配置 (${pointCount})`,
       children: (
         <div className="protocol-tabs-pane">
-          <div key={single.key} ref={pointBody.measure} className="protocol-table-scroll protocol-table-fill">
+          <div key={single.key} ref={measurePointBody} className="protocol-table-scroll protocol-table-fill">
             <Table<Dlt645Point>
               virtual={!single.binding} ref={single.binding?.attach ?? single.restoreScroll} onRow={single.binding?.onRow}
               rowKey={record => pointRowKey(record, row => row.tag)}
@@ -552,7 +552,7 @@ const PointTable: React.FC<Props> = ({
               loading={pointsLoading && !single.rows.length}
               pagination={false}
               size="small"
-              scroll={{ x: pointScrollX, y: pointBody.height }}
+              scroll={{ x: pointScrollX, y: pointBodyHeight }}
               locale={{ emptyText: pointEmptyText }}
             />
           </div>
@@ -564,7 +564,7 @@ const PointTable: React.FC<Props> = ({
       label: `数据块配置 (${blockCount})`,
       children: (
         <div className="protocol-tabs-pane">
-          <div key={groups.key} ref={blockBody.measure} className="protocol-table-scroll protocol-table-fill">
+          <div key={groups.key} ref={measureBlockBody} className="protocol-table-scroll protocol-table-fill">
             <Table<Dlt645Block>
               virtual={!groups.binding} ref={groups.binding?.attach ?? groups.restoreScroll} onRow={groups.binding?.onRow}
               rowKey={record => pointRowKey(record, row => row.block_di)}
@@ -573,7 +573,7 @@ const PointTable: React.FC<Props> = ({
               loading={pointsLoading && !groups.rows.length}
               pagination={false}
               size="small"
-              scroll={{ x: blockScrollX, y: blockBody.height }}
+              scroll={{ x: blockScrollX, y: blockBodyHeight }}
               expandable={{
                 expandedRowRender: expandedBlockRow, columnWidth: 48,
                 rowExpandable: record => !isEmptyRow(record), expandedRowKeys: expanded,

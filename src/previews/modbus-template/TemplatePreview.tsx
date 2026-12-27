@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { App, Badge, Button, Input, Layout, Menu, Modal, Space, Tag, Typography } from 'antd';
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { ModbusPoint } from '../../adapters/types';
+import { createRealtimeCells } from '../../components/protocol/protocol-realtime';
 import PointTable from '../../pages/ModbusRTU/components/PointTable';
 import TemplateModal from '../../features/modbus-templates/TemplateModal';
 import '../../components/protocol/protocol-page.css';
@@ -9,6 +10,9 @@ import '../../components/protocol/protocol-page.css';
 type Connection = { id: number; name: string; protocol: 'RTU' | 'TCP'; points: ModbusPoint[] };
 const initialConnections: Connection[] = [{ id: 1, name: 'ceshi', protocol: 'RTU', points: [] }];
 const { Text } = Typography;
+// 试用点表始终是完整的内存数据。切到运行视图时保留占位，不连接设备。
+const previewCells = createRealtimeCells(null, 'source', undefined, false);
+const runComplete = (action: () => void) => action();
 
 /** 正式组件的独立试用入口：连接点表只在内存，模板目录需要真实平台登录。 */
 export default function TemplatePreview() {
@@ -39,8 +43,9 @@ export default function TemplatePreview() {
         <section className="preview-status"><Space><Text strong>{connection?.name ?? '未选择连接'}</Text><Tag>已停止</Tag><Text type="secondary">从站 1 · 0 基（协议偏移）</Text></Space>
           <p style={{ color: '#aaa', marginTop: 20 }}>这里使用与正式 RTU/TCP 页面相同的模板组件。试用连接不会访问设备，刷新后恢复为空点表。</p>
           <p style={{ color: '#aaa', marginTop: 10 }}>模板统一从平台获取；独立预览未登录平台时不提供模板。</p></section></div>
-        <PointTable points={points} selectedConn={connection?.name ?? null} addressBase={1} actionsDisabled={templateOpen}
-          realtimeByTag={{}} realtimeRevisionByTag={{}} realtimeLoading={false} pointsLoading={false} readConfirmed={true} readPlan={null} readPlanSaving={false}
+        <PointTable points={points} pointCount={points.length} runComplete={runComplete}
+          selectedConn={connection?.name ?? null} addressBase={1} actionsDisabled={templateOpen}
+          realtimeCells={previewCells} realtimeLoading={false} pointsLoading={false} readConfirmed={true} readPlan={null} readPlanSaving={false}
           runtimeRunning={false} showReadPlan={false} onReadPlanSave={async () => true} onApplyTemplate={() => setTemplateOpen(true)}
           onAdd={() => {
             const address = Math.max(0, ...points.map((point) => point.address + point.reg_count));

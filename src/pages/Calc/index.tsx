@@ -6,7 +6,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { api } from '../../adapters';
 import type { CalcGroupConfig, CalcItemConfig, CalcItemInfo, DcEndpoint, DcRoute } from '../../adapters';
 import { buildCalcRoutePlan, calcInputTags, CalcSaveError, retryCalcRoutes, saveCalcWithRoutes } from '../../utils/calc-routing';
-import { formatErrorText } from '../../utils/runtime-restart';
+import { formatErrorText, runWithRuntimeRestart, RuntimeRestartError } from '../../utils/runtime-restart';
 import RemoteReadState from '../../components/RemoteReadState';
 import type { CalcRouteApi } from '../../utils/calc-routing';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
@@ -62,8 +62,9 @@ function PointSelect({ label, points, groupName, multiple, disabled, onChange }:
     onChange={(_, row) => onChange(row ? [row] : [])} />;
   return <WindowSelect<DcEndpoint, string> {...common} mode="multiple" value={[...chosen.keys()]}
     onChange={(keys, row) => {
-      if (row) chosen.set(endpointKey(row), row);
-      if (keys.every(key => chosen.has(key))) onChange(keys.map(key => chosen.get(key)!));
+      const next = new Map(chosen);
+      if (row) next.set(endpointKey(row), row);
+      if (keys.every(key => next.has(key))) onChange(keys.map(key => next.get(key)!));
     }} />;
 }
 
@@ -250,7 +251,7 @@ const CalcPage: React.FC = () => {
       messageApi.warning(error.phase === 'restart' ? '计算与关联已保存，恢复分组运行失败' : '计算已保存，路由同步失败，请重试');
     } else {
       setSaveFailed(true);
-      messageApi.error(`保存失败：${formatErrorText(error)}`);
+      messageApi.error(error instanceof RuntimeRestartError ? error.message : `保存失败：${formatErrorText(error)}`);
     }
     console.error('保存计算与关联失败', error);
   };
@@ -345,19 +346,21 @@ const CalcPage: React.FC = () => {
         if (!latest.config || JSON.stringify(latest.config) !== JSON.stringify(groupBaseline.current)) throw new Error('分组已变化，请刷新后编辑');
         await saveCalcWithRoutes({ config: { ...latest.config, trigger_mode: groupDraft.trigger, period_ms: groupDraft.period }, expectedConfig: latest.config, plan: { routes: [], removedRoutes: [] }, api: saveApi });
         if (name !== groupDraft.originalName) {
-          const running = (await checked().calcGetGroup(groupDraft.originalName)).state === 2;
-          if (running) await checked().calcStopGroup(groupDraft.originalName);
-          try { await checked().calcRenameGroup(groupDraft.originalName, name); }
-          finally {
-            if (running) {
-              let actual = groupDraft.originalName;
+          const originalName = groupDraft.originalName;
+          await runWithRuntimeRestart({
+            initialState: (await checked().calcGetGroup(originalName)).state,
+            stop: () => checked().calcStopGroup(originalName),
+            run: async () => { await checked().calcRenameGroup(originalName, name); },
+            start: async () => {
+              // 重命名回执丢失时，按原连接编号确认实际生效的组名。
+              let actual = originalName;
               if (await hasGroup(name, currentTarget) && (await checked().calcGetGroup(name)).conn_id === latest.conn_id) actual = name;
-              if (actual === groupDraft.originalName && (await checked().calcGetGroup(actual)).conn_id !== latest.conn_id) {
+              if (actual === originalName && (await checked().calcGetGroup(actual)).conn_id !== latest.conn_id) {
                 throw new Error('重命名后连接已变化，未恢复运行，请核对分组');
               }
               await checked().calcStartGroup(actual);
-            }
-          }
+            },
+          });
         }
       }
       setGroupModalOpen(false); setGroupDraft(null);

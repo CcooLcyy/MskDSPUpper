@@ -67,7 +67,7 @@ export default function WindowedChunks<T>({ items, rowHeight, size = 12, columns
   columns?: number;
   children: (chunk: T[], offset: number) => ReactNode;
 }) {
-  const observe = useMemo(createObserver, []);
+  const observe = useMemo(() => createObserver(), []);
   if (items.length <= size * 2) {
     const content = children(items.slice(), 0);
     return columns ? <tbody>{content}</tbody> : <>{content}</>;

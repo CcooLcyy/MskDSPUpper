@@ -50,7 +50,7 @@ const EMPTY_REALTIME_STATE = emptyRealtime();
 type Field = keyof ProtocolRealtimeCellRevision;
 
 // 订阅只在有单元格挂载时存在，缓冲区中的点只更新数据，不触发表格渲染。
-function createRealtimeCells(
+export function createRealtimeCells(
   connId: number | null | undefined, mode: ProtocolRealtimeQueryMode,
   session: VisiblePointSession | undefined, enabled: boolean,
 ) {

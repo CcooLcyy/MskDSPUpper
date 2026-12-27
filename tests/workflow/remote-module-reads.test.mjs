@@ -14,7 +14,7 @@ import * as calcRouting from '../../src/utils/calc-routing.ts';
 import * as calcEditor from '../../src/pages/Calc/editor-model.ts';
 import * as pointValue from '../../src/utils/control-point-value.ts';
 import * as target from '../../src/utils/module-ops-connection.ts';
-import { formatErrorText, RUNNING_STATE } from '../../src/utils/runtime-restart.ts';
+import * as runtimeRestart from '../../src/utils/runtime-restart.ts';
 import * as connectionReads from '../../src/utils/data-center-reads.ts';
 import * as confirmations from '../../src/utils/read-confirmations.ts';
 import * as writePoint from '../../src/pages/ModbusRTU/write-point.ts';
@@ -88,7 +88,7 @@ function fixture(t, page, reads, search = '', component = {}) {
     '../../utils/control-point-value': pointValue, '../../utils/module-ops-connection': target,
     '../../utils/data-center-reads': connectionReads,
     '../../utils/read-confirmations': confirmations,
-    '../../utils/runtime-restart': { formatErrorText }, './RouteTable': { default: 'RouteTable' },
+    '../../utils/runtime-restart': runtimeRestart, './RouteTable': { default: 'RouteTable' },
     clock: {
       setTimeout: (fn) => { timers.add(fn); return fn; }, clearTimeout: (fn) => timers.delete(fn),
       addEventListener() {}, removeEventListener() {},
@@ -169,7 +169,7 @@ function fixture(t, page, reads, search = '', component = {}) {
   t.after(() => slots.forEach((slot) => slot.cleanup?.()));
   render();
   const navigate = async (next) => { search = next; await settle(); };
-  return { calls, find, settle, timers, poll, drafts, navigate, dialogs };
+  return { calls, find, settle, timers, poll, drafts, navigate, dialogs, messages };
 }
 
 const connections = Array.from({ length: 60 }, (_, index) => ({
@@ -183,7 +183,7 @@ test('RTU 核对不下发，重复确认只发送一次，重试只发送所选�
     ...createModbusEngineeringFields({ scale: '0.1', offset: '0', deadband: '0' }),
   };
   const links = connections.slice(0, 3).map(({ conn_id, conn_name }) => ({
-    conn_id, state: RUNNING_STATE, communication_state: 1,
+    conn_id, state: runtimeRestart.RUNNING_STATE, communication_state: 1,
     config: { conn_name, device_id: conn_id, serial_port: 'RS485-1', transport_type: 2, address_base: 1 },
   }));
   const owner = { connName: links[0].config.conn_name, isCurrent: () => true };
@@ -207,7 +207,7 @@ test('RTU 核对不下发，重复确认只发送一次，重试只发送所选�
       '../../../auth/platform-auth-context': { usePlatformAuth: () => ({ snapshot: {} }) },
       '../../../offline/mode': { getAppMode: () => 'online' },
       '../../../utils/data-center-reads': connectionReads, '../../../utils/module-ops-connection': target,
-      '../../../utils/runtime-restart': { formatErrorText, RUNNING_STATE },
+      '../../../utils/runtime-restart': runtimeRestart,
       '../modbus-form-rules': modbusRules, '../write-point': writePoint,
     },
   });
@@ -577,6 +577,45 @@ test('计算分组停机回执丢失时只回读，界面状态过期时不能�
   await ui.settle();
   assert.equal(ui.find('Button', '停止分组').disabled, false);
   assert.deepEqual(ui.calls.filter(name => /Stop|Start/.test(name)), ['calcStopGroup']);
+});
+
+test('计算分组重命名回执丢失时按连接编号恢复新组，恢复失败同时报告两项错误', async t => {
+  let state = runtimeRestart.RUNNING_STATE;
+  let config = { group_name: '原组', items: [], trigger_mode: 1, period_ms: 1000 };
+  const current = () => ({ state, config, conn_id: 23, items: [] });
+  const started = [];
+  const errors = [];
+  const ui = fixture(t, 'Calc', {
+    calcListGroups: async () => [current()],
+    calcGetGroup: async name => {
+      assert.equal(name, config.group_name);
+      return current();
+    },
+    calcStopGroup: async () => { state = 1; },
+    calcUpsertGroup: async next => { config = next; return current(); },
+    calcStartGroup: async name => {
+      started.push(name);
+      if (name === '新组') throw new Error('启动超时');
+      state = runtimeRestart.RUNNING_STATE;
+    },
+    calcRenameGroup: async (_, name) => {
+      config = { ...config, group_name: name };
+      throw new Error('重命名回执丢失');
+    },
+    dcListRoutes: async () => [],
+  });
+  ui.messages.error = text => errors.push(text);
+  await ui.settle();
+  ui.find('Dropdown').menu.onClick({ key: 'edit' });
+  await ui.settle();
+  ui.find('Input').onChange({ target: { value: '新组' } });
+  await ui.settle();
+  ui.find('Modal').onOk();
+  await ui.settle();
+  assert.equal(ui.calls.filter(name => name === 'calcRenameGroup').length, 1);
+  assert.deepEqual(started, ['原组', '新组']);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /重命名回执丢失.*启动超时/);
 });
 
 test('跨页全部删除先确认总数，第二页版本变化中止整批且不写残表', async (t) => {
