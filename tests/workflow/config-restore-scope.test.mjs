@@ -56,8 +56,8 @@ test('自动采集尚未就绪时无需登录，认证暂停时提示核对资�
   assert.match(captureSummary(paused), /纵密采集认证暂停/);
   assert.match(captureAdvice(paused), /核对.*账号.*证书.*避免反复登录/);
   assert.match(captureAdvice(paused), /新装置.*初始密码.*License.*备份.*不会.*改密.*激活/);
-  assert.match(captureAdvice(paused), /退出工作台不会恢复采集/);
-  assert.match(captureAdvice(paused), /管理员.*解除认证暂停/);
+  assert.match(captureAdvice(paused), /若.*普通认证暂停.*暂停后.*两个角色.*DSP.*退出纵密登录.*下一轮采集/);
+  assert.match(captureAdvice(paused), /其他情况.*管理员/);
   for (const state of [pending, paused]) {
     assert.doesNotMatch(captureAdvice(state), /授权|填写|重试|登录纵密后/);
   }
@@ -77,8 +77,14 @@ test('当前目标按已知原因提示认证暂停，不展示原始代码或�
   for (const [device_reason, message] of reasons) {
     const advice = captureAdvice({ ...ready, device_state: 'unauthorized', device_reason });
     assert.match(advice, message);
-    assert.match(advice, /退出工作台不会恢复采集.*管理员.*原 DSP.*解除认证暂停/);
-    assert.doesNotMatch(advice, /重试|重新登录|自动恢复|再次登录/);
+    if (device_reason === 'credentials_rejected') {
+      assert.match(advice, /纵密 → 登录.*暂停后.*系统管理员.*安全操作员.*验证.*DSP.*收到.*退出纵密登录.*维护保护.*下一轮定时采集/);
+      assert.doesNotMatch(advice, /退出工作台不会恢复采集|解除认证暂停/);
+    } else {
+      assert.match(advice, /管理员.*原 DSP.*退出工作台.*无法解除/);
+      assert.doesNotMatch(advice, /自动恢复|两个角色|下一轮定时采集/);
+    }
+    assert.doesNotMatch(advice, /重试|重新登录|再次登录/);
     assert.equal(advice.includes(device_reason), false);
   }
 });

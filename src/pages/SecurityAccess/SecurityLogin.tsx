@@ -38,6 +38,22 @@ function syncUnconfirmed(status: VerticalSecurityCredentialStatus | null) {
     || status?.state === 'unavailable';
 }
 
+function directDeliveryMessage(state: VerticalSecurityCredentialStatus['direct_delivery'], inSession: boolean) {
+  switch (state) {
+    case 'waiting': return '等待通过 SSH 发送已验证的凭据。';
+    case 'sending': return '正在通过 SSH 发送凭据。';
+    case 'stored': return 'DSP 已收到当前角色的凭据。系统管理员和安全操作员均须在普通认证暂停后验证。请在「模块运维 → 配置备份」查看采集状态。';
+    case 'applied': return '本次同步时，DSP 已收到两个角色的凭据。' + (inSession ? '完成操作后请点击「退出纵密登录」。' : '')
+      + '维护保护结束后，请在「模块运维 → 配置备份」查看下一轮定时采集结果。';
+    case 'pending': return 'DSP 尚未确认接收。请保持直连，稍后刷新状态。';
+    case 'paused': return '采集仍处于暂停状态，请在「模块运维 → 配置备份」核对原因并联系管理员。';
+    case 'stale': return '本次更新未生效，请核对设备身份、凭据版本和时间。';
+    case 'unavailable': return 'DSP 尚未确认接收。请在「模块运维 → 设备维护凭据」核对当前 DSP 已保存的 SSH 配置，并确认主机指纹已受信任。';
+    case 'unsupported': return '当前 DSP 不支持直连同步，请更新下位机软件。';
+    default: return null;
+  }
+}
+
 // 只查询同步状态。补传由后台独立处理，登录、维护和退出均不等待这里的响应。
 function useCredentialStatus(
   mode: VerticalSecurityAccessMode, deviceId: string | undefined, connectionRevision: number,
@@ -67,8 +83,10 @@ function useCredentialStatus(
       reading = false;
       if (!current) return;
       setSnapshot({ key, value });
-      // 快速跟进本次登录的回执，长期待传或平台不可用时降低频率，避免持续占用直连通道。
-      const next = followUps > 0 ? 5000 : syncUnconfirmed(value) ? 30000 : 0;
+      // 平台确认不代表 DSP 已接收。短时跟进本次登录，长期待传时降低查询频率。
+      const delivery = mode === 'direct' ? value.direct_delivery : null;
+      const pendingDirect = delivery === 'waiting' || delivery === 'sending' || delivery === 'pending';
+      const next = followUps > 0 ? 5000 : (syncUnconfirmed(value) || pendingDirect) ? 30000 : 0;
       if (followUps > 0) followUps -= 1;
       if (next !== interval) {
         if (timer !== undefined) window.clearInterval(timer);
@@ -565,6 +583,8 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
 
   const credentialBlocked = result?.state === 'failed'
     && (result.code === 'credential_unavailable' || result.code === 'credential_changed');
+  const delivery = mode === 'direct' && accountLockSeconds === 0 ? credentials.status?.direct_delivery : null;
+  const directMessage = directDeliveryMessage(delivery, Boolean(session));
   const credentialSummary = <div className="security-login-credential-status">
     {!session && !manual && allowed && !locked && !accessBusy && accountLockSeconds === 0
       && credentials.status?.local_verified && <Tag color="success">本机可一键登录</Tag>}
@@ -573,6 +593,10 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
     </span>
     <Button size="small" type="link" disabled={!target || accessBusy || busy || autoRestartBusy || Boolean(resetRequest || changeChallenge || activation)}
       onClick={credentials.refresh}>刷新状态</Button>
+    {directMessage && <div className="security-login-direct-status" data-delivery={delivery}>
+      <strong>DSP 采集凭据</strong>
+      <span role="status" aria-label="DSP 采集凭据">{directMessage}</span>
+    </div>}
   </div>;
 
   return <section className="security-login-workbench" aria-label="纵密登录工作台">
@@ -612,7 +636,7 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
                 ref={node => { secretInputs.current[1] = node?.input ?? null; }} />
             </label>
           </div>}
-          <p className="security-login-hint">核实设备并登录成功后，本机会记住该角色的密码。后台加密同步到平台后，其他有该设备纵密操作权限的人员也可一键登录。</p>
+          <p className="security-login-hint">核实设备并登录成功后，本机会记住该角色的密码。{mode === 'direct' && '直连时通过 SSH 发送采集凭据，无需等待平台。'}加密同步到平台后，其他有该设备纵密操作权限的人员也可一键登录。</p>
         </div>
         <div className="security-login-actions">
           <Button type="primary" block icon={<LoginOutlined />} loading={busy}

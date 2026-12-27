@@ -10,15 +10,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "security_login_vault_direct.rs"]
+mod direct;
 #[path = "security_login_vault_local.rs"]
 mod local;
 #[path = "security_login_vault_platform.rs"]
 mod platform;
 #[path = "security_login_vault_queue.rs"]
 mod queue;
+use direct::{DirectAccess, DirectReceipt, DirectStamp};
 use platform::Session;
 pub(crate) use queue::monitor;
 pub(super) use queue::Queue;
+
+pub(crate) fn direct_profile_changed(state: &AppState) {
+    state.security_login.vault.profile_changed();
+}
 
 #[cfg(test)]
 #[path = "security_login_vault_tests.rs"]
@@ -118,6 +125,7 @@ pub struct Status {
     message: String,
     local_verified: bool,
     sync_pending: bool,
+    direct_delivery: Option<&'static str>,
     binding: Option<String>,
     revision: Option<String>,
     device_id: Option<String>,
@@ -130,6 +138,7 @@ impl Status {
             message: message.into(),
             local_verified: false,
             sync_pending: false,
+            direct_delivery: None,
             binding: None,
             revision: None,
             device_id: None,
@@ -200,6 +209,9 @@ struct Entry {
     // 仅网络中已有一笔未决请求时需要，后续成功合并成最后一条。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next: Option<Newer>,
+    // 与最近一次完整登录绑定。旧版凭据不会因升级自动获得 SSH 交接资格。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<DirectStamp>,
 }
 
 impl Drop for Entry {
@@ -511,8 +523,8 @@ impl Lookup {
             });
         }
 
-        let (record, fault) = match login.get(state, &device, target.role).await {
-            Ok(record) => (Some(record), None),
+        let (record, fault, granted) = match login.get(state, &device, target.role).await {
+            Ok(record) => (Some(record), None, true),
             Err(reason @ (Fault::Insecure | Fault::Unavailable)) => {
                 // 只有尚未取得本机凭据的首次登录和后台状态刷新才用目录核对授权。
                 // 网络超时不会撤销已经验证的本机身份，明文入口不传输纵密认证值。
@@ -522,7 +534,7 @@ impl Lookup {
                 )
                 .await;
                 login.check(state)?;
-                match directory {
+                let granted = match directory {
                     Ok(Ok(rows)) => {
                         if !rows
                             .iter()
@@ -538,14 +550,29 @@ impl Lookup {
                             target.role,
                             access_epoch,
                         )?;
+                        true
                     }
-                    _ if local.is_none() && foreground.is_some() => {
-                        // 现场首次使用仍可登录。没有可信权限时不取出或保存凭据。
-                        return Err(Fault::DirectoryUnavailable);
+                    Ok(Err(error))
+                        if error.downcast_ref::<tonic::Status>().is_some_and(|s| {
+                            matches!(
+                                s.code(),
+                                tonic::Code::PermissionDenied | tonic::Code::NotFound
+                            )
+                        }) =>
+                    {
+                        queue.revoke(state, &login, &device)?;
+                        return Err(Fault::Revoked);
                     }
-                    _ => {}
-                }
-                (None, Some(reason))
+                    Ok(Err(error))
+                        if error
+                            .downcast_ref::<tonic::Status>()
+                            .is_some_and(|s| s.code() == tonic::Code::Unauthenticated) =>
+                    {
+                        return Err(Fault::Denied)
+                    }
+                    _ => false,
+                };
+                (None, Some(reason), granted)
             }
             Err(error) => return Err(error),
         };
@@ -557,6 +584,23 @@ impl Lookup {
         let (baseline, local) = queue.read(state, &login, &device, target.role)?;
         if queue.epoch(&login, &device) != access_epoch {
             return Err(Fault::Revoked);
+        }
+        let access = DirectAccess::new(
+            &login,
+            &device,
+            target,
+            registration,
+            baseline.generation,
+            access_epoch,
+        );
+        if granted {
+            queue.remember_direct_access(access);
+        } else if local.is_none()
+            && foreground.is_some()
+            && !(foreground.is_some_and(LoginPurpose::remember) && queue.has_direct_access(&access))
+        {
+            // 未获得本次设备授权时仍允许现场登录，不保存凭据。
+            return Err(Fault::DirectoryUnavailable);
         }
         Ok(Self {
             login,
@@ -624,7 +668,16 @@ impl Lookup {
 
     fn status(&self, state: &AppState) -> Status {
         let mut status = self.summary();
-        if self.local.as_ref().is_some_and(|item| item.delivery())
+        if self.registration > 0 {
+            status.direct_delivery = self.local.as_ref().and_then(|item| {
+                state
+                    .security_login
+                    .vault
+                    .direct_status(item, self.registration)
+            });
+        }
+        if status.direct_delivery.is_none()
+            && self.local.as_ref().is_some_and(|item| item.delivery())
             && state
                 .security_login
                 .vault
@@ -654,9 +707,11 @@ impl Lookup {
                 };
             }
         }
-        if let Some(note) = state.security_login.vault.note(&self.login, &self.device) {
-            status.message.push_str("。");
-            status.message.push_str(note);
+        if status.direct_delivery.is_none() {
+            if let Some(note) = state.security_login.vault.note(&self.login, &self.device) {
+                status.message.push_str("。");
+                status.message.push_str(note);
+            }
         }
         status
     }
@@ -842,6 +897,7 @@ pub(super) async fn finish(
         proof,
         submitted: false,
         next: None,
+        direct: DirectStamp::new(request.mode, registration, plan.version.revision, action),
     };
     let queue = &state.security_login.vault;
     if queue.store(state, &plan, item).is_err() {
@@ -856,6 +912,15 @@ pub(super) async fn finish(
                 Some("登录成功，本次未能安全保存凭据，已建立的会话仍可使用。");
         }
     } else if save {
+        // 从本机已授权的记录一键登录时无需访问平台，仍可在相同现场会话中继续核实另一角色。
+        queue.remember_direct_access(DirectAccess::new(
+            &plan.login,
+            &plan.device,
+            &target,
+            registration,
+            plan.version.generation,
+            plan.access_epoch,
+        ));
         response.credential_notice = None;
     } else if rejected {
         response.message = "装置明确拒绝了已记住的密码，已停用该版本，请手动输入当前密码".into();

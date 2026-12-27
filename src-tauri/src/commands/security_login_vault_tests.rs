@@ -191,6 +191,7 @@ fn entry() -> Entry {
         action: Action::Save,
         submitted: false,
         next: None,
+        direct: None,
         version: Version {
             generation: 2,
             revision: 5,
@@ -732,4 +733,241 @@ fn a_missing_or_untrusted_upload_reply_cannot_disable_a_local_login() {
     assert_eq!(verify(1, &"d".repeat(32), 2, 6), Err(Fault::Unavailable));
     assert_eq!(verify(1, &item.id, 3, 6), Err(Fault::Unavailable));
     assert_eq!(verify(1, &item.id, 2, 5), Err(Fault::Unavailable));
+}
+
+fn field_entry(role: u8) -> Entry {
+    let mut item = entry();
+    item.role = role;
+    item.direct = DirectStamp::new(LoginMode::Direct, 8, item.version.revision, item.action);
+    item
+}
+
+#[test]
+fn direct_only_uses_a_new_complete_local_verification_for_that_registration() {
+    assert!(DirectStamp::new(LoginMode::Remote, 8, 5, Action::Save).is_none());
+    assert!(DirectStamp::new(LoginMode::Direct, 0, 5, Action::Save).is_none());
+    assert!(DirectStamp::new(LoginMode::Direct, 8, 5, Action::CheckRejected).is_none());
+    assert!(!entry().direct_pending());
+    for role in [1, 2] {
+        let mut item = field_entry(role);
+        assert!(item.valid() && item.direct_pending() && item.upload());
+        assert!(item.direct_input(9).is_err());
+        let packet = item.direct_input(8).unwrap();
+        assert!(packet.ends_with(b"\n") && packet.len() < 4096);
+        let data: serde_json::Value = serde_json::from_slice(&packet).unwrap();
+        assert_eq!(data.as_object().unwrap().len(), 5);
+        assert_eq!(data["device_id"], "device-A");
+        assert_eq!(data["registration_revision"], 8);
+        assert_eq!(data["generation"], 2);
+        let (name, other) = if role == 1 {
+            ("administrator", "operator")
+        } else {
+            ("operator", "administrator")
+        };
+        assert!(data[other].is_null());
+        assert_eq!(data[name]["username"], automatic_account(role).unwrap().0);
+        assert_eq!(data[name]["id"], item.id);
+        assert_eq!(data[name]["verified_at_ms"], 110);
+        assert_eq!(data[name]["base_revision"], 5);
+        assert!(data[name]["login_digest"].as_str() == Some(item.proof.as_str()));
+        assert_eq!(data[name].as_object().unwrap().len(), 5);
+        item.transition(Action::Revoked);
+        assert!(item.direct.is_none() && item.direct_input(8).is_err());
+    }
+}
+
+#[test]
+fn direct_receipt_never_acknowledges_cloud_and_cloud_receipt_never_loses_direct() {
+    for direct_first in [true, false] {
+        let original = field_entry(1);
+        let mut current = field_entry(1);
+        let bytes = current.direct_input(8).unwrap();
+        if direct_first {
+            assert!(current.accept_direct(&original, "stored"));
+            assert!(current.upload() && !current.direct_pending());
+            current.acknowledged().unwrap();
+        } else {
+            current.acknowledged().unwrap();
+            assert!(current.direct_pending() && !current.upload());
+            assert!(*current.direct_input(8).unwrap() == *bytes);
+            assert!(current.accept_direct(&original, "stored"));
+        }
+        let persisted: Entry =
+            serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert!(persisted.valid() && !persisted.direct_pending());
+        assert_eq!(persisted.direct.unwrap().receipt, DirectReceipt::Stored);
+        assert!(persisted.delivery());
+        assert!(persisted.local().is_some());
+    }
+}
+
+#[test]
+fn a_second_direct_login_can_reach_the_dsp_while_its_predecessor_waits_for_cloud() {
+    let mut first = field_entry(2);
+    first.submitted = true;
+    let mut newer = field_entry(2);
+    newer.id = "a".repeat(32);
+    newer.confirmed_at_ms += 10;
+    newer.proof = "D".repeat(64);
+    let mut merged = Entry::stage(Some(first), newer).unwrap();
+    let old = field_entry(2);
+    assert!(!merged.accept_direct(&old, "applied"));
+    assert!(merged.direct_pending());
+    let original: Entry = serde_json::from_slice(&serde_json::to_vec(&merged).unwrap()).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_slice(&original.direct_input(8).unwrap()).unwrap();
+    assert_eq!(body["operator"]["id"], "a".repeat(32));
+    assert_eq!(body["operator"]["verified_at_ms"], 120);
+    assert!(body["operator"]["login_digest"] == "D".repeat(64));
+    assert!(merged.accept_direct(&original, "applied"));
+    merged.acknowledged().unwrap();
+    assert!(merged.upload() && !merged.direct_pending());
+    assert_eq!(merged.direct.unwrap().receipt, DirectReceipt::Applied);
+    assert_eq!(merged.latest_id(), "a".repeat(32));
+    assert_eq!(merged.version.revision, 6);
+}
+
+#[test]
+fn direct_delivery_rejects_mismatched_targets_replays_and_unconfirmed_receipts() {
+    let ticket = field_entry(1);
+    let mut subject = field_entry(1);
+    for status in [
+        "paused",
+        "pending",
+        "stale",
+        "unsupported",
+        "disabled",
+        "unexpected",
+    ] {
+        assert!(!subject.accept_direct(&ticket, status));
+        assert!(subject.direct_pending());
+    }
+    for mutate in [
+        (|v: &mut Entry| v.role = 2) as fn(&mut Entry),
+        |v| v.owner = "f".repeat(64),
+        |v| v.device = "device-B".into(),
+        |v| v.version.generation += 1,
+        |v| v.direct.as_mut().unwrap().registration += 1,
+        |v| v.id = "e".repeat(32),
+        |v| v.confirmed_at_ms += 1,
+        |v| v.proof = "D".repeat(64),
+        |v| v.transition(Action::Inactive),
+        |v| v.transition(Action::Conflict),
+    ] {
+        let mut newer = field_entry(1);
+        mutate(&mut newer);
+        assert!(!newer.accept_direct(&ticket, "applied"));
+    }
+    assert!(subject.accept_direct(&ticket, "applied"));
+    assert!(!subject.accept_direct(&ticket, "stored"));
+    assert_eq!(subject.direct.unwrap().receipt, DirectReceipt::Applied);
+}
+
+#[test]
+fn direct_status_tracks_only_the_current_verification_and_its_dsp_receipt() {
+    let queue = Queue::default();
+    let mut item = field_entry(1);
+    assert_eq!(queue.direct_status(&item, 8), Some("waiting"));
+    assert_eq!(queue.direct_status(&item, 9), Some("stale"));
+    assert_eq!(queue.direct_status(&entry(), 8), None);
+    queue.direct_hint(&item, "sending");
+    assert_eq!(queue.direct_status(&item, 8), Some("sending"));
+    item.id = "c".repeat(32);
+    assert_eq!(queue.direct_status(&item, 8), Some("waiting"));
+    let mut ticket = field_entry(1);
+    ticket.id.clone_from(&item.id);
+    assert!(item.accept_direct(&ticket, "stored"));
+    assert_eq!(queue.direct_status(&item, 8), Some("stored"));
+    // 旧回执或状态更新不能改变已保存的送达结果。
+    queue.direct_hint(&ticket, "unavailable");
+    assert_eq!(queue.direct_status(&item, 8), Some("stored"));
+    item.transition(Action::Inactive);
+    assert_eq!(queue.direct_status(&item, 8), None);
+}
+
+#[test]
+fn a_cloud_delivery_does_not_remove_the_pending_ssh_job_or_make_remote_logins_eligible() {
+    let mut current = field_entry(1);
+    current.acknowledged().unwrap();
+    current.delivered();
+    assert!(current.direct_pending() && !current.upload() && !current.delivery());
+    assert!(current.direct_input(8).is_ok());
+    let mut older = field_entry(1);
+    older.submitted = true;
+    let mut remote = entry();
+    remote.id = "a".repeat(32);
+    let mut staged = Entry::stage(Some(older), remote).unwrap();
+    assert!(staged.direct.is_none());
+    staged.acknowledged().unwrap();
+    assert!(staged.direct_input(8).is_err());
+}
+
+#[test]
+fn a_temporary_directory_outage_can_only_reuse_the_same_direct_device_permission() {
+    let original = lookup();
+    let queue = Queue::default();
+    let target = Target {
+        mode: LoginMode::Direct,
+        device_id: None,
+        connection_revision: 8,
+        role: 1,
+    };
+    let other_role = Target {
+        role: 2,
+        device_id: None,
+        ..target
+    };
+    let grant = |value: &Lookup, target: &Target| {
+        DirectAccess::new(
+            &value.login,
+            &value.device,
+            target,
+            value.registration,
+            value.baseline.generation,
+            value.access_epoch,
+        )
+    };
+    assert!(!queue.has_direct_access(&grant(&original, &other_role)));
+    queue.remember_direct_access(grant(&original, &target));
+    assert!(queue.has_direct_access(&grant(&original, &other_role)));
+    let remote = Target {
+        mode: LoginMode::Remote,
+        device_id: Some(original.device.clone()),
+        ..other_role
+    };
+    assert!(!queue.has_direct_access(&grant(&original, &remote)));
+    let reconnected = Target {
+        connection_revision: 10,
+        device_id: None,
+        ..other_role
+    };
+    assert!(!queue.has_direct_access(&grant(&original, &reconnected)));
+    for change in [
+        (|l: &mut Lookup| l.login.generation += 1) as fn(&mut Lookup),
+        |l| l.login.owner = "e".repeat(64),
+        |l| l.registration += 1,
+        |l| l.registration = 0,
+        |l| l.device = "device-B".into(),
+        |l| l.baseline.generation += 1,
+        |l| l.access_epoch += 1,
+    ] {
+        let mut changed = lookup();
+        change(&mut changed);
+        assert!(!queue.has_direct_access(&grant(&changed, &other_role)));
+    }
+}
+
+#[test]
+fn switching_roles_or_receiving_cloud_ack_cannot_retry_a_failed_ssh_profile() {
+    let queue = Queue::default();
+    let mut login = lookup().login;
+    let failed = queue.ssh_context(&login, 8);
+    // 相同连接和账号不因角色、平台版本或模块列表刷新而变化。
+    assert!(failed == queue.ssh_context(&login, 8));
+    assert!(failed != queue.ssh_context(&login, 9));
+    queue.profile_changed();
+    let updated = queue.ssh_context(&login, 8);
+    assert!(failed != updated);
+    login.generation += 1;
+    assert!(updated != queue.ssh_context(&login, 8));
 }

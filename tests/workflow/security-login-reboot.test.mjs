@@ -29,7 +29,7 @@ async function fixture(t, options = {}) {
     environments.add(t);
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
-    globalThis.window = { setInterval: () => 1, clearInterval() {} };
+    globalThis.window = { setInterval: options.setInterval ?? (() => 1), clearInterval() {} };
     globalThis.document = { addEventListener() {}, removeEventListener() {} };
     t.after(() => { globalThis.window = previousWindow; globalThis.document = previousDocument; });
   }
@@ -160,7 +160,7 @@ test('凭据状态暂不可用时仍默认一键登录，直连请求不带密�
 
 test('本机已验证时 HTTP 待传和平台中断只提示，登录和工作台不等待同步，恢复后只刷新状态', async t => {
   for (const state of ['secure_channel_required', 'pending', 'unavailable', 'saved']) {
-    const local = { ...bound, state, local_verified: true, sync_pending: true,
+    const local = { ...bound, state, local_verified: true, sync_pending: true, direct_delivery: 'stored',
       binding: null, revision: null, message: '平台待同步，仍可一键登录。' };
     let status = local;
     let refresh;
@@ -168,6 +168,8 @@ test('本机已验证时 HTTP 待传和平台中断只提示，登录和工作�
     const sync = () => f.nodes().find(node => node.props.role === 'status')?.props;
     assert.equal(sync().className, 'security-login-sync-warning');
     assert.equal(sync().children, local.message);
+    assert.match(f.label('DSP 采集凭据').children, /已收到当前角色.*系统管理员.*安全操作员.*暂停后验证/);
+    assert.doesNotMatch(f.label('DSP 采集凭据').children, /已收到两个角色|另一.*未.*(登录|送达)/);
     assert.ok(f.nodes().some(node => node.props.children === '本机可一键登录'));
     assert.equal(f.button('已更换纵密').disabled, true);
     assert.equal(f.button('登录纵密').disabled, false);
@@ -178,14 +180,95 @@ test('本机已验证时 HTTP 待传和平台中断只提示，登录和工作�
     assert.equal(f.find('SecurityAdmin').props.disabled, false);
     assert.equal(sync().className, 'security-login-sync-warning');
     assert.equal(f.nodes().some(node => node.type === 'Alert' && node.props.type === 'error'), false);
-    status = { ...bound, local_verified: true, sync_pending: false };
+    status = { ...local, direct_delivery: 'applied' };
+    await refresh(); await f.settle();
+    assert.equal(sync().children, local.message);
+    assert.match(f.label('DSP 采集凭据').children, /已收到两个角色.*退出纵密登录.*维护保护.*下一轮定时采集/);
+    assert.doesNotMatch(f.label('DSP 采集凭据').children, /已恢复|采集成功/);
+    status = { ...bound, local_verified: true, sync_pending: false, direct_delivery: 'applied' };
     await refresh(); await f.settle();
     assert.equal(sync().children, bound.message);
+    assert.match(f.label('DSP 采集凭据').children, /已收到两个角色/);
     assert.notEqual(sync().className, 'security-login-sync-warning');
     assert.equal(f.retained(), session);
     assert.equal(f.find('SecurityAdmin').props.disabled, false);
     assert.deepEqual(f.calls.map(([name]) => name), ['login']);
     assert.deepEqual(Object.keys(f.calls[0][1]).sort(), ['connection_revision', 'mode', 'request_id', 'role']);
+    f.unmount();
+  }
+});
+
+test('直连分别登录两个角色时不复用前一个角色的回执，退出仅显示下一轮采集指引', async t => {
+  const receipts = new Map();
+  const previous = deferred();
+  let holdNext = false;
+  const verified = request => {
+    receipts.set(request.role, request.role === 1 ? 'stored' : 'applied');
+    return auth(request);
+  };
+  const f = await fixture(t, { loggedOut: true, login: verified, manual: verified, status: ({ role }) => {
+    if (holdNext) { holdNext = false; return previous.promise; }
+    return { ...bound, state: 'pending', message: '平台待同步', sync_pending: true,
+      local_verified: receipts.has(role), direct_delivery: receipts.get(role) };
+  } });
+  f.button('登录纵密').onClick(); await f.settle(); await f.settle();
+  assert.match(f.label('DSP 采集凭据').children, /已收到当前角色/);
+  f.button('退出纵密登录').onClick(); await f.settle();
+  f.label('纵密登录角色').onChange(2); f.render(); await f.settle();
+  assert.equal(f.label('DSP 采集凭据'), undefined);
+  enterManual(f);
+  f.button('使用密码登录').onClick(); await f.settle(); await f.settle();
+  assert.equal(f.find('SecurityOperator').props.disabled, false);
+  assert.match(f.label('DSP 采集凭据').children, /已收到两个角色.*退出纵密登录/);
+  holdNext = true;
+  f.button('刷新状态').onClick(); f.render(); await f.settle();
+  assert.equal(holdNext, false);
+  assert.equal(f.button('退出纵密登录').disabled, false);
+  f.button('退出纵密登录').onClick(); await f.settle(); await f.settle();
+  assert.equal(f.retained(), null);
+  assert.match(f.label('DSP 采集凭据').children, /已收到两个角色.*模块运维.*配置备份.*下一轮定时采集/);
+  previous.resolve({ ...bound, direct_delivery: 'unsupported' }); await f.settle();
+  assert.match(f.label('DSP 采集凭据').children, /已收到两个角色/);
+  assert.doesNotMatch(f.label('DSP 采集凭据').children, /退出纵密登录|已恢复|采集成功/);
+  assert.deepEqual(f.calls.map(([name]) => name), ['login', 'logout', 'manual', 'logout']);
+});
+
+test('平台已同步时独立跟进直连交接，异常只提示，不触发装置操作或阻止登录', async t => {
+  let delivery = 'waiting';
+  let refresh;
+  const f = await fixture(t, { loggedOut: true, status: () => ({ ...bound, direct_delivery: delivery }),
+    setInterval: callback => { refresh = callback; return 1; } });
+  assert.match(f.label('DSP 采集凭据').children, /等待.*SSH/);
+  for (const [state, message] of [
+    ['sending', /正在.*SSH/],
+    ['pending', /尚未确认接收/],
+    ['unavailable', /模块运维.*设备维护凭据.*当前 DSP.*已保存.*SSH.*信任/],
+    ['unsupported', /不支持直连同步.*更新下位机/],
+    ['paused', /暂停.*管理员/],
+    ['stale', /核对.*设备.*凭据/],
+  ]) {
+    delivery = state;
+    if (['sending', 'pending', 'unavailable'].includes(state)) await refresh();
+    else { f.button('刷新状态').onClick(); f.render(); }
+    await f.settle();
+    const direct = f.label('DSP 采集凭据');
+    assert.match(direct.children, message);
+    assert.doesNotMatch(direct.children, /自动恢复|已收到两个角色/);
+    assert.ok(f.nodes().some(node => node.props.role === 'status' && node.props.children === bound.message));
+    assert.equal(f.button('登录纵密').disabled, false);
+    assert.equal(f.button('手动输入密码').disabled, false);
+    assert.equal(f.button('已更换纵密').disabled, false);
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+test('平台远程模式和未识别的直连结果都不展示 DSP 交接提示', async t => {
+  for (const [mode, direct_delivery] of [['remote', 'applied'], ['direct', null], ['direct', '__proto__'], ['direct', 'fixture-only']]) {
+    const f = await fixture(t, { loggedOut: true, target: { mode, deviceId: 'dsp-a', connectionRevision: 1 },
+      status: () => ({ ...bound, direct_delivery }) });
+    assert.equal(f.label('DSP 采集凭据'), undefined);
+    assert.ok(!f.nodes().some(node => String(node.props.children).includes('fixture-only')));
+    assert.ok(f.nodes().some(node => node.props.role === 'status' && node.props.children === bound.message));
     f.unmount();
   }
 });
@@ -201,8 +284,9 @@ test('上一次状态查询迟迟未返回时可一键登录，旧状态不能�
   assert.equal(f.button('登录纵密').disabled, false);
   f.button('登录纵密').onClick(); await f.settle(); await f.settle();
   assert.ok(f.find('SecurityAdmin'));
-  pending.resolve({ ...bound, state: 'pending', message: '旧会话待传', sync_pending: true });
+  pending.resolve({ ...bound, state: 'pending', message: '旧会话待传', sync_pending: true, direct_delivery: 'applied' });
   await f.settle();
+  assert.equal(f.label('DSP 采集凭据'), undefined);
   assert.ok(f.nodes().some(node => node.props.role === 'status' && node.props.children === bound.message));
   assert.deepEqual(f.calls.map(([name]) => name), ['login']);
 });
@@ -230,10 +314,11 @@ test('本机凭据准备失败与纵密实际拒绝分开显示，不自动重�
 
 test('装置账号锁定时本机已验证提示不覆盖锁定等待', async t => {
   const f = await fixture(t, {
-    loggedOut: true, status: () => ({ ...bound, local_verified: true, sync_pending: true }),
+    loggedOut: true, status: () => ({ ...bound, local_verified: true, sync_pending: true, direct_delivery: 'stored' }),
     locks: [{ mode: 'direct', device_id: null, username: 'admin', lock_seconds: 90 }],
   });
   assert.equal(f.nodes().some(node => node.props.children === '本机可一键登录'), false);
+  assert.equal(f.label('DSP 采集凭据'), undefined);
   assert.equal(f.button('登录纵密').disabled, true);
   f.button('登录纵密').onClick(); await f.settle();
   assert.deepEqual(f.calls, []);

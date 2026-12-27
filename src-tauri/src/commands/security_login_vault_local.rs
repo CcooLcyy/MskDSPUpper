@@ -13,6 +13,11 @@ impl Entry {
             && matches!(self.role, 1 | 2)
             && hex_id(&self.owner, 64)
             && hex_id(&self.id, 32)
+            && self.direct.is_none_or(|stamp| {
+                stamp.registration > 0
+                    && stamp.base_revision <= self.version.revision
+                    && self.local().is_some()
+            })
             && self.next.as_ref().is_none_or(|next| {
                 matches!(self.action, Action::Save | Action::Reject)
                     && self.submitted
@@ -40,6 +45,7 @@ impl Entry {
 
     pub(super) fn transition(&mut self, action: Action) {
         self.next = None;
+        self.direct = None;
         self.submitted = false;
         self.proof.zeroize();
         self.action = action;
@@ -102,6 +108,7 @@ impl Entry {
             && current.submitted
             && matches!(current.action, Action::Save | Action::Reject)
         {
+            current.direct = newest.direct;
             current.next = Some(Newer {
                 id: std::mem::take(&mut newest.id),
                 proof: std::mem::take(&mut newest.proof),
@@ -114,7 +121,9 @@ impl Entry {
 
     pub(super) fn promote(&mut self) -> Outcome<()> {
         let mut next = self.next.take().ok_or(Fault::Conflict)?;
+        let direct = self.direct.take();
         self.transition(Action::Save);
+        self.direct = direct;
         self.id = std::mem::take(&mut next.id);
         self.proof = std::mem::take(&mut next.proof);
         self.confirmed_at_ms = next.confirmed_at_ms;

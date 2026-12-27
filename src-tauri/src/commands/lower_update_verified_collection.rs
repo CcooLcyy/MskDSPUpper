@@ -1,4 +1,4 @@
-//! 把平台已核对的双角色资料交给当前 DSP 的宿主机采集器。
+//! 把平台核对或本机直连验证过的纵密资料交给当前 DSP 的宿主机采集器。
 //! 仅供后台同步调用，不注册前端命令，不启动更新任务或纵密登录。
 use super::{
     authorized_update_device,
@@ -23,27 +23,63 @@ mod tests;
 
 const BUDGET: Duration = Duration::from_secs(15);
 const SUDO: &str = "MSKDSP_SUDO_V1\n";
-const READY: &str = "MSKDSP_VERIFIED_READY_V1\n";
 
-fn valid_record(device_id: &str, data: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Header<'a> {
-        device_id: &'a str,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Platform,
+    Direct,
+}
+
+impl Delivery {
+    fn accepts_target(self, device_id: &str, remote_id: Option<&str>) -> bool {
+        match remote_id {
+            None => true,
+            Some(id) => self == Self::Platform && id == device_id,
+        }
     }
-    let Some(line) = data.strip_suffix(b"\n") else {
-        return false;
-    };
-    (1..=128).contains(&device_id.len())
-        && device_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && data.len() < 4096
-        && line.starts_with(b"{")
-        && line.ends_with(b"}")
-        && !line.contains(&b'\n')
-        && !line.contains(&b'\r')
-        && serde_json::from_slice::<Header<'_>>(line)
-            .is_ok_and(|header| header.device_id == device_id)
+
+    fn ready(self) -> &'static str {
+        match self {
+            Self::Platform => "MSKDSP_VERIFIED_READY_V1\n",
+            Self::Direct => "MSKDSP_DIRECT_READY_V1\n",
+        }
+    }
+
+    fn extra_receipt(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Platform => ("disabled", "disabled\n"),
+            Self::Direct => ("stored", "stored\n"),
+        }
+    }
+
+    fn valid_record(self, device_id: &str, data: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Header<'a> {
+            device_id: &'a str,
+            registration_revision: Option<u64>,
+        }
+        let Some(line) = data.strip_suffix(b"\n") else {
+            return false;
+        };
+        (1..=128).contains(&device_id.len())
+            && device_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && data.len() < 4096
+            && line.starts_with(b"{")
+            && line.ends_with(b"}")
+            && !line.contains(&b'\n')
+            && !line.contains(&b'\r')
+            && serde_json::from_slice::<Header<'_>>(line).is_ok_and(|header| {
+                header.device_id == device_id
+                    && match self {
+                        Self::Platform => header.registration_revision.is_none(),
+                        Self::Direct => header
+                            .registration_revision
+                            .is_some_and(|revision| revision > 0),
+                    }
+            })
+    }
 }
 
 fn direct_target(manager_addr: &str, account: &str) -> Result<LowerUpdateUploadTarget, ()> {
@@ -65,7 +101,7 @@ fn authorized(devices: Vec<remote_access::RemoteDevice>, device_id: &str) -> boo
 }
 
 // 复用随上位机发布的系统祖先目录核验。运维配置和对端输出都不能选择程序、命令或参数。
-fn guard_source() -> Result<String, ()> {
+fn guard_source(delivery: Delivery) -> Result<String, ()> {
     const TRUST: &str = include_str!("lower_update_task.py");
     let section = |start: &str, end: &str| {
         let source = TRUST.get(TRUST.find(start)?..)?;
@@ -73,14 +109,26 @@ fn guard_source() -> Result<String, ()> {
     };
     let checks = section("class TrustCheckError(", "def ensure_running_helper(").ok_or(())?;
     let signature = section("def source_signature(", "class SourceLimit(").ok_or(())?;
-    Ok(format!("{GUARD_IMPORTS}\n{signature}\n{checks}\n{GUARD}").replace("\r\n", "\n"))
+    let (command, direct) = match delivery {
+        Delivery::Platform => ("sync-verified", "False"),
+        Delivery::Direct => ("sync-direct", "True"),
+    };
+    let protocol = format!(
+        "COMMAND = {command:?}\nDIRECT = {direct}\nREADY = b{:?}\nEXTRA = b{:?}",
+        delivery.ready(),
+        delivery.extra_receipt().1,
+    );
+    Ok(
+        format!("{GUARD_IMPORTS}\n{protocol}\n{signature}\n{checks}\n{GUARD}")
+            .replace("\r\n", "\n"),
+    )
 }
 
-fn guarded_command() -> Result<String, ()> {
+fn guarded_command(delivery: Delivery) -> Result<String, ()> {
     Ok(format!(
         "exec /usr/bin/sudo -k -S -p {} -- /usr/bin/python3 -I -B -c {} 2>&1",
         shell_quote(SUDO),
-        shell_quote(&guard_source()?),
+        shell_quote(&guard_source(delivery)?),
     ))
 }
 
@@ -90,13 +138,21 @@ from pathlib import Path
 PROGRAM = Path('/usr/local/libexec/mskdsp-vertical-backup.pyz')
 HELPER_ROOT = PROGRAM.parent
 HELPER_SYSTEM_DIRS = frozenset(Path(p) for p in ('/usr', '/usr/local', '/usr/local/libexec'))
-READY = b'MSKDSP_VERIFIED_READY_V1\n'
 "#;
 
 const GUARD: &str = r#"
 def trusted_program(info):
     return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
             and not info.st_mode & 0o022 and 0 < info.st_size <= 1024 * 1024)
+
+# 仅用于识别已部署的旧版。新版仍须通过专用握手和对端 DSP 身份核验。
+def supports_direct(program):
+    import zipfile
+    with zipfile.ZipFile(program) as archive:
+        entries = [item for item in archive.infolist() if item.filename == '__main__.py']
+        if len(entries) != 1 or not 0 < entries[0].file_size <= 65536:
+            raise ValueError()
+        return COMMAND.encode('ascii') in archive.read(entries[0])
 
 def transfer(child, source, sink):
     line = child.stdout.readline(64)
@@ -117,7 +173,7 @@ def transfer(child, source, sink):
     if not (1 < len(data) < 4096 and data.endswith(b'\n') and data.count(b'\n') == 1 and b'\r' not in data):
         raise ValueError()
     reply, _ = child.communicate(data, timeout=6)
-    if child.returncode or reply not in (b'applied\n', b'pending\n', b'paused\n', b'stale\n', b'disabled\n'):
+    if child.returncode or reply not in (b'applied\n', b'pending\n', b'paused\n', b'stale\n', EXTRA):
         raise ValueError()
     sink.write(reply)
     sink.flush()
@@ -130,15 +186,20 @@ def main():
         raise PermissionError()
     ensure_helper_directories()
     fd = os.open(PROGRAM, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb'):
+    with os.fdopen(fd, 'rb') as program:
         info = os.fstat(fd)
         if not trusted_program(info):
             raise PermissionError()
         require_no_acl(PROGRAM)
         if source_signature(PROGRAM.lstat()) != source_signature(info):
             raise PermissionError()
+        if DIRECT:
+            if not supports_direct(program):
+                print("unsupported", flush=True)
+                return
+            program.seek(0)
         with subprocess.Popen(
-            ['/usr/bin/python3', '-I', '-B', f'/proc/self/fd/{fd}', 'sync-verified'],
+            ['/usr/bin/python3', '-I', '-B', f'/proc/self/fd/{fd}', COMMAND],
             env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, pass_fds=(fd,),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         ) as child:
@@ -158,6 +219,7 @@ enum Reply {
 }
 
 struct Dialogue {
+    delivery: Delivery,
     ready: Vec<u8>,
     buffer: Vec<u8>,
     sudo_sent: bool,
@@ -166,9 +228,10 @@ struct Dialogue {
 }
 
 impl Dialogue {
-    fn new(device_id: &str) -> Self {
+    fn new(device_id: &str, delivery: Delivery) -> Self {
         Self {
-            ready: format!("{READY}{device_id}\n").into_bytes(),
+            delivery,
+            ready: format!("{}{device_id}\n", delivery.ready()).into_bytes(),
             buffer: Vec::new(),
             sudo_sent: false,
             sent: false,
@@ -199,15 +262,22 @@ impl Dialogue {
             partial |= self.ready.starts_with(&self.buffer);
         }
         for (state, line) in [
-            ("pending", b"pending\n".as_slice()),
-            ("paused", b"paused\n"),
-            ("applied", b"applied\n"),
-            ("stale", b"stale\n"),
-            ("disabled", b"disabled\n"),
+            ("pending", "pending\n"),
+            ("paused", "paused\n"),
+            ("applied", "applied\n"),
+            ("stale", "stale\n"),
+            self.delivery.extra_receipt(),
+            ("unsupported", "unsupported\n"),
         ] {
-            if !self.sent && !matches!(state, "pending" | "paused") {
+            let allowed = match state {
+                "pending" | "paused" => true,
+                "unsupported" => self.delivery == Delivery::Direct && !self.sent,
+                _ => self.sent,
+            };
+            if !allowed {
                 continue;
             }
+            let line = line.as_bytes();
             if self.buffer == line {
                 self.status = Some(state);
                 return Ok(None);
@@ -228,9 +298,10 @@ async fn exchange(
     device_id: &str,
     sudo: &[u8],
     data: &[u8],
+    delivery: Delivery,
     active: impl Fn() -> bool,
 ) -> Result<&'static str, ()> {
-    let mut dialogue = Dialogue::new(device_id);
+    let mut dialogue = Dialogue::new(device_id, delivery);
     let mut output = Some(writer);
     let mut buffer = [0; 256];
     loop {
@@ -262,12 +333,17 @@ async fn password_session(
     device_id: &str,
     sudo: &[u8],
     data: &[u8],
+    delivery: Delivery,
     active: impl Fn() -> bool,
 ) -> Result<&'static str, ()> {
-    if !target.strict_known_host || target.recovery_trust.is_some() || !active() {
+    if !target.strict_known_host
+        || target.recovery_trust.is_some()
+        || (delivery == Delivery::Direct && target.remote.is_some())
+        || !active()
+    {
         return Err(());
     }
-    let command = guarded_command()?;
+    let command = guarded_command(delivery)?;
     let observer = UpdateSshObserver::new("", "同步纵密采集资料", "当前 DSP", &[]);
     let rejection = Arc::new(parking_lot::Mutex::new(None));
     let (socket, mut tunnel) = if let Some(remote) = &target.remote {
@@ -293,7 +369,7 @@ async fn password_session(
             return Err(());
         }
         channel.exec(true, command).await.map_err(|_| ())?;
-        let mut dialogue = Dialogue::new(device_id);
+        let mut dialogue = Dialogue::new(device_id, delivery);
         let mut exit = None;
         while let Some(message) = channel.wait().await {
             match message {
@@ -343,6 +419,7 @@ async fn certificate_session(
     device_id: &str,
     sudo: &[u8],
     data: &[u8],
+    delivery: Delivery,
     active: impl Fn() -> bool,
 ) -> Result<&'static str, ()> {
     if target.remote.is_some()
@@ -375,7 +452,7 @@ async fn certificate_session(
         .arg("-p")
         .arg(target.port.to_string())
         .arg(format!("{}@{}", target.user, target.host))
-        .arg(guarded_command()?)
+        .arg(guarded_command(delivery)?)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -384,7 +461,7 @@ async fn certificate_session(
         .map_err(|_| ())?;
     let reader = child.stdout.take().ok_or(())?;
     let writer = child.stdin.take().ok_or(())?;
-    let result = exchange(reader, writer, device_id, sudo, data, active).await?;
+    let result = exchange(reader, writer, device_id, sudo, data, delivery, active).await?;
     if !child.wait().await.map_err(|_| ())?.success() {
         return Err(());
     }
@@ -399,7 +476,49 @@ pub(crate) async fn deliver(
     data: &[u8],
     still_current: impl Fn() -> bool + Sync,
 ) -> Result<&'static str, ()> {
-    if !valid_record(device_id, data)
+    deliver_for(
+        state,
+        device_id,
+        connection_revision,
+        platform_generation,
+        data,
+        Delivery::Platform,
+        still_current,
+    )
+    .await
+}
+
+// 本机验证成功后可独立交接。平台代次仅用于检查当前登录会话，不发起平台请求。
+pub(crate) async fn deliver_direct(
+    state: &AppState,
+    device_id: &str,
+    connection_revision: u64,
+    platform_generation: u64,
+    data: &[u8],
+    still_current: impl Fn() -> bool + Sync,
+) -> Result<&'static str, ()> {
+    deliver_for(
+        state,
+        device_id,
+        connection_revision,
+        platform_generation,
+        data,
+        Delivery::Direct,
+        still_current,
+    )
+    .await
+}
+
+async fn deliver_for(
+    state: &AppState,
+    device_id: &str,
+    connection_revision: u64,
+    platform_generation: u64,
+    data: &[u8],
+    delivery: Delivery,
+    still_current: impl Fn() -> bool + Sync,
+) -> Result<&'static str, ()> {
+    if !delivery.valid_record(device_id, data)
         || !state
             .platform_auth
             .remote_generation_valid(platform_generation)
@@ -408,10 +527,13 @@ pub(crate) async fn deliver(
     }
     let (selection, target) = selected_target(&state.conn_manager, None).map_err(|_| ())?;
     if selection.revision != connection_revision
-        || selection
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.device.device_id != device_id)
+        || !delivery.accepts_target(
+            device_id,
+            selection
+                .remote
+                .as_ref()
+                .map(|remote| remote.device.device_id.as_str()),
+        )
     {
         return Err(());
     }
@@ -423,13 +545,13 @@ pub(crate) async fn deliver(
             .remote_generation_valid(platform_generation)
             && require_current(&selection).is_ok()
     };
-    // 在实际发送前复查两角色。轮询连接时不重复读取系统凭据库。
+    // 在实际发送前复查本次待交接的角色资料。轮询连接时不重复读取系统凭据库。
     let active = || connected() && still_current();
     let operation = async {
         if !active() {
             return Err(());
         }
-        if selection.remote.is_some() {
+        if delivery == Delivery::Platform && selection.remote.is_some() {
             let devices = remote_access::devices_by_id(&state.platform_auth, device_id)
                 .await
                 .map_err(|_| ())?;
@@ -475,9 +597,9 @@ pub(crate) async fn deliver(
             return Err(());
         }
         let status = if let Some(password) = password {
-            password_session(&host, &password, device_id, &sudo, data, active).await?
+            password_session(&host, &password, device_id, &sudo, data, delivery, active).await?
         } else {
-            certificate_session(&host, device_id, &sudo, data, active).await?
+            certificate_session(&host, device_id, &sudo, data, delivery, active).await?
         };
         active().then_some(status).ok_or(())
     };

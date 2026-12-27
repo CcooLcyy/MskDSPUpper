@@ -19,6 +19,9 @@
 .security-login-credential-status { font: var(--dsp-caption); color: var(--dsp-muted); }
 .security-login-credential-status span[role="status"] { flex: 1 1 200px; overflow-wrap: anywhere; }
 .security-login-credential-status .security-login-sync-warning { color: var(--dsp-warning); }
+.security-login-direct-status { flex-basis: 100%; display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; }
+.security-login-direct-status[data-delivery="applied"] strong { color: var(--dsp-success); }
+.security-login-direct-status:is([data-delivery="unavailable"], [data-delivery="unsupported"], [data-delivery="paused"], [data-delivery="stale"]) strong { color: var(--dsp-warning); }
 .security-login-workbench > .security-login-credential-status { margin-block: 8px 16px; }
 .security-login-options .ant-btn, .security-login-credential-status .ant-btn { padding-inline: 0; }
 .security-login-actions { margin-top: 16px; }

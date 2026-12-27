@@ -355,7 +355,11 @@ pub fn save_module_ops_maintenance(
     let value = Zeroizing::new(serde_json::to_string(&profile).map_err(|_| "构造维护凭据失败")?);
     let entry = entry(&target)?;
     require_current(&selection)?;
-    entry.set_password(&value).map_err(|_| "保存系统维护凭据失败".into())
+    entry.set_password(&value).map_err(|_| "保存系统维护凭据失败")?;
+    if matches!(target, ModuleOpsMaintenanceTarget::Direct { .. }) {
+        crate::commands::security_login::vault::direct_profile_changed(&state);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -368,7 +372,12 @@ pub fn clear_module_ops_maintenance(
     let entry = entry(&target)?;
     require_current(&selection)?;
     match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(keyring::Error::NoEntry) => {
+            if matches!(target, ModuleOpsMaintenanceTarget::Direct { .. }) {
+                crate::commands::security_login::vault::direct_profile_changed(&state);
+            }
+            Ok(())
+        }
         Err(_) => Err("清除系统维护凭据失败".into()),
     }
 }

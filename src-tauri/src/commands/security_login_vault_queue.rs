@@ -1,7 +1,7 @@
 //! 本机已验证值和未决操作原子保存在凭据库，只有需后台处理的记录保留空索引。
 use super::{
-    collection_input, hex_id, local::Floor, slot_id, stable_origin, Action, AppState, Entry, Fault,
-    LoginMode, Outcome, Plan, Record, Session, Target, Version,
+    collection_input, hex_id, local::Floor, slot_id, stable_origin, Action, AppState, DirectAccess,
+    Entry, Fault, LoginMode, Outcome, Plan, Record, Session, Target, Version,
 };
 use parking_lot::Mutex;
 use std::{
@@ -15,6 +15,17 @@ use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
+#[path = "security_login_vault_direct_queue.rs"]
+mod direct;
+
+// 两条路径对同一个直连维护账号只允许一次失败。模块列表刷新不代表 SSH 凭据变化。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SshContext {
+    session: u64,
+    revision: u64,
+    profile: u64,
+}
+
 #[derive(Default)]
 pub(in crate::commands::security_login) struct Queue {
     gate: Mutex<()>,
@@ -24,6 +35,11 @@ pub(in crate::commands::security_login) struct Queue {
     epochs: Mutex<HashMap<String, u64>>,
     upload: Notify,
     deliver: Notify,
+    direct: Notify,
+    direct_access: Mutex<Option<DirectAccess>>,
+    direct_profile: std::sync::atomic::AtomicU64,
+    direct_hints: Mutex<HashMap<String, (String, &'static str)>>,
+    ssh_gate: tokio::sync::Mutex<Option<SshContext>>,
     hints: Mutex<HashMap<String, &'static str>>,
     disabled: Mutex<HashMap<String, (u64, u64, u64, u64)>>,
 }
@@ -156,6 +172,7 @@ fn load_locked(
             proof: String::new(),
             submitted: false,
             next: None,
+            direct: None,
             confirmed_at_ms: 0,
         });
     }
@@ -163,6 +180,26 @@ fn load_locked(
 }
 
 impl Queue {
+    pub(super) fn ssh_context(&self, login: &Session, revision: u64) -> SshContext {
+        SshContext {
+            session: login.generation,
+            revision,
+            profile: self
+                .direct_profile
+                .load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    pub(super) fn remember_direct_access(&self, value: Option<DirectAccess>) {
+        if value.is_some() {
+            *self.direct_access.lock() = value;
+        }
+    }
+
+    pub(super) fn has_direct_access(&self, value: &Option<DirectAccess>) -> bool {
+        value.is_some() && self.direct_access.lock().as_ref() == value.as_ref()
+    }
+
     pub(super) fn reset_confirmed(
         &self,
         login: &Session,
@@ -257,6 +294,7 @@ impl Queue {
                     proof: String::new(),
                     confirmed_at_ms: 0,
                     next: None,
+                    direct: None,
                     submitted: false,
                 },
             };
@@ -375,6 +413,10 @@ impl Queue {
             let staged = Entry::stage(current, item)?;
             save_item(state, login, &staged)?;
             self.hint(login, &staged.device, None);
+            self.direct_hints.lock().remove(&key);
+            if staged.direct_pending() {
+                self.direct.notify_one();
+            }
             Ok(())
         })();
         if result == Err(Fault::Storage) && disable {
@@ -415,6 +457,7 @@ impl Queue {
             proof: String::new(),
             submitted: false,
             next: None,
+            direct: None,
         };
         save_item(state, login, &item)?;
         self.hint(login, device, None);
@@ -428,7 +471,7 @@ impl Queue {
         Ok(())
     }
 
-    fn pending(&self, state: &AppState, login: &Session, deliver: bool) -> Vec<Entry> {
+    fn pending(&self, state: &AppState, login: &Session, accept: fn(&Entry) -> bool) -> Vec<Entry> {
         let mut items = Vec::new();
         let Ok(paths) = fs::read_dir(root(state, &login.owner)) else {
             return items;
@@ -445,14 +488,12 @@ impl Queue {
                 break;
             }
             if let Ok(Some(item)) = read_item(&login.owner, &slot) {
-                if !self.blocked.lock().contains(&slot)
-                    && ((deliver && item.delivery()) || (!deliver && item.upload()))
-                {
+                if !self.blocked.lock().contains(&slot) && accept(&item) {
                     items.push(item);
                 }
             }
         }
-        items.sort_by_key(|item| std::cmp::Reverse(item.confirmed_at_ms));
+        items.sort_by_key(|item| std::cmp::Reverse(item.verified_time()));
         items
     }
 
@@ -556,7 +597,7 @@ impl Queue {
                 let _ = remove_item(state, login, &live.slot());
             } else {
                 live.delivered();
-                if save_item(state, login, &live).is_ok() {
+                if save_item(state, login, &live).is_ok() && !live.direct_pending() {
                     // 清理后台索引即可，下一次一键登录仍从系统凭据库读取同一个值。
                     let _ = remove_index(state, login, &live.slot());
                 }
@@ -632,7 +673,11 @@ pub(super) fn matches_handoff(
 pub(crate) async fn monitor<R: Runtime>(app: AppHandle<R>) {
     let state = app.state::<AppState>();
     // 平台备份和 SSH 交接各自运行。现场维护慢、SSH 不通都不占用下一份成功记录的补传通道。
-    tokio::join!(uploads(&state), deliveries(&state));
+    tokio::join!(
+        uploads(&state),
+        deliveries(&state),
+        direct::deliveries(&state)
+    );
 }
 
 #[derive(Default)]
@@ -702,7 +747,7 @@ async fn uploads(state: &AppState) {
         ) {
             continue;
         }
-        let pending = queue.pending(state, &login, false);
+        let pending = queue.pending(state, &login, Entry::upload);
         let mut failed = false;
         for entry in pending {
             if login.check(state).is_err() {
@@ -743,7 +788,10 @@ async fn deliveries(state: &AppState) {
             continue;
         }
         let selected = state.conn_manager.connection_target();
-        let identity = (login.generation, selected.revision, selected.generation);
+        let identity = (
+            queue.ssh_context(&login, selected.revision),
+            selected.generation,
+        );
         if previous != Some(identity) {
             previous = Some(identity);
             queue.disabled.lock().clear();
@@ -755,7 +803,7 @@ async fn deliveries(state: &AppState) {
             continue;
         }
         retry_at = None;
-        let items = queue.pending(state, &login, true);
+        let items = queue.pending(state, &login, Entry::delivery);
         if items.is_empty() {
             continue;
         }
@@ -829,19 +877,35 @@ async fn handoff(
         }
     }
     let data = collection_input(device, &admin, &operator)?;
+    // 平台查询结束后才串行占用 SSH，平台超时不会阻塞直连交接。
+    let mut failed = queue.ssh_gate.lock().await;
+    let direct = target.mode == LoginMode::Direct;
+    let context = queue.ssh_context(login, target.connection_revision);
+    if direct && *failed == Some(context) {
+        return Err(Fault::Storage);
+    }
     if target.resolve(state, login).await? != (device.to_owned(), registration) {
         return Err(Fault::Unbound);
     }
+    let current = || {
+        (!direct || queue.ssh_context(login, target.connection_revision) == context)
+            && queue.ready_for_handoff(state, login, device, tickets, Some([&admin, &operator]))
+    };
     let status = crate::commands::lower_update::verified_collection::deliver(
         state,
         device,
         target.connection_revision,
         login.generation,
         &data,
-        || queue.ready_for_handoff(state, login, device, tickets, Some([&admin, &operator])),
+        current,
     )
     .await
-    .map_err(|_| Fault::Storage)?;
+    .map_err(|_| {
+        if direct && current() {
+            *failed = Some(context);
+        }
+        Fault::Storage
+    })?;
     if status == "disabled" {
         if !admin.empty_replacement() || !operator.empty_replacement() {
             return Err(Fault::Conflict);
