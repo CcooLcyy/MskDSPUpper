@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::grpc::iec104::Iec104Client;
+use crate::grpc::read::{PointPageInfo, PointPageQuery};
 use crate::proto::iec104_proto::{
     ApciParameters, Endpoint, LinkConfig, LinkInfo, Point, PointTable, PointType, QuerySoeRequest,
     SimulationPoint, SoeAcknowledgedFilter,
@@ -115,6 +116,8 @@ pub struct PointDto {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PointTableDto {
     pub conn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PointPageInfo>,
     pub points: Vec<PointDto>,
 }
 
@@ -202,6 +205,7 @@ impl From<PointTable> for PointTableDto {
     fn from(table: PointTable) -> Self {
         Self {
             conn_name: table.conn_name,
+            page: table.page.map(Into::into),
             points: table.points.into_iter().map(|point| point.into()).collect(),
         }
     }
@@ -416,19 +420,19 @@ pub async fn iec104_upsert_point_table(
     conn_name: String,
     points: Vec<PointDto>,
     replace: bool,
-) -> Result<(), String> {
+    expected_revision: Option<String>,
+) -> Result<Option<String>, String> {
     tracing::info!(protocol = "IEC104", conn_name = %conn_name, point_count = points.len(), replace, "开始保存协议点表");
-    for point in &points {
-        tracing::info!(protocol = "IEC104", conn_name = %conn_name, tag = %point.tag,
-            ioa = point.ioa, fixed_value_enabled = point.fixed_value_enabled,
-            fixed_value = point.fixed_value, "保存逐点固定上报值配置，原倍率与偏移保持不变");
-    }
+    tracing::debug!(protocol = "IEC104", conn_name = %conn_name,
+        fixed_count = points.iter().filter(|point| point.fixed_value_enabled).count(),
+        "保存逐点固定上报值配置，原倍率与偏移保持不变");
     let client = Iec104Client::new(&state.conn_manager);
-    client
+    let revision = client
         .upsert_point_table(
             conn_name.clone(),
             points.into_iter().map(|point| point.to_proto()).collect(),
             replace,
+            expected_revision,
         )
         .await
         .map_err(|error| {
@@ -436,17 +440,18 @@ pub async fn iec104_upsert_point_table(
             error.to_string()
         })?;
     tracing::info!(protocol = "IEC104", conn_name = %conn_name, "保存协议点表完成");
-    Ok(())
+    Ok(revision)
 }
 
 #[tauri::command]
 pub async fn iec104_get_point_table(
     state: State<'_, AppState>,
     conn_name: String,
+    page: Option<PointPageQuery>,
 ) -> Result<PointTableDto, String> {
     let client = Iec104Client::new(&state.conn_manager);
     let table = client
-        .get_point_table(conn_name.clone())
+        .get_point_table_page(conn_name.clone(), page)
         .await
         .map_err(|error| {
             tracing::error!(protocol = "IEC104", conn_name = %conn_name, error = %error, "获取协议点表失败");
@@ -539,12 +544,15 @@ impl TryFrom<ManualSimulationPointDto> for SimulationPoint {
 pub struct SimulationSnapshotDto {
     pub conn_name: String,
     pub points: Vec<SimulationPointDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u32>,
 }
 
 impl From<crate::proto::iec104_proto::SimulationSnapshot> for SimulationSnapshotDto {
     fn from(snapshot: crate::proto::iec104_proto::SimulationSnapshot) -> Self {
         Self {
             conn_name: snapshot.conn_name,
+            total: snapshot.total,
             points: snapshot.points.into_iter().map(|point| SimulationPointDto {
                 tag: point.tag,
                 point_type: point.r#type,
@@ -605,9 +613,10 @@ pub async fn iec104_set_simulation_values(
 #[tauri::command]
 pub async fn iec104_get_simulation_snapshot(
     state: State<'_, AppState>, conn_name: String,
+    tags: Option<Vec<String>>,
 ) -> Result<SimulationSnapshotDto, String> {
     let client = Iec104Client::new(&state.conn_manager);
-    client.get_simulation_snapshot(conn_name.clone()).await.map(Into::into).map_err(|error| {
+    client.get_simulation_snapshot(conn_name.clone(), tags).await.map(Into::into).map_err(|error| {
         tracing::error!(protocol = "IEC104", conn_name = %conn_name, error = %error, "读取模拟值失败");
         error.to_string()
     })
@@ -726,6 +735,8 @@ pub struct SoeRecordDto {
     pub event_sequence: u64,
     pub conn_name: String,
     pub ioa: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_tag: Option<String>,
     pub state: bool,
     pub ts_ms: i64,
     pub quality: u32,
@@ -773,6 +784,7 @@ pub async fn iec104_query_soe(
             event_sequence: event.event_sequence,
             conn_name: event.conn_name,
             ioa: event.ioa,
+            point_tag: event.point_tag,
             state: event.state,
             ts_ms: event.ts_ms,
             quality: event.quality,

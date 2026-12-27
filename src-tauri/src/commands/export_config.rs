@@ -487,6 +487,7 @@ impl Iec104ExportTaskDto {
             }),
             point_table: Some(crate::proto::iec104_proto::UpsertPointTableRequest {
                 conn_name: self.point_table.conn_name.clone(),
+                expected_revision: None,
                 points: self
                     .point_table
                     .points
@@ -751,6 +752,7 @@ impl Dlt645ExportTaskDto {
             }),
             point_table: Some(crate::proto::dlt645_proto::UpsertPointTableRequest {
                 conn_name: self.point_table.conn_name.clone(),
+                expected_revision: None,
                 points: self
                     .point_table
                     .points

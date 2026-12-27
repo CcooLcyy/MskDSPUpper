@@ -82,6 +82,7 @@
 
 /* 表头跟随表格滚动区。上方的连接提示和筛选换行后只占用实际高度。 */
 .data-bus-realtime-table {
+  --dc-height: 76px;
   flex: 1 1 0;
   min-height: 160px;
   overflow: auto;
@@ -103,6 +104,48 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
+}
+
+.data-bus-paged-table .ant-table-tbody::before,
+.data-bus-paged-table .ant-table-tbody::after {
+  content: "";
+  display: table-row;
+}
+
+.data-bus-connection-list::before,
+.data-bus-connection-list::after,
+.data-bus-tag-list::before,
+.data-bus-tag-list::after {
+  content: "";
+  display: block;
+}
+
+.data-bus-paged-table .ant-table-tbody::before,
+.data-bus-connection-list::before,
+.data-bus-tag-list::before {
+  height: calc(var(--dc-skip, 0) * var(--dc-height));
+}
+
+.data-bus-paged-table .ant-table-tbody::after,
+.data-bus-connection-list::after,
+.data-bus-tag-list::after {
+  height: calc(var(--dc-rest, 0) * var(--dc-height));
+}
+
+.data-bus-paged-table .ant-table-tbody > tr.ant-table-row {
+  height: var(--dc-height);
+}
+
+.data-bus-paged-table .ant-table-tbody {
+  overflow-anchor: none;
+}
+
+.data-bus-realtime-endpoint .ant-typography,
+.data-bus-realtime-table .realtime-value > span {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .data-bus-realtime-endpoint .ant-typography-secondary {
@@ -130,6 +173,13 @@
 }
 
 @container data-monitor (max-width: 940px) {
+  .data-bus-realtime-table .ant-table-tbody::before,
+  .data-bus-realtime-table .ant-table-tbody::after {
+    display: block;
+  }
+  .data-bus-realtime-table {
+    --dc-height: 112px;
+  }
   .data-bus-realtime-table table,
   .data-bus-realtime-table .ant-table-tbody,
   .data-bus-realtime-table .ant-table-placeholder,
@@ -199,11 +249,14 @@
 }
 
 @container data-monitor (max-width: 560px) {
+  .data-bus-realtime-table {
+    --dc-height: 218px;
+  }
   .data-bus-realtime-card .ant-card-extra {
     margin-inline-start: 0;
   }
 
-  .data-bus-realtime-card .route-filter-toolbar > .ant-select,
+  .data-bus-realtime-card .route-filter-toolbar > .dsp-window-select,
   .data-bus-realtime-card .route-filter-search {
     flex: 1 1 160px;
     max-width: none;
@@ -237,6 +290,8 @@
 }
 
 .data-bus-connection-list {
+  overflow-anchor: none;
+  --dc-height: 64px;
   flex: 0 1 40%;
   min-height: 100px;
   overflow: auto;
@@ -244,6 +299,7 @@
 }
 
 .data-bus-connection-item {
+  height: var(--dc-height);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -294,6 +350,16 @@
   margin-inline-end: 0;
 }
 
+.data-bus-connection-heading {
+  flex-wrap: nowrap;
+}
+
+.data-bus-connection-heading > .ant-typography {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .data-bus-connection-item > .ant-typography {
   font: var(--dsp-caption);
   font-variant-numeric: tabular-nums;
@@ -319,6 +385,8 @@
 }
 
 .data-bus-tag-list {
+  overflow-anchor: none;
+  --dc-height: 42px;
   flex: 1 1 0;
   min-height: 0;
   margin: 0;
@@ -338,6 +406,7 @@
 }
 
 .data-bus-tag-row {
+  height: var(--dc-height);
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -347,9 +416,14 @@
   flex: 1 1 0;
   min-width: 0;
   margin-bottom: 0;
-  overflow-wrap: anywhere;
-  white-space: normal;
+  display: flex;
   line-height: 20px;
+}
+
+.data-bus-tag-name > span:first-child {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .data-bus-tag-row > .ant-tag {
@@ -490,7 +564,7 @@
 }
 
 @container dsp-pane (max-width: 840px) {
-  .data-bus-route-card .route-filter-toolbar > .ant-select {
+  .data-bus-route-card .route-filter-toolbar > .dsp-window-select {
     flex: 1 1 calc(50% - 4px);
     min-width: 0;
   }
@@ -739,6 +813,14 @@
   overflow-wrap: anywhere;
 }
 
+.route-match-row {
+  height: 32px;
+  line-height: 32px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .route-editor-submitting {
   pointer-events: none;
   opacity: 0.7;
@@ -834,12 +916,11 @@
 .route-selected-list {
   margin-top: 8px;
   min-height: 120px;
-  max-height: 240px;
-  overflow: auto;
   padding-right: 4px;
 }
 
 .route-selected-item {
+  height: 34px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -929,6 +1010,7 @@
 
 .route-pair-row,
 .route-summary-row {
+  height: 32px;
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr) 24px minmax(0, 1fr) auto;
   align-items: center;
@@ -960,6 +1042,10 @@
   gap: 8px;
 }
 
+.route-custom-row {
+  height: var(--draft-effective, var(--draft-row));
+}
+
 .route-custom-header,
 .route-custom-row {
   display: grid;
@@ -978,6 +1064,10 @@
 }
 
 @container route-editor (max-width: 460px) {
+  .route-custom-builder {
+    --draft-effective: 92px;
+  }
+
   .route-custom-header {
     display: none;
   }

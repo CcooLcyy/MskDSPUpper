@@ -156,6 +156,10 @@ function FrameMonitor({ connId, connName, linkStatus }: { connId: number; connNa
     let current: FrameHistory | undefined;
     // 翻页和追赶最新报文共用一个在途请求。切页只停止本地读取，后台仍持续记录。
     async function read() {
+      if (document.hidden) {
+        timer = window.setTimeout(read, REFRESH_MS);
+        return;
+      }
       const older = requestOlder.current;
       requestOlder.current = false;
       let delay = REFRESH_MS;
@@ -294,7 +298,9 @@ function FrameMonitor({ connId, connName, linkStatus }: { connId: number; connNa
       </Space>
       {readError ? <Alert type="warning" showIcon title="读取本机报文缓存失败，将自动重试" description={readError} />
         : notice && <Alert type={history?.status === 'unsupported' ? 'info' : 'warning'} showIcon title={notice} />}
-      <div ref={container} className="iec104-frame-table">
+      <div ref={container} className="iec104-frame-table"
+        onWheelCapture={event => { if (event.deltaY < 0 && !event.ctrlKey) setPaused(true); }}
+        onKeyDownCapture={event => { if (['PageUp', 'ArrowUp', 'Home'].includes(event.key)) setPaused(true); }}>
         <Table<FrameRow>
           ref={table} virtual size="small" tableLayout="fixed" rowKey="id" columns={columns}
           dataSource={filteredRows} pagination={false} scroll={{ x: 760, y: bodyHeight }} locale={{ emptyText }}

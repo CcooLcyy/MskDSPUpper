@@ -1,3 +1,4 @@
+import { usePointBodyHeight } from '../../components/protocol/point-window';
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, App, Button, Empty, Input, Modal, Select, Space, Spin, Table, Tag, Tooltip, Typography } from 'antd';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
@@ -100,6 +101,7 @@ export default function TemplateModal({
   const [search, setSearch] = useState('');
   const [pointSearch, setPointSearch] = useState('');
   const { measure, compact, leading } = useProtocolLayout();
+  const body = usePointBodyHeight();
   const [manufacturer, setManufacturer] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
   const [refresh, setRefresh] = useState(0);
@@ -235,7 +237,9 @@ export default function TemplateModal({
   }, [entry, table, platformId, addressBase, selected, isHistorical, bindings]);
   const filtered = summaries.filter(item => (!manufacturer || manufacturer === item.manufacturer) && `${item.name} ${item.manufacturer} ${item.models.join(' ')} ${item.protocol_version}`.toLowerCase().includes(search.toLowerCase()));
   const rows = planResult.rows.filter(row => `${row.tag} ${row.address} ${row.fields}`.toLowerCase().includes(pointSearch.toLowerCase()));
-  const chosen = planResult.rows.filter(row => selected.includes(row.id) && !row.blocked && !row.applied);
+  const selectedIds = useMemo(() => new Set(selected), [selected]);
+  const chosen = useMemo(() => planResult.rows.filter(row => selectedIds.has(row.id) && !row.blocked && !row.applied),
+    [planResult.rows, selectedIds]);
   const acknowledgeOnly = planResult.acknowledgeOnly && !chosen.length;
   const counts = {
     added: chosen.filter(row => row.kind === 'added' || row.kind === 'readded').length,
@@ -386,13 +390,13 @@ export default function TemplateModal({
    <Alert type="info" title="请手动勾选需要应用的变更。新增、更新和删除可一起选择，未选项保留现场配置；已添加且无平台变化的点不可重复选择。" style={{ marginBottom: 12 }} />
    <Input prefix={<SearchOutlined />} aria-label="搜索点位" placeholder="搜索点位名称、地址或变更字段" value={pointSearch} onChange={event => setPointSearch(event.target.value)} allowClear />
    <div className="mt-selection"><Text>共 {planResult.rows.length} 个点位 · 已添加 {planResult.rows.filter(row => row.applied).length} 个 · 请手动选择变更</Text><Button size="small" disabled={disabled} onClick={() => setSelected([])}>清空选择</Button></div>
-   <div className="mt-table-area"><Table<PreviewRow> rowKey="id" size="small" columns={columns} dataSource={rows} pagination={false} scroll={{
+   <div ref={body.measure} className="mt-table-area"><Table<PreviewRow> virtual={planResult.rows.length > 24} rowKey="id" size="small" columns={columns} dataSource={rows} pagination={false} scroll={{
               x: pointTableWidth(columns, 40),
-              y: '100%'
+              y: body.height
             }} rowSelection={{
               columnWidth: 40,
               fixed: !!leading,
-              selectedRowKeys: selected.filter(id => !planResult.rows.find(row => row.id === id)?.applied),
+              selectedRowKeys: planResult.rows.filter(row => selectedIds.has(row.id) && !row.applied).map(row => row.id),
               preserveSelectedRowKeys: true,
               onChange: keys => setSelected(keys.map(String)),
               getCheckboxProps: row => ({

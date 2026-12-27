@@ -10,7 +10,7 @@ use crate::proto::data_center_proto::{
     data_center_service_client::DataCenterServiceClient, ConnTags, ConnectionInfo, ConnectionKey,
     DeleteConnectionRequest, Empty, GetConnTagsRequest, GetLatestRequest, GetLatestResponse,
     GetOrCreateConnectionRequest, GetSourceLatestRequest, GetSourceLatestResponse,
-    ListConnectionsResponse, ListRoutesRequest, PointUpdate, ReadVisiblePointsRequest,
+    ListConnectionsResponse, ListRoutesRequest, PointUpdate, QueryPageRequest, QueryPageResponse, ReadVisiblePointsRequest,
     ReadVisiblePointsResponse, SourcePointUpdate, SubscribeRequest, ThroughputSnapshot,
     UpsertConnTagsRequest,
 };
@@ -162,6 +162,20 @@ impl<'a> DataCenterClient<'a> {
     pub async fn list_connections(&self) -> Result<ListConnectionsResponse> {
         let read = ReadSession::open(self.conn, "DataCenter").await?;
         Self::read_connections(&read).await
+    }
+
+    // 只在当前设备明确不支持分页时通知界面使用旧读取路径。网络故障和数据错误原样上报。
+    pub(crate) async fn query_page(&self, request: QueryPageRequest) -> Result<Option<QueryPageResponse>> {
+        ReadSession::poll(self.conn, "DataCenter", "查询数据总线窗口", |read| async move {
+            let page = read.unary("QueryPage", request, |channel, request| async move {
+                DataCenterServiceClient::new(channel)
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .query_page(request)
+                    .await
+            });
+            read.incremental("QueryPage", page).await
+        })
+        .await
     }
 
     async fn read_connections(read: &ReadSession<'_>) -> Result<ListConnectionsResponse> {

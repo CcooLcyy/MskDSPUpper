@@ -20,11 +20,14 @@ export function usePolledRead<T>(read: (() => Promise<T>) | null, scope: string 
     if (!read) return;
     let current = true;
     let stop: (() => void) | undefined;
+    const visible = () => globalThis.document?.visibilityState !== 'hidden';
+    const resume = () => { if (visible()) refresh.current?.(); };
+    globalThis.document?.addEventListener('visibilitychange', resume);
     queueMicrotask(() => {
       if (!current) return;
       const poll = startReadPolling({
         intervalMs,
-        isCurrent: () => current,
+        isCurrent: () => current && visible(),
         read,
         onStart: () => setSnapshot(previous => previous?.source === source
           ? { ...previous, loading: true } : { source, loading: true }),
@@ -40,6 +43,7 @@ export function usePolledRead<T>(read: (() => Promise<T>) | null, scope: string 
     return () => {
       current = false;
       refresh.current = undefined;
+      globalThis.document?.removeEventListener('visibilitychange', resume);
       stop?.();
     };
   }, [source, intervalMs]);

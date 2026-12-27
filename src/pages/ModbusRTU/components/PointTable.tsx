@@ -1,4 +1,5 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import WindowedChunks from '../../../components/WindowedChunks';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   App,
@@ -28,16 +29,16 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import type { DcSourcePointUpdate, ModbusPoint, ModbusReadPlan } from '../../../adapters';
+import type { ModbusPoint, ModbusReadPlan } from '../../../adapters';
 import { useConfigDraft } from '../../../drafts/config-drafts';
 import ResponsiveActions from '../../../components/layout/ResponsiveActions';
 import { pointTableWidth, useProtocolLayout } from '../../../components/protocol/use-protocol-layout';
-import {
-  type ProtocolRealtimeCellRevision,
-  renderProtocolRealtimeQualityCell,
-  renderProtocolRealtimeTimestampCell,
-  renderProtocolRealtimeValueCell,
-} from '../../../components/protocol/protocol-realtime';
+import type { RealtimeCells } from '../../../components/protocol/protocol-realtime';
+import RemoteReadState from '../../../components/RemoteReadState';
+import { useCompleteAction, type CompleteAction, type PointPageReader } from '../../../components/protocol/use-point-source';
+import { comparePointTags } from '../../../components/protocol/point-page';
+import { pointRowKey, usePointWindow, useWindowColumns, usePointBodyHeight } from '../../../components/protocol/point-window';
+import RealtimeCell from '../../../components/protocol/RealtimeCell';
 import { formatDecimalDisplay } from '../../../utils/realtime-value';
 import {
   MODBUS_FUNCTION,
@@ -88,10 +89,14 @@ interface ReadPlanValidation {
 
 interface Props {
   points: ModbusPoint[];
+  pointCount: number;
+  runComplete: CompleteAction;
+  reloadPage?: () => void;
+  readPage?: PointPageReader<ModbusPoint>;
+  setRealtimeOrder?: (tags: readonly string[]) => void;
   selectedConn: string | null;
   observeTag?: React.RefCallback<HTMLSpanElement>;
-  realtimeByTag: Record<string, DcSourcePointUpdate>;
-  realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
+  realtimeCells: RealtimeCells;
   realtimeLoading: boolean;
   pointsLoading: boolean;
   readConfirmed: boolean;
@@ -168,11 +173,10 @@ function validateReadPlanBlocks(readPlanBlocks: ModbusReadPlan['blocks'], addres
 }
 
 const PointTable: React.FC<Props> = ({
-  points,
+  points, pointCount, readPage, reloadPage, runComplete, setRealtimeOrder,
   selectedConn,
   observeTag,
-  realtimeByTag,
-  realtimeRevisionByTag,
+  realtimeCells,
   realtimeLoading,
   pointsLoading,
   readConfirmed,
@@ -222,10 +226,13 @@ const PointTable: React.FC<Props> = ({
     () => points.filter((point) => isExplicitReadFunction(point.function)),
     [points],
   );
-  const coveredTags = getCoveredReadPlanTags(registerPoints, readPlanBlocks);
-  const uncoveredPoints = registerPoints.filter((point) => !coveredTags.includes(point.tag));
+  const coveredTags = useMemo(() => getCoveredReadPlanTags(registerPoints, readPlanBlocks), [registerPoints, readPlanBlocks]);
+  const uncoveredPoints = useMemo(() => {
+    const covered = new Set(coveredTags);
+    return registerPoints.filter(point => !covered.has(point.tag));
+  }, [coveredTags, registerPoints]);
   const nonRegisterPointCount = points.length - registerPoints.length;
-  const readPlanValidation = validateReadPlanBlocks(readPlanBlocks, addressBase);
+  const readPlanValidation = useMemo(() => validateReadPlanBlocks(readPlanBlocks, addressBase), [readPlanBlocks, addressBase]);
   const readPlanStale = readPlanMode === 2 && uncoveredPoints.length > 0;
   const readPlanInvalid = readPlanMode === 2 && readPlanValidation.invalidIndexes.size > 0;
   const readPlanDirty = Boolean(draft) || readPlanStale || readPlanInvalid;
@@ -352,6 +359,33 @@ const PointTable: React.FC<Props> = ({
     },
     [dataTypeFilter, functionFilter, points, tagSearch],
   );
+  const [sort, setSort] = useState<'ascend' | 'descend'>();
+  const sortedPoints = useMemo(() => sort
+    ? [...visiblePoints].sort((a, b) => (a.address - b.address) * (sort === 'ascend' ? 1 : -1) || comparePointTags(a, b))
+    : visiblePoints, [sort, visiblePoints]);
+  const page = usePointWindow(readPage, sortedPoints, {
+    search: tagSearch.trim(), function: functionFilter, data_type: dataTypeFilter, sort,
+  });
+  useLayoutEffect(() => {
+    setRealtimeOrder?.(tableView === 'runtime' ? page.loaded.map(point => point.tag) : []);
+  }, [setRealtimeOrder, page.loaded, tableView]);
+  const { height, measure: measureHeight } = usePointBodyHeight();
+  const measureTable = useCallback((el: HTMLDivElement | null) => {
+    const widthCleanup = measure(el);
+    const heightCleanup = measureHeight(el);
+    return () => { widthCleanup?.(); heightCleanup?.(); };
+  }, [measure, measureHeight]);
+
+  const applyAction = useCompleteAction(runComplete, (action: 'edit' | 'copy' | 'delete', tag: string) => {
+    const index = points.findIndex(point => point.tag === tag);
+    if (index >= 0) ({ edit: onEdit, copy: onCopy, delete: onDelete })[action](index);
+  });
+  const createPoint = useCompleteAction(runComplete, onAdd);
+  const clearPoints = useCompleteAction(runComplete, onDeleteAll);
+  const loadReadPlan = useCompleteAction(runComplete, () => {
+    if (readPlanMode === 1) openReadPlanPreview();
+    else setExpandedReadPlan(readPlanEditorKey);
+  });
   const hasFilters = Boolean(tagSearch.trim() || functionFilter !== undefined || dataTypeFilter !== undefined);
   const filterCount = Number(Boolean(tagSearch.trim()))
     + Number(functionFilter !== undefined)
@@ -394,7 +428,7 @@ const PointTable: React.FC<Props> = ({
       dataIndex: 'address',
       key: 'address',
       width: compact ? 80 : 100,
-      sorter: (left: ModbusPoint, right: ModbusPoint) => left.address - right.address,
+      sorter: true, sortOrder: sort ?? null,
     };
     const registerCountColumn = { title: '寄存器数', dataIndex: 'reg_count', key: 'reg_count', width: 90, align: 'right' as const };
     const bitIndexColumn = {
@@ -416,28 +450,22 @@ const PointTable: React.FC<Props> = ({
       key: 'realtime_value',
       align: 'right' as const,
       width: 160,
-      render: (_value: unknown, record: ModbusPoint) => {
-        const update = realtimeByTag[record.tag];
-        return renderProtocolRealtimeValueCell(update, realtimeRevisionByTag[record.tag]?.value);
-      },
+      render: (_value: unknown, record: ModbusPoint) =>
+        <RealtimeCell cells={realtimeCells} tag={record.tag} field="value" />,
     };
     const realtimeTimestampColumn = {
       title: '时间',
       key: 'realtime_ts',
       width: 130,
-      render: (_value: unknown, record: ModbusPoint) => {
-        const update = realtimeByTag[record.tag];
-        return renderProtocolRealtimeTimestampCell(update, realtimeRevisionByTag[record.tag]?.timestamp);
-      },
+      render: (_value: unknown, record: ModbusPoint) =>
+        <RealtimeCell cells={realtimeCells} tag={record.tag} field="timestamp" />,
     };
     const realtimeQualityColumn = {
       title: '质量',
       key: 'realtime_quality',
       width: 100,
-      render: (_value: unknown, record: ModbusPoint) => {
-        const update = realtimeByTag[record.tag];
-        return renderProtocolRealtimeQualityCell(update, realtimeRevisionByTag[record.tag]?.quality);
-      },
+      render: (_value: unknown, record: ModbusPoint) =>
+        <RealtimeCell cells={realtimeCells} tag={record.tag} field="quality" />,
     };
     const wordOrderColumn = {
       title: '字序',
@@ -492,10 +520,6 @@ const PointTable: React.FC<Props> = ({
       width: onWrite ? 166 : 112,
       fixed: trailing,
       render: (_value: unknown, record: ModbusPoint) => {
-        const originalIndex = points.indexOf(record);
-        if (originalIndex < 0) {
-          return null;
-        }
         return (
           <Space size={4}>
             {writeButton(record)}
@@ -506,7 +530,7 @@ const PointTable: React.FC<Props> = ({
                 icon={<EditOutlined />}
                 aria-label={`编辑点位 ${record.tag}`}
                 disabled={actionsDisabled}
-                onClick={() => onEdit(originalIndex)}
+                onClick={() => applyAction('edit', record.tag)}
               />
             </Tooltip>
             <Tooltip title="复制点位并递增地址">
@@ -516,10 +540,10 @@ const PointTable: React.FC<Props> = ({
                 icon={<CopyOutlined />}
                 aria-label={`复制点位 ${record.tag}`}
                 disabled={actionsDisabled}
-                onClick={() => onCopy(originalIndex)}
+                onClick={() => applyAction('copy', record.tag)}
               />
             </Tooltip>
-            <Popconfirm title="确认删除该点位？" disabled={actionsDisabled} okButtonProps={{ disabled: actionsDisabled }} onConfirm={() => onDelete(originalIndex)}>
+            <Popconfirm title="确认删除该点位？" disabled={actionsDisabled} okButtonProps={{ disabled: actionsDisabled }} onConfirm={() => applyAction('delete', record.tag)}>
               <Tooltip title="删除点位">
                 <Button
                   type="text"
@@ -572,18 +596,16 @@ const PointTable: React.FC<Props> = ({
     runtimeRunning,
     onWrite,
     observeTag,
-    points,
-    realtimeByTag,
-    realtimeRevisionByTag,
+    sort,
+    realtimeCells,
     showAdvancedConfig,
     tableView,
-    onCopy,
-    onDelete,
-    onEdit,
+    applyAction,
   ]);
 
+  const windowColumns = useWindowColumns(columns, page.binding);
   const tableEmptyText = selectedConn && !readConfirmed ? '点表待确认' : selectedConn ? (
-    points.length > 0 ? (
+    pointCount > 0 ? (
       <Space direction="vertical" size={4}>
         <Text type="secondary">没有符合当前筛选条件的点位</Text>
         {hasFilters ? (
@@ -596,7 +618,7 @@ const PointTable: React.FC<Props> = ({
       <Space direction="vertical" size={6}>
         <Text type="secondary">暂无点位</Text>
         {onApplyTemplate && <Button size="small" icon={<FolderOpenOutlined />} disabled={actionsDisabled} onClick={onApplyTemplate}>从模板添加点位</Button>}
-        <Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={onAdd}>
+        <Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={createPoint}>
           添加第一点位
         </Button>
       </Space>
@@ -620,7 +642,7 @@ const PointTable: React.FC<Props> = ({
       title={(
         <Space size={8} wrap>
           <span>点表配置</span>
-          {selectedConn ? <Text type="secondary">{selectedConn} · 显示 {visiblePoints.length}/{points.length} 个点位</Text> : null}
+          {selectedConn ? <Text type="secondary">{selectedConn} · 显示 {page.count}/{pointCount} 个点位</Text> : null}
           {realtimeLoading && selectedConn ? <Text type="secondary">实时数据连接中</Text> : null}
         </Space>
       )}
@@ -650,16 +672,16 @@ const PointTable: React.FC<Props> = ({
           </Button>
           <Popconfirm
             title="确认删除全部点位？"
-            description={`当前连接的 ${points.length} 个点位将被清空。运行中的连接会先停止，清空后不会自动恢复；如需继续采集，请重新配置点位后手动启动。`}
-            disabled={!selectedConn || points.length === 0 || actionsDisabled}
-            okButtonProps={{ disabled: !selectedConn || points.length === 0 || actionsDisabled }}
-            onConfirm={onDeleteAll}
+            description={`当前连接的 ${pointCount} 个点位将被清空。运行中的连接会先停止，清空后不会自动恢复；如需继续采集，请重新配置点位后手动启动。`}
+            disabled={!selectedConn || pointCount === 0 || actionsDisabled}
+            okButtonProps={{ disabled: !selectedConn || pointCount === 0 || actionsDisabled }}
+            onConfirm={clearPoints}
           >
             <Button
               danger
               size="small"
               icon={<DeleteOutlined />}
-              disabled={!selectedConn || points.length === 0 || actionsDisabled}
+              disabled={!selectedConn || pointCount === 0 || actionsDisabled}
             >
               删除全部点位
             </Button>
@@ -681,7 +703,7 @@ const PointTable: React.FC<Props> = ({
             type="primary"
             size="small"
             icon={<PlusOutlined />}
-            onClick={onAdd}
+            onClick={createPoint}
             disabled={!selectedConn || actionsDisabled}
           >
             添加点位
@@ -697,7 +719,7 @@ const PointTable: React.FC<Props> = ({
             prefix={<SearchOutlined />}
             placeholder="搜索 Tag 或地址"
             value={tagSearch}
-            disabled={!selectedConn || points.length === 0}
+            disabled={!selectedConn || pointCount === 0}
             onChange={(event) => setTagSearch(event.target.value)}
             style={{ width: 180 }}
           />
@@ -708,7 +730,7 @@ const PointTable: React.FC<Props> = ({
             value={functionFilter}
             options={functionOptions}
             onChange={setFunctionFilter}
-            disabled={!selectedConn || points.length === 0 || actionsDisabled}
+            disabled={!selectedConn || pointCount === 0 || actionsDisabled}
             style={{ width: 170 }}
           />
           <Select<number>
@@ -718,7 +740,7 @@ const PointTable: React.FC<Props> = ({
             value={dataTypeFilter}
             options={dataTypeOptions}
             onChange={setDataTypeFilter}
-            disabled={!selectedConn || points.length === 0}
+            disabled={!selectedConn || pointCount === 0}
             style={{ width: 130 }}
           />
           <Button
@@ -732,7 +754,18 @@ const PointTable: React.FC<Props> = ({
           </Button>
         </div>
       ) : null}
-      {showReadPlan ? <div className="protocol-read-plan-toolbar">
+      <RemoteReadState compact label="点表分页" loading={page.loading} error={page.error} onRetry={reloadPage} />
+      {showReadPlan && readPage ? (
+        <div className="protocol-read-plan-toolbar">
+          <div className="protocol-read-plan-heading">
+            <Text strong>读取策略</Text>
+            <Text type="secondary">{readPlanMode === 1 ? '逐点读取' : '批量读取'}{draft ? ' · 有草稿' : ''}</Text>
+            <Button size="small" disabled={actionsDisabled} onClick={loadReadPlan}>
+              {readPlanMode === 1 ? '生成批量读取预览' : '查看覆盖情况与编辑区间'}
+            </Button>
+          </div>
+        </div>
+      ) : showReadPlan ? <div className="protocol-read-plan-toolbar">
         <div className="protocol-read-plan-heading">
           <Text strong>读取策略</Text>
           {draft && draftKey ? <>
@@ -750,7 +783,7 @@ const PointTable: React.FC<Props> = ({
               <Text type="secondary">按点位逐条读取，适合地址分散的设备。</Text>
               <Button
                 size="small"
-                disabled={actionsDisabled || points.length === 0}
+                disabled={actionsDisabled || pointCount === 0}
                 onClick={openReadPlanPreview}
               >
                 生成批量方案
@@ -841,7 +874,9 @@ const PointTable: React.FC<Props> = ({
               id="modbus-read-plan-blocks"
               hidden={!readPlanEditorExpanded}
             >
-              {readPlanBlocks.map((block, index) => (
+              <WindowedChunks items={readPlanBlocks} rowHeight={48}>{(slice, offset) => slice.map((block, position) => {
+                const index = offset + position;
+                return (
                 <div
                   className="protocol-read-plan-block"
                   key={`read-plan-block-${index}`}
@@ -908,7 +943,8 @@ const PointTable: React.FC<Props> = ({
                     />
                   </Tooltip>
                 </div>
-              ))}
+                );
+              })}</WindowedChunks>
             </div>
             <div className="protocol-read-plan-actions" hidden={!readPlanEditorExpanded}>
               <Space wrap>
@@ -934,9 +970,9 @@ const PointTable: React.FC<Props> = ({
                   okText="重新生成"
                   cancelText="取消"
                   onConfirm={generateReadPlan}
-                  disabled={actionsDisabled || points.length === 0}
+                  disabled={actionsDisabled || pointCount === 0}
                 >
-                  <Button size="small" disabled={actionsDisabled || points.length === 0}>
+                  <Button size="small" disabled={actionsDisabled || pointCount === 0}>
                     重新生成区间
                   </Button>
                 </Popconfirm>
@@ -945,15 +981,17 @@ const PointTable: React.FC<Props> = ({
           </div>
         ) : null}
       </div> : null}
-      <div ref={measure} className="protocol-table-scroll protocol-table-fill">
+      <div key={page.key} ref={measureTable} className="protocol-table-scroll protocol-table-fill">
         <Table<ModbusPoint>
-          columns={columns}
-          dataSource={visiblePoints}
-          loading={pointsLoading}
+          virtual={!page.binding} ref={page.binding?.attach ?? page.restoreScroll} onRow={page.binding?.onRow}
+          columns={windowColumns}
+          dataSource={page.rows}
+          onChange={(_pagination, _filters, sorter) => setSort((Array.isArray(sorter) ? sorter[0] : sorter)?.order ?? undefined)}
+          loading={pointsLoading && !page.rows.length}
           pagination={false}
           size="small"
-          rowKey={(record) => record.tag}
-          scroll={{ x: readPlanScrollX, y: '100%' }}
+          rowKey={(record) => pointRowKey(record, row => row.tag)}
+          scroll={{ x: readPlanScrollX, y: height }}
           locale={{
             emptyText: tableEmptyText,
           }}

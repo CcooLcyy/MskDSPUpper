@@ -31,7 +31,7 @@ function Fixture(){
  return <PlatformAuthContext.Provider value={{controller:{} as any,snapshot:{settings:{grpc_endpoint:endpoint}} as any}}>
  <AppUpdateContext.Provider value={update as any}><LowerUpdateDeploymentContext.Provider value={deployment as any}>
  <button onClick={()=>setVisible(v=>!v)}>测试：切换页面</button>
- <button onClick={()=>setEndpoint('https://other-platform.example:443')}>测试：切换平台</button>
+ <button onClick={()=>{window.__remoteCredentialsMock.endpoint='https://other-platform.example:443';setEndpoint('https://other-platform.example:443')}}>测试：切换平台</button>
  {visible&&<Page/>}</LowerUpdateDeploymentContext.Provider></AppUpdateContext.Provider></PlatformAuthContext.Provider>;
 }
 createRoot(document.getElementById('root')!).render(<React.StrictMode><ConfigProvider><App><MemoryRouter initialEntries={['/?view=lower']}><Fixture/></MemoryRouter></App></ConfigProvider></React.StrictMode>);
@@ -62,15 +62,20 @@ try {
   page.on('requestfinished', request => pendingRequests.delete(request.url()));
   page.on('requestfailed', request => pendingRequests.delete(request.url()));
   await page.addInitScript(() => {
-    const mock = window.__remoteCredentialsMock = { calls: [], pending: [], nextId: 0, device: 'fixture-device-a' };
+    const mock = window.__remoteCredentialsMock = { calls: [], pending: [], nextId: 0, device: 'fixture-device-a', endpoint: 'https://fixture-platform.example:443' };
     let callback = 0;
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => ++callback, unregisterCallback: () => {},
       invoke: async (command, args) => {
         mock.calls.push({ command, args });
-        if (command === 'remote_connection_status') return { remote: true, device_id: mock.device };
-        if (command === 'remote_list_devices') return ['fixture-device-a', 'fixture-device-b'].map(device_id => ({ device_id, display_name: device_id }));
-        if (command === 'list_cached_lower_updates') return [];
+        if (command === 'remote_connection_status') return { remote: true, active: true, endpoint: mock.endpoint, device_id: mock.device };
+        if (command === 'remote_list_devices') return args.deviceId === mock.device
+          ? [{ device_id: mock.device, display_name: mock.device, online: true, allow_ssh: true }] : [];
+        if (command === 'list_cached_lower_updates') return Array.from({ length: 9 }, (_, i) => ({
+          package_path: '/fixture/' + i, downloaded_at: 1, sha256: 'a'.repeat(64), package_size: 100,
+          manifest: { platform: args.platform, channel: args.channel, version: 'fixture-' + i,
+            image_id: 'test-image-' + i, asset: { name: 'fixture-' + i + '.pkg', size: 100, sha256: 'a'.repeat(64) } },
+        }));
         if (command === 'get_remote_lower_update_credentials') return new Promise((resolve, reject) => {
           mock.pending.push({ id: ++mock.nextId, ...args, resolve, reject });
         });
@@ -96,6 +101,16 @@ try {
   const assertValue = async (locator, expected) => { await page.waitForFunction(({label,expected}) => document.querySelector(`[aria-label="${label}"]`)?.value === expected, {label: await locator.getAttribute('aria-label'),expected}); assert.equal(await locator.inputValue(),expected); };
   await page.goto(url, {waitUntil:'domcontentloaded',timeout:60000});
   await waitRequest();
+  const cache = page.locator('.advanced-config-cached-package');
+  await cache.getByText('fixture-0', { exact: true }).waitFor();
+  assert.equal(await cache.locator('.advanced-config-cached-package-item').count(), 4);
+  assert.equal(await cache.getByText('fixture-8', { exact: true }).count(), 0);
+  await cache.locator('.ant-pagination-item-3').click();
+  await cache.getByText('fixture-8', { exact: true }).waitFor();
+  assert.equal(await cache.locator('.advanced-config-cached-package-item').count(), 1);
+  assert.equal(await page.evaluate(() => window.__remoteCredentialsMock.calls.filter(c => c.command === 'list_cached_lower_updates').length), 1);
+  assert.equal(await page.evaluate(() => window.__remoteCredentialsMock.calls.filter(c => c.command === 'remote_list_devices').every(c => c.args.deviceId === 'fixture-device-a')), true);
+  results.push('一次读取缓存、分批渲染卡片，翻页不触发下发，连接核实只查当前设备');
   await settle(null);
   assert.equal(await remember().getAttribute('aria-checked'), 'false');
   assert.equal(await ssh().inputValue(), '');

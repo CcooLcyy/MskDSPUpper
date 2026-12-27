@@ -6,6 +6,8 @@
   background: var(--dsp-surface);
 }
 .orchestrator-list { flex: 1 0 auto; }
+.orchestrator-list .dsp-config-window { --dc-height: 44px; }
+.orchestrator-endpoint-grid .dsp-window-select { width: 100%; }
 .orchestrator-list .ant-table-cell { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .orchestrator-list .orchestrator-selected-row > td { background: var(--dsp-selected) !important; }
 .orchestrator-list .orchestrator-selected-row > td:first-child { box-shadow: inset 3px 0 var(--dsp-accent); }

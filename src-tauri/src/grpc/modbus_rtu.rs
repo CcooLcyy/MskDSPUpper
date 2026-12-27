@@ -122,7 +122,7 @@ impl<'a> ModbusRtuClient<'a> {
         replace: bool,
         expected_revision: Option<u64>,
         template_bindings_json: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         self.upsert_point_table_checked(
             conn_name,
             points,
@@ -142,13 +142,14 @@ impl<'a> ModbusRtuClient<'a> {
         expected_revision: Option<u64>,
         template_bindings_json: Option<String>,
         expected_link_config: Option<LinkConfig>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let read = super::read::ReadSession::open(self.conn, "ModbusRTU").await?;
-        if template_bindings_json.is_some() {
-            let actual = Self::read_point_table(&read, conn_name.clone()).await?;
+        if expected_revision.is_some() || template_bindings_json.is_some() {
+            let page = super::read::PointPageQuery::first_row();
+            let actual = Self::read_point_table(&read, conn_name.clone(), Some(page)).await?;
             check_template_table_revision(actual.revision, expected_revision)?;
         }
-        ModbusRtuServiceClient::new(read.checked_channel()?)
+        let response = ModbusRtuServiceClient::new(read.checked_channel()?)
             .max_decoding_message_size(64 * 1024 * 1024)
             .max_encoding_message_size(64 * 1024 * 1024)
             .upsert_point_table(UpsertPointTableRequest {
@@ -161,7 +162,7 @@ impl<'a> ModbusRtuClient<'a> {
             })
             .await
             .map_err(point_table_error)?;
-        Ok(())
+        Ok(super::read::saved_revision(&response))
     }
 }
 

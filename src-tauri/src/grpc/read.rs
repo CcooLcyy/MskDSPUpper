@@ -29,6 +29,11 @@ mod tests;
 #[path = "remote_read.rs"]
 mod recovery;
 
+#[path = "point_page.rs"]
+mod point_page;
+pub(crate) use point_page::{PointPageInfo, PointPageQuery};
+pub(super) use point_page::{check_revision, saved_revision};
+
 #[derive(Clone, Copy, Default)]
 struct Totals {
     calls: u64,
@@ -371,7 +376,7 @@ impl<T> LinkChanges<T> {
     }
 }
 
-// 四个服务各有独立的 protobuf 类型，统一只读协商与降级行为，保留原点表大小限制。
+// 四个服务各有独立的 protobuf 类型，统一只读协商、分页参数和降级行为。
 macro_rules! protocol_reads {
     // 仅 RTU 有恢复进度。即使增量没有连接行，也要按本次响应替换进度。
     (@progress modbus_rtu_proto, $response:ident) => {
@@ -382,6 +387,22 @@ macro_rules! protocol_reads {
     };
     (@progress $proto:ident, $response:ident) => { None };
     ($module:literal, $proto:ident, $client:ident, $table_limit:expr) => {
+        pub async fn link_count(&self) -> anyhow::Result<u32> {
+            let read = $crate::grpc::read::ReadSession::open(self.conn, $module).await?;
+            let response = read.unary("ListLinks", Empty {}, |channel, mut request| async move {
+                request.metadata_mut().insert("x-msk-link-count-only", tonic::metadata::MetadataValue::from_static("1"));
+                $client::new(channel)
+                    .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                    .list_links(request)
+                    .await
+            }).await?;
+            // 旧设备忽略元数据并返回完整列表。恢复中的连接不计入最终统计。
+            let progress: Option<$crate::grpc::read::LinkRestoreProgress> =
+                $crate::grpc::read::protocol_reads!(@progress $proto, response);
+            anyhow::ensure!(progress.is_none(), "{} 正在恢复连接，请稍后重试", $module);
+            Ok(response.total_links.unwrap_or(response.links.len() as u32))
+        }
+
         pub async fn list_links(&self) -> anyhow::Result<Vec<LinkInfo>> {
             let read = $crate::grpc::read::ReadSession::open(self.conn, $module).await?;
             let snapshot = Self::read_links(&read).await?;
@@ -438,23 +459,40 @@ macro_rules! protocol_reads {
         }
 
         pub async fn get_point_table(&self, conn_name: String) -> anyhow::Result<PointTable> {
+            self.get_point_table_page(conn_name, None).await
+        }
+
+        pub(crate) async fn get_point_table_page(
+            &self,
+            conn_name: String,
+            page: Option<$crate::grpc::read::PointPageQuery>,
+        ) -> anyhow::Result<PointTable> {
             let read = $crate::grpc::read::ReadSession::open(self.conn, $module).await?;
-            Self::read_point_table(&read, conn_name).await
+            Self::read_point_table(&read, conn_name, page).await
         }
 
         async fn read_point_table(
             read: &$crate::grpc::read::ReadSession<'_>,
             conn_name: String,
+            page: Option<$crate::grpc::read::PointPageQuery>,
         ) -> anyhow::Result<PointTable> {
-            let request = GetPointTableRequest { conn_name };
-            read.unary("GetPointTable", request, |channel, request| async move {
+            let paged = page.is_some();
+            if let Some(query) = &page {
+                query.validate()?;
+            }
+            let request = GetPointTableRequest { conn_name, page: page.map(Into::into) };
+            let table = read.unary("GetPointTable", request, |channel, request| async move {
                 $client::new(channel)
                     .max_decoding_message_size($table_limit)
                     .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                     .get_point_table(request)
                     .await
             })
-            .await
+            .await?;
+            if paged && table.page.is_none() {
+                tracing::info!(protocol = $module, "旧设备按完整点表返回，保留原始内容供本地筛选");
+            }
+            Ok(table)
         }
     };
 }

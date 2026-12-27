@@ -23,8 +23,14 @@ test('四个协议只在连接与点表均已确认后开放点位编辑', () =>
     assert.match(page, /<ProtocolReadBoundary[\s\S]*?error=\{refreshError\}/);
     assert.match(page, /<ProtocolReadBoundary[\s\S]*?error=\{pointTableError\}/);
     assert.match(page, /!linksReady \|\| !pointTableReady/);
-    assert.match(page, /if \(table\.conn_name !== connName\)/);
+    assert.match(page, /usePointSource\(\{/);
+    assert.match(page, /markPointTableFailure, readPoints,/);
   }
+  const source = readFileSync(new URL('../../src/components/protocol/use-point-source.ts', import.meta.url), 'utf8');
+  assert.match(source, /checkPointTable\(first, name, false\)/);
+  assert.match(source, /checkPointTable\(table, owner.connName, true, base.first.page\?\.revision\)/);
+  const validation = readFileSync(new URL('../../src/components/protocol/point-page.ts', import.meta.url), 'utf8');
+  assert.match(validation, /if \(table\.conn_name !== name\) throw/);
 });
 
 test('未确认时不挂载空表或新增引导，有上次结果时显示重试并保留表格', () => {
@@ -61,12 +67,15 @@ test('未确认时不挂载空表或新增引导，有上次结果时显示重�
   assert.equal(stale[1], '表格');
 });
 
-test('IEC104 来源连接的标签只允许完整读取后导入，读取失败只能重试查询', () => {
+test('IEC104 导入先核对标签，旧设备完整读取，读取失败只能重试查询', () => {
   const start = iec104Source.indexOf('const refreshDataBusEndpointOptions');
   const read = iec104Source.slice(start, iec104Source.indexOf('  useEffect(', start));
   assert.match(read, /readDataCenterConnections\(/);
   assert.match(read, /if \(result.status === 'rejected'\) throw/);
-  assert.doesNotMatch(read, /return \[\]|setDataBusEndpointOptions\(\[\]\)/);
+  assert.match(read, /const connections = probe\.legacySnapshot/);
+  assert.doesNotMatch(read.slice(read.indexOf('const results =')), /return \[\]|setDataBusEndpointOptions\(\[\]\)/);
+  const submit = iec104Source.slice(iec104Source.indexOf('const handleImportPointsSubmit'));
+  assert.match(submit, /if \(importPaged\)[\s\S]*?queryPointPage\(\{ endpointTags, offset, limit \}\)[\s\S]*?draftTags.has\(row.tag.trim\(\)\)[\s\S]*?if \(expected\.size\) throw[\s\S]*?await runSelectedLinkStopped/);
   assert.match(iec104Source, /onRetry=\{\(\) => void refreshDataBusEndpointOptions\(\)\}/);
   assert.match(iec104Source, /if \(!selectedConn \|\| importSubmitting \|\| importReadBlocked\) return/);
   assert.match(iec104Source, /disabled: importReadBlocked \|\| importSubmitting/);

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::grpc::modbus_rtu::ModbusRtuClient;
+use crate::grpc::read::{PointPageInfo, PointPageQuery};
 use crate::proto::modbus_rtu_proto::{
     GetConfigResponse, LinkConfig, LinkInfo, MqttConfig as ProtoMqttConfig, Point, PointTable,
     ReadBlock, ReadPlan, SerialConfig, UpdateConfigResponse,
@@ -94,6 +95,8 @@ pub struct ModbusPointDto {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ModbusPointTableDto {
     pub conn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PointPageInfo>,
     pub points: Vec<ModbusPointDto>,
     pub revision: String,
     pub template_bindings_json: String,
@@ -131,6 +134,26 @@ impl ModbusTemplateSaveOptionsDto {
         }
         Ok((Some(revision), Some(self.template_bindings_json.clone())))
     }
+}
+
+// 普通编辑只检查版本，不传来源，设备保留已有绑定。模板保存的两处版本必须一致。
+pub(crate) fn save_fields(
+    options: Option<&ModbusTemplateSaveOptionsDto>,
+    expected_revision: Option<&str>,
+    replace: bool,
+) -> Result<(Option<u64>, Option<String>), String> {
+    let expected = expected_revision
+        .map(crate::platform_templates::validate_revision)
+        .transpose()
+        .map_err(|_| "点表版本无效，请重新读取".to_string())?;
+    let Some(options) = options else {
+        return Ok((expected, None));
+    };
+    let fields = options.to_fields(replace)?;
+    if expected.is_some() && expected != fields.0 {
+        return Err("编辑基线与模板来源版本不一致，请重新读取点表".into());
+    }
+    Ok(fields)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -250,6 +273,7 @@ impl From<PointTable> for ModbusPointTableDto {
     fn from(table: PointTable) -> Self {
         Self {
             conn_name: table.conn_name,
+            page: table.page.map(Into::into),
             points: table.points.into_iter().map(|point| point.into()).collect(),
             revision: table.revision.to_string(),
             template_bindings_json: table.template_bindings_json,
@@ -552,15 +576,13 @@ pub async fn modbus_rtu_upsert_point_table(
     points: Vec<ModbusPointDto>,
     replace: bool,
     options: Option<ModbusTemplateSaveOptionsDto>,
-) -> Result<(), String> {
+    expected_revision: Option<String>,
+) -> Result<Option<String>, String> {
     tracing::info!(protocol = "ModbusRTU", conn_name = %conn_name, point_count = points.len(), replace, "开始保存协议点表");
     let client = ModbusRtuClient::new(&state.conn_manager);
-    let (expected_revision, template_bindings_json) = options
-        .as_ref()
-        .map(|value| value.to_fields(replace))
-        .transpose()?
-        .unwrap_or_default();
-    client
+    let (expected_revision, template_bindings_json) =
+        save_fields(options.as_ref(), expected_revision.as_deref(), replace)?;
+    let revision = client
         .upsert_point_table(
             conn_name.clone(),
             points.into_iter().map(|point| point.to_proto()).collect(),
@@ -574,17 +596,18 @@ pub async fn modbus_rtu_upsert_point_table(
             error.to_string()
         })?;
     tracing::info!(protocol = "ModbusRTU", conn_name = %conn_name, "保存协议点表完成");
-    Ok(())
+    Ok(revision)
 }
 
 #[tauri::command]
 pub async fn modbus_rtu_get_point_table(
     state: State<'_, AppState>,
     conn_name: String,
+    page: Option<PointPageQuery>,
 ) -> Result<ModbusPointTableDto, String> {
     let client = ModbusRtuClient::new(&state.conn_manager);
     let table = client
-        .get_point_table(conn_name.clone())
+        .get_point_table_page(conn_name.clone(), page)
         .await
         .map_err(|error| {
             tracing::error!(protocol = "ModbusRTU", conn_name = %conn_name, error = %error, "获取协议点表失败");
@@ -634,6 +657,20 @@ mod tests {
             ..valid
         };
         assert!(malformed.to_fields(true).is_err());
+    }
+
+    // 普通编辑可以只传基线版本，模板操作不能携带两份冲突版本。
+    #[test]
+    fn edits_keep_template_source_and_require_consistent_revisions() {
+        assert_eq!(save_fields(None, Some("9"), true).unwrap(), (Some(9), None));
+        assert!(save_fields(None, Some("0"), true).is_err());
+        let template = ModbusTemplateSaveOptionsDto {
+            expected_revision: "10".into(),
+            template_bindings_json: r#"{"schema_version":1,"applications":[]}"#.into(),
+        };
+        assert!(save_fields(Some(&template), Some("9"), true).is_err());
+        assert_eq!(save_fields(Some(&template), Some("10"), true).unwrap(),
+                   template.to_fields(true).unwrap());
     }
 
     // 旧JSON缺省等值字段仍能读取；枚举0通过桌面DTO与protobuf往返不丢存在性。

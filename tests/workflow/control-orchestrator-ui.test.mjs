@@ -25,8 +25,11 @@ test('control orchestrator exposes a linear workflow CRUD and execute page', () 
   assert.match(page, /internalOutputTag/);
   assert.match(page, /step:\$\{sequenceName\}:\$\{stepName\}/);
   assert.match(page, /自动路由已同步/);
-  assert.match(page, /dcListConnections/);
-  assert.match(page, /dcGetConnTags/);
+  assert.match(page, /queryConnectionPage/);
+  assert.match(page, /queryTagPage/);
+  assert.match(page, /queryModulePage/);
+  assert.match(page, /querySequencePage/);
+  assert.doesNotMatch(page, /api\.dcGetConnTags|api\.dcListConnections/);
   assert.match(page, /选择模块/);
   assert.match(page, /暂无已注册点名/);
   assert.doesNotMatch(page, /label="源模块" required><Input/);

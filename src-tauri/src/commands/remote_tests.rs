@@ -359,6 +359,7 @@ struct LogReply {
 #[derive(Default)]
 struct TestDirectory {
     read: bool,
+    directory_reads: usize,
     delete_read: bool,
     delete_read_finished: bool,
     deleted: Vec<String>,
@@ -372,6 +373,9 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        if path == "/paged" {
+            return Ok(Name { id, files: vec![File::dummy("/paged")] });
+        }
         assert_eq!(path, ".");
         Ok(Name { id, files: vec![File::dummy("/home/test")] })
     }
@@ -379,6 +383,10 @@ impl russh_sftp::server::Handler for TestDirectory {
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let handle = match path.as_str() {
             "/home/test" => "dir",
+            "/paged" => {
+                self.directory_reads = 0;
+                "paged"
+            }
             DELETE_DIR => "delete-dir",
             _ => panic!("unexpected directory: {path}"),
         };
@@ -386,6 +394,15 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        if handle == "paged" {
+            let names = match self.directory_reads {
+                0 => vec![".", "..", "a", "b", "c"],
+                1 => vec!["d", "e"],
+                _ => return Err(StatusCode::Eof),
+            };
+            self.directory_reads += 1;
+            return Ok(Name { id, files: names.into_iter().map(File::dummy).collect() });
+        }
         if handle == "delete-dir" {
             if std::mem::replace(&mut self.delete_read, true) {
                 self.delete_read_finished = true;
@@ -500,7 +517,7 @@ impl russh_sftp::server::Handler for TestDirectory {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        assert!(matches!(handle.as_str(), "dir" | "fixture-file" | "delete-dir"));
+        assert!(matches!(handle.as_str(), "dir" | "fixture-file" | "delete-dir" | "paged"));
         Ok(ok_sftp(id))
     }
 }
@@ -589,7 +606,7 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
         Some(SshEvent::Connected)
     ));
     let (reply, response) = oneshot::channel();
-    files.send(FileRequest::ReadDir { path: None, reply }).await.unwrap();
+    files.send(FileRequest::ReadDir { path: None, window: None, reply }).await.unwrap();
     let rejected = timeout(Duration::from_secs(3), response).await.unwrap().unwrap();
     assert!(matches!(rejected, Err(error) if error.contains("拒绝了 SFTP 服务")));
 
@@ -620,7 +637,7 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
     assert_eq!(initial, "初始日志\n");
 
     let (reply, response) = oneshot::channel();
-    files.send(FileRequest::ReadDir { path: None, reply }).await.unwrap();
+    files.send(FileRequest::ReadDir { path: None, window: None, reply }).await.unwrap();
     input.send(SshInput::Resize(132, 40)).await.unwrap();
     input
         .send(SshInput::Data(vec![0, 1, 127, 255]))
@@ -634,6 +651,34 @@ async fn real_localhost_ssh_supports_terminal_and_retryable_sftp_on_one_login() 
         "path": "/home/test",
         "entries": [{"name": "日志.log", "kind": "file", "size": 123, "modified_at": 2}]
     }));
+
+    // 首次只取窗口，向前补读和向后命中都沿用同一 SFTP 句柄，刷新后拒绝旧版本。
+    let page = |offset, limit, revision: Option<String>| {
+        let files = files.clone();
+        async move {
+            let (reply, response) = oneshot::channel();
+            files.send(FileRequest::ReadDir {
+                path: Some("/paged".into()),
+                window: Some(DirectoryWindow { offset, limit, revision }),
+                reply,
+            }).await.unwrap();
+            timeout(Duration::from_secs(3), response).await.unwrap().unwrap()
+                .map(|listing| serde_json::to_value(listing).unwrap())
+        }
+    };
+    let first = page(0, 2, None).await.unwrap();
+    assert_eq!(first["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(first["entries"][0]["name"], "a");
+    assert_eq!(first["has_more"], true);
+    let revision = Some(first["revision"].as_str().unwrap().to_owned());
+    let last = page(2, 6, revision.clone()).await.unwrap();
+    assert_eq!(last["total"], 5);
+    assert_eq!(last["has_more"], false);
+    assert_eq!(last["entries"][0]["name"], "c");
+    assert_eq!(last["entries"][2]["name"], "e");
+    assert_eq!(page(1, 1, revision.clone()).await.unwrap()["entries"][0]["name"], "b");
+    assert_ne!(page(0, 1, None).await.unwrap()["revision"], first["revision"]);
+    assert!(page(0, 1, revision).await.is_err());
 
     input.send(SshInput::Data(b"log-append".to_vec())).await.unwrap();
     assert!(matches!(

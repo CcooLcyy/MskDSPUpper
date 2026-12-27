@@ -1,5 +1,5 @@
 //! 为已选择的 DSP 提供原版 NSS3000 所需的本机 TCP 入口。
-use super::{list_devices, tunnel, wait_canceled, PlatformAuthManager, RemoteConnection};
+use super::{devices_by_id, tunnel, wait_canceled, PlatformAuthManager, RemoteConnection};
 use serde::Serialize;
 use std::{
     io::ErrorKind,
@@ -97,7 +97,7 @@ impl Nss3000Forward {
     }
 
     async fn check_device(&self) -> Result<(), &'static str> {
-        list_devices(&self.auth)
+        devices_by_id(&self.auth, &self.device_id)
             .await
             .map_err(|_| "无法读取平台设备状态")?
             .into_iter()

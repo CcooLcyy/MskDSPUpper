@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { selectPointRange } from '../../src/pages/IEC104/point-selection.ts';
 
 const pageSource = readFileSync(new URL('../../src/pages/IEC104/index.tsx', import.meta.url), 'utf8');
 
@@ -11,7 +12,7 @@ test('IEC104 支持删除选中点位并保留未选中点位', () => {
   assert.match(pageSource, /const selectedTags = new Set\(selectedPointTags\)/);
   assert.match(pageSource, /const selectedPoints = points\.filter\(\(point\) => selectedTags\.has\(point\.tag\)\)/);
   assert.match(pageSource, /const newPoints = points\.filter\(\(point\) => !selectedTags\.has\(point\.tag\)\)/);
-  assert.match(pageSource, /runSelectedLinkStopped\(\(\) => api\.iec104UpsertPointTable\(selectedConn, newPoints, true\)\)/);
+  assert.match(pageSource, /runSelectedLinkStopped\(\(\) => api\.iec104UpsertPointTable\(selectedConn, newPoints, true, writeGuard\(\)\)\)/);
   assert.match(pageSource, /setSelectedPointTags\(\[\]\)/);
 });
 
@@ -54,4 +55,13 @@ test('IEC104 旧连接或未确认点表的删除回调不下发，当前连接�
       assert.deepEqual(calls, current && !disabled ? [null, mode] : [null]);
     }
   }
+});
+
+test('跨缓冲区按稳定标签连选，保留筛选外选择并遵循降序业务行', () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => ({ tag: 'P' + (1000 - i) }));
+  const selected = selectPointRange(rows, ['B', 'P970'], 'P970', 'P918', true);
+  assert.deepEqual(selected, ['B', ...rows.slice(30, 83).map(item => item.tag)]);
+  const removed = selectPointRange(rows, selected, 'P918', 'P970', false);
+  assert.deepEqual(removed, ['B']);
+  assert.deepEqual(selectPointRange(rows, ['B'], 'gone', 'P970', true), ['B']);
 });

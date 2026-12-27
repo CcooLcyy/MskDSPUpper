@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ComponentPropsWithRef } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithRef } from 'react';
 import { Alert, Button, Dropdown, Empty, Input, Modal, Progress, Spin, Table, Typography } from 'antd';
 import { DeleteOutlined, DownloadOutlined, FileOutlined, FolderOutlined, ReloadOutlined, UploadOutlined, UpOutlined } from '@ant-design/icons';
 import { Channel, invoke } from '@tauri-apps/api/core';
@@ -6,11 +6,20 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { sshUiError } from '../../utils/remote-ssh-ui-error';
 import ResponsiveActions from '../../components/layout/ResponsiveActions';
 import { observeInlineSize } from '../../components/layout/observe-size';
+import { useWindowPages } from '../../components/use-window-pages';
 import RemoteFilePreview from './RemoteFilePreview';
 
 type EntryKind = 'directory' | 'file' | 'symlink' | 'other';
 interface DirectoryEntry { name: string; kind: EntryKind; size: number | null; modified_at: number | null }
-interface DirectoryListing { path: string; entries: DirectoryEntry[] }
+interface DirectoryListing {
+  path: string;
+  entries: DirectoryEntry[];
+  revision?: string;
+  total?: number;
+  has_more?: boolean;
+}
+interface DirectorySnapshot extends DirectoryListing { generation: number; initialSize: number }
+interface DirectoryRow extends DirectoryEntry { index: number; gap?: number }
 interface DownloadProgress {
   downloaded_bytes: number;
   completed_files: number;
@@ -23,6 +32,8 @@ type OperationFeedback = { type: 'success' | 'error'; title: string; downloadPat
 type DeleteTarget = { path: string; kind: 'file' | 'directory' };
 type PreviewSelection = { path: string; entry: DirectoryEntry };
 type RemoteFileRowProps = ComponentPropsWithRef<'tr'> & {
+  spacerHeight?: number;
+  spacerColumns?: number;
   fileActions?: { disabled: boolean; download: () => void; requestDelete: () => void };
 };
 
@@ -80,7 +91,9 @@ function DownloadStatus({ transfer }: { transfer: ActiveDownload }) {
   </section>;
 }
 
-function RemoteFileRow({ fileActions, ...rowProps }: RemoteFileRowProps) {
+function RemoteFileRow({ fileActions, spacerHeight, spacerColumns, ...rowProps }: RemoteFileRowProps) {
+  if (spacerHeight) return <tr aria-hidden><td colSpan={spacerColumns}
+    style={{ padding: 0, height: spacerHeight, border: 0 }} /></tr>;
   const row = <tr {...rowProps} />;
   if (!fileActions) return row;
 
@@ -97,15 +110,33 @@ function RemoteFileRow({ fileActions, ...rowProps }: RemoteFileRowProps) {
 
 const fileTableComponents = { body: { row: RemoteFileRow } };
 
+function directoryRows(items: ReadonlyMap<number, DirectoryEntry>, total: number) {
+  const rows: DirectoryRow[] = [];
+  let next = 0;
+  const gapUntil = (end: number) => {
+    if (next < end) rows.push({ name: '', kind: 'other', size: null, modified_at: null, index: next, gap: end - next });
+  };
+  for (const [index, entry] of [...items].sort(([left], [right]) => left - right)) {
+    gapUntil(index);
+    rows.push({ ...entry, index });
+    next = index + 1;
+  }
+  gapUntil(total);
+  return rows;
+}
+
+const fileRowHeight = (compact: boolean) => compact ? 60 : 40;
+
 export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
   sessionId: string;
   visible: boolean;
   onTransferChange: (sessionId: string, active: boolean) => void;
 }) {
-  const [listing, setListing] = useState<DirectoryListing | null>(null);
+  const [listing, setListing] = useState<DirectorySnapshot | null>(null);
   const [pathInput, setPathInput] = useState('');
   const [directoryError, setDirectoryError] = useState('');
   const filesRegion = useRef<HTMLElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
   const [compactFiles, setCompactFiles] = useState(true);
   useLayoutEffect(() => {
     if (filesRegion.current) return observeInlineSize(filesRegion.current, width => setCompactFiles(width < 640));
@@ -116,8 +147,51 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
   const [operationFeedback, setOperationFeedback] = useState<OperationFeedback | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const directoryGeneration = useRef(0);
+  const knownTotal = useRef(0);
   const operationToken = useRef<symbol | null>(null);
+  const readWindow = useCallback(async (offset: number, limit: number) => {
+    if (!listing) throw new Error('请重新打开目录');
+    if (!listing.revision || (offset === 0 && limit <= listing.initialSize)) {
+      return { items: listing.entries.slice(offset, offset + limit),
+        total: knownTotal.current, revision: listing.revision };
+    }
+    const result = await invoke<DirectoryListing>('remote_ssh_read_dir', {
+      sessionId, path: listing.path, window: { offset, limit, revision: listing.revision },
+    });
+    if (result.revision !== listing.revision || result.path !== listing.path || result.total === undefined) {
+      throw new Error('目录版本已变化，请刷新目录');
+    }
+    if (listing.generation === directoryGeneration.current) knownTotal.current = result.total;
+    return { items: result.entries, total: result.total, revision: result.revision };
+  }, [listing, sessionId]);
+  const page = useWindowPages({
+    enabled: Boolean(listing) && !directoryBusy && !directoryError,
+    read: readWindow, initialSize: listing?.initialSize,
+  });
+  const height = fileRowHeight(compactFiles);
+  const { show } = page;
+  const reportRows = useCallback(() => {
+    if (!viewport.current || !visible) return;
+    const { scrollTop, clientHeight } = viewport.current;
+    if (!clientHeight) return;
+    const first = Math.floor(scrollTop / height);
+    show(first, first + Math.ceil(clientHeight / height) - 1);
+  }, [show, height, visible]);
+  useLayoutEffect(() => {
+    const view = viewport.current;
+    if (view) view.scrollTop = 0;
+  }, [listing]);
+  useLayoutEffect(() => {
+    const view = viewport.current;
+    if (!view || !visible) return;
+    const resize = new ResizeObserver(reportRows);
+    resize.observe(view);
+    reportRows();
+    return () => resize.disconnect();
+  }, [reportRows, visible]);
+  const rows = useMemo(() => directoryRows(page.items, page.total), [page.items, page.total]);
   const listBusy = directoryBusy || activeOperation !== null || deleteTarget !== null;
+  const entriesDisabled = listBusy || Boolean(directoryError || page.error || page.loading);
   const deleting = activeOperation?.kind === 'delete';
   const download = activeOperation?.kind === 'download' ? activeOperation : null;
   const downloadInPreview = download !== null && download.path === preview?.path;
@@ -133,9 +207,14 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
     setDirectoryError('');
     setPreview(null);
     try {
-      const result = await invoke<DirectoryListing>('remote_ssh_read_dir', { sessionId, path });
+      const rowHeight = fileRowHeight((filesRegion.current?.clientWidth ?? 0) < 640);
+      const initialSize = Math.max(1, Math.min(128, Math.ceil((viewport.current?.clientHeight || 480) / rowHeight)));
+      const result = await invoke<DirectoryListing>('remote_ssh_read_dir', {
+        sessionId, path, window: { offset: 0, limit: initialSize, revision: null },
+      });
       if (generation !== directoryGeneration.current) return;
-      setListing(result);
+      knownTotal.current = result.total ?? result.entries.length;
+      setListing({ ...result, generation, initialSize });
       setPathInput(result.path);
     } catch (error) {
       if (generation === directoryGeneration.current) setDirectoryError(`读取目录失败：${sshUiError(error)}`);
@@ -145,16 +224,22 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
   }, [sessionId]);
 
   useLayoutEffect(() => {
+    if (!visible || listing || directoryBusy || directoryError) return;
     const generation = directoryGeneration.current;
+    let current = true;
     queueMicrotask(() => {
-      if (generation === directoryGeneration.current) void readDirectory(null);
+      if (current && generation === directoryGeneration.current) void readDirectory(null);
     });
+    return () => { current = false; };
+  }, [directoryBusy, directoryError, listing, readDirectory, visible]);
+
+  useLayoutEffect(() => {
     return () => {
       directoryGeneration.current += 1;
       operationToken.current = null;
       onTransferChange(sessionId, false);
     };
-  }, [onTransferChange, readDirectory, sessionId]);
+  }, [onTransferChange, sessionId]);
 
   function startOperation(operation: ActiveOperation) {
     if (operationToken.current || directoryBusy) return null;
@@ -254,9 +339,9 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
       <Button htmlType="submit" disabled={!pathInput.trim() || listBusy} loading={directoryBusy}>打开目录</Button>
       <Button icon={<ReloadOutlined />} disabled={listBusy} onClick={() => openDirectory(listing?.path ?? null)}>刷新</Button>
       <ResponsiveActions label="上传" size="middle" breakpoint={760}>
-        <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
+        <Button icon={<UploadOutlined />} disabled={!listing || entriesDisabled}
           onClick={() => { if (listing) void upload(listing.path, false); }}>上传文件</Button>
-        <Button icon={<UploadOutlined />} disabled={!listing || listBusy}
+        <Button icon={<UploadOutlined />} disabled={!listing || entriesDisabled}
           onClick={() => { if (listing) void upload(listing.path, true); }}>上传文件夹</Button>
       </ResponsiveActions>
     </form>
@@ -267,20 +352,26 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
     </Typography.Text>}
     {!feedbackInPreview && feedback}
     {directoryError && <Alert className="remote-ops-alert" type="error" showIcon title={directoryError} />}
-    <Table<DirectoryEntry> key={listing?.path ?? ''} className="remote-ops-list" size="small" rowKey="name" loading={directoryBusy} tableLayout="fixed"
-      dataSource={listing?.entries ?? []} pagination={{ defaultPageSize: 50, showSizeChanger: false, hideOnSinglePage: true }}
+    {page.error && <Alert className="remote-ops-alert" type="error" showIcon title={`读取目录失败：${sshUiError(page.error)}，请刷新目录`} />}
+    <div ref={viewport} className="remote-ops-directory-window" onScroll={reportRows}>
+    <Table<DirectoryRow> key={listing?.generation ?? 0} className="remote-ops-list" size="small"
+      rowKey={entry => (entry.gap ? 'gap-' : 'entry-') + entry.index} loading={directoryBusy || page.loading} tableLayout="fixed"
+      dataSource={rows} pagination={false}
       components={fileTableComponents}
       onRow={(entry): RemoteFileRowProps => {
-        if (!listing || (entry.kind !== 'directory' && entry.kind !== 'file')) return {};
+        if (entry.gap) return { spacerHeight: entry.gap * height, spacerColumns: compactFiles ? 2 : 4 };
+        const style = { height };
+        if (!listing || (entry.kind !== 'directory' && entry.kind !== 'file')) return { style };
         const path = joinPath(listing.path, entry.name);
         const target: DeleteTarget = { path, kind: entry.kind };
-        return { fileActions: {
-          disabled: listBusy,
-          download: () => void downloadEntry(path, entry),
-          requestDelete: () => { if (!operationToken.current) setDeleteTarget(target); },
+        const current = () => !entriesDisabled && listing.generation === directoryGeneration.current && !operationToken.current;
+        return { style, fileActions: {
+          disabled: entriesDisabled,
+          download: () => { if (current()) void downloadEntry(path, entry); },
+          requestDelete: () => { if (current()) setDeleteTarget(target); },
         } };
       }}
-      locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={listing ? '目录为空' : '暂无目录内容'} /> }}
+      locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={page.ready ? '目录为空' : '暂无目录内容'} /> }}
       columns={[
         {
           title: '名称', dataIndex: 'name',
@@ -292,9 +383,10 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
             const isDirectory = entry.kind === 'directory';
             const path = joinPath(listing.path, name);
             return <><Button type="link" icon={isDirectory ? <FolderOutlined /> : <FileOutlined />}
-              disabled={listBusy} aria-label={`${isDirectory ? '打开' : '预览'} ${name}`}
-              title={isDirectory ? '打开文件夹，右键查看更多操作' : '预览文件，右键查看更多操作'}
+              disabled={entriesDisabled} aria-label={`${isDirectory ? '打开' : '预览'} ${name}`}
+              title={`${name} · ${isDirectory ? '打开文件夹' : '预览文件'}，右键查看更多操作`}
               onClick={() => {
+                if (listing.generation !== directoryGeneration.current) return;
                 if (isDirectory) openDirectory(path);
                 else if (!operationToken.current) setPreview({ path, entry });
               }}>{name}</Button>{meta}</>;
@@ -305,6 +397,7 @@ export default function RemoteFiles({ sessionId, visible, onTransferChange }: {
           size === null ? '—' : <span title={`${size.toLocaleString('zh-CN')} B`}>{formatSize(size)}</span> },
         { title: '修改时间', dataIndex: 'modified_at', hidden: compactFiles, width: 180, render: (mtime: number | null) => mtime === null ? '—' : dateFormat.format(mtime * 1000) },
       ]} />
+    </div>
     {visible && <RemoteFilePreview sessionId={sessionId}
       target={preview && { path: preview.path, name: preview.entry.name }}
       onClose={() => setPreview(null)} downloadDisabled={listBusy}

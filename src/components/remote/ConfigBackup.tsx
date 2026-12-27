@@ -134,7 +134,7 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
     let current = true;
     let pending = false;
     const update = async () => {
-      if (pending || running.current) return;
+      if (pending || running.current || (!refreshAfterApply && document.hidden)) return;
       pending = true;
       try {
         const next = await invoke<Target>('get_config_backup_target');

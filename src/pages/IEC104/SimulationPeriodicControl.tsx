@@ -31,7 +31,7 @@ export default function SimulationPeriodicControl({ connName, visible, supported
       const revision = revisionRef.current;
       let retryAllowed = true;
       try {
-        if (operationRef.current) return;
+        if (operationRef.current || globalThis.document?.hidden) return;
         const next = await api.iec104GetSimulationPeriodicStatus(connName);
         if (disposed || revision !== revisionRef.current) return;
         if (next.conn_name !== connName) throw new Error('下位机返回的周期上报连接不匹配');

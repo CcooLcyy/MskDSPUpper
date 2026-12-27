@@ -1,7 +1,7 @@
 //! 安全操作员配置：固定文件、会话内草稿版本及上传后的回读核对。
 use super::{admin, operator_codec::{self as codec, Row}};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Debug, Deserialize)]
@@ -16,6 +16,8 @@ pub struct OperatorRequest {
 
 #[derive(Debug, Serialize)]
 pub struct OperatorResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) window: Option<super::windows::SecurityPage>,
     pub kind: String,
     pub revision: String,
     pub rows: Vec<Row>,
@@ -88,17 +90,20 @@ async fn references<S: AsyncRead + AsyncWrite + Unpin>(
         interfaces.extend(["eth1", "eth2", "eth3", "eth4", "eth5"].map(str::to_string));
     }
     if matches!(kind, "network" | "routes") {
-        let networks = if kind == "network" {
-            current.to_vec()
+        let loaded;
+        let networks: &[Row] = if kind == "network" {
+            current
         } else {
             let bytes = admin::download(stream, "ip.txt", true).await?;
-            codec::parse("network", &bytes).map_err(reject)?
+            loaded = codec::parse("network", &bytes).map_err(reject)?;
+            &loaded
         };
+        let mut seen: HashSet<_> = interfaces.iter().cloned().collect();
         for row in networks {
-            let name = if get(&row, "interface") == "BRIDGE" {
-                get(&row, "description")
-            } else { get(&row, "interface") };
-            if !name.is_empty() && !interfaces.iter().any(|s| s == name) {
+            let name = if get(row, "interface") == "BRIDGE" {
+                get(row, "description")
+            } else { get(row, "interface") };
+            if !name.is_empty() && seen.insert(name.to_string()) {
                 interfaces.push(name.to_string());
             }
         }
@@ -106,9 +111,10 @@ async fn references<S: AsyncRead + AsyncWrite + Unpin>(
     if kind == "tunnels" {
         let bytes = admin::download(stream, "certlist.txt", true).await?;
         let catalog = admin::parse_certificates(&bytes).map_err(reject)?;
+        let mut names = HashSet::new();
         for cert in catalog.into_iter().filter(|c| c.certificate_type == 5) {
             let name = cert.name.rsplit('/').next().unwrap_or("").to_string();
-            if !certificates.contains(&name) { certificates.push(name); }
+            if names.insert(name.clone()) { certificates.push(name); }
         }
     }
     if kind == "policies" {
@@ -123,20 +129,23 @@ pub(super) fn validate_references(
     kind: &str, rows: &[Row], interfaces: &[String], certificates: &[String],
     tunnel_ids: &[String], bidirectional_allowed: bool,
 ) -> Result<(), admin::AdminError> {
+    let interfaces: HashSet<&str> = interfaces.iter().map(String::as_str).collect();
+    let certificates: HashSet<&str> = certificates.iter().map(String::as_str).collect();
+    let tunnel_ids: HashSet<&str> = tunnel_ids.iter().map(String::as_str).collect();
     for row in rows {
         match kind {
-            "routes" if !interfaces.iter().any(|i| i == get(row, "interface")) =>
+            "routes" if !interfaces.contains(get(row, "interface")) =>
                 return Err(reject("路由引用的网络接口已不存在，请重新读取网络配置")),
             "tunnels" if get(row, "mode") != "2" => {
                 let primary = get(row, "primary_certificate");
                 let backup = get(row, "backup_certificate");
-                if !certificates.iter().any(|c| c == primary)
-                    || (get(row, "backup_ip") != "0.0.0.0" && !certificates.iter().any(|c| c == backup)) {
+                if !certificates.contains(primary)
+                    || (get(row, "backup_ip") != "0.0.0.0" && !certificates.contains(backup)) {
                     return Err(reject("隧道引用的加密网关证书已不存在，请由系统管理员核对证书"));
                 }
             }
             "policies" => {
-                if !tunnel_ids.iter().any(|id| id == get(row, "tunnel_id")) {
+                if !tunnel_ids.contains(get(row, "tunnel_id")) {
                     return Err(reject("策略引用的隧道已不存在，请先上传并重新读取隧道配置"));
                 }
                 if !bidirectional_allowed && get(row, "direction") == "0" {
@@ -196,7 +205,7 @@ pub(super) async fn execute<S: AsyncRead + AsyncWrite + Unpin>(
     state.snapshots.insert(request.kind.clone(), Snapshot { revision: revision.clone(), bytes: raw.clone() });
     tracing::info!(kind = request.kind, action = request.action, rows = rows.len(), verified,
         "纵密配置操作结束，不记录配置正文");
-    Ok(OperatorResult { kind: request.kind.clone(), revision, rows, interfaces, certificates, raw,
+    Ok(OperatorResult { kind: request.kind.clone(), revision, rows, interfaces, certificates, raw, window: None,
         tunnel_ids, bidirectional_allowed, message, verified })
 }
 

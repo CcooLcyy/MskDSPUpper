@@ -6,7 +6,7 @@ use tauri::State;
 use crate::grpc::calc::CalcClient;
 use crate::proto::calc_proto::{
     typed_constant, CalcGroupConfig, CalcGroupInfo, CalcItemConfig, CalcItemInfo,
-    CalcOperandStatus, OperandSpec, TypedConstant,
+    CalcOperandStatus, OperandSpec, QueryGroupsRequest, QueryGroupsResponse, TypedConstant,
 };
 use crate::state::AppState;
 
@@ -534,6 +534,66 @@ pub async fn calc_list_groups(state: State<'_, AppState>) -> Result<Vec<CalcGrou
     Ok(groups.groups.into_iter().map(Into::into).collect())
 }
 
+#[derive(Serialize)]
+pub struct CalcPageDto {
+    total: u32,
+    revision: String,
+    summaries: Vec<CalcSummaryDto>,
+    group: Option<CalcGroupInfoDto>,
+}
+
+#[derive(Serialize)]
+struct CalcSummaryDto {
+    group_name: String,
+    item_count: u32,
+}
+
+impl CalcPageDto {
+    fn decode(query: &QueryGroupsRequest, page: QueryGroupsResponse) -> Result<Self, String> {
+        let expected = page.total.saturating_sub(query.offset).min(query.limit) as usize;
+        let valid = if query.group_name.is_empty() {
+            page.group.is_none() && page.summaries.len() == expected
+                && page.summaries.iter().all(|row| !row.group_name.is_empty())
+        } else {
+            page.summaries.is_empty() && page.group.as_ref().is_some_and(|info| {
+                info.items.len() == expected && info.config.as_ref().is_some_and(|config| {
+                    config.group_name == query.group_name && config.items.len() == expected
+                        && config.items.iter().zip(&info.items).all(|(item, status)| {
+                            status.config.as_ref().is_some_and(|row| row.item_name == item.item_name)
+                        })
+                })
+            })
+        };
+        if !valid || page.revision == 0 {
+            return Err("计算分页与请求的分组、计算项或版本不一致，请刷新".into());
+        }
+        Ok(Self {
+            total: page.total,
+            revision: page.revision.to_string(),
+            summaries: page.summaries.into_iter().map(|row| CalcSummaryDto {
+                group_name: row.group_name, item_count: row.item_count,
+            }).collect(),
+            group: page.group.map(Into::into),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn calc_query_groups(
+    state: State<'_, AppState>, offset: u32, limit: u32, group_name: String, search: String,
+) -> Result<Option<CalcPageDto>, String> {
+    if limit > 512 {
+        return Err("计算分页长度超过 512".into());
+    }
+    let query = QueryGroupsRequest { offset, limit, group_name, search };
+    CalcClient::new(&state.conn_manager)
+        .query_groups(query.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|page| CalcPageDto::decode(&query, page))
+        .transpose()
+}
+
 #[tauri::command]
 pub async fn calc_delete_group(
     state: State<'_, AppState>,
@@ -591,6 +651,20 @@ pub async fn calc_stop_group(state: State<'_, AppState>, group_name: String) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calc_page_keeps_zero_item_groups_distinct_from_missing_details() {
+        let query = QueryGroupsRequest { limit: 1, group_name: "A".into(), ..Default::default() };
+        let mut page = QueryGroupsResponse { revision: 4, ..Default::default() };
+        assert!(CalcPageDto::decode(&query, page.clone()).is_err());
+        page.group = Some(CalcGroupInfo {
+            config: Some(CalcGroupConfig { group_name: "A".into(), ..Default::default() }),
+            ..Default::default()
+        });
+        assert_eq!(CalcPageDto::decode(&query, page.clone()).unwrap().revision, "4");
+        page.total = 1;
+        assert!(CalcPageDto::decode(&query, page).is_err());
+    }
 
     fn logic_group(kind: i32, count: usize, expression: &str) -> CalcGroupConfigDto {
         serde_json::from_value(serde_json::json!({

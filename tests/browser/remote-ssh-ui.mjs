@@ -108,7 +108,7 @@ try {
       invoke: async (command, args) => {
         state.calls.push({
           command, sessionId: args?.sessionId, target: args?.target, path: args?.path, argKeys: Object.keys(args ?? {}),
-          directory: args?.directory, paths: args?.paths, options: args?.options, cols: args?.cols, kind: args?.kind,
+          directory: args?.directory, paths: args?.paths, options: args?.options, cols: args?.cols, kind: args?.kind, window: args?.window,
         });
         if (command === 'remote_list_devices') {
           return [{ device_id: 'fixture-device', display_name: '测试设备', online: true, allow_grpc: true, allow_ssh: true, services: ['ModuleManager', 'ssh'] }];
@@ -135,6 +135,13 @@ try {
         }
         if (command === 'remote_ssh_trust' && state.deferTrust) return new Promise(resolve => { state.resolveTrust = resolve; });
         if (command === 'remote_ssh_read_dir') {
+          if (args.path === '/paged') {
+            const { offset, limit, revision } = args.window;
+            if (revision !== null && revision !== 'fixture-paged') throw new Error('目录已切换');
+            const entries = Array.from({ length: Math.min(limit, 500 - offset) }, (_, i) =>
+              ({ name: 'paged-' + (i + offset), kind: 'file', size: 1, modified_at: 1 }));
+            return { path: '/paged', total: 500, entries, revision: 'fixture-paged' };
+          }
           if (args.path === '/unavailable') throw new Error('fixture-directory-error');
           if (args.path === '/slow') return new Promise(resolve => { state.resolveDirectory = resolve; });
           const directory = args.path ?? '/home/fixture';
@@ -565,6 +572,24 @@ try {
     await page.getByRole('tab', { name: '远程文件' }).click();
     await page.getByRole('button', { name: '上级目录' }).click();
     await page.getByText('当前目录 /home/fixture', { exact: true }).waitFor();
+    await page.getByLabel('远程目录路径', { exact: true }).fill('/paged');
+    await page.getByRole('button', { name: '打开目录' }).click();
+    await page.getByRole('button', { name: '预览 paged-0', exact: true }).waitFor();
+    const directoryWindow = page.locator('.remote-ops-directory-window');
+    await directoryWindow.evaluate(view => {
+      view.scrollTop = view.scrollHeight / 2;
+      view.dispatchEvent(new Event('scroll'));
+      view.scrollTop = view.scrollHeight;
+      view.dispatchEvent(new Event('scroll'));
+    });
+    await page.getByRole('button', { name: '预览 paged-499', exact: true }).waitFor();
+    const ranges = await page.evaluate(() => window.__sshMock.calls
+      .filter(call => call.command === 'remote_ssh_read_dir' && call.path === '/paged').map(call => call.window));
+    assert.equal(ranges[0].revision, null);
+    assert.ok(ranges.slice(1).every(range => range.revision === 'fixture-paged'));
+    assert.ok(ranges.every(range => range.limit <= 64 && (range.offset < 64 || range.offset > 430)));
+    assert.ok(await directoryWindow.getByRole('row').count() < 90);
+    results.push('大目录首屏有界，快速跳转沿用句柄并跳过中间请求');
     await page.getByLabel('远程目录路径', { exact: true }).fill('/slow');
     await page.getByRole('button', { name: '打开目录' }).click();
     await page.waitForFunction(() => window.__sshMock.resolveDirectory);
@@ -815,6 +840,8 @@ try {
     await closeTabDialog.getByRole('button', { name: '关闭标签', exact: true }).click();
     await sshTab(1).waitFor({ state: 'detached' });
     await terminalRows.getByText('session B output').waitFor();
+    assert.equal(await page.evaluate(() => window.__sshMock.calls.some(call =>
+      call.command === 'remote_ssh_read_dir' && call.sessionId === 'fixture-tab-b')), false);
     await filesSection.click();
     await page.waitForFunction(() => window.__sshMock.calls.some(call =>
       call.command === 'remote_ssh_read_dir' && call.sessionId === 'fixture-tab-b'));

@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import WindowedChunks from '../../components/WindowedChunks';
+import { useDeferredValue, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeftOutlined,
   CheckOutlined,
@@ -69,8 +70,8 @@ export default function Iec104ConnectionPicker({
   const [query, setQuery] = useState('');
   const searchRef = useRef<InputRef>(null);
   const [modal, confirmationHolder] = Modal.useModal();
-  const search = query.trim().toLowerCase();
-  const rows = links.map((link) => ({
+  const search = useDeferredValue(query).trim().toLowerCase();
+  const rows = (open ? links : []).map((link) => ({
     link,
     name: link.config?.conn_name ?? `conn_${link.conn_id}`,
     endpoint: getEndpointLabel(link),
@@ -176,8 +177,8 @@ export default function Iec104ConnectionPicker({
                 <th className="iec104-connection-picker-actions" scope="col">操作</th>
               </tr>
             </thead>
-            <tbody>
-              {rows.map(({ link, name, endpoint, role }) => {
+            <WindowedChunks items={rows} rowHeight={52} columns={6}>
+              {slice => slice.map(({ link, name, endpoint, role }) => {
                 const isCurrent = selectedConn === name;
                 const itemActionsDisabled = actionsDisabled || link.state === 3 || !link.config?.conn_name;
                 const selectLabel = isCurrent ? '查看点表' : '选择连接';
@@ -232,7 +233,7 @@ export default function Iec104ConnectionPicker({
                   </tr>
                 );
               })}
-            </tbody>
+            </WindowedChunks>
           </table>
         )}
       </div>

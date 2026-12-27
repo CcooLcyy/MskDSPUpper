@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
 import vm from 'node:vm';
 import * as linkSync from '../../src/components/protocol/link-sync.ts';
+import * as pointPage from '../../src/components/protocol/point-page.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const realtimeSource = read('../../src/components/protocol/protocol-realtime.tsx');
@@ -716,4 +717,142 @@ test('缺少基线的增量不得作为完整首读，重试后品质位变化�
   await setImmediate();
   assert.equal(render().realtimeByTag.P.quality_flags, 0);
   assert.equal(render().realtimeRevisionByTag.P.quality, 1);
+});
+
+test('点表订阅只通知变化的单元格，时间增量不重绘整页和预览值', async () => {
+  const { render, requests, advance, stateWrites } = pollingFixture({ incremental: true });
+  const session = { canRead: () => true };
+  const { cells } = render([7, ['P', 'Q'], 'source', session, true]);
+  const seen = [];
+  const off = ['timestamp', 'value', 'quality'].map(field => cells.subscribe('P', field, () => seen.push(field)));
+  requests[0].resolve(delta('a', { full: true, updates: [point('P'), point('Q')] }));
+  await setImmediate();
+  assert.equal(seen.length, 3);
+  seen.length = 0;
+  const writes = stateWrites();
+  advance(500);
+  requests[1].resolve(delta('b', { times: [{ tag: 'P', ts_ms: 999 }], updates: [point('Q', 2)] }));
+  await setImmediate();
+  assert.deepEqual(seen, ['timestamp']);
+  assert.equal(stateWrites(), writes);
+  assert.equal(cells.read('P').ts_ms, 999);
+  off.forEach(dispose => dispose());
+  advance(500);
+  requests[2].resolve(delta('c', { removed: ['P'] }));
+  await setImmediate();
+  assert.equal(cells.read('P'), undefined);
+  assert.deepEqual(seen, ['timestamp']);
+  assert.notEqual(render([7, ['P'], 'source', { canRead: () => true }, true]).cells, cells);
+});
+
+test('实时查询不会为协议表体开启加载遮罩或重新挂载实时内容', () => {
+  for (const source of [iec104Source, read('../../src/pages/ModbusRTU/components/PointTable.tsx'),
+    read('../../src/pages/DLT645/components/PointTable.tsx')]) {
+    const bodies = [...source.matchAll(/<(?:Iec104PointTable|Table)(?:<\w+>)?\s[\s\S]*?\/>/g)];
+    assert.ok(bodies.length);
+    for (const [body] of bodies) assert.doesNotMatch(body, /loading=\{[^}]*realtimeLoading/);
+    assert.match(source, /<RealtimeCell/);
+  }
+  assert.match(iec104Source, /<Iec104PointTable[\s\S]*?loading=\{pointsLoading\}/);
+  assert.match(read('../../src/pages/IEC104/PointTable.tsx'), /loading=\{loading && !points\.length\}/);
+  assert.match(read('../../src/pages/ModbusRTU/components/PointTable.tsx'), /loading=\{pointsLoading && !page\.rows\.length\}/);
+  const dlt = read('../../src/pages/DLT645/components/PointTable.tsx');
+  for (const rows of ['single', 'groups']) assert.ok(dlt.includes('loading={pointsLoading && !' + rows + '.rows.length}'));
+  assert.doesNotMatch(realtimeSource, /<span key=\{.protocol-realtime-/);
+});
+
+// 使用和连接重连、源端增量相同的 Hook 时钟，分别控制分页和完整数据的到达顺序。
+function pointSourceFixture() {
+  const { react, runHook, unmount } = pollingFixture();
+  const load = (name, imports) => {
+    const context = { exports: {}, require: id => id === 'react' ? react : imports[id] };
+    vm.runInNewContext(ts.transpileModule(read('../../src/components/protocol/' + name + '.ts'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 },
+    }).outputText, context);
+    return context.exports;
+  };
+  const ownerHooks = load('point-table-owner', {});
+  const sourceHooks = load('use-point-source', { './point-table-owner': ownerHooks, './point-page.ts': pointPage });
+  const request = { current: 1 };
+  const calls = [];
+  const get = (name, page) => new Promise(resolve => calls.push({ name, page, resolve }));
+  const normalize = row => row;
+  const render = (name = 'A', canAct = true) => runHook(() => {
+    const owner = ownerHooks.usePointTableOwner(name, 7, 0, request);
+    const [rows, setPoints] = ownerHooks.usePointTableState(owner, []);
+    const source = sourceHooks.usePointSource({ owner, request, canAct, get, normalize, setPoints });
+    return { rows, ...source };
+  });
+  const answer = async (revision = 'r1') => {
+    const call = calls.at(-1);
+    const offset = call.page?.offset ?? 0;
+    const length = Math.min(1000 - offset, call.page?.limit ?? 1000);
+    call.resolve({
+      conn_name: call.name,
+      points: Array.from({ length }, (_, index) => ({ tag: 'P' + (offset + index) })),
+      page: { revision, offset, total: 1000, unfiltered_total: 1000, point_count: 1000, block_count: 0 },
+    });
+    await setImmediate();
+  };
+  const open = async () => {
+    const first = render().readPoints('A', request.current);
+    await answer();
+    await first;
+    return render();
+  };
+  return { calls, render, open, answer, unmount };
+}
+
+test('千点浏览仅取首页和跳转窗口，重复编辑只补读一次，保存带本次确认的修订', async () => {
+  const f = pointSourceFixture();
+  const first = await f.open();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].page.limit, 24);
+  assert.equal(first.complete, false);
+  assert.equal(first.rows.length, 0);
+  assert.throws(first.writeGuard, /完整点表/);
+  const home = await first.read({ offset: 0, limit: 24 });
+  assert.equal(home.items.length, 24);
+  assert.equal(f.calls.length, 1);
+  const jump = first.read({ offset: 800, limit: 12 });
+  await f.answer();
+  assert.equal((await jump).items[0].tag, 'P800');
+  assert.equal(f.calls.length, 2);
+  let opened = 0;
+  first.run(() => opened++);
+  first.run(() => opened++);
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls[2].page, undefined);
+  assert.equal(f.render().preparing, true);
+  assert.equal(opened, 0);
+  await f.answer();
+  const full = f.render();
+  assert.equal(opened, 1);
+  assert.equal(full.rows.length, 1000);
+  assert.equal(full.rows.at(-1).tag, 'P999');
+  assert.equal(full.writeGuard().expectedRevision, 'r1');
+  full.writeGuard().committed('r2');
+  assert.equal(f.render().writeGuard().expectedRevision, 'r2');
+  assert.equal(opened, 1);
+  f.unmount();
+});
+
+test('整表补读期间切换连接、失去编辑条件或修订变更，均不重放旧操作', async () => {
+  for (const reason of ['owner', 'blocked', 'revision']) {
+    const f = pointSourceFixture();
+    const initial = await f.open();
+    let opened = 0;
+    initial.run(() => opened++);
+    const name = reason === 'owner' ? 'B' : 'A';
+    f.render(name, reason !== 'blocked');
+    await f.answer(reason === 'revision' ? 'r2' : 'r1');
+    const current = f.render(name);
+    assert.equal(current.complete, false);
+    assert.equal(current.rows.length, 0);
+    assert.equal(current.preparing, false);
+    assert.throws(current.writeGuard, /完整点表/);
+    if (reason === 'revision') assert.match(current.error, /已变化/);
+    assert.equal(opened, 0);
+    f.unmount();
+  }
 });

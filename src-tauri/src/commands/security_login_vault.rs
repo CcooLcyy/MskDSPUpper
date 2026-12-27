@@ -518,7 +518,7 @@ impl Lookup {
                 // 网络超时不会撤销已经验证的本机身份，明文入口不传输纵密认证值。
                 let directory = tokio::time::timeout(
                     Duration::from_secs(2),
-                    remote_access::list_devices(&state.platform_auth),
+                    remote_access::devices_by_id(&state.platform_auth, &device),
                 )
                 .await;
                 login.check(state)?;

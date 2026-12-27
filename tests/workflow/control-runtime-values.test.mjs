@@ -180,3 +180,68 @@ test('运行摘要只计算去重后的有效期望标签', () => {
   assert.equal(result.state, 'ok');
   assert.equal(result.latestTimestamp, 9900);
 });
+
+test('控制组点值窗口分别维护源端、目的端游标，时间增量不丢数值，缺点删除', async () => {
+  const { createControlWindowRead } = await import('../../src/components/control/control-window-read.ts');
+  const calls = [];
+  const snapshot = createControlWindowRead(async (conn, tags, destination, cursor) => {
+    calls.push([conn, tags, destination, cursor]);
+    return cursor ? { cursor: 'b', full: false, updates: [], removed: ['Q'], times: [{ tag: 'P', ts_ms: 99 }] }
+      : { cursor: destination ? 'd' : 's', full: true, updates: ['P','Q'].map(tag =>
+        ({ conn_id: conn, tag, value: { type: 'Int', value: 2 }, ts_ms: 1, quality: 1, sequence: 1 })), removed: [], times: [] };
+  });
+  const tags = ['P', 'Q'];
+  await snapshot.source(7, tags);
+  await snapshot.destination(7, tags);
+  const updates = await snapshot.source(7, tags);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].ts_ms, 99);
+  assert.equal(updates[0].value.value, 2);
+  assert.equal((await snapshot.destination(7, tags))[0].dst_tag, 'P');
+  await snapshot.destination(7, ['Q']);
+  assert.deepEqual(calls.map(c => c[3]), ['', '', 's', 'd', '']);
+});
+
+test('控制窗口不能由过期的连接继续查询或接收旧会话数据', async () => {
+  const { createControlWindowRead } = await import('../../src/components/control/control-window-read.ts');
+  let active = true;
+  let calls = 0;
+  const pending = Promise.withResolvers();
+  const reader = createControlWindowRead(() => { calls++; return pending.promise; }, id => id === 7 && active);
+  await assert.rejects(reader.source(6, ['M']), /已切换/);
+  const first = reader.destination(7, ['M']);
+  active = false;
+  pending.resolve({ full: true, cursor: 'old', updates: [], removed: [], times: [] });
+  await assert.rejects(first, /已切换/);
+  await assert.rejects(reader.source(7, ['M']), /已切换/);
+  assert.equal(calls, 1);
+});
+
+test('AGC 普通运行组的调试状态探测不会再次触发整份控制组刷新，调试结束仍回读', () => {
+  const status = agcSource.slice(agcSource.indexOf('const groupTuning ='), agcSource.indexOf('const switchMemberEditor'));
+  const marker = status.indexOf('if (!selectedGroupName || selectedGroup?.state !== 2');
+  assert.ok(marker > 0);
+  assert.match(status.slice(0, marker), /if \(status.state !== 2\) void refreshGroups\(\)/);
+  assert.match(status.slice(marker), /api\.agcGetTuningStatus\(selectedGroupName\)/);
+  assert.doesNotMatch(status.slice(marker), /refreshGroups\(/);
+});
+
+test('点值增量为空时复用已发布双路快照，切换可见窗口重新发布', async () => {
+  const { createControlWindowRead } = await import('../../src/components/control/control-window-read.ts');
+  const snapshot = createControlWindowRead(async (conn, tags, destination, cursor) => ({
+    cursor: '1', full: !cursor, removed: [], times: [],
+    updates: cursor ? [] : [{ conn_id: conn, tag: tags[0], ts_ms: 1, quality: 1 }],
+  }));
+  const next = async tags => snapshot.acceptPair(await snapshot.destination(1, tags), await snapshot.source(1, tags));
+  assert.equal(await next(['P']), true);
+  assert.equal(await next(['P']), false);
+  assert.equal(await next(['Q']), true);
+  assert.equal(await next(['Q']), false);
+});
+
+test('编辑组保存前用已核对的组详情判定是否停机，不能使用当前界面选择的缓存状态', () => {
+  for (const source of [agcSource, avcSource]) {
+    assert.match(source, /const plan = mappings\.plan\([\s\S]*?const currentGroup = editingGroup \? await api\.a[gv]cGetGroup\(editingGroup\.group_name\) : null[\s\S]*?controlDraftFingerprint\(currentGroup\.config\) !== draftOriginal\.fingerprint[\s\S]*?runWithRuntimeRestart\(\{\s*initialState: currentGroup\?\.state \?\? null,/);
+    assert.doesNotMatch(source, /initialState: selectedGroup\?\.state/);
+  }
+});

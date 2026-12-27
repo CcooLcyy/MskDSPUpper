@@ -18,6 +18,8 @@ pub struct AdminCertificate {
 }
 #[derive(Debug, Default, Serialize)]
 pub struct AdminResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) window: Option<super::windows::SecurityPage>,
     pub message: String,
     pub status: Option<String>,
     pub certificates: Vec<AdminCertificate>,
@@ -27,6 +29,7 @@ pub struct AdminResult {
 pub(super) fn parse_certificates(data: &[u8]) -> Result<Vec<AdminCertificate>, &'static str> {
     let text = std::str::from_utf8(data).map_err(|_| "证书列表编码无效")?;
     let mut result = Vec::new();
+    let mut names = std::collections::HashSet::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let mut fields = line.trim_end_matches('\r').split(',');
         let name = fields
@@ -40,7 +43,7 @@ pub(super) fn parse_certificates(data: &[u8]) -> Result<Vec<AdminCertificate>, &
             .ok_or("证书列表类别无效")?;
         if !valid_catalog_name(name)
             || fields.next().is_none()
-            || result.iter().any(|c: &AdminCertificate| c.name == name)
+            || !names.insert(name)
             || result.len() >= 1024
         {
             return Err("证书列表名称无效或重复");

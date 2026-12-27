@@ -22,6 +22,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "security_login_tunnels.rs"]
 mod tunnels;
+#[path = "security_login_windows.rs"]
+mod windows;
+pub use windows::SecurityWindow;
 
 #[path = "security_login_maintenance.rs"]
 mod maintenance;
@@ -1369,7 +1372,7 @@ async fn validate_login_remote(state: &AppState, remote: &RemoteConnection) -> R
     if !remote.active() {
         return Err("模块运维的远程连接已失效，请重新连接 DSP");
     }
-    let devices = remote_access::list_devices(&state.platform_auth)
+    let devices = remote_access::devices_by_id(&state.platform_auth, &remote.device.device_id)
         .await
         .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络")?;
     if !remote.active() {
@@ -1791,15 +1794,17 @@ fn automatic_change_failure(
 pub async fn run_vertical_security_admin(
     state: tauri::State<'_, AppState>,
     request: AdminRequest,
+    window: Option<SecurityWindow>,
 ) -> Result<AdminResult, String> {
-    state.security_login.run_admin(request).await
+    state.security_login.run_admin_window(request, window).await
 }
 #[tauri::command]
 pub async fn run_vertical_security_operator(
     state: tauri::State<'_, AppState>,
     request: OperatorRequest,
+    window: Option<SecurityWindow>,
 ) -> Result<OperatorResult, String> {
-    state.security_login.run_operator(request).await
+    state.security_login.run_operator_window(request, window).await
 }
 #[tauri::command]
 pub async fn export_vertical_security_activation(

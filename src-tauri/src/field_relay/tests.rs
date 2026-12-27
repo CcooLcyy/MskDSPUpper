@@ -104,6 +104,7 @@ impl RemoteAccessService for Directory {
         self.queries.fetch_add(1, Ordering::SeqCst);
         Ok(Response::new(ListDevicesResponse {
             devices: self.devices.lock().clone(),
+            ..Default::default()
         }))
     }
     type OpenTunnelStream = ReceiverStream<Result<TunnelFrame, Status>>;

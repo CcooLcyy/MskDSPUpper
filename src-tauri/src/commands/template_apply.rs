@@ -253,7 +253,7 @@ impl TemplateTarget for RtuTarget<'_> {
         let client = ModbusRtuClient::new(self.0);
         let (link, table) = tokio::try_join!(
             client.get_link(name.into()),
-            client.get_point_table(name.into())
+            client.get_point_table_page(name.into(), Some(crate::grpc::read::PointPageQuery::first_row()))
         )
         .map_err(|error| error.to_string())?;
         Ok(Live {
@@ -312,6 +312,7 @@ impl TemplateTarget for RtuTarget<'_> {
                 Some(expected),
             )
             .await
+            .map(|_| ())
             .map_err(|error| error.to_string())
     }
 }
@@ -324,7 +325,7 @@ impl TemplateTarget for TcpTarget<'_> {
         let client = ModbusTcpClient::new(self.0);
         let (link, table) = tokio::try_join!(
             client.get_link(name.into()),
-            client.get_point_table(name.into())
+            client.get_point_table_page(name.into(), Some(crate::grpc::read::PointPageQuery::first_row()))
         )
         .map_err(|error| error.to_string())?;
         Ok(Live {
@@ -379,6 +380,7 @@ impl TemplateTarget for TcpTarget<'_> {
                 Some(expected),
             )
             .await
+            .map(|_| ())
             .map_err(|error| error.to_string())
     }
 }

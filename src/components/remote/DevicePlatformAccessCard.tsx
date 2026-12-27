@@ -19,7 +19,7 @@ function DirectDeviceIdentity({ status, connectionKey }: { status: PlatformAcces
   const { snapshot } = usePlatformAuth();
   const samePlatform = sameDevicePlatform(snapshot.settings?.grpc_endpoint, status.platform_target);
   const scope = JSON.stringify([connectionKey, status.connection_generation, status.manager_address, status.device_id]);
-  const list = usePlatformDevices(samePlatform && Boolean(status.device_id), scope);
+  const list = usePlatformDevices(samePlatform, status.device_id, scope);
   if (!status.device_id) return <Typography.Text type="secondary">未配置设备 ID</Typography.Text>;
   const device = list.data?.find(item => item.device_id === status.device_id);
   const label = !samePlatform ? '登录平台与设备接入平台不同'
@@ -57,9 +57,10 @@ export default function DevicePlatformAccessCard({ connectionKey, ready }: { con
   useEffect(() => {
     controller.reset();
     if (!desktop || !ready || !canRead) return;
-    void controller.read();
-    const timer = window.setInterval(() => { void controller.refreshRuntime(); }, 3000);
-    return () => { window.clearInterval(timer); controller.reset(); };
+    let current = true;
+    queueMicrotask(() => { if (current) void controller.read(); });
+    const timer = window.setInterval(() => { if (!document.hidden) void controller.refreshRuntime(); }, 3000);
+    return () => { current = false; window.clearInterval(timer); controller.reset(); };
   }, [controller, desktop, ready, canRead, connectionKey]);
 
   const openConfiguration = () => {

@@ -135,7 +135,7 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
     const isCurrent = () => canUseSession() && readingRef.current === request && !request.expired;
     try {
       const [group, info] = await readControlPair(
-        api.avcGetGroup(groupName),
+        api.avcGetGroup(groupName, true),
         api.avcGetLocalVoltagePolicy(groupName),
       );
       if (!isCurrent()) return;
@@ -158,7 +158,7 @@ function PolicySession({ groupName, connId, groupBusy, remoteEnabled, cachedVolt
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), POLL_INTERVAL_MS);
+    const timer = window.setInterval(() => { if (!globalThis.document?.hidden) void refresh(); }, POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [refresh]);
 

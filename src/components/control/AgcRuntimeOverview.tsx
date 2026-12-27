@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState, type RefCallback } from 'react';
 import { Alert, Button, Collapse, Descriptions, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { DeleteOutlined, EditOutlined, PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -16,6 +16,9 @@ import './agc-runtime-overview.css';
 
 export interface AgcRuntimeOverviewProps {
   group: AgcGroupInfo;
+  windowMembers: AgcMemberConfig[];
+  observedTags: string[];
+  observeMember?: RefCallback<HTMLSpanElement>;
   updates: Record<string, DcPointUpdate>;
   publishedUpdates: Record<string, DcPointUpdate>;
   offline: boolean;
@@ -59,27 +62,20 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
   const { group, offline, maxAgeMs } = props;
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => { if (!document.hidden) setNowMs(Date.now()); }, 1000);
     return () => window.clearInterval(timer);
   }, []);
   const config = group.config;
+  const allocation = useMemo(() => inferAgcAllocationMode(config?.members ?? []), [config]);
+  const shares = useMemo(() => calculateControlAllocationShares((config?.members ?? []).map(member => ({
+    controllable: member.controllable, weight: member.weight, basis: member.capacity_kw,
+  }))), [config]);
   if (!config) return null;
   const publishedTags = [
     ...Object.values(config.outputs ?? {}).map(signal => signal?.tag ?? ''),
-    ...config.members.map(member => member.p_set?.signal?.tag ?? ''),
+    ...props.windowMembers.map(member => member.p_set?.signal?.tag ?? ''),
   ];
   const updates = selectAgcOverviewUpdates(props.updates, props.publishedUpdates, publishedTags);
-  const allocation = inferAgcAllocationMode(config.members);
-  const shares = calculateControlAllocationShares(config.members.map(member => ({ controllable: member.controllable, weight: member.weight, basis: member.capacity_kw })));
-  const observedTags = new Set<string>(group.default_points.map(point => point.tag));
-  const add = (tag: string | undefined) => { if (tag?.trim()) observedTags.add(tag.trim()); };
-  add(config.p_cmd?.signal?.tag);
-  if (config.p_cmd?.mode === 2 && config.p_cmd.delta_base === 3) add(config.p_cmd.base_tag);
-  Object.values(config.outputs ?? {}).forEach(signal => add(signal?.tag));
-  config.members.forEach(member => {
-    add(member.p_meas?.tag); add(member.p_set?.signal?.tag);
-    if (member.p_set?.mode === 2 && member.p_set.delta_base === 3) add(member.p_set.base_tag);
-  });
   const pointDetails = (label: string, signal: AgcSignalSpec | null | undefined, showBooleanValue = false) => {
     const point = signal?.tag ? updates[signal.tag] : undefined;
     const maintenanceValue = point?.value?.type === 'Bool' && point.quality === 1 && (point.quality_flags ?? 0) === 0
@@ -93,7 +89,7 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
     </Descriptions>;
   };
   const columns: ColumnsType<AgcMemberConfig> = [
-    { title: '成员', key: 'name', fixed: 'left', width: 148, render: (_, member, index) => <div><Text strong>{member.member_name}</Text>
+    { title: '成员', key: 'name', fixed: 'left', width: 148, render: (_, member, index) => <div><span ref={props.observeMember} data-realtime-tag={index} /><Text strong>{member.member_name}</Text>
       <div className="agc-runtime-member-caption"><Text type="secondary">{member.controllable ? '可控' : '仅测量'} · 容量 {formatDecimalDisplay(resolveAgcDecimalText(member, 'capacity_kw', 'capacity_kw_decimal'))} kW</Text></div>
       {member.controllable && <div className="agc-runtime-member-caption"><Text type="secondary">{allocation === 'custom' ? `权重 ${formatDecimalDisplay(resolveAgcDecimalText(member, 'weight', 'weight_decimal', '1'))}` : `理论占比 ${((shares[index] ?? 0) * 100).toFixed(1)}%`}</Text></div>}
     </div> },
@@ -145,7 +141,8 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
         </CapabilityGate>
       </Space>
     </div>
-    <ControlRuntimeStatus updates={updates} tags={[...observedTags]} maxAgeMs={maxAgeMs} offline={offline} details />
+    {props.windowMembers.length < config.members.length && <Text type="secondary">运行摘要包含组级点和当前成员窗口内的点。</Text>}
+    <ControlRuntimeStatus updates={updates} tags={props.observedTags} maxAgeMs={maxAgeMs} offline={offline} details />
     <div className="agc-runtime-power-grid">
       {[
         { label: '总有功目标', signal: config.outputs?.p_total_target, description: 'AGC 本轮实际可下发的总目标，受成员出力约束。' },
@@ -159,7 +156,7 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
     </div>
     {group.last_error && <Alert type="error" showIcon title="最近错误" description={group.last_error} />}
     <div className="agc-runtime-section-heading"><Text strong>成员运行</Text><Text type="secondary">{config.members.length} 个成员 · 缓存值对照</Text></div>
-    <Table<AgcMemberConfig> className="agc-runtime-members" rowKey={(member, index) => `${member.member_name}-${index}`} columns={columns} dataSource={config.members} pagination={false} size="small" scroll={{ x: 800 }} locale={{ emptyText: '暂无成员配置' }} expandable={{
+    <Table<AgcMemberConfig> virtual={config.members.length > 8} className="agc-runtime-members" rowKey="member_name" columns={columns} dataSource={config.members} pagination={false} size="small" scroll={{ x: 890, y: config.members.length > 8 ? 440 : undefined }} locale={{ emptyText: '暂无成员配置' }} expandable={{
       expandedRowRender: member => <div className="agc-runtime-point-details">
         {pointDetails('测量点', member.p_meas)}
         {member.communication_state?.tag && pointDetails('通信状态点', member.communication_state)}
@@ -167,7 +164,7 @@ export default function AgcRuntimeOverview(props: AgcRuntimeOverviewProps) {
         {member.controllable && pointDetails('已发布设定点', member.p_set?.signal)}
         <Text type="secondary">调节范围 {formatDecimalDisplay(resolveAgcDecimalText(member, 'min_kw', 'min_kw_decimal'))}～{formatDecimalDisplay(resolveAgcDecimalText(member, 'max_kw', 'max_kw_decimal'))} kW</Text>
       </div>,
-      expandIcon: ({ expanded, onExpand, record }) => <Button type="link" size="small" aria-label={`${expanded ? '收起' : '展开'}成员 ${record.member_name}`} onClick={event => {
+      expandIcon: ({ expanded, onExpand, record }) => <Button type="link" size="small" aria-expanded={expanded} aria-label={`${expanded ? '收起' : '展开'}成员 ${record.member_name}`} onClick={event => {
         console.info('AGC 成员运行详情切换', { 成员: record.member_name, 展开: !expanded }); onExpand(record, event);
       }}>{expanded ? '收起' : '展开'}</Button>,
       columnTitle: '详情', columnWidth: 72,

@@ -430,7 +430,7 @@ pub(crate) async fn deliver(
             return Err(());
         }
         if selection.remote.is_some() {
-            let devices = remote_access::list_devices(&state.platform_auth)
+            let devices = remote_access::devices_by_id(&state.platform_auth, device_id)
                 .await
                 .map_err(|_| ())?;
             if !active() || !authorized(devices, device_id) {

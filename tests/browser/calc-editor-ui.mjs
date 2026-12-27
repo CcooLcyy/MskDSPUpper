@@ -82,10 +82,11 @@ async function editFirst() {
 async function choosePoint(label, query) {
   const combo=page.getByRole('combobox',{name:label,exact:true});
   await combo.click();
-  await combo.fill(query);
+  const search=page.locator('.dsp-window-options:visible input');
+  await search.fill(query);
   const escaped=query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({hasText:new RegExp('(?:^|[\\s/])'+escaped+'$')}).first().click();
-  await combo.press('Escape');
+  await page.locator('.dsp-window-options:visible [role="option"]').filter({hasText:new RegExp('(?:^|[\\s/])'+escaped+'$')}).first().click();
+  if(await search.isVisible())await page.keyboard.press('Escape');
 }
 async function routes() { return page.evaluate(() => window.__calcMock.api.dcListRoutes(0,'',0,'')); }
 const findRoute=(all,srcTag,dstTag)=>all.some(route=>route.src.tag===srcTag&&route.dst.tag===dstTag);
@@ -166,7 +167,7 @@ try {
   await test('已有多来源回显与再次保存',async () => {
     await editFirst();
     const first=page.getByRole('combobox',{name:'输入1关联点位',exact:true});
-    const selected=await first.evaluate(el=>el.closest('.ant-select').innerText);
+    const selected=await first.evaluate(el=>el.closest('.dsp-window-select').innerText);
     assert.match(selected,/功率A/);
     assert.match(selected,/功率D/);
     await page.getByRole('button',{name:/保存计算与关联/}).click();

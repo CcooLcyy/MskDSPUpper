@@ -1,12 +1,32 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
-import { Alert, Button, Card, Empty, Modal, Popconfirm, Segmented, Select, Space, Table, Tabs, Tag } from 'antd';
+import { Alert, Button, Card, Empty, Modal, Pagination, Popconfirm, Segmented, Select, Space, Table, Tabs, Tag } from 'antd';
 import type { VerticalSecurityTunnelStatus } from '../../adapters';
 import { api } from '../../adapters';
+import type { VerticalSecurityPage, VerticalSecurityWindow } from '../../adapters/types';
 import './SecurityAdmin.css';
 
 const CERTIFICATE_TYPES = ['一级 CA 证书', '二级 CA 证书', '主操作员证书', '备操作员证书', '装置管理系统证书', '加密网关证书'].map((label, value) => ({ label, value }));
 type Certificate = { name: string; certificate_type: number };
 type AdminRequest = Parameters<typeof api.runVerticalSecurityAdmin>[0];
+
+const PAGE_SIZE = 10;
+type Pager = { current: number; total: number; revision?: string };
+const FIRST_PAGE: Pager = { current: 1, total: 0 };
+const range = (current: number, revision?: string): VerticalSecurityWindow =>
+  ({ offset: (current - 1) * PAGE_SIZE, limit: PAGE_SIZE, ...(revision ? { revision } : {}) });
+function pager(count: number, requested: number, part?: VerticalSecurityPage, revision?: string): Pager {
+  if (part) {
+    if (!part.revision || (revision && part.revision !== revision) || !Number.isSafeInteger(part.total) || part.total < 0
+      || !Number.isSafeInteger(part.offset) || part.offset < 0 || part.offset % PAGE_SIZE !== 0
+      || count !== Math.min(PAGE_SIZE, part.total - part.offset)) throw new Error('列表快照已失效，请刷新后重试。');
+    return { current: part.offset / PAGE_SIZE + 1, total: part.total, revision: part.revision };
+  }
+  if (revision) throw new Error('列表快照已失效，请刷新后重试。');
+  return { current: Math.max(1, Math.min(requested, Math.ceil(count / PAGE_SIZE))), total: count };
+}
+function visible<T>(rows: T[], state: Pager) {
+  return state.revision ? rows : rows.slice((state.current - 1) * PAGE_SIZE, state.current * PAGE_SIZE);
+}
 
 function operationErrorMessage(reason: unknown) {
   if (reason instanceof Error) return reason.message;
@@ -27,6 +47,8 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
   const [warning, setWarning] = useState<string | null>(null);
   const [certificates, setCertificates] = useState<Certificate[]>([]);
   const [listed, setListed] = useState(false);
+  const [certificatePage, setCertificatePage] = useState(FIRST_PAGE);
+  const [tunnelPage, setTunnelPage] = useState(FIRST_PAGE);
   const [certificateType, setCertificateType] = useState(5);
   const [importOpen, setImportOpen] = useState(false);
   const [page, setPage] = useState('certificates');
@@ -42,6 +64,7 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
   const mounted = useRef(false);
   const initialListStarted = useRef(false);
   const blocked = busy !== null || disabled;
+  const visibleTunnels = visible(tunnels, tunnelPage);
   const notifyBusy = useEffectEvent((value: boolean) => onBusyChange?.(value));
 
   useEffect(() => {
@@ -53,6 +76,7 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
     active.current = false;
     initialListStarted.current = false;
     setBusy(null); setError(null); setNotice(null); setWarning(null); setConfirmation(null);
+    setCertificatePage(FIRST_PAGE); setTunnelPage(FIRST_PAGE);
     setCertificates([]); setListed(false); setImportOpen(false); setCertificateType(5);
     setTunnels([]); setTunnelRead('pending'); setTunnelError(null); setUpdatedAt(null); setSelectedTunnel(null); setPage('certificates'); setView('list');
     notifyBusy(false);
@@ -75,13 +99,25 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
       if (current()) { active.current = false; setBusy(null); onBusyChange?.(false); }
     }
   };
-  const request = async (value: Omit<AdminRequest, 'session_id'>) => {
+  const request = async (value: Omit<AdminRequest, 'session_id'>, window?: VerticalSecurityWindow) => {
     console.info('[纵密管理员] 请求装置操作', { action: value.action });
-    return api.runVerticalSecurityAdmin({ session_id: sessionId, ...value });
+    return api.runVerticalSecurityAdmin({ session_id: sessionId, ...value }, window);
   };
-  const refresh = async (current: () => boolean) => {
-    const value = await request({ action: 'list_certificates' });
-    if (current()) { setCertificates(value.certificates); setListed(true); }
+  const refresh = async (current: () => boolean, desired = certificatePage.current, revision?: string) => {
+    try {
+      const value = await request({ action: 'list_certificates' }, range(desired, revision));
+      if (!current()) return;
+      setCertificatePage(pager(value.certificates.length, desired, value.window, revision));
+      setCertificates(value.certificates); setListed(true);
+    } catch (reason) {
+      if (current()) { setListed(false); setCertificates([]); setCertificatePage(FIRST_PAGE); }
+      throw reason;
+    }
+  };
+  const changeCertificates = (desired: number) => {
+    if (blocked || active.current || desired === certificatePage.current) return;
+    if (!certificatePage.revision) setCertificatePage({ ...certificatePage, current: desired });
+    else void run(current => refresh(current, desired, certificatePage.revision));
   };
   const loadInitialCertificates = useEffectEvent(() => {
     if (!mounted.current || disabled || active.current || initialListStarted.current || !sessionId) return;
@@ -136,16 +172,18 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
     await refresh(current);
   });
 
-  const refreshTunnels = (automatic = false) => run(async current => {
+  const refreshTunnels = (automatic = false, desired = tunnelPage.current, revision?: string) => run(async current => {
     if (!automatic) setSelectedTunnel(null);
     try {
-      const value = await request({ action: 'list_tunnels' });
+      const value = await request({ action: 'list_tunnels' }, range(desired, revision));
       if (!current()) return;
+      const next = pager(value.tunnels.length, desired, value.window, revision);
+      setTunnelPage(next);
       setTunnels(value.tunnels);
       setTunnelRead('ready');
       setTunnelError(null);
-      setUpdatedAt(new Date().toLocaleString());
-      setSelectedTunnel(id => value.tunnels.some(item => item.id === id) ? id : null);
+      if (!revision) setUpdatedAt(new Date().toLocaleString());
+      setSelectedTunnel(id => visible(value.tunnels, next).some(item => item.id === id) ? id : null);
     } catch (reason) {
       if (current()) {
         setTunnelRead('failed');
@@ -154,7 +192,7 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
     }
   }, automatic);
   const pollTunnels = useEffectEvent(() => {
-    if (page === 'tunnels' && confirmation === null) void refreshTunnels(true);
+    if (page === 'tunnels' && confirmation === null && (typeof document === 'undefined' || !document.hidden)) void refreshTunnels(true);
   });
   useEffect(() => {
     if (page !== 'tunnels' || disabled || !sessionId) return;
@@ -163,6 +201,16 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
     const timer = setInterval(() => pollTunnels(), 1000);
     return () => { cancelled = true; clearInterval(timer); };
   }, [page, disabled, sessionId]);
+  const tunnelPagination = {
+    current: tunnelPage.current, total: tunnelPage.total, pageSize: PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true,
+    disabled: blocked || confirmation !== null || tunnelRead !== 'ready',
+    onChange: (desired: number) => {
+      if (blocked || active.current || confirmation !== null || tunnelRead !== 'ready' || desired === tunnelPage.current) return;
+      setSelectedTunnel(null);
+      if (!tunnelPage.revision) setTunnelPage({ ...tunnelPage, current: desired });
+      else void refreshTunnels(false, desired, tunnelPage.revision);
+    },
+  };
   const setConfirmationOpen = (action: 'reset' | 'reboot', open: boolean) => {
     setConfirmation(current => {
       if (open) return action;
@@ -170,7 +218,7 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
     });
   };
   const resetTunnel = () => run(async current => {
-    if (selectedTunnel === null || tunnelRead !== 'ready' || !tunnels.some(item => item.id === selectedTunnel)) return;
+    if (selectedTunnel === null || tunnelRead !== 'ready' || !visibleTunnels.some(item => item.id === selectedTunnel)) return;
     await request({ action: 'reset_tunnel', tunnel_id: selectedTunnel });
     if (current()) { setNotice('重置命令已受理，隧道状态将自动刷新。'); setSelectedTunnel(null); }
   });
@@ -197,7 +245,7 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
     {page === 'certificates' && <Card className="security-admin-panel">
       <div className="security-admin-initialize"><div><h3>初始化网关</h3><p>导出证书申请文件时准备 SM2 密钥；已有密钥继续使用。</p></div><Button type="primary" disabled={blocked} onClick={exportCsr}>导出 SM2 CSR</Button></div>
       <div className="security-admin-toolbar"><h3>证书管理</h3><Space wrap><Button disabled={blocked} onClick={() => run(refresh)}>刷新证书列表</Button><Button type="primary" disabled={blocked} onClick={() => setImportOpen(true)}>导入证书</Button></Space></div>
-      <Table<Certificate> size="small" rowKey={item => `${item.certificate_type}:${item.name}`} dataSource={certificates} pagination={false} scroll={{ x: 460 }} locale={{ emptyText: listed ? '装置未返回证书记录' : '请刷新证书列表' }} columns={[
+      <Table<Certificate> size="small" rowKey={item => `${item.certificate_type}:${item.name}`} dataSource={visible(certificates, certificatePage)} pagination={{ current: certificatePage.current, total: certificatePage.total, pageSize: PAGE_SIZE, hideOnSinglePage: true, showSizeChanger: false, disabled: blocked, onChange: changeCertificates }} scroll={{ x: 460 }} locale={{ emptyText: listed ? '装置未返回证书记录' : '请刷新证书列表' }} columns={[
         { title: '证书名称', dataIndex: 'name', width: 172 },
         { title: '类别', dataIndex: 'certificate_type', render: type => CERTIFICATE_TYPES[type]?.label ?? `未知类别 ${type}` },
         { title: '操作', width: 140, fixed: 'right', render: (_, certificate) => <Space size="small"><Button size="small" disabled={blocked} onClick={() => exportCertificate(certificate)}>导出</Button><Popconfirm title={`删除证书 ${certificate.name}？`} description="删除会影响装置使用该证书的业务。" okText="删除" cancelText="取消" disabled={blocked} onConfirm={() => deleteCertificate(certificate)}><Button size="small" danger disabled={blocked}>删除</Button></Popconfirm></Space> },
@@ -221,7 +269,7 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
         </Space>
       </div>
       {tunnelRead === 'failed' && tunnels.length > 0 && <Alert type="warning" showIcon title="刷新失败，以下为上次读取的快照，当前状态未确认。" />}
-      {view === 'list' ? <Table<VerticalSecurityTunnelStatus> size="small" rowKey="id" dataSource={tunnels} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: 1320 }} locale={{ emptyText: tunnelEmpty }} rowSelection={{ type: 'radio', fixed: true, selectedRowKeys: selectedTunnel === null ? [] : [selectedTunnel], onChange: keys => setSelectedTunnel(keys.length ? Number(keys[0]) : null), getCheckboxProps: () => ({ disabled: blocked || tunnelRead !== 'ready' }) }} columns={[
+      {view === 'list' ? <Table<VerticalSecurityTunnelStatus> size="small" rowKey="id" dataSource={visibleTunnels} pagination={tunnelPagination} scroll={{ x: 1320 }} locale={{ emptyText: tunnelEmpty }} rowSelection={{ type: 'radio', fixed: true, selectedRowKeys: selectedTunnel === null ? [] : [selectedTunnel], onChange: keys => setSelectedTunnel(keys.length ? Number(keys[0]) : null), getCheckboxProps: () => ({ disabled: blocked || tunnelRead !== 'ready' }) }} columns={[
         { title: 'ID', dataIndex: 'id', width: 65, fixed: 'left' },
         { title: '状态', dataIndex: 'state', width: 115, render: stateTag },
         { title: '热备', dataIndex: 'hot_state', width: 90, render: hotState },
@@ -233,7 +281,8 @@ export default function SecurityAdmin({ sessionId, disabled = false, remote = fa
         { title: '解密错误次数', dataIndex: 'decrypt_errors', align: 'right', width: 115 },
         { title: '算法', dataIndex: 'algorithm', width: 100, render: value => value || '未提供' },
         { title: '错误信息', dataIndex: 'error_info', width: 180, render: value => value || '未提供' },
-      ]} /> : tunnels.length === 0 ? <Empty description={tunnelEmpty} /> : <div className="security-tunnel-diagram">{tunnels.map(tunnel => <button key={tunnel.id} type="button" className={`security-tunnel-link${selectedTunnel === tunnel.id ? ' is-selected' : ''}`} aria-label={`隧道 ${tunnel.id} 图示`} aria-pressed={selectedTunnel === tunnel.id} disabled={blocked || tunnelRead !== 'ready'} onClick={() => setSelectedTunnel(tunnel.id)}><span className="security-tunnel-endpoint"><strong>本端</strong><span>{tunnel.local_ip}</span></span><span className="security-tunnel-connection"><strong>隧道 {tunnel.id}</strong>{stateTag(tunnel.state)}<span>{hotState(tunnel.hot_state)} →</span></span><span className="security-tunnel-endpoint"><strong>对端</strong><span>{tunnel.peer_ip}</span></span></button>)}</div>}
+      ]} /> : tunnels.length === 0 ? <Empty description={tunnelEmpty} /> : <div className="security-tunnel-diagram">{visibleTunnels.map(tunnel => <button key={tunnel.id} type="button" className={`security-tunnel-link${selectedTunnel === tunnel.id ? ' is-selected' : ''}`} aria-label={`隧道 ${tunnel.id} 图示`} aria-pressed={selectedTunnel === tunnel.id} disabled={blocked || tunnelRead !== 'ready'} onClick={() => setSelectedTunnel(tunnel.id)}><span className="security-tunnel-endpoint"><strong>本端</strong><span>{tunnel.local_ip}</span></span><span className="security-tunnel-connection"><strong>隧道 {tunnel.id}</strong>{stateTag(tunnel.state)}<span>{hotState(tunnel.hot_state)} →</span></span><span className="security-tunnel-endpoint"><strong>对端</strong><span>{tunnel.peer_ip}</span></span></button>)}</div>}
+      {view === 'diagram' && tunnelPage.total > PAGE_SIZE && <Pagination {...tunnelPagination} />}
       {tunnelError && <Alert type="error" showIcon title={tunnelError} />}
     </Card>}
     {busy === 'foreground' && <p role="status">正在处理管理员操作，请等待装置应答…</p>}

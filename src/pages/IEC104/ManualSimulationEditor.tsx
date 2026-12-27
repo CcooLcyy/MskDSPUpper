@@ -60,7 +60,7 @@ export default function ManualSimulationEditor({ connName, points, snapshot, loa
       </Space>
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
       <Table<ManualSimulationDraft>
-        size="small" rowKey="tag" dataSource={visibleRows} scroll={{ x: 704, y: 'min(44dvh, 400px)' }}
+        virtual size="small" rowKey="tag" dataSource={visibleRows} scroll={{ x: 704, y: 360 }}
         pagination={{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: [20, 50, 100], showTotal: (total) => `共 ${total} 点` }}
         rowSelection={{
           fixed: true,

@@ -245,7 +245,82 @@ pub(crate) fn is_transport_failure(error: &anyhow::Error) -> bool {
     })
 }
 
+#[derive(Serialize)]
+pub struct RemoteDevicePage {
+    items: Vec<RemoteDevice>,
+    total: u32,
+    revision: String,
+}
+
+fn directory_page(mut result: ListDevicesResponse, query: &ListDevicesRequest) -> Result<RemoteDevicePage> {
+    let total = if let Some(total) = result.total {
+        let expected = total.saturating_sub(query.offset).min(query.limit) as usize;
+        if result.devices.len() != expected
+            || (!query.device_id.is_empty() && (total > 1
+                || result.devices.iter().any(|row| row.device_id != query.device_id)))
+        {
+            bail!("平台返回的设备列表与查询条件不符，请重新读取");
+        }
+        total
+    } else {
+        // 旧平台忽略新增字段并返回完整授权列表。先筛选再切片，目录不出 Rust。
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut version = DefaultHasher::new();
+        let search = query.search.to_lowercase();
+        result.devices.retain(|row| {
+            if !query.device_id.is_empty() {
+                return row.device_id == query.device_id;
+            }
+            (&row.device_id, &row.display_name, &row.device_sn, row.allow_grpc, row.allow_ssh)
+                .hash(&mut version);
+            search.is_empty() || [&row.display_name, &row.device_sn, &row.device_id]
+                .iter().any(|value| value.to_lowercase().contains(&search))
+        });
+        result.revision = format!("legacy-{:x}", version.finish());
+        let total = result.devices.len() as u32;
+        result.devices = result.devices.into_iter()
+            .skip(query.offset as usize).take(query.limit as usize).collect();
+        total
+    };
+    Ok(RemoteDevicePage {
+        items: result.devices.into_iter().map(Into::into).collect(),
+        total,
+        revision: result.revision,
+    })
+}
+
+pub async fn device_page(
+    auth: &PlatformAuthManager,
+    offset: u32,
+    limit: u32,
+    search: &str,
+) -> Result<RemoteDevicePage> {
+    let search = search.trim();
+    if !(1..=256).contains(&limit) || search.len() > 256 {
+        bail!("设备列表每批应为 1～256 项，搜索词不能超过 256 字节");
+    }
+    let query = ListDevicesRequest { offset, limit, search: search.into(), ..Default::default() };
+    directory_page(request_directory(auth, &query).await?, &query)
+}
+
+/// 授权核对始终直查完整 ID，不依赖选择器的窗口、搜索词和上一次在线状态。
+pub async fn devices_by_id(auth: &PlatformAuthManager, id: &str) -> Result<Vec<RemoteDevice>> {
+    if id.trim().is_empty() {
+        bail!("设备 ID 不能为空");
+    }
+    let query = ListDevicesRequest { device_id: id.into(), limit: 1, ..Default::default() };
+    Ok(directory_page(request_directory(auth, &query).await?, &query)?.items)
+}
+
 pub async fn list_devices(auth: &PlatformAuthManager) -> Result<Vec<RemoteDevice>> {
+    let response = request_directory(auth, &ListDevicesRequest::default()).await?;
+    Ok(response.devices.into_iter().map(Into::into).collect())
+}
+
+async fn request_directory(
+    auth: &PlatformAuthManager,
+    query: &ListDevicesRequest,
+) -> Result<ListDevicesResponse> {
     let (endpoint, token, generation) = auth.remote_credentials().map_err(|e| anyhow!(e))?;
     // 设备目录不经过模块缓存，重读时用同一账号重新拨号，总计仍不超过十秒。
     let start = tokio::time::Instant::now();
@@ -258,7 +333,7 @@ pub async fn list_devices(auth: &PlatformAuthManager) -> Result<Vec<RemoteDevice
         let response = tokio::time::timeout_at(deadline, async {
             client(&endpoint)
                 .await?
-                .list_devices(authorized(ListDevicesRequest {}, &token)?)
+                .list_devices(authorized(query.clone(), &token)?)
                 .await
                 .map_err(anyhow::Error::from)
         }).await;
@@ -266,7 +341,11 @@ pub async fn list_devices(auth: &PlatformAuthManager) -> Result<Vec<RemoteDevice
             bail!("平台登录已切换，请重新刷新设备");
         }
         match response {
-            Ok(Ok(value)) => return Ok(value.into_inner().devices.into_iter().map(Into::into).collect()),
+            Ok(Ok(value)) => {
+                let reply = value.into_inner();
+                tracing::debug!(rows = reply.devices.len(), paged = reply.total.is_some(), "已读取授权设备目录");
+                return Ok(reply);
+            }
             Ok(Err(error)) if retried || !is_transport_failure(&error) => return Err(error),
             Err(_) if retried => bail!("读取平台设备列表超时，请重新读取"),
             _ => tracing::warn!(generation, "读取平台设备列表中断，重新连接后再读一次"),

@@ -185,3 +185,29 @@ test('重试从新增失败推进到旧路由清理失败时保留完整计划',
   await retryControlRoutes(pending, { saveRoutes: async () => calls.push('确认新绑定'), deleteRoutes: async () => calls.push('解除旧绑定') });
   assert.deepEqual(calls, ['确认新绑定', '解除旧绑定']);
 });
+
+test('旧端控制组编辑保留外部来源目录，新端只核对所选组且不接受同编号换名', async () => {
+  const { readControlMappingDirectory } = await import('../../src/components/control/control-mapping-directory.ts');
+  const { createDataCenterQueries } = await import('../../src/services/data-center-queries.ts');
+  const owner = { module_name: 'AGC', conn_name: '控制组', conn_id: 7 };
+  const directory = [{ module_name: 'ModbusRTU', conn_name: 'PCS', conn_id: 2 }, owner];
+  let requests = 0;
+  const legacy = createDataCenterQueries({
+    dcListConnections: async () => { requests++; return directory; },
+  }, async () => null);
+  const current = () => true;
+  const old = await readControlMappingDirectory(legacy.queryConnectionPage, current, 'AGC', '控制组', 7);
+  assert.deepEqual(old.legacySnapshot, directory);
+  assert.equal(requests, 1);
+  const calls = [];
+  const pages = createDataCenterQueries({}, async query => {
+    calls.push(query);
+    return { revision: '1', total: query.connIds ? 1 : 2, available: 2, connections: query.connIds ? [owner] : [directory[0]] };
+  });
+  const next = await readControlMappingDirectory(pages.queryConnectionPage, current, 'AGC', '控制组', 7);
+  assert.equal(next.legacySnapshot, undefined);
+  assert.equal(next.connId, 7);
+  assert.deepEqual(calls.map(q => [q.offset, q.limit, q.connIds]), [[0, 1, undefined], [0, 1, [7]]]);
+  await assert.rejects(readControlMappingDirectory(pages.queryConnectionPage, current, 'AGC', '其他组', 7), /已发生变化/);
+  await assert.rejects(readControlMappingDirectory(pages.queryConnectionPage, () => false, 'AGC', '控制组', 7), /已切换/);
+});

@@ -75,7 +75,10 @@ async function scenario(name,run,query=''){
 async function edit(){await btn('编辑').click();await dialog().waitFor();await btn('刷新点表').waitFor();await page.waitForFunction(()=>window.__orchestrator.calls.some(c=>c.name==='dcGetConnTags'));}
 async function choose(label,value){
  const combo=page.getByRole('combobox',{name:label,exact:true});await combo.click();
- await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({hasText:new RegExp('^'+value+'$')}).click();
+ if(await combo.evaluate(node => Boolean(node.closest('.dsp-window-select')))) {
+   await page.locator('.dsp-window-options:visible input').fill(value);
+ }
+ await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content, .dsp-window-options:visible [role="option"]').filter({hasText:new RegExp('^'+value+'$')}).click();
 }
 async function count(name){return page.evaluate(n=>window.__orchestrator.calls.filter(c=>c.name===n).length,name);}
 async function save(){await dialog().getByRole('button',{name:'保存并同步路由',exact:true}).click();}
@@ -204,7 +207,7 @@ try{
   await save();await dialog().getByText('编排“验收编排”已保存，自动路由未同步',{exact:true}).waitFor();
   const partial=await page.evaluate(()=>window.__orchestrator.api.dcListRoutes(0,'',0,''));assert(partial.some(r=>r.dst.tag==='trigger:验收编排'));
   const trigger=page.getByRole('combobox',{name:'触发模块',exact:true});
-  await trigger.hover();await dialog().locator('[data-field="trigger.module"] .ant-select-clear').click();
+  await trigger.hover();await dialog().locator('[data-field="trigger.module"] [aria-label="清空选择"]').click();
   await save();await dialog().waitFor({state:'hidden'});
   const routes=await page.evaluate(()=>window.__orchestrator.api.dcListRoutes(0,'',0,''));
   assert.equal(routes.some(r=>r.dst.tag==='trigger:验收编排'||r.src.tag.startsWith('step:验收编排:')),false);

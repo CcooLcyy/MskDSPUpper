@@ -1,10 +1,11 @@
 use anyhow::Result;
 
+use super::read::ReadSession;
 use crate::grpc::connection::ConnectionManager;
 use crate::proto::calc_proto::{
     calc_service_client::CalcServiceClient, CalcGroupConfig, CalcGroupInfo, DeleteGroupRequest,
     Empty, GetGroupRequest, ListGroupsResponse, RenameGroupRequest, StartGroupRequest,
-    StopGroupRequest, UpsertGroupRequest,
+    QueryGroupsRequest, QueryGroupsResponse, StopGroupRequest, UpsertGroupRequest,
 };
 
 /// Thin gRPC client for the lower-machine Calc module.
@@ -61,6 +62,17 @@ impl<'a> CalcClient<'a> {
             self.conn, "Calc", CalcServiceClient, list_groups,
             Empty {},
         )
+    }
+
+    pub(crate) async fn query_groups(&self, query: QueryGroupsRequest) -> Result<Option<QueryGroupsResponse>> {
+        let read = ReadSession::open(self.conn, "Calc").await?;
+        let page = read.unary("QueryGroups", query, |channel, request| async move {
+            CalcServiceClient::new(channel)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .query_groups(request)
+                .await
+        });
+        read.incremental("QueryGroups", page).await
     }
 
     pub async fn delete_group(&self, group_name: String) -> Result<()> {

@@ -3,7 +3,7 @@ import { getAppMode } from '../../offline/mode.ts';
 import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection.ts';
 import { formatErrorText } from '../../utils/runtime-restart.ts';
 
-type Group = { config: { group_name: string } | null };
+type Group = { config: { group_name: string } | null; summary_only?: boolean; conn_id?: number };
 interface GroupSnapshot<T> {
   groups: T[];
   selectedGroupName: string | null;
@@ -39,6 +39,7 @@ export function createControlGroupReader<T extends Group>(
   read: () => Promise<T[]>,
   currentDevice: () => boolean,
   onError: (error: string) => void,
+  readDetail?: (name: string) => Promise<T>,
 ) {
   let snapshot: GroupSnapshot<T> = { groups: [], selectedGroupName: null, loading: true, error: null };
   const listeners = new Set<() => void>();
@@ -51,6 +52,18 @@ export function createControlGroupReader<T extends Group>(
     listeners.forEach(listener => listener());
   };
 
+  let requestedName: string | undefined;
+  let summaries: T[] = [];
+  const withDetail = async (list: T[], name: string | null) => {
+    const item = list.find(group => group.config?.group_name === name);
+    if (!name || !item?.summary_only) return list;
+    if (!readDetail) throw new Error('控制组详情读取不可用');
+    const detail = await readDetail(name);
+    if (detail.summary_only || detail.config?.group_name !== name || detail.conn_id !== item.conn_id) {
+      throw new Error('控制组归属发生变化，请重新读取');
+    }
+    return list.map(group => group === item ? detail : group);
+  };
   const refreshGroups = async (preferredName?: string) => {
     if (!active()) return;
     const request = ++version;
@@ -61,10 +74,16 @@ export function createControlGroupReader<T extends Group>(
       if (!active() || version !== request) return;
       const knownName = (name?: string | null) => name && groups.some(group => group.config?.group_name === name)
         ? name : null;
-      const selectedGroupName = knownName(preferredName) ?? knownName(snapshot.selectedGroupName)
+      const selectedGroupName = knownName(preferredName ?? requestedName) ?? knownName(snapshot.selectedGroupName)
         ?? groups.find(group => group.config?.group_name)?.config?.group_name ?? null;
-      publish({ groups, selectedGroupName, loading: false, error: null });
-      return groups;
+      requestedName = selectedGroupName ?? undefined;
+      const resolved = groups.some(group => group.config?.group_name === selectedGroupName && group.summary_only)
+        ? await withDetail(groups, selectedGroupName) : groups;
+      if (!active() || version !== request) return;
+      summaries = groups;
+      requestedName = undefined;
+      publish({ groups: resolved, selectedGroupName, loading: false, error: null });
+      return resolved;
     } catch (cause) {
       if (!active() || version !== request) return;
       const error = formatErrorText(cause) || '控制组读取失败';
@@ -104,15 +123,41 @@ export function createControlGroupReader<T extends Group>(
       }
     },
     selectGroup(name: string) {
-      if (canOperate() && snapshot.groups.some(group => group.config?.group_name === name)) {
+      if (!canOperate() || snapshot.selectedGroupName === name) return;
+      const item = snapshot.groups.find(group => group.config?.group_name === name);
+      if (!item) return;
+      if (!item.summary_only) {
         publish({ selectedGroupName: name });
+        return;
       }
+      const request = ++version;
+      requestedName = name;
+      publish({ loading: true });
+      // 当前组在详情到齐前保持可见，操作门禁关闭。仅缓存当前组的完整成员。
+      void withDetail(summaries, name).then(groups => {
+        if (!active() || version !== request) return;
+        requestedName = undefined;
+        publish({ groups, selectedGroupName: name, loading: false, error: null });
+      }).catch(reason => {
+        if (!active() || version !== request) return;
+        const error = formatErrorText(reason) || '控制组详情读取失败';
+        publish({ loading: false, error });
+        onError(error);
+      });
     },
     setGroups(update: (groups: T[]) => T[]) {
       if (!active()) return;
       // 远方/就地切换等操作已经回读了新配置，较早发出的列表请求不再有效。
       version++;
-      publish({ groups: update(snapshot.groups), loading: false });
+      requestedName = undefined;
+      const groups = update(snapshot.groups);
+      const summaryByName = new Map(summaries.map(item => [item.config?.group_name, item]));
+      summaries = groups.map(group => {
+        const summary = summaryByName.get(group.config?.group_name);
+        return summary?.summary_only && !group.summary_only
+          ? { ...group, config: summary.config, summary_only: true } : group;
+      });
+      publish({ groups, loading: false });
     },
   };
 }
@@ -126,14 +171,14 @@ export async function readControlPair<A, B>(first: Promise<A>, second: Promise<B
 }
 
 export function createControlRuntimePoller() {
-  let current: { read: () => Promise<void> } | null = null;
+  let current: { read: (foreground: boolean) => Promise<void> } | null = null;
   let reading = false;
-  const refresh = async () => {
-    if (reading || !current) return;
+  const refresh = async (foreground = true) => {
+    if (reading || !current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
     const session = current;
     reading = true;
     try {
-      await session.read();
+      await session.read(foreground);
     } finally {
       reading = false;
       // 旧组未读完时切了多次，只补读最后选中的组。
@@ -141,12 +186,12 @@ export function createControlRuntimePoller() {
     }
   };
   return {
-    refresh,
-    start(read: () => Promise<void>) {
+    refresh: () => refresh(),
+    start(read: (foreground: boolean) => Promise<void>) {
       const session = { read };
       current = session;
       void refresh();
-      const timer = setInterval(() => void refresh(), 2000);
+      const timer = setInterval(() => void refresh(false), 2000);
       return () => {
         clearInterval(timer);
         if (current === session) current = null;

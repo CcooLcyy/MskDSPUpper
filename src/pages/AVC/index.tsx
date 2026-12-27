@@ -1,3 +1,4 @@
+import WindowedChunks from '../../components/WindowedChunks';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -37,6 +38,7 @@ import { CONTROL_VIEW_QUERY_KEY, normalizeControlView } from '../../components/c
 import ControlGroupList from '../../components/control/ControlGroupList';
 import UnavailableLogPanel from '../../components/protocol/UnavailableLogPanel';
 import RemoteReadState from '../../components/RemoteReadState';
+import { useControlWindowRead, useMemberWindow } from '../../components/control/use-member-window';
 import useControlGroups from '../../components/control/useControlGroups';
 import { createControlRuntimePoller, readControlPair } from '../../components/control/control-group-read';
 import ResizableSplit from '../../components/layout/ResizableSplit';
@@ -81,7 +83,8 @@ import '../../components/control/control-modal.css';
 const { Text } = Typography;
 
 const AVC_MODULE_NAME = 'AVC';
-const readAvcGroups = () => api.avcListGroups();
+const readAvcGroups = () => api.avcListGroups(true);
+const readAvcDetail = (name: string) => api.avcGetGroup(name);
 
 type AvcCommandMode = 'voltage' | 'q_total';
 type AllocationMode = ControlAllocationMode;
@@ -595,7 +598,7 @@ const buildAvcMappingFields = (config: Pick<AvcGroupConfig, 'voltage_meas' | 'vo
   return fields;
 };
 
-const collectObservedTags = (group: AvcGroupInfo | null): string[] => {
+const collectObservedTags = (group: AvcGroupInfo | null, members: AvcMemberConfig[]): string[] => {
   if (!group?.config) {
     return [];
   }
@@ -608,7 +611,7 @@ const collectObservedTags = (group: AvcGroupInfo | null): string[] => {
     }
   };
 
-  buildAvcMappingFields(group.config).forEach((field) => collectTag(field.tag));
+  buildAvcMappingFields({ ...group.config, members }).forEach((field) => collectTag(field.tag));
   group.default_points.forEach((point) => collectTag(point.tag));
 
   return Array.from(tags);
@@ -628,7 +631,7 @@ const AVC: React.FC = () => {
   const {
     groups, selectedGroupName, selectGroup, setGroups, loading, groupRevision, connectionTarget,
     refreshGroups, confirmGroupState, canOperate, assertTarget, view: groupView, readStatus,
-  } = useControlGroups(AVC_MODULE_NAME, readAvcGroups, messageApi);
+  } = useControlGroups(AVC_MODULE_NAME, readAvcGroups, messageApi, readAvcDetail);
   const [runtimePoller] = useState(createControlRuntimePoller);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
   const [runtimeQueryError, setRuntimeError] = useState<string | null>(null);
@@ -669,8 +672,9 @@ const AVC: React.FC = () => {
 
   const groupValues = Form.useWatch([], { form: groupForm, preserve: true }) as AvcGroupFormValues | undefined;
   const currentGroupName = String(groupValues?.group_name ?? editingGroup?.group_name ?? '').trim();
-  const memberPointOptions = mappings.options.filter((option) =>
-    option.endpoint.module_name !== AVC_MODULE_NAME || option.endpoint.conn_name !== currentGroupName);
+  const memberPointOptions = useMemo(() => mappings.options.filter((option) =>
+    option.endpoint.module_name !== AVC_MODULE_NAME || option.endpoint.conn_name !== currentGroupName),
+  [mappings.options, currentGroupName]);
   const commandMode = Form.useWatch('command_mode', groupForm) ?? 'voltage';
   const signalFields = [
     { path: ['voltage_meas'], label: '电压量测点 tag', placeholder: 'bus_voltage_meas', unit: 'kV' },
@@ -719,7 +723,6 @@ const AVC: React.FC = () => {
     )));
   }, []);
   const selectedConfig = selectedGroup?.config ?? null;
-  const observedRuntimeTags = useMemo(() => collectObservedTags(selectedGroup), [selectedGroup]);
   const currentSnapshot = runtimeSnapshot?.connId === selectedGroup?.conn_id
     && runtimeSnapshot?.deviceRevision === connectionTarget.revision ? runtimeSnapshot : null;
   const runtimeUpdates = currentSnapshot?.updates ?? EMPTY_RUNTIME_UPDATES;
@@ -756,11 +759,20 @@ const AVC: React.FC = () => {
   }, []);
 
   const getGroupState = useCallback(async (groupName: string): Promise<number | null> => {
-    const group = await api.avcGetGroup(groupName);
+    const group = await api.avcGetGroup(groupName, true);
+    if (group.config?.group_name !== groupName) throw new Error('AVC 控制组名称已变化');
     return group.state;
   }, []);
 
-  const refreshRuntime = useCallback(async () => {
+  const { windowMembers, observeMember } = useMemberWindow(selectedGroup?.config?.members, currentView === 'strategy');
+  const observedRuntimeTags = useMemo(() => currentView === 'default-points'
+    ? [...new Set(selectedGroup?.default_points.map(point => point.tag.trim()).filter(Boolean) ?? [])]
+    : collectObservedTags(selectedGroup, windowMembers), [currentView, selectedGroup, windowMembers]);
+  const runtimeRead = useControlWindowRead(connectionTarget, selectedGroup, currentView);
+  const runtimeAllocation = useMemo(() => selectedGroup?.config
+    ? allocationModeLabel(selectedGroup.config.members) : '', [selectedGroup]);
+
+  const refreshRuntime = useCallback(async (foreground: boolean) => {
     const device = getModuleOpsConnectionChange();
     if (device.pending || groupRevision !== device.revision) return;
     const requestId = runtimeRequestIdRef.current + 1;
@@ -772,21 +784,27 @@ const AVC: React.FC = () => {
       return;
     }
 
-    setRuntimeLoading(true);
+    if (foreground) setRuntimeLoading(true);
     try {
       const [destinationUpdates, sourceUpdates] = await readControlPair(
-        api.dcGetLatest(selectedGroup.conn_id, observedRuntimeTags),
-        api.dcGetSourceLatest(selectedGroup.conn_id, observedRuntimeTags),
+        typeof api.dcReadVisiblePoints === 'function'
+          ? runtimeRead.destination(selectedGroup.conn_id, observedRuntimeTags)
+          : api.dcGetLatest(selectedGroup.conn_id, observedRuntimeTags),
+        typeof api.dcReadVisiblePoints === 'function'
+          ? runtimeRead.source(selectedGroup.conn_id, observedRuntimeTags)
+          : api.dcGetSourceLatest(selectedGroup.conn_id, observedRuntimeTags),
       );
       if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) {
         return;
       }
-      setRuntimeSnapshot({
-        connId: selectedGroup.conn_id,
-        deviceRevision: device.revision,
-        updates: mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates),
-        publishedUpdates: mergeControlRuntimeUpdates([], sourceUpdates),
-      });
+      if (runtimeRead.acceptPair(destinationUpdates, sourceUpdates)) {
+        setRuntimeSnapshot({
+          connId: selectedGroup.conn_id,
+          deviceRevision: device.revision,
+          updates: mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates),
+          publishedUpdates: mergeControlRuntimeUpdates([], sourceUpdates),
+        });
+      }
       setRuntimeError(null);
     } catch (error) {
       if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) {
@@ -805,7 +823,7 @@ const AVC: React.FC = () => {
         setRuntimeLoading(false);
       }
     }
-  }, [groupRevision, messageApi, observedRuntimeTags, selectedGroup?.conn_id]);
+  }, [groupRevision, messageApi, observedRuntimeTags, runtimeRead, selectedGroup?.conn_id]);
 
   useEffect(() => {
     if ((currentView !== 'strategy' && currentView !== 'default-points') || !selectedGroup?.conn_id) {
@@ -1028,7 +1046,10 @@ const AVC: React.FC = () => {
     }
   }, [beginGroupOperation, confirmGroupState, endGroupOperation, messageApi, refreshGroups, selectedGroup, selectedGroupName]);
 
-  const draftChanged = Boolean(groupValues && controlDraftFingerprint({ values: groupValues, members: membersDraft, allocation: allocationMode }) !== groupDraftBaseline) || memberDirty || mappings.changed;
+  const groupDraftChanged = useMemo(() => Boolean(groupValues && controlDraftFingerprint({
+    values: groupValues, members: membersDraft, allocation: allocationMode,
+  }) !== groupDraftBaseline), [groupValues, membersDraft, allocationMode, groupDraftBaseline]);
+  const draftChanged = groupDraftChanged || memberDirty || mappings.changed;
   const { changed: mappingsChanged, edited: editedMappings, routes: mappingRoutes, loading: mappingsLoading, error: mappingsError } = mappings;
 
   useLayoutEffect(() => {
@@ -1193,6 +1214,10 @@ const AVC: React.FC = () => {
       const createOnly = !editingGroup;
       assertTarget();
       const currentGroup = editingGroup ? await api.avcGetGroup(editingGroup.group_name) : null;
+      assertTarget();
+      if (editingGroup && (currentGroup?.summary_only || currentGroup?.config?.group_name !== editingGroup.group_name)) {
+        throw new Error('控制组详情已变化，请刷新后重新编辑');
+      }
       if (currentGroup && draftOriginal && (
         currentGroup.conn_id !== draftOriginal.connId || controlDraftFingerprint(currentGroup.config) !== draftOriginal.fingerprint
       )) {
@@ -1441,7 +1466,7 @@ const AVC: React.FC = () => {
       stateColor: item.state === 2 ? 'var(--dsp-success)' : item.state === 3 ? 'var(--dsp-warning)' : 'var(--dsp-muted)',
       stateTagColor: STATE_MAP[item.state]?.color ?? 'default',
       commandMode: item.config?.voltage_cmd ? '目标电压' : item.config?.q_total_cmd ? '总无功' : '未配置',
-      memberCount: item.config?.members.length ?? 0,
+      memberCount: item.member_count ?? item.config?.members.length ?? 0,
       defaultPointCount: item.default_points.length,
     })),
     [groups],
@@ -1517,6 +1542,7 @@ const AVC: React.FC = () => {
           {groupView.empty ? (
             <ControlEmptyState moduleName="AVC" onCreate={openCreateGroup} />
           ) : !selectedGroup?.config ? <Text type="secondary">请选择配置有效的控制组</Text> : <AvcRuntimeOverview
+            observeMember={observeMember} windowMembers={windowMembers}
             key={selectedGroup.conn_id}
             group={selectedGroup}
             updates={runtimeUpdates}
@@ -1539,7 +1565,7 @@ const AVC: React.FC = () => {
             renameDisabled={renameDisabled}
             startDisabled={startDisabled}
             stopDisabled={stopDisabled}
-            allocationLabel={allocationModeLabel(selectedGroup.config.members)}
+            allocationLabel={runtimeAllocation}
             onEdit={openEditGroup}
             onRename={openRenameGroup}
             onDelete={() => void handleDeleteGroup(selectedGroup.config!.group_name)}
@@ -1846,7 +1872,8 @@ const AVC: React.FC = () => {
                       disabled={groupSubmitting || memberModalOpen || mappings.loading || !!mappings.error} onClick={openCreateMember}>添加成员</Button>
                   </div>
                   {membersDraft.length === 0 && <Text type="secondary">暂无成员，请添加</Text>}
-                  {membersDraft.map((member, index) => {
+                  <WindowedChunks items={membersDraft} rowHeight={210} size={5}>{(slice, offset) => slice.map((member, position) => {
+                    const index = offset + position;
                     const share = allocationShares[index] ?? 0;
                     const memberFields: ControlMappingField[] = [
                       { label: '测量点', tag: member.q_meas?.tag ?? '', direction: 'input' },
@@ -1895,7 +1922,7 @@ const AVC: React.FC = () => {
                         {!member.controllable && <div className="control-group-member__point"><Text type="secondary">设定点</Text><Text type="secondary">仅测量</Text></div>}
                       </article>
                     );
-                  })}
+                  })}</WindowedChunks>
                 </div>
               ) },
               { key: 'report', label: '数据上送', forceRender: true, children: (
@@ -1981,6 +2008,7 @@ const AVC: React.FC = () => {
         <AvcMemberEditor
           key={editingMemberIndex ?? 'new'}
           form={memberForm} allocationMode={allocationMode}
+          group={mappings.paged ? { moduleName: AVC_MODULE_NAME, groupName: currentGroupName } : undefined}
           options={memberPointOptions} endpoints={memberEndpoints}
           loading={mappings.loading} error={mappings.error} warning={mappings.warning}
           submitting={memberSubmitting || groupSubmitting}

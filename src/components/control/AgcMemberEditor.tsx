@@ -1,3 +1,5 @@
+import type { GroupIdentity } from './PagedEndpointSelect';
+import { useMeasurementStatus } from './use-measurement-status';
 import { Alert, Button, Form, Input, InputNumber, Select, Switch, Typography } from 'antd';
 import type { FormInstance } from 'antd';
 import type { AgcMemberConfig, DcEndpoint } from '../../adapters';
@@ -14,11 +16,12 @@ import type { ControlMappingPointOption } from './useControlMappings';
 
 /** 在成员弹窗中选择已有点位，协议点表负责工程量和读写配置。 */
 export default function AgcMemberEditor({
-  form, allocationMode, options, endpoints, loading, error, warning, submitting,
+  form, allocationMode, options, endpoints, loading, error, warning, submitting, group,
   validateDecimal, onDirty, onSelect, onRefresh,
 }: {
   form: FormInstance<AgcMemberConfig>;
   allocationMode: ControlAllocationMode;
+  group?: GroupIdentity;
   options: ControlMappingPointOption[];
   endpoints: AgcMemberEndpoints;
   loading: boolean;
@@ -41,7 +44,8 @@ export default function AgcMemberEditor({
   const configuredBooleanTags = { increase_block_input: increaseBlockTag, decrease_block_input: decreaseBlockTag, maintenance_status: maintenanceTag };
   const communicationEndpoints = endpoints.communication_state ?? [];
   const communicationBound = communicationEndpoints.length > 0 || Boolean(communicationTag);
-  const measurementCommunicationSource = findAgcMeasurementCommunicationSource(options, endpoints.p_meas ?? []);
+  const status = useMeasurementStatus(!!group && !loading, endpoints.p_meas ?? []);
+  const measurementCommunicationSource = group ? status.point : findAgcMeasurementCommunicationSource(options, endpoints.p_meas ?? []);
   const capacity = Form.useWatch('capacity_kw_decimal', form);
   const handleValuesChange = (changed: Partial<AgcMemberConfig>) => {
     if ('capacity_kw_decimal' in changed) {
@@ -65,7 +69,7 @@ export default function AgcMemberEditor({
     });
     const booleanInput = AGC_MEMBER_BOOLEAN_INPUTS.some(([key]) => key === kind);
     return <Form.Item label={label} required={!booleanInput}>
-      <ConnectionPointSelect label={label} options={choices} selected={selected}
+      <ConnectionPointSelect label={label} group={group} booleanOnly={kind === 'maintenance_status'} excludeHeartbeat options={choices} selected={selected}
         loading={loading} disabled={loading || Boolean(error) || submitting}
         onChange={(values) => onSelect(kind, values)} />
       {multiple && <Typography.Text type="secondary" className="agc-member-editor__note">保留全部已有绑定；多来源可能覆盖同一输入值，请确认来源关系。</Typography.Text>}
@@ -99,10 +103,10 @@ export default function AgcMemberEditor({
       {pointPicker('p_meas', '有功测量点')}
       {controllable && pointPicker('p_set', '有功设定点')}
       <Form.Item label="监测通信状态" tooltip="开启时自动绑定有功测量点所属连接。关联后，仅通信正常的可控成员参与调节。"
-        extra={!communicationBound && !measurementCommunicationSource
-          ? '有功测量点须来自同一个已提供通信状态的连接。'
+        extra={status.loading ? '正在核对通信状态点…' : status.error ? status.error
+          : !communicationBound && !measurementCommunicationSource ? '有功测量点须来自同一个已提供通信状态的连接。'
           : communicationBound && !communicationEndpoints.length ? '已配置通信监测，当前没有来源路由。' : undefined}>
-        <Switch aria-label="监测通信状态" checked={communicationBound} loading={loading}
+        <Switch aria-label="监测通信状态" checked={communicationBound} loading={loading || status.loading}
           disabled={Boolean(error) || submitting || (!communicationBound && !measurementCommunicationSource)}
           onChange={(enabled) => {
             if (!enabled) onSelect('communication_state', []);

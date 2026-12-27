@@ -1,3 +1,4 @@
+import PagedEndpointSelect, { type GroupIdentity } from './PagedEndpointSelect';
 import { useState } from 'react';
 import { Select, Space } from 'antd';
 import type { DcEndpoint } from '../../adapters';
@@ -6,8 +7,11 @@ import { buildConnectionPointOptions, filterConnectionPoints, pointConnectionKey
 import type { ConnectionPointOption } from '../../utils/connection-point-options';
 
 /** 先按连接筛选，再选已有点位；浏览其他连接时保留绑定草稿。 */
-export default function ConnectionPointSelect({ label, options, selected, loading, disabled, onChange }: {
+export default function ConnectionPointSelect({ label, options, selected, loading, disabled, onChange, group, booleanOnly, excludeHeartbeat }: {
   label: string;
+  group?: GroupIdentity;
+  booleanOnly?: boolean;
+  excludeHeartbeat?: boolean;
   options: ConnectionPointOption[];
   selected: DcEndpoint[];
   loading: boolean;
@@ -15,6 +19,9 @@ export default function ConnectionPointSelect({ label, options, selected, loadin
   onChange: (endpoints: DcEndpoint[]) => void;
 }) {
   const [connection, setConnection] = useState<string>();
+  if (group) return <PagedEndpointSelect connectionFirst group={group} label={label}
+    disabled={disabled || loading} selected={selected} onChange={onChange}
+    booleanOnly={booleanOnly} excludeHeartbeat={excludeHeartbeat} />;
   const { all, connections } = buildConnectionPointOptions(options, selected);
   const activeConnection = connection ?? (selected[0] ? pointConnectionKey(selected[0]) : undefined);
   const multiple = selected.length > 1;

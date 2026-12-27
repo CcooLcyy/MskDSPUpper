@@ -154,6 +154,25 @@
   flex: 1 1 0;
 }
 
+.protocol-table-scroll .ant-table-body:has(.protocol-window-row) {
+  overflow-anchor: none;
+}
+
+.protocol-table-scroll .protocol-window-gap {
+  pointer-events: none;
+  background: repeating-linear-gradient(to bottom, transparent 0 43px, var(--dsp-divider) 43px 44px);
+}
+
+.protocol-table-scroll .protocol-window-gap > .ant-table-cell {
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+}
+
+.protocol-table-scroll .protocol-window-gap > .ant-table-cell > * {
+  display: none;
+}
+
 .protocol-table-fill .ant-table-cell {
   overflow-wrap: anywhere;
 }
@@ -580,7 +599,21 @@
 }
 
 .iec104-ioa-adjust-list {
-  overflow-x: auto;
+  max-height: min(50dvh, 560px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.iec104-ioa-allocation-list > .dsp-list-chunk,
+.protocol-read-plan-block-list > .dsp-list-chunk {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+
+.dlt645-block-item-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
 }
 
 .iec104-ioa-adjust-header,

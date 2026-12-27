@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { UNSAFE_DataRouterContext, useBlocker } from 'react-router-dom';
 import {
   Alert,
@@ -40,6 +40,13 @@ import type { EditablePointValueType } from '../../utils/control-point-value';
 import { useConfigDraft } from '../../drafts/config-drafts';
 import RemoteReadState from '../../components/RemoteReadState';
 import { readDataCenterConnections } from '../../utils/data-center-reads';
+import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
+import { collectDataCenterPages, queryConnectionPage, queryModulePage, queryRoutePage, queryTagPage } from '../../services/data-center-pages';
+import { querySequencePage } from '../../services/config-pages';
+import { useWindowPages } from '../../components/use-window-pages';
+import { useWindowRows, useWindowScroll } from '../../components/window-table';
+import WindowSelect from '../../components/WindowSelect';
+import '../../components/window-table.css';
 import './index.css';
 
 const { Text } = Typography;
@@ -127,8 +134,7 @@ function draftFromConfig(config: ControlOrchestratorWorkflowConfig): WorkflowDra
 }
 
 async function checkSavedConfig(expected: ControlOrchestratorWorkflowConfig) {
-  const configs = await api.controlOrchestratorListSequences();
-  const current = configs.find((config) => config.sequence_name === expected.sequence_name);
+  const current = await api.controlOrchestratorGetSequence(expected.sequence_name);
   if (!current || JSON.stringify(draftFromConfig(current)) !== JSON.stringify(draftFromConfig(expected))) {
     throw new Error('设备中的编排已变化，请刷新后重新核对配置');
   }
@@ -171,7 +177,7 @@ const endpointKey = (endpoint: DcEndpoint) => `${endpoint.module_name}\u0000${en
 const orchestratorConnection = { module_name: 'ControlOrchestrator', conn_name: 'control-orchestrator' };
 const internalOutputTag = (sequenceName: string, stepName: string) => `step:${sequenceName}:${stepName}`;
 
-const isOrchestratorEndpoint = (endpoint: DcEndpoint) => endpoint.module_name === orchestratorConnection.module_name
+const isOrchestratorEndpoint = (endpoint: Pick<DcEndpoint, 'module_name' | 'conn_name'>) => endpoint.module_name === orchestratorConnection.module_name
   && endpoint.conn_name === orchestratorConnection.conn_name;
 
 const isManagedRouteForSequence = (route: { src: DcEndpoint; dst: DcEndpoint }, sequenceName: string) => {
@@ -188,12 +194,36 @@ async function syncBinding(
   if (!previous?.trigger && !next?.trigger) return;
   const sequenceName = next?.sequence_name ?? previous?.sequence_name ?? '';
   if (!sequenceName) return;
-  const routes = await api.dcListRoutes(0, '', 0, '');
+  const target = getModuleOpsConnectionChange();
+  const current = () => target === getModuleOpsConnectionChange() && !target.pending;
+  const ensureTarget = () => { if (!current()) throw new Error('设备已切换，请重新核对编排'); };
+  // 全局覆盖内部标签前，必须核对所有编排。路由只需内部连接及当前触发源的完整关联。
+  const trigger = next?.trigger ?? null;
+  const owners = trigger ? [orchestratorConnection, trigger] : [orchestratorConnection];
+  const [activeConfigs, connections] = await Promise.all([
+    collectDataCenterPages(querySequencePage, current),
+    collectDataCenterPages((offset, limit) => queryConnectionPage({
+      offset, limit, connNames: owners.map(owner => owner.conn_name),
+    }), current),
+  ]);
+  const saved = next ?? previous;
+  const found = activeConfigs.find(config => config.sequence_name === sequenceName);
+  if (new Set(activeConfigs.map(config => config.sequence_name)).size !== activeConfigs.length
+    || !saved || !found || JSON.stringify(draftFromConfig(found)) !== JSON.stringify(draftFromConfig(saved))) {
+    throw new Error('编排已变化，已停止同步内部路由，请刷新核对');
+  }
+  const related = connections.filter(row => owners.some(owner => owner.module_name === row.module_name
+    && owner.conn_name === row.conn_name));
+  if (trigger && !related.some(row => row.module_name === trigger.module_name && row.conn_name === trigger.conn_name)) {
+    throw new Error('触发源连接已变化，请刷新核对');
+  }
+  const routes = await collectDataCenterPages((offset, limit) => queryRoutePage({
+    offset, limit, connIds: related.map(row => row.conn_id), legacyOwners: owners,
+  }), current);
   const routeTag = `trigger:${sequenceName}`;
   const previousRouteTags = previous
     ? new Set([`trigger:${previous.sequence_name}`, ...previous.steps.map((step) => internalOutputTag(previous.sequence_name, step.step_name))])
     : new Set<string>();
-  const trigger = next?.trigger ?? null;
   const conflict = trigger
     ? routes.find((route) => route.dst.module_name === orchestratorConnection.module_name
       && route.dst.conn_name === orchestratorConnection.conn_name
@@ -208,8 +238,11 @@ async function syncBinding(
       && !isManagedRouteForSequence(route, previous?.sequence_name ?? sequenceName))
     : undefined;
   if (directConflict) throw new Error('该触发源点已有数据总线直达路由，请先删除直达路由再启用编排');
+  ensureTarget();
   const connection = await api.dcGetOrCreateConnection(orchestratorConnection.module_name, orchestratorConnection.conn_name);
-  const activeConfigs = await api.controlOrchestratorListSequences();
+  ensureTarget();
+  const previousConnection = related.find(isOrchestratorEndpoint);
+  if (previousConnection && previousConnection.conn_id !== connection.conn_id) throw new Error('内部连接编号已变化，请刷新后重试');
   const effectiveConfigs = activeConfigs
     .filter((config) => config.sequence_name !== previous?.sequence_name)
     .concat(next?.trigger ? [next] : []);
@@ -225,7 +258,9 @@ async function syncBinding(
       || (previous?.sequence_name ? isManagedRouteForSequence(route, previous.sequence_name) : false)
       || isManagedRouteForSequence(route, sequenceName);
   });
+  ensureTarget();
   if (staleRoutes.length > 0) await api.dcDeleteRoutes(staleRoutes);
+  ensureTarget();
   if (next?.trigger) {
     const routesToAdd: Array<{ src: DcEndpoint; dst: DcEndpoint }> = [{
       src: next.trigger,
@@ -299,12 +334,67 @@ type ExecutionRecord = {
   reason?: string;
 };
 
+const connKey = (moduleName: string, name: string) => JSON.stringify([moduleName, name]);
+const moduleValue = (row: DcConnectionInfo) => row.module_name;
+const connectionValue = (row: DcConnectionInfo) => row.conn_name;
+const tagValue = (tag: string) => tag;
+
+// 最多八个步骤。相同源、目标或遥信连接只读取一次，仅核对草稿实际使用的点名。
+async function readDraftEndpoints(draft: WorkflowDraft, current: () => boolean) {
+  const keys = new Map<string, Set<string>>();
+  const names = new Set<string>();
+  const include = (moduleName: string, name: string, tag: string) => {
+    if (!moduleName || !name) return;
+    const key = connKey(moduleName, name);
+    names.add(name);
+    if (!keys.has(key)) keys.set(key, new Set());
+    if (tag) keys.get(key)!.add(tag);
+  };
+  include(draft.trigger_module_name, draft.trigger_conn_name, draft.trigger_tag);
+  for (const step of draft.steps) {
+    include(step.module_name, step.conn_name, step.tag);
+    if (step.verification_enabled) include(step.status_module_name, step.status_conn_name, step.status_tag);
+  }
+  const rows = names.size ? await collectDataCenterPages((offset, limit) =>
+    queryConnectionPage({ offset, limit, connNames: [...names] }), current) : [];
+  const connections = rows.filter(row => keys.has(connKey(row.module_name, row.conn_name)));
+  const results = await readDataCenterConnections(connections, async row => {
+    const tags = [...keys.get(connKey(row.module_name, row.conn_name))!];
+    if (row.tag_count === 0 || !tags.length) return [];
+    return collectDataCenterPages((offset, limit) => queryTagPage({
+      offset, limit, connId: row.conn_id, endpointTags: tags,
+    }), current);
+  }, current);
+  if (!results || !current()) throw new Error('设备已切换，请重新核对编排');
+  const tags = new Map<number, string[]>();
+  const failures = new Map<number, string>();
+  results.forEach((result, index) => {
+    const id = connections[index].conn_id;
+    if (result.status === 'fulfilled') tags.set(id, result.value);
+    else failures.set(id, errorText(result.reason));
+  });
+  return { connections, tags, failures };
+}
+
 const ControlOrchestratorPage: React.FC = () => {
   const { modal } = App.useApp();
   const dataRouter = useContext(UNSAFE_DataRouterContext);
   const { read, write, clear } = useConfigDraft<RetainedEditor>('/control-orchestrator');
   const [retained] = useState(() => read(editorDraftKey));
-  const [configs, setConfigs] = useState<ControlOrchestratorWorkflowConfig[]>([]);
+  const target = useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange, getModuleOpsConnectionChange);
+  const [refreshing, setRefreshing] = useState(false);
+  const readSequences = useCallback(async (offset: number, limit: number) => {
+    try {
+      if (target !== getModuleOpsConnectionChange()) throw new Error('设备已切换');
+      return await querySequencePage(offset, limit);
+    } finally { setRefreshing(false); }
+  }, [target]);
+  const sequences = useWindowPages({ enabled: !target.pending, read: readSequences, initialSize: 10 });
+  const { rows: configs, style: windowStyle } = useWindowRows(sequences);
+  const listRef = useWindowScroll(sequences.show);
+  const [pinned, setPinned] = useState<{
+    config: ControlOrchestratorWorkflowConfig; target: typeof target; revision?: string;
+  } | null>(null);
   const [selectedName, setSelectedName] = useState<string | null>(retained?.config?.sequence_name ?? null);
   const [draft, setDraft] = useState<WorkflowDraft>(() => retained?.draft ?? emptyDraft());
   const [modalOpen, setModalOpen] = useState(false);
@@ -314,19 +404,25 @@ const ControlOrchestratorPage: React.FC = () => {
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
   const formContainer = useRef<HTMLDivElement>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [loading, setLoading] = useState(true);
-  const [readError, setReadError] = useState('');
-  const listRequest = useRef(0);
-  const listReady = !loading && !readError;
+  const loading = sequences.loading || refreshing || !!target.pending;
+  const readError = sequences.error;
+  const listReady = sequences.ready && !loading && !readError;
   const operationRef = useRef<Operation | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [pendingBinding, setPendingBinding] = useState<PendingBinding | null>(retained?.pendingBinding ?? null);
   const [execution, setExecution] = useState<ExecutionRecord | null>(null);
-  const [executeModalOpen, setExecuteModalOpen] = useState(false);
+  const [executionTarget, setExecutionTarget] = useState<{
+    target: typeof target; config: ControlOrchestratorWorkflowConfig;
+  } | null>(null);
+  const [editorTarget, setEditorTarget] = useState(target);
+  const editorMoved = editorTarget !== target && (modalOpen || dirty || !!pendingBinding);
   const [executeValueType, setExecuteValueType] = useState<EditablePointValueType>('Decimal');
   const [executeValue, setExecuteValue] = useState('0');
   const [executeError, setExecuteError] = useState('');
   const [messageApi, contextHolder] = message.useMessage();
+  const [modules, setModules] = useState<Awaited<ReturnType<typeof queryModulePage>> | null>(null);
+  const draftRef = useRef(draft);
+  useLayoutEffect(() => { draftRef.current = draft; }, [draft]);
   const [connections, setConnections] = useState<DcConnectionInfo[]>([]);
   const [connectionTags, setConnectionTags] = useState<Map<number, string[]>>(new Map());
   const [tagLoadErrors, setTagLoadErrors] = useState<Map<number, string>>(new Map());
@@ -336,12 +432,26 @@ const ControlOrchestratorPage: React.FC = () => {
   const endpointRequest = useRef(0);
   const busy = operation !== null;
   const formLocked = busy || !listReady;
-  const pointsLocked = formLocked || endpointLoading || !!endpointError;
+  const pointsLocked = formLocked || endpointLoading || !!endpointError || editorMoved;
   const saving = operation === 'saving';
   const executing = operation === 'executing';
   const deleting = operation === 'deleting';
   const retrying = operation === 'retrying';
-  const selected = useMemo(() => configs.find((config) => config.sequence_name === selectedName) ?? null, [configs, selectedName]);
+  const selected = configs.find(config => config.sequence_name === selectedName)
+    ?? (sequences.total && pinned?.target === target && pinned.revision === sequences.revision
+      && pinned.config.sequence_name === selectedName ? pinned.config : null)
+    ?? configs[0] ?? null;
+  const executeModalOpen = executionTarget?.target === target && executionTarget.config === selected;
+  useEffect(() => {
+    if (!listReady || !selected || selected === pinned?.config) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      setPinned({ target, config: selected, revision: sequences.revision });
+      setSelectedName(selected.sequence_name);
+    });
+    return () => { active = false; };
+  }, [listReady, selected, pinned, target, sequences.revision]);
 
   useLayoutEffect(() => {
     if (dirty || pendingBinding) {
@@ -352,63 +462,34 @@ const ControlOrchestratorPage: React.FC = () => {
   }, [baseline, clear, dirty, draft, editorConfig, pendingBinding, write]);
 
   const acquire = (next: Operation) => {
-    if (operationRef.current || !listReady) return false;
+    if (operationRef.current || !listReady || target !== getModuleOpsConnectionChange() || editorMoved) return false;
     operationRef.current = next;
     setOperation(next);
     return true;
   };
   const release = () => { operationRef.current = null; setOperation(null); };
 
-  const refresh = useCallback(async () => {
-    const request = ++listRequest.current;
-    setLoading(true);
-    setReadError('');
-    try {
-      const next = await api.controlOrchestratorListSequences();
-      if (request !== listRequest.current) return;
-      setConfigs(next);
-      setSelectedName((current) => current && next.some((item) => item.sequence_name === current) ? current : next[0]?.sequence_name ?? null);
-    } catch (error) {
-      if (request !== listRequest.current) return;
-      console.error('控制编排列表加载失败', error);
-      setReadError(errorText(error) || '未能读取控制编排');
-    } finally { if (request === listRequest.current) setLoading(false); }
-  }, []);
-  useEffect(() => {
-    let active = true;
-    queueMicrotask(() => { if (active) void refresh(); });
-    return () => { active = false; listRequest.current += 1; };
-  }, [refresh]);
+  const refresh = () => {
+    setRefreshing(true);
+    sequences.refresh();
+  };
 
   const refreshEndpointOptions = useCallback(async () => {
-    if (endpointLoadingRef.current) return;
+    if (endpointLoadingRef.current || editorMoved || target !== getModuleOpsConnectionChange()) return;
     const request = ++endpointRequest.current;
-    const current = () => request === endpointRequest.current;
+    const current = () => request === endpointRequest.current && target === getModuleOpsConnectionChange();
     endpointLoadingRef.current = true;
     setEndpointLoading(true);
     setEndpointError('');
     try {
-      const nextConnections = await api.dcListConnections(true);
-      const results = await readDataCenterConnections(nextConnections, async (connection) => {
-        if (connection.tag_count === 0) return [];
-        const tags = await api.dcGetConnTags(connection.conn_id);
-        if (tags.conn_id !== connection.conn_id) throw new Error('点名响应连接编号不一致');
-        return tags.tags;
-      }, current);
-      if (!results || !current()) return;
-      const tags = new Map<number, string[]>();
-      const failures = new Map<number, string>();
-      results.forEach((result, index) => {
-        const connection = nextConnections[index];
-        if (result.status === 'fulfilled') tags.set(connection.conn_id, result.value);
-        else {
-          console.error('控制编排连接点名加载失败', { connection: connection.conn_name, error: result.reason });
-          failures.set(connection.conn_id, errorText(result.reason));
-        }
-      });
-      setConnections(nextConnections);
-      setConnectionTags(tags);
-      setTagLoadErrors(failures);
+      const [options, snapshot] = await Promise.all([
+        queryModulePage({ offset: 0, limit: 7 }), readDraftEndpoints(draftRef.current, current),
+      ]);
+      if (!current()) return;
+      setModules(options);
+      setConnections(snapshot.connections);
+      setConnectionTags(snapshot.tags);
+      setTagLoadErrors(snapshot.failures);
     } catch (error) {
       if (!current()) return;
       setEndpointError(errorText(error) || '未能读取连接列表');
@@ -419,9 +500,9 @@ const ControlOrchestratorPage: React.FC = () => {
         setEndpointLoading(false);
       }
     }
-  }, []);
+  }, [editorMoved, target]);
   useEffect(() => {
-    if (!modalOpen) return;
+    if (!modalOpen || target.pending || editorMoved) return;
     let active = true;
     queueMicrotask(() => { if (active) void refreshEndpointOptions(); });
     return () => {
@@ -429,41 +510,20 @@ const ControlOrchestratorPage: React.FC = () => {
       endpointRequest.current += 1;
       endpointLoadingRef.current = false;
     };
-  }, [modalOpen, refreshEndpointOptions]);
+  }, [editorMoved, modalOpen, refreshEndpointOptions, target]);
 
-  const moduleOptions = useMemo(() => {
-    const names = new Set(connections.map((connection) => connection.module_name));
-    [draft.trigger_module_name, ...draft.steps.flatMap((step) => [step.module_name, step.status_module_name])]
-      .map((name) => name.trim()).filter(Boolean).forEach((name) => names.add(name));
-    return [...names].sort((left, right) => left.localeCompare(right, 'zh-CN')).map((value) => ({ value, label: value }));
-  }, [connections, draft]);
-  const connectionOptions = (moduleName: string, currentConnName: string) => {
-    const options = connections.filter((connection) => connection.module_name === moduleName)
-      .map((connection) => ({ value: connection.conn_name, label: connection.conn_name }));
-    if (currentConnName && !options.some((option) => option.value === currentConnName)) {
-      options.unshift({ value: currentConnName, label: `${currentConnName}（当前配置）` });
-    }
-    return options;
-  };
-  const tagOptions = (moduleName: string, connName: string, currentTag: string) => {
-    const connection = connections.find((item) => item.module_name === moduleName && item.conn_name === connName);
-    const tags = connection ? connectionTags.get(connection.conn_id) ?? [] : [];
-    const options = tags.map((tag) => ({ value: tag, label: tag }));
-    if (currentTag && !options.some((option) => option.value === currentTag)) {
-      options.unshift({ value: currentTag, label: `${currentTag}（当前配置）` });
-    }
-    return options;
-  };
-  const tagLoadFailed = (moduleName: string, connName: string) => {
-    const connection = connections.find((item) => item.module_name === moduleName && item.conn_name === connName);
-    return connection ? tagLoadErrors.has(connection.conn_id) : false;
-  };
+  const readModules = useCallback((offset: number, limit: number, search: string) => {
+    if (!offset && !search && limit === 7 && modules) return Promise.resolve(modules);
+    return queryModulePage({ offset, limit, search });
+  }, [modules]);
   const updateStep = (index: number, patch: Partial<StepDraft>) => {
     setDraft((current) => ({ ...current, steps: current.steps.map((step, stepIndex) => stepIndex === index ? { ...step, ...patch } : step) }));
     setErrors({});
   };
   const openEditor = (config: ControlOrchestratorWorkflowConfig | null) => {
     if (!listReady || operationRef.current || dirty || (pendingBinding && config?.sequence_name !== pendingBinding.config.sequence_name)) return;
+    if (pendingBinding && editorMoved) return;
+    setEditorTarget(target);
     const next = config ? draftFromConfig(config) : emptyDraft();
     setEditorConfig(config); setDraft(next);
     setBaseline(next); setErrors({}); setEndpointLoading(true); setModalOpen(true);
@@ -546,20 +606,32 @@ const ControlOrchestratorPage: React.FC = () => {
     if (draft.steps.length < 1 || draft.steps.length > 8) { messageApi.warning('步骤数量需为 1 到 8'); return; }
     if (editing && editorConfig && draft.sequence_name.trim() !== editorConfig.sequence_name) return;
     const config = configFromDraft(draft);
-    const endpoints = [config.trigger, ...config.steps.flatMap((step) => [step.source, step.verification?.status_source])];
-    endpoints.forEach((endpoint) => {
-      if (endpoint) endpoint.conn_id = connections.find((connection) => connection.module_name === endpoint.module_name && connection.conn_name === endpoint.conn_name)?.conn_id;
-    });
+    const endpoints = [config.trigger, ...config.steps.flatMap(step => [step.source, step.verification?.status_source])];
     if (!acquire('saving')) return;
     try {
+      const current = () => target === getModuleOpsConnectionChange();
+      const verified = await readDraftEndpoints(draft, current);
+      for (const endpoint of endpoints) {
+        if (!endpoint) continue;
+        const connection = verified.connections.find(row => row.module_name === endpoint.module_name && row.conn_name === endpoint.conn_name);
+        if (!connection || !verified.tags.get(connection.conn_id)?.includes(endpoint.tag)) {
+          throw new Error('点名未确认，请刷新点表后重试。' + endpoint.conn_name + '/' + endpoint.tag);
+        }
+        endpoint.conn_id = connection.conn_id;
+      }
       if (editorConfig) await checkSavedConfig(editorConfig);
+      if (!current()) throw new Error('设备已切换，请重新核对编排');
       const previous = pendingBinding
         ? (pendingBinding.previous?.trigger ? pendingBinding.previous : pendingBinding.config)
         : editing ? editorConfig : null;
       await api.controlOrchestratorUpsertSequence(config, !editing);
       // 新建配置一旦保存即切换编辑态，路由同步失败后不会再次发起仅创建请求。
       setEditorConfig(config); setBaseline(draft);
-      setConfigs((current) => [...current.filter((item) => item.sequence_name !== config.sequence_name), config]);
+      if (!current()) {
+        setPendingBinding({ previous, config, reason: '保存后设备已切换，未同步自动路由，请回到原设备核对' });
+        return;
+      }
+      setPinned({ config, target, revision: sequences.revision });
       setSelectedName(config.sequence_name);
       console.info('控制编排配置已保存，开始自动同步路由', { sequenceName: config.sequence_name });
       try {
@@ -582,6 +654,7 @@ const ControlOrchestratorPage: React.FC = () => {
     const pending = pendingBinding;
     try {
       await checkSavedConfig(pending.config);
+      if (target !== getModuleOpsConnectionChange()) throw new Error('设备已切换');
       await syncBinding(pending.previous, pending.config);
       setPendingBinding(null); messageApi.success('自动路由已同步');
       console.info('控制编排自动路由重试成功', { sequenceName: pending.config.sequence_name });
@@ -594,9 +667,14 @@ const ControlOrchestratorPage: React.FC = () => {
   const remove = async () => {
     if (!selected || pendingBinding || (dirty && selected.sequence_name === editorConfig?.sequence_name) || !acquire('deleting')) return;
     try {
+      await checkSavedConfig(selected);
+      if (target !== getModuleOpsConnectionChange()) throw new Error('设备已切换');
       try { await syncBinding(selected, null); }
       catch (error) { messageApi.error(`自动路由清理失败，编排未删除：${errorText(error)}`); await refresh(); return; }
+      if (target !== getModuleOpsConnectionChange()) throw new Error('设备已切换');
       await api.controlOrchestratorDeleteSequence(selected.sequence_name);
+      setPinned(null);
+      setSelectedName(null);
       console.info('控制编排已删除', { sequenceName: selected.sequence_name });
       messageApi.success('编排已删除'); await refresh();
     } catch (error) {
@@ -609,8 +687,16 @@ const ControlOrchestratorPage: React.FC = () => {
   const executeNow = async (triggerValue?: DcPointValue) => {
     if (!selected || pendingBinding || !acquire('executing')) return;
     const sequenceName = selected.sequence_name;
+    setExecutionTarget(null);
+    try {
+      await checkSavedConfig(selected);
+      if (target !== getModuleOpsConnectionChange()) throw new Error('设备已切换');
+    } catch (error) {
+      release();
+      messageApi.error(`编排核对失败，未下发命令。${errorText(error)}`);
+      return;
+    }
     const startedAt = new Date().toLocaleString('zh-CN', { hour12: false });
-    setExecuteModalOpen(false);
     setExecution({ sequenceName, startedAt, state: 'running' });
     console.info('控制编排开始手工执行', { sequenceName });
     try {
@@ -630,10 +716,11 @@ const ControlOrchestratorPage: React.FC = () => {
   };
   const execute = () => {
     if (!listReady || !selected || operationRef.current || pendingBinding) return;
-    setExecuteValueType('Decimal'); setExecuteValue('0'); setExecuteError(''); setExecuteModalOpen(true);
+    setExecuteValueType('Decimal'); setExecuteValue('0'); setExecuteError('');
+    setExecutionTarget({ config: selected, target });
   };
   const confirmExecute = () => {
-    if (!listReady || !selected || operationRef.current) return;
+    if (!listReady || !selected || operationRef.current || !executeModalOpen) return;
     let value: DcPointValue | undefined;
     if (selected.steps.some((step) => step.use_trigger_value)) {
       try {
@@ -662,11 +749,37 @@ const ControlOrchestratorPage: React.FC = () => {
   const field = (key: string, label: string, child: React.ReactNode, required = false) => (
     <Form.Item key={key} data-field={key} label={label} required={required} validateStatus={errors[key] ? 'error' : undefined} help={errors[key]}>{child}</Form.Item>
   );
-  const endpointFields = (key: string, prefix: string, moduleName: string, connName: string, tag: string, onChange: (moduleName: string, connName: string, tag: string) => void, required: boolean) => <>
-    {field(`${key}.module`, `${prefix}模块`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}模块`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={pointsLocked} value={moduleName || undefined} options={moduleOptions} placeholder="选择模块" onChange={(value) => onChange(value ?? '', '', '')} />, required)}
-    {field(`${key}.connection`, `${prefix}连接`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}连接`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={pointsLocked || !moduleName} value={connName || undefined} options={connectionOptions(moduleName, connName)} placeholder="选择连接" onChange={(value) => onChange(moduleName, value ?? '', '')} />, required)}
-    {field(`${key}.tag`, `${prefix}点名`, <Select aria-label={`${key.startsWith('steps.') ? `步骤 ${Number(key.split('.')[1]) + 1} ` : ''}${prefix}点名`} allowClear showSearch optionFilterProp="label" loading={endpointLoading} disabled={pointsLocked || !moduleName || !connName || tagLoadFailed(moduleName, connName)} value={tag || undefined} options={tagOptions(moduleName, connName, tag)} placeholder="选择点名" notFoundContent={tagLoadFailed(moduleName, connName) ? '点名加载失败，请刷新重试' : '暂无已注册点名'} onChange={(value) => onChange(moduleName, connName, value ?? '')} />, required)}
-  </>;
+  const endpointFields = (key: string, prefix: string, moduleName: string, connName: string, tag: string,
+    onChange: (moduleName: string, connName: string, tag: string) => void, required: boolean) => {
+    const label = (key.startsWith('steps.') ? '步骤 ' + (Number(key.split('.')[1]) + 1) + ' ' : '') + prefix;
+    const connection = connections.find(row => row.module_name === moduleName && row.conn_name === connName);
+    return <>
+      {field(key + '.module', prefix + '模块', <WindowSelect aria-label={label + '模块'} allowClear
+        disabled={pointsLocked} value={moduleName || undefined} placeholder="选择模块" read={readModules}
+        getLabel={moduleValue} getValue={moduleValue} onChange={value => onChange(value ?? '', '', '')} />, required)}
+      {field(key + '.connection', prefix + '连接', <WindowSelect<DcConnectionInfo, string> aria-label={label + '连接'} allowClear
+        disabled={pointsLocked || !moduleName} value={connName || undefined} placeholder="选择连接"
+        read={(offset, limit, search) => queryConnectionPage({ offset, limit, search, moduleName })}
+        getLabel={connectionValue} getValue={connectionValue} onChange={(value, row) => {
+          if (row) setConnections(current => [...current.filter(item =>
+            item.module_name !== row.module_name || item.conn_name !== row.conn_name), row]);
+          onChange(moduleName, value ?? '', '');
+        }} />, required)}
+      {field(key + '.tag', prefix + '点名', <WindowSelect<string, string> aria-label={label + '点名'} allowClear
+        disabled={pointsLocked || !connection || connection.tag_count === 0 || tagLoadErrors.has(connection.conn_id)}
+        value={tag || undefined} getLabel={tagValue} getValue={tagValue} placeholder="选择点名" emptyText="暂无已注册点名"
+        read={(offset, limit, search) => connection ? queryTagPage({ offset, limit, search, connId: connection.conn_id })
+          : Promise.resolve({ items: [], total: 0 })}
+        onChange={value => {
+          if (connection && value) setConnectionTags(current => {
+            const copy = new Map(current);
+            copy.set(connection.conn_id, [...new Set([...(current.get(connection.conn_id) ?? []), value])]);
+            return copy;
+          });
+          onChange(moduleName, connName, value ?? '');
+        }} />, required)}
+    </>;
+  };
   const boolValueInput = (value: string, onChange: (value: string) => void, label: string) => <Select aria-label={label} value={value === 'true' || value === '1' ? 'true' : 'false'} options={[{ value: 'true', label: '真（置位）' }, { value: 'false', label: '假（复位）' }]} onChange={onChange} />;
   const pendingNotice = pendingBinding && <Alert type="error" showIcon title={`编排“${pendingBinding.config.sequence_name}”已保存，自动路由未同步`} description={<><div>{pendingBinding.reason}</div><div>可重试路由同步，或编辑本编排修正触发源点及目标后重新保存。重试仅同步已保存的配置，当前草稿需重新保存。恢复前不能执行或删除编排。</div></>} action={<Button loading={retrying} disabled={!listReady || (busy && !retrying)} onClick={() => void retryBinding()}>重试路由同步</Button>} />;
   const columns: ColumnsType<ControlOrchestratorWorkflowConfig> = [
@@ -684,6 +797,7 @@ const ControlOrchestratorPage: React.FC = () => {
   return <div className="orchestrator-page">
     {contextHolder}
     {dataRouter && <SaveNavigationGuard blocked={saving || retrying} />}
+    {editorMoved && <Alert type="warning" showIcon title="设备已切换，当前草稿不能在新设备上提交或同步" />}
     {pendingNotice}
     <Card className="orchestrator-toolbar" size="small"><Space wrap>
       <Button type="primary" icon={<PlusOutlined aria-hidden="true" />} disabled={formLocked || dirty || Boolean(pendingBinding)} onClick={() => openEditor(null)}>新建编排</Button>
@@ -697,9 +811,16 @@ const ControlOrchestratorPage: React.FC = () => {
     </Space></Card>
     <Card className="orchestrator-list" size="small" title="编排列表">
       {listReadState}
-      {(listReady || configs.length > 0) && <Table rowKey="sequence_name" size="small" dataSource={configs} columns={columns} locale={{ emptyText: '暂无编排，请新建编排' }}
-        rowClassName={(record) => record.sequence_name === selectedName ? 'orchestrator-selected-row' : ''}
-        onRow={(record) => ({ onClick: () => { if (listReady && !operationRef.current && !executeModalOpen) setSelectedName(record.sequence_name); } })} pagination={false} scroll={{ x: 600 }} />}
+      {(listReady || configs.length > 0) && <div className="dsp-config-window" style={windowStyle} ref={listRef}>
+        <Table rowKey="sequence_name" size="small" tableLayout="fixed" dataSource={configs}
+          columns={columns} locale={{ emptyText: '暂无编排，请新建编排' }}
+          rowClassName={record => record.sequence_name === selected?.sequence_name ? 'orchestrator-selected-row' : ''}
+          onRow={record => ({ onClick: () => {
+            if (!listReady || operationRef.current || executeModalOpen) return;
+            setSelectedName(record.sequence_name);
+            setPinned({ config: record, target, revision: sequences.revision });
+          } })} pagination={false} scroll={{ x: 600 }} />
+      </div>}
       {selected ? <div className="orchestrator-detail"><Text type="secondary">当前步骤：</Text>{selected.steps.map((step, index) => <Tag key={`${step.step_name}-${index}`}>{index + 1}. {step.step_name} · {step.source.module_name}/{step.source.conn_name}/{step.source.tag}</Tag>)}</div> : null}
     </Card>
     <Card size="small" title="最近一次手工执行结果" className="orchestrator-execution" aria-live="polite">
@@ -723,6 +844,7 @@ const ControlOrchestratorPage: React.FC = () => {
       footer={(_, { CancelBtn, OkBtn }) => <Space wrap>{dirty && <Button disabled={busy} onClick={collapseEditor}>暂存并收起</Button>}<CancelBtn /><OkBtn /></Space>}>
       <div ref={formContainer} className="orchestrator-editor-body">
         {modalOpen && listReadState}
+        {editorMoved && <Alert type="warning" showIcon title="设备已切换，请暂存并回到原设备核对" />}
         {pendingNotice}
         {(dirty || (editing && !pendingBinding)) && <Space><Tag color={dirty ? 'warning' : 'success'}>{dirty ? '未保存 · 草稿已暂存' : '已保存'}</Tag></Space>}
         <Alert type="info" showIcon title="选择点位仅更新当前草稿。点击“保存并同步路由”后，才保存编排并自动建立或更新路由。" description="设置触发源点后，来自该源点的同步控制将进入本编排；全部留空时仅支持手工执行。" />
@@ -764,7 +886,7 @@ const ControlOrchestratorPage: React.FC = () => {
         </Form>
       </div>
     </Modal>
-    <Modal className="orchestrator-editor-modal" width={600} style={{ top: 24 }} title="确认执行编排" open={executeModalOpen} onCancel={() => { if (!operationRef.current) setExecuteModalOpen(false); }} onOk={confirmExecute} okButtonProps={{ disabled: formLocked }} okText="执行" cancelText="取消" confirmLoading={executing} closable={{ 'aria-label': '关闭' }} maskClosable={false}>
+    <Modal className="orchestrator-editor-modal" width={600} style={{ top: 24 }} title="确认执行编排" open={executeModalOpen} onCancel={() => { if (!operationRef.current) setExecutionTarget(null); }} onOk={confirmExecute} okButtonProps={{ disabled: formLocked }} okText="执行" cancelText="取消" confirmLoading={executing} closable={{ 'aria-label': '关闭' }} maskClosable={false}>
       <Alert type="warning" showIcon title={`即将执行编排“${selected?.sequence_name ?? ''}”`} description="确认目标和值后执行，命令将按步骤顺序下发。" />
       <ol className="orchestrator-execute-preview">{selected?.steps.map((step, index) => <li key={index}><strong>{step.step_name}</strong><div>{step.source.module_name}/{step.source.conn_name}/{step.source.tag}</div><div>命令值：{step.use_trigger_value ? '使用触发值' : step.value?.type === 'Bool' ? step.value.value ? '真（置位）' : '假（复位）' : String(step.value?.value ?? '')}</div></li>)}</ol>
       {needsTriggerValue && <Form layout="vertical"><Form.Item label="触发值类型" required><Select aria-label="触发值类型" value={executeValueType} options={valueTypeOptions} onChange={(value) => { setExecuteValueType(value); setExecuteError(''); }} /></Form.Item>

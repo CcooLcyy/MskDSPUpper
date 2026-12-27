@@ -91,7 +91,7 @@ function CellularDevice({
   useEffect(() => {
     active.current = true;
     queueMicrotask(() => { void refresh(); });
-    const timer = window.setInterval(() => { void refresh(); }, POLL_INTERVAL_MS);
+    const timer = window.setInterval(() => { if (!globalThis.document?.hidden) void refresh(); }, POLL_INTERVAL_MS);
     return () => {
       active.current = false;
       operation.current += 1;

@@ -6,6 +6,7 @@ use russh_sftp::{
 };
 use serde::Serialize;
 use std::{future::Future, path::PathBuf, time::Duration};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::ipc::Channel;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -27,13 +28,26 @@ const ENTRY_NAMES_LIMIT: usize = 512 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(serde::Deserialize)]
+pub struct DirectoryWindow {
+    pub offset: usize,
+    pub limit: usize,
+    pub revision: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct DirectoryListing {
     path: String,
     entries: Vec<DirectoryEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_more: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct DirectoryEntry {
     name: String,
     kind: EntryKind,
@@ -41,7 +55,7 @@ struct DirectoryEntry {
     modified_at: Option<u32>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum EntryKind {
     Directory,
@@ -59,6 +73,7 @@ pub struct TextPreview {
 pub(super) enum FileRequest {
     ReadDir {
         path: Option<String>,
+        window: Option<DirectoryWindow>,
         reply: oneshot::Sender<Result<DirectoryListing, String>>,
     },
     ReadText {
@@ -165,6 +180,7 @@ async fn require_remote_directory(sftp: &RawSftpSession, directory: &str) -> Res
 
 pub(super) async fn serve(ssh: &Handle<HostVerifier>, mut requests: mpsc::Receiver<FileRequest>) {
     let mut session = None;
+    let mut cursor = None;
     while let Some(request) = requests.recv().await {
         if request.caller_closed() {
             continue;
@@ -182,10 +198,10 @@ pub(super) async fn serve(ssh: &Handle<HostVerifier>, mut requests: mpsc::Receiv
             continue;
         };
         let reset = match request {
-            FileRequest::ReadDir { path, reply } => {
+            FileRequest::ReadDir { path, window, reply } => {
                 send_result(
                     reply,
-                    read_dir(sftp, path.as_deref().unwrap_or(".")),
+                    read_dir(sftp, &mut cursor, path.as_deref().unwrap_or("."), window),
                     Some(OPERATION_TIMEOUT),
                 )
                 .await
@@ -203,13 +219,20 @@ pub(super) async fn serve(ssh: &Handle<HostVerifier>, mut requests: mpsc::Receiv
                 send_result(reply, download, None).await
             }
             FileRequest::Upload { directory, paths, reply } => {
-                send_result(reply, transfers::upload(sftp, &directory, &paths), None).await
+                send_result(reply, async {
+                    release_directory(sftp, &mut cursor).await?;
+                    transfers::upload(sftp, &directory, &paths).await
+                }, None).await
             }
             FileRequest::Delete { path, kind, reply } => {
-                send_result(reply, deletion::delete(sftp, &path, kind), None).await
+                send_result(reply, async {
+                    release_directory(sftp, &mut cursor).await?;
+                    deletion::delete(sftp, &path, kind).await
+                }, None).await
             }
         };
         if reset {
+            cursor = None;
             session = None;
         }
     }
@@ -294,26 +317,151 @@ async fn send_result<T>(
     reset
 }
 
-async fn read_dir(sftp: &RawSftpSession, requested: &str) -> Result<DirectoryListing, FileError> {
-    let canonical = sftp.realpath(requested).await.map_err(|error| sftp_error("解析目录失败", error))?;
-    let path = canonical.files.into_iter().next().ok_or("设备未返回目录路径")?.filename;
-    if validate_path(&path).is_err() {
-        return Err("设备返回了无效的目录路径".into());
+const DIRECTORY_LIMIT_ERROR: &str = "目录过大，请直接输入要浏览的子目录路径";
+const DIRECTORY_EXPIRED: &str = "目录已变化，请刷新后继续浏览";
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct DirectoryBudget {
+    requests: usize,
+    names: usize,
+    entries: usize,
+}
+
+// 普通浏览和删除前遍历共用条目校验。预算属于整个句柄，翻页不能重置限额。
+async fn read_batch(
+    sftp: &RawSftpSession,
+    handle: &str,
+    budget: &mut DirectoryBudget,
+    limit_error: &str,
+) -> Result<Option<Vec<(String, FileAttributes)>>, FileError> {
+    budget.requests += 1;
+    if budget.requests > ENTRY_LIMIT + 3 {
+        return Err(limit_error.into());
     }
-    let entries = list_entries(sftp, &path, "目录过大，请直接输入要浏览的子目录路径")
-        .await?
-        .into_iter()
-        .map(|(name, attrs)| {
-            let kind = match attrs.file_type() {
-                FileType::Dir => EntryKind::Directory,
-                FileType::File => EntryKind::File,
-                FileType::Symlink => EntryKind::Symlink,
-                FileType::Other => EntryKind::Other,
-            };
-            DirectoryEntry { name, kind, size: attrs.size, modified_at: attrs.mtime }
-        })
-        .collect();
-    Ok(DirectoryListing { path, entries })
+    let response = match sftp.readdir(handle).await {
+        Ok(response) if !response.files.is_empty() => response,
+        Ok(_) => return Ok(None),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => return Ok(None),
+        Err(error) => return Err(sftp_error("读取目录失败", error)),
+    };
+    let mut entries = Vec::new();
+    for entry in response.files {
+        let name = entry.filename;
+        if name == "." || name == ".." {
+            continue;
+        }
+        if validate_path(&name).is_err() || name.contains('/') {
+            return Err("设备返回了无效的目录条目".into());
+        }
+        budget.names += name.len();
+        budget.entries += 1;
+        if budget.entries > ENTRY_LIMIT || budget.names > ENTRY_NAMES_LIMIT {
+            return Err(limit_error.into());
+        }
+        entries.push((name, entry.attrs));
+    }
+    Ok(Some(entries))
+}
+
+struct DirectoryCursor {
+    path: String,
+    revision: String,
+    handle: Option<String>,
+    entries: Vec<DirectoryEntry>,
+    budget: DirectoryBudget,
+}
+
+async fn release_directory(
+    sftp: &RawSftpSession,
+    cursor: &mut Option<DirectoryCursor>,
+) -> Result<(), FileError> {
+    if let Some(handle) = cursor.take().and_then(|directory| directory.handle) {
+        close_handle(sftp, handle).await?;
+    }
+    Ok(())
+}
+
+async fn read_dir(
+    sftp: &RawSftpSession,
+    cursor: &mut Option<DirectoryCursor>,
+    requested: &str,
+    window: Option<DirectoryWindow>,
+) -> Result<DirectoryListing, FileError> {
+    let paged = window.is_some();
+    let DirectoryWindow { offset, limit, revision } = window.unwrap_or(DirectoryWindow {
+        offset: 0, limit: ENTRY_LIMIT, revision: None,
+    });
+    if paged && (!(1..=256).contains(&limit) || offset > ENTRY_LIMIT) {
+        return Err("目录读取范围无效".into());
+    }
+    if let Some(revision) = revision {
+        if !cursor.as_ref().is_some_and(|dir| dir.revision == revision && dir.path == requested) {
+            return Err(DIRECTORY_EXPIRED.into());
+        }
+    } else {
+        if offset != 0 {
+            return Err(DIRECTORY_EXPIRED.into());
+        }
+        let canonical = sftp.realpath(requested).await.map_err(|error| sftp_error("解析目录失败", error))?;
+        let path = canonical.files.into_iter().next().ok_or("设备未返回目录路径")?.filename;
+        validate_remote_path(&path)?;
+        release_directory(sftp, cursor).await?;
+        let handle = sftp.opendir(path.as_str()).await.map_err(|error| sftp_error("打开目录失败", error))?.handle;
+        *cursor = Some(DirectoryCursor {
+            path,
+            revision: NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed).to_string(),
+            handle: Some(handle),
+            entries: Vec::new(),
+            budget: DirectoryBudget::default(),
+        });
+    }
+    let dir = cursor.as_mut().ok_or(DIRECTORY_EXPIRED)?;
+    let end = offset + limit;
+    while let Some(handle) = dir.handle.as_deref() {
+        if dir.entries.len() >= end && dir.entries.len() < ENTRY_LIMIT {
+            break;
+        }
+        match read_batch(sftp, handle, &mut dir.budget, DIRECTORY_LIMIT_ERROR).await {
+            Ok(Some(entries)) => {
+                dir.entries.extend(entries.into_iter().map(|(name, attrs)| {
+                    let kind = match attrs.file_type() {
+                        FileType::Dir => EntryKind::Directory,
+                        FileType::File => EntryKind::File,
+                        FileType::Symlink => EntryKind::Symlink,
+                        FileType::Other => EntryKind::Other,
+                    };
+                    DirectoryEntry { name, kind, size: attrs.size, modified_at: attrs.mtime }
+                }));
+            }
+            Ok(None) => {
+                if let Some(handle) = dir.handle.take() {
+                    close_handle(sftp, handle).await?;
+                }
+                break;
+            }
+            Err(error) => {
+                release_directory(sftp, cursor).await?;
+                return Err(error);
+            }
+        }
+    }
+    let has_more = dir.handle.is_some();
+    // SFTP v3 在 EOF 前没有总数。额外一屏仅供向下滚动，已缓存前缀支持反向定位。
+    let estimated = (dir.entries.len() + if has_more { 16 } else { 0 }).min(ENTRY_LIMIT);
+    let entries = dir.entries.get(offset..end.min(dir.entries.len())).unwrap_or_default().to_vec();
+    tracing::debug!(offset, rows = entries.len(), has_more, "已读取 SFTP 目录窗口");
+    let listing = DirectoryListing {
+        path: dir.path.clone(),
+        entries,
+        revision: paged.then(|| dir.revision.clone()),
+        total: paged.then_some(estimated),
+        has_more: paged.then_some(has_more),
+    };
+    if !paged {
+        *cursor = None;
+    }
+    Ok(listing)
 }
 
 async fn list_entries(
@@ -324,35 +472,12 @@ async fn list_entries(
     let handle = sftp.opendir(path).await.map_err(|error| sftp_error("打开目录失败", error))?.handle;
     let entries = async {
         let mut entries = Vec::new();
-        let mut name_bytes = 0;
-        // Allow single-entry replies, including "." and "..", but bound repeated dot-only replies.
-        for _ in 0..=ENTRY_LIMIT + 2 {
-            let response = match sftp.readdir(handle.as_str()).await {
-                Ok(response) if !response.files.is_empty() => response,
-                Ok(_) => return Ok(entries),
-                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                    return Ok(entries);
-                }
-                Err(error) => return Err(sftp_error("读取目录失败", error)),
-            };
-            for entry in response.files {
-                let name = entry.filename;
-                if name == "." || name == ".." {
-                    continue;
-                }
-                if validate_path(&name).is_err() || name.contains('/') {
-                    return Err("设备返回了无效的目录条目".into());
-                }
-                name_bytes += name.len();
-                if entries.len() >= ENTRY_LIMIT || name_bytes > ENTRY_NAMES_LIMIT {
-                    return Err(limit_error.into());
-                }
-                entries.push((name, entry.attrs));
-            }
+        let mut budget = DirectoryBudget::default();
+        while let Some(batch) = read_batch(sftp, &handle, &mut budget, limit_error).await? {
+            entries.extend(batch);
         }
-        Err(limit_error.into())
-    }
-    .await;
+        Ok(entries)
+    }.await;
     close_handle(sftp, handle).await?;
     entries
 }

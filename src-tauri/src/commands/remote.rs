@@ -29,7 +29,7 @@ use tokio::{
 
 #[path = "remote_ssh_files.rs"]
 mod ssh_files;
-pub use ssh_files::{DeleteKind, DirectoryListing, DownloadProgress, TextPreview};
+pub use ssh_files::{DeleteKind, DirectoryListing, DirectoryWindow, DownloadProgress, TextPreview};
 use ssh_files::FileRequest;
 
 #[path = "remote_ssh_log_follow.rs"]
@@ -48,11 +48,34 @@ pub struct ConnectionStatus {
     manager_addr: String,
     nss3000_forward: Option<Nss3000ForwardStatus>,
 }
+#[derive(Deserialize)]
+pub struct DeviceWindow {
+    offset: u32,
+    limit: u32,
+    search: String,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum DeviceDirectory {
+    Page(remote_access::RemoteDevicePage),
+    Rows(Vec<RemoteDevice>),
+}
+
 #[tauri::command]
-pub async fn remote_list_devices(state: State<'_, AppState>) -> Result<Vec<RemoteDevice>, String> {
-    remote_access::list_devices(&state.platform_auth)
-        .await
-        .map_err(|e| e.to_string())
+pub async fn remote_list_devices(
+    state: State<'_, AppState>,
+    window: Option<DeviceWindow>,
+    device_id: Option<String>,
+) -> Result<DeviceDirectory, String> {
+    let auth = &state.platform_auth;
+    match (window, device_id) {
+        (Some(_), Some(_)) => return Err("设备列表和单台核对不能同时请求".into()),
+        (Some(page), None) => remote_access::device_page(auth, page.offset, page.limit, &page.search)
+            .await.map(DeviceDirectory::Page),
+        (None, Some(id)) => remote_access::devices_by_id(auth, &id).await.map(DeviceDirectory::Rows),
+        (None, None) => remote_access::list_devices(auth).await.map(DeviceDirectory::Rows),
+    }.map_err(|e| e.to_string())
 }
 #[tauri::command]
 pub fn remote_connection_status(state: State<'_, AppState>) -> ConnectionStatus {
@@ -72,7 +95,7 @@ pub async fn remote_select_device(
     device_id: String,
 ) -> Result<(), String> {
     let generation = state.conn_manager.runtime_generation();
-    let device = remote_access::list_devices(&state.platform_auth)
+    let device = remote_access::devices_by_id(&state.platform_auth, &device_id)
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -589,6 +612,7 @@ pub async fn remote_ssh_read_dir(
     state: State<'_, AppState>,
     session_id: String,
     path: Option<String>,
+    window: Option<DirectoryWindow>,
 ) -> Result<DirectoryListing, String> {
     if let Some(path) = &path {
         ssh_files::validate_path(path)?;
@@ -597,7 +621,7 @@ pub async fn remote_ssh_read_dir(
     request_file(
         &state,
         &session_id,
-        FileRequest::ReadDir { path, reply },
+        FileRequest::ReadDir { path, window, reply },
         response,
         Some(Duration::from_secs(50)),
     )

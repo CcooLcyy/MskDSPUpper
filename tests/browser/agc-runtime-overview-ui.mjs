@@ -40,6 +40,7 @@ const server = await createServer({ configFile: false, root, cacheDir: path.join
     return `
 window.runtimeFixture={group:${JSON.stringify(group)},points:${JSON.stringify(initialPoints)},destinations:{},offline:false,reads:0,writes:[],control:[],setpoints:[]};
 const f=()=>window.runtimeFixture;
+export const resolveApiImplementation=()=>api;
 export const api={
 agcListGroups:async()=>[structuredClone(f().group)],agcGetGroup:async()=>structuredClone(f().group),
 agcStartGroup:async name=>{f().control.push({action:'start',name});f().group.state=2;},

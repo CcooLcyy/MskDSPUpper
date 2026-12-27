@@ -5,6 +5,7 @@ use crate::commands::modbus_rtu::{
     ModbusPointDto, ModbusReadPlanDto, ModbusTemplateSaveOptionsDto,
 };
 use crate::grpc::modbus_tcp::ModbusTcpClient;
+use crate::grpc::read::{PointPageInfo, PointPageQuery};
 use crate::proto::modbus_tcp_proto::{LinkConfig, LinkInfo, PointTable, TcpConfig};
 use crate::state::AppState;
 
@@ -37,6 +38,8 @@ pub struct ModbusTcpLinkInfoDto {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ModbusTcpPointTableDto {
     pub conn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PointPageInfo>,
     pub points: Vec<ModbusPointDto>,
     pub revision: String,
     pub template_bindings_json: String,
@@ -105,6 +108,7 @@ impl From<PointTable> for ModbusTcpPointTableDto {
     fn from(table: PointTable) -> Self {
         Self {
             conn_name: table.conn_name,
+            page: table.page.map(Into::into),
             points: table.points.into_iter().map(Into::into).collect(),
             revision: table.revision.to_string(),
             template_bindings_json: table.template_bindings_json,
@@ -248,15 +252,13 @@ pub async fn modbus_tcp_upsert_point_table(
     points: Vec<ModbusPointDto>,
     replace: bool,
     options: Option<ModbusTemplateSaveOptionsDto>,
-) -> Result<(), String> {
+    expected_revision: Option<String>,
+) -> Result<Option<String>, String> {
     tracing::info!(protocol = "ModbusTCP", conn_name = %conn_name, point_count = points.len(), replace, "开始保存协议点表");
     let client = ModbusTcpClient::new(&state.conn_manager);
-    let (expected_revision, template_bindings_json) = options
-        .as_ref()
-        .map(|value| value.to_fields(replace))
-        .transpose()?
-        .unwrap_or_default();
-    client
+    let (expected_revision, template_bindings_json) =
+        crate::commands::modbus_rtu::save_fields(options.as_ref(), expected_revision.as_deref(), replace)?;
+    let revision = client
         .upsert_point_table(
             conn_name.clone(),
             points.iter().map(ModbusPointDto::to_proto).collect(),
@@ -270,17 +272,18 @@ pub async fn modbus_tcp_upsert_point_table(
             error.to_string()
         })?;
     tracing::info!(protocol = "ModbusTCP", conn_name = %conn_name, "保存协议点表完成");
-    Ok(())
+    Ok(revision)
 }
 
 #[tauri::command]
 pub async fn modbus_tcp_get_point_table(
     state: State<'_, AppState>,
     conn_name: String,
+    page: Option<PointPageQuery>,
 ) -> Result<ModbusTcpPointTableDto, String> {
     let client = ModbusTcpClient::new(&state.conn_manager);
     let table = client
-        .get_point_table(conn_name.clone())
+        .get_point_table_page(conn_name.clone(), page)
         .await
         .map_err(|error| {
             tracing::error!(protocol = "ModbusTCP", conn_name = %conn_name, error = %error, "获取协议点表失败");

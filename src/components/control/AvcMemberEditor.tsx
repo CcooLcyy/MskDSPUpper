@@ -1,3 +1,4 @@
+import type { GroupIdentity } from './PagedEndpointSelect';
 import { Alert, Button, Form, Input, InputNumber, Select, Typography } from 'antd';
 import type { FormInstance } from 'antd';
 import type { AvcMemberConfig, DcEndpoint } from '../../adapters';
@@ -12,11 +13,12 @@ type PointOption = { value: string; label: string; endpoint: DcEndpoint };
 
 /** 在成员弹窗中选择已有点位，协议点表负责工程量和读写配置。 */
 export default function AvcMemberEditor({
-  form, allocationMode, options, endpoints, loading, error, warning, submitting,
+  form, allocationMode, options, endpoints, loading, error, warning, submitting, group,
   onDirty, onSelect, onRefresh,
 }: {
   form: FormInstance<AvcMemberConfig>;
   allocationMode: ControlAllocationMode;
+  group?: GroupIdentity;
   options: PointOption[];
   endpoints: AvcMemberEndpoints;
   loading: boolean;
@@ -38,7 +40,7 @@ export default function AvcMemberEditor({
     const selected = endpoints[kind] ?? [];
     const multiple = selected.length > 1;
     return <Form.Item label={label} required>
-      <ConnectionPointSelect label={label} options={options} selected={selected}
+      <ConnectionPointSelect label={label} group={group} options={options} selected={selected}
         loading={loading} disabled={loading || Boolean(error) || submitting}
         onChange={(values) => onSelect(kind, values)} />
       {multiple && <Typography.Text type="secondary" className="agc-member-editor__note">

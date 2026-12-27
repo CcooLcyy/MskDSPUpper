@@ -42,7 +42,6 @@ const statusLabels: Record<RouteStatus, { label: string; color: string }> = {
   conflict: { label: '冲突', color: 'red' },
 };
 const routeStatuses = Object.keys(statusLabels) as RouteStatus[];
-const pageOptions = { pageSize: 10, showSizeChanger: false };
 const connectionNameOrder = new Intl.Collator('zh-CN', { numeric: true });
 const { Text } = Typography;
 
@@ -88,9 +87,10 @@ export function Iec104BatchRouteModal({
     .map((connection) => ({ label: connectionLabel(connection), value: connection.conn_id })),
   [connections, destination.conn_id, source.conn_id]);
   const normalizedSearch = connectionSearch.trim().toLowerCase();
-  const matchedOptions = connectionOptions.filter((option) => option.label.toLowerCase().includes(normalizedSearch));
-  const matchedIds = new Set(matchedOptions.map((option) => option.value));
-  const selectedOtherIds = new Set(otherIds);
+  const matchedOptions = useMemo(() => connectionOptions.filter((option) => option.label.toLowerCase().includes(normalizedSearch)),
+    [connectionOptions, normalizedSearch]);
+  const matchedIds = useMemo(() => new Set(matchedOptions.map((option) => option.value)), [matchedOptions]);
+  const selectedOtherIds = useMemo(() => new Set(otherIds), [otherIds]);
   const ioaOptions = useMemo(() => template ? [] : [...points]
     .filter((point) => validIoa(point.ioa))
     .sort((left, right) => left.ioa - right.ioa)
@@ -169,14 +169,14 @@ export function Iec104BatchRouteModal({
     }
   };
 
-  const deviceRows = devices.map(({ connection, startIoa }, index) => ({
+  const deviceRows = useMemo(() => devices.map(({ connection, startIoa }, index) => ({
     connection,
     id: connection.conn_id,
     position: index,
     startIoa,
     defaultIoa: firstIoaAvailable && validIoa(firstIoa) && validIoa(stride) ? firstIoa + index * stride : null,
     counts: countsByDevice.get(connection.conn_id),
-  }));
+  })), [countsByDevice, devices, firstIoa, firstIoaAvailable, stride]);
   const deviceColumns: ColumnsType<(typeof deviceRows)[number]> = [
     { title: '顺序', key: 'position', width: 90, render: (_, { position }) => position + 1 },
     {
@@ -327,13 +327,13 @@ export function Iec104BatchRouteModal({
       <Tabs size="small" items={[
         {
           key: 'devices', label: `设备顺序（${deviceRows.length}）`,
-          children: <Table size="small" rowKey="id" columns={deviceColumns} dataSource={deviceRows}
-            scroll={{ x: 780 }} pagination={pageOptions} />,
+          children: <Table virtual size="small" rowKey="id" columns={deviceColumns} dataSource={deviceRows}
+            scroll={{ x: 900, y: 320 }} pagination={false} />,
         },
         {
           key: 'details', label: `映射明细（${rows.length}）`,
-          children: <Table size="small" rowKey={(row) => `${row.connId}:${row.sourceTag}`}
-            columns={detailColumns} dataSource={rows} scroll={{ x: 680 }} pagination={pageOptions}
+          children: <Table virtual size="small" rowKey={(row) => `${row.connId}:${row.sourceTag}`}
+            columns={detailColumns} dataSource={rows} scroll={{ x: 820, y: 320 }} pagination={false}
             locale={{ emptyText: !tagsReady ? '等待获取设备标签' : template ? '请填写设备 IOA 步长' : '请选择 104 起始点并填写设备 IOA 步长' }} />,
         },
       ]} />

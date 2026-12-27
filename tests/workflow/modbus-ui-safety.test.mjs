@@ -23,7 +23,11 @@ test('Modbus MQTT UART defaults match the module contract', () => {
 // 验证切换连接时使用请求序号保护，旧点表响应不能覆盖当前连接。
 test('Modbus point table loading ignores stale connection responses', () => {
   assert.match(modbusSource, /pointLoadRequestRef/);
-  assert.match(modbusSource, /requestId\s*!==\s*pointLoadRequestRef\.current/);
+  assert.match(modbusSource, /usePointSource\(\{[\s\S]*?request: pointLoadRequestRef/);
+  const source = readFileSync(new URL('../../src/components/protocol/use-point-source.ts', import.meta.url), 'utf8');
+  assert.match(source, /if \(id !== request\.current \|\| !owner\?\.isCurrent\(\)\) return/);
+  assert.match(source, /pending.current !== job \|\| !owner.isCurrent\(\) \|\| base.id !== request.current/);
+  assert.match(source, /if \(canAct && owner.isCurrent\(\) && request.current === job.id\) job.action\(\)/);
 });
 
 // 验证连接和点位保存具有显式提交状态，避免重复发送配置请求。

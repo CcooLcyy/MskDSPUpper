@@ -69,7 +69,7 @@ impl<'a> Dlt645Client<'a> {
     }
 
     super::read::protocol_reads!(
-        "DLT645", dlt645_proto, Dlt645ServiceClient, 4 * 1024 * 1024
+        "DLT645", dlt645_proto, Dlt645ServiceClient, 64 * 1024 * 1024
     );
 
     pub async fn delete_link(&self, conn_name: String) -> Result<()> {
@@ -99,23 +99,32 @@ impl<'a> Dlt645Client<'a> {
         points: Vec<Point>,
         replace: bool,
         blocks: Vec<Block>,
-    ) -> Result<()> {
-        let channel = self.conn.module_channel("DLT645").await?;
-        let mut client = Dlt645ServiceClient::new(channel);
-        client
+        expected_revision: Option<String>,
+    ) -> Result<Option<String>> {
+        let read = super::read::ReadSession::open(self.conn, "DLT645").await?;
+        if let Some(expected) = expected_revision.as_deref() {
+            let page = super::read::PointPageQuery::first_row();
+            let actual = Self::read_point_table(&read, conn_name.clone(), Some(page)).await?;
+            super::read::check_revision(actual.page.as_ref().map(|p| p.revision.as_str()), expected)?;
+        }
+        let response = Dlt645ServiceClient::new(read.checked_channel()?)
+            .max_encoding_message_size(64 * 1024 * 1024)
             .upsert_point_table(UpsertPointTableRequest {
                 conn_name,
                 points,
                 replace,
                 blocks,
+                expected_revision,
             })
             .await?;
-        Ok(())
+        Ok(super::read::saved_revision(&response))
     }
 
     pub async fn append_point_table(&self, request: AppendPointTableRequest) -> Result<()> {
         let channel = self.conn.module_channel("DLT645").await?;
-        Dlt645ServiceClient::new(channel).append_point_table(request).await?;
+        Dlt645ServiceClient::new(channel)
+            .max_encoding_message_size(64 * 1024 * 1024)
+            .append_point_table(request).await?;
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState, type RefCallback } from 'react';
 import { Alert, Button, Collapse, Descriptions, Dropdown, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { DeleteOutlined, EditOutlined, EllipsisOutlined, PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -16,6 +16,8 @@ import './agc-runtime-overview.css';
 
 export interface AvcRuntimeOverviewProps {
   group: AvcGroupInfo;
+  windowMembers: AvcMemberConfig[];
+  observeMember?: RefCallback<HTMLSpanElement>;
   updates: Record<string, DcPointUpdate>;
   publishedUpdates: Record<string, DcPointUpdate>;
   observedTags: string[];
@@ -73,10 +75,11 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
   const { group, maxAgeMs, remoteEnabled, operation, publishedUpdates } = props;
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => { if (!document.hidden) setNowMs(Date.now()); }, 1000);
     return () => window.clearInterval(timer);
   }, []);
 
+  const defaultTags = useMemo(() => new Map(group.default_points.map(point => [point.kind, point.tag.trim()])), [group]);
   const config = group.config;
   if (!config) return null;
   const running = group.state === 2;
@@ -86,10 +89,10 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
   const commandSignal = config.voltage_cmd ?? config.q_total_cmd?.signal;
   const commandModeLabel = voltageMode ? '目标电压模式' : config.q_total_cmd ? '总无功模式' : '未配置命令';
   const controlModeLabel = controlModeLabels[config.control_mode] ?? controlModeLabels[0];
-  const defaultTags = new Map(group.default_points.map(point => [point.kind, point.tag.trim()]));
+
   const publishedTags = [
     ...defaultTags.values(),
-    ...config.members.filter(member => member.controllable).map(member => member.q_set?.signal?.tag.trim() ?? ''),
+    ...props.windowMembers.filter(member => member.controllable).map(member => member.q_set?.signal?.tag.trim() ?? ''),
   ];
   const runtimeUpdates = selectAgcOverviewUpdates(props.updates, publishedUpdates, publishedTags);
   const suppressedTags = new Set<string | undefined>();
@@ -108,7 +111,7 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
   const readPoint = (signal: AvcSignalSpec | null | undefined, cache = props.updates) => signal?.tag ? cache[signal.tag.trim()] : undefined;
 
   const columns: ColumnsType<AvcMemberConfig> = [
-    { title: '成员', key: 'member', fixed: 'left', width: 148, render: (_, member) => <div>
+    { title: '成员', key: 'member', fixed: 'left', width: 148, render: (_, member, index) => <div><span ref={props.observeMember} data-realtime-tag={index} />
       <Text strong>{member.member_name}</Text>
       <div className="agc-runtime-member-caption"><Text type="secondary">
         {member.controllable ? `可控 · 权重 ${resolveAgcDecimalText(member, 'weight', 'weight_decimal', '1')}` : '仅测量'}
@@ -177,6 +180,7 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
         </CapabilityGate>
       </Space>
     </div>
+    {props.windowMembers.length < config.members.length && <Text type="secondary">运行摘要包含组级点和当前成员窗口内的点。</Text>}
     <ControlRuntimeStatus updates={runtimeUpdates} tags={observedTags} maxAgeMs={maxAgeMs} offline={offline} details />
     {group.last_error && <Alert type="error" showIcon title="最近错误" description={group.last_error} />}
     {remote && <div className="agc-runtime-power-grid">
@@ -202,7 +206,7 @@ export default function AvcRuntimeOverview(props: AvcRuntimeOverviewProps) {
       />
     </CapabilityGate>
     <div className="agc-runtime-section-heading"><Text strong>成员运行</Text><Text type="secondary">{config.members.length} 个成员 · 缓存值对照</Text></div>
-    <Table<AvcMemberConfig> className="agc-runtime-members" rowKey="member_name" columns={columns} dataSource={config.members} pagination={false} size="small" scroll={{ x: 680 }} locale={{ emptyText: '暂无成员配置' }} expandable={{
+    <Table<AvcMemberConfig> virtual={config.members.length > 8} className="agc-runtime-members" rowKey="member_name" columns={columns} dataSource={config.members} pagination={false} size="small" scroll={{ x: 680, y: config.members.length > 8 ? 440 : undefined }} locale={{ emptyText: '暂无成员配置' }} expandable={{
       expandedRowRender: member => <div className="agc-runtime-point-details">
         <PointDetails label="无功量测点" signal={member.q_meas} point={readPoint(member.q_meas)} />
         {member.controllable && <>

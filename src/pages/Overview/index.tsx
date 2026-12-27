@@ -22,9 +22,12 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../../adapters';
-import type { DcConnectionInfo, DcPointValue, DcSourcePointUpdate } from '../../adapters';
+import { api, resolveApiImplementation } from '../../adapters';
+import type { DcPointValue, DcSourcePointUpdate } from '../../adapters';
 import type { DataBusThroughputSample, DataBusThroughputSnapshot } from '../../adapters';
+import { invoke } from '@tauri-apps/api/core';
+import { api as desktopApi } from '../../adapters/tauri';
+import { getRouteCount, queryConnectionPage, queryTagPage } from '../../services/data-center-pages';
 import { dashboardCounts, loadDashboardAfterRunningModules } from '../../utils/dashboard-loading';
 import { startOverviewPolling } from '../../utils/overview-polling';
 import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-events';
@@ -56,6 +59,11 @@ function formatSyncTime(timestamp: number | null) {
     minute: '2-digit',
     second: '2-digit',
   }).format(timestamp)}`;
+}
+
+function linkCount(protocol: string, fallback: () => Promise<unknown[]>) {
+  return resolveApiImplementation() === desktopApi
+    ? invoke<number>('get_protocol_link_count', { protocol }) : fallback().then(links => links.length);
 }
 
 const DEVICE_RUNTIME_MODULE = 'DeviceInfo';
@@ -248,12 +256,25 @@ const Overview: React.FC = () => {
       const result = await loadDashboardAfterRunningModules({
         getModuleInfo: api.getModuleInfo,
         getRunningModuleInfo: api.getRunningModuleInfo,
-        listIec104Links: api.iec104ListLinks,
-        listModbusLinks: api.modbusRtuListLinks,
-        listModbusTcpLinks: api.modbusTcpListLinks,
-        listDlt645Links: api.dlt645ListLinks,
-        listAgcGroups: api.agcListGroups,
-        listRoutes: () => api.dcListRoutes(0, '', 0, ''),
+        listIec104Links: () => linkCount('IEC104', api.iec104ListLinks),
+        listModbusLinks: () => linkCount('ModbusRTU', api.modbusRtuListLinks),
+        listModbusTcpLinks: () => linkCount('ModbusTCP', api.modbusTcpListLinks),
+        listDlt645Links: () => linkCount('DLT645', api.dlt645ListLinks),
+        listAgcGroups: () => api.agcListGroups(true).then(groups => groups.length),
+        listRoutes: getRouteCount,
+      }, {
+        isCurrent: () => generation === refreshGeneration.current,
+        onProgress: (snapshot, key) => {
+          setDashboardData(dashboardCounts(snapshot));
+          const runningModulesResult = snapshot.runningModules;
+          if (key !== 'runningModules' || !runningModulesResult) return;
+          if (runningModulesResult.status === 'fulfilled') {
+            setRuntimeRefreshKey(generation);
+            console.info('[系统总览] 模块地址已就绪，开始读取设备指标与吞吐量', { generation });
+          } else {
+            console.warn('[系统总览] 运行模块地址刷新失败，已暂停指标读取', runningModulesResult.reason);
+          }
+        },
       });
       const {
         modules: modulesResult,
@@ -267,15 +288,6 @@ const Overview: React.FC = () => {
       } = result;
 
       if (generation !== refreshGeneration.current) return;
-      if (runningModulesResult.status === 'fulfilled') {
-        setRuntimeRefreshKey(generation);
-        console.info('[系统总览] 模块地址已就绪，开始读取设备指标与吞吐量', { generation });
-      } else {
-        console.warn('[系统总览] 运行模块地址刷新失败，已暂停指标读取', runningModulesResult.reason);
-      }
-
-      setDashboardData(dashboardCounts(result));
-
       const failed = [
         modulesResult.status === 'rejected' ? '模块清单' : null,
         runningModulesResult.status === 'rejected' ? '运行状态' : null,
@@ -303,8 +315,9 @@ const Overview: React.FC = () => {
   }, [messageApi]);
 
   useEffect(() => {
-    void refresh();
-    return () => { refreshGeneration.current += 1; };
+    let active = true;
+    queueMicrotask(() => { if (active) void refresh(); });
+    return () => { active = false; refreshGeneration.current += 1; };
   }, [refresh]);
 
   useEffect(() => subscribeManagerRuntimeRefreshed(() => {
@@ -314,24 +327,29 @@ const Overview: React.FC = () => {
 
   useEffect(() => {
     if (runtimeRefreshKey === 0) return;
+    let deviceConnection: number | undefined;
     let failed = false;
     return startOverviewPolling({
       isCurrent: () => runtimeRefreshKey === refreshGeneration.current,
       read: async () => {
-        const connections = await api.dcListConnections();
-        const connection = connections.find(
-          (item: DcConnectionInfo) => item.module_name === DEVICE_RUNTIME_MODULE
-            && item.conn_name === DEVICE_RUNTIME_CONNECTION,
-        );
-        if (!connection) {
-          throw new Error('DeviceInfo 运行指标连接未注册');
+        if (deviceConnection === undefined) {
+          const { items: [connection], total } = await queryConnectionPage({
+            moduleName: DEVICE_RUNTIME_MODULE, connNames: [DEVICE_RUNTIME_CONNECTION], offset: 0, limit: 1,
+          });
+          if (runtimeRefreshKey !== refreshGeneration.current) throw new Error('总览读取目标已变化');
+          if (total !== 1 || connection?.module_name !== DEVICE_RUNTIME_MODULE
+            || connection.conn_name !== DEVICE_RUNTIME_CONNECTION) throw new Error('DeviceInfo 运行指标连接未注册');
+          const connTags = await queryTagPage({
+            connId: connection.conn_id, endpointTags: [...DEVICE_RUNTIME_TAGS], offset: 0, limit: DEVICE_RUNTIME_TAGS.length,
+          });
+          if (runtimeRefreshKey !== refreshGeneration.current) throw new Error('总览读取目标已变化');
+          const missingTags = DEVICE_RUNTIME_TAGS.filter(tag => !connTags.items.includes(tag));
+          if (missingTags.length) throw new Error('DeviceInfo 运行指标标签未注册：' + missingTags.join('、'));
+          deviceConnection = connection.conn_id;
         }
-        const connTags = await api.dcGetConnTags(connection.conn_id);
-        const missingTags = DEVICE_RUNTIME_TAGS.filter((tag) => !connTags.tags.includes(tag));
-        if (missingTags.length > 0) {
-          throw new Error(`DeviceInfo 运行指标标签未注册: ${missingTags.join('、')}`);
-        }
-        const updates = await api.dcGetSourceLatest(connection.conn_id, [...DEVICE_RUNTIME_TAGS]);
+        const updates = await api.dcGetSourceLatest(deviceConnection, [...DEVICE_RUNTIME_TAGS]);
+        if (updates.some(update => update.conn_id !== deviceConnection)) throw new Error('设备指标连接已变化');
+        if (!updates.length) deviceConnection = undefined;
         return {
           cpu: deviceRuntimeMetric(updates, DEVICE_RUNTIME_TAGS[0]),
           memory: deviceRuntimeMetric(updates, DEVICE_RUNTIME_TAGS[1]),
@@ -345,6 +363,7 @@ const Overview: React.FC = () => {
         setDeviceRuntime(value);
       },
       onError: (error) => {
+        deviceConnection = undefined;
         if (!failed) console.warn('[系统总览] 设备运行指标读取失败，将继续重试', error);
         failed = true;
         setDeviceRuntime({ ...emptyDeviceRuntimeState(), status: 'unavailable', error: String(error) });

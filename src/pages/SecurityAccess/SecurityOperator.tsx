@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { Alert, Button, Card, Checkbox, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Tag } from 'antd';
 import { api } from '../../adapters';
+import WindowSelect from '../../components/WindowSelect';
 import type { VerticalSecurityOperatorKind as Kind, VerticalSecurityOperatorRow as Row, VerticalSecurityOperatorResult as Result } from '../../adapters';
 import type { VerticalSecurityAccessMode, VerticalSecurityNetworkAddresses } from '../../adapters/types';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
@@ -45,6 +46,59 @@ type Draft = { result: Result | null; rows: Row[]; dirty: boolean; stale: boolea
 type DspNetworkBinding = { addresses: VerticalSecurityNetworkAddresses; fingerprint: string; target: string; sameTarget: () => boolean };
 const emptyDraft = (): Draft => ({ result: null, rows: [], dirty: false, stale: false });
 const emptyPages = (): Record<Kind, Draft> => ({ network: emptyDraft(), routes: emptyDraft(), tunnels: emptyDraft(), policies: emptyDraft() });
+const PAGE_SIZE = 10;
+const FIRST_PAGE = { offset: 0, limit: PAGE_SIZE };
+const referenceKey = (kind: Kind): NonNullable<Field['reference']> => kind === 'policies' ? 'tunnel_ids' : kind === 'tunnels' ? 'certificates' : 'interfaces';
+const identity = (value: string) => value;
+
+function createReferenceReader(values: string[]) {
+  let previous = '';
+  let found = values;
+  return async (offset: number, limit: number, search: string) => {
+    const query = search.trim().toLowerCase();
+    if (previous !== query) {
+      const matches: string[] = [];
+      if (query) {
+        for (let i = 0; i < values.length; i += 1) {
+          if (i && i % 2048 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+          if (values[i].toLowerCase().includes(query)) matches.push(values[i]);
+        }
+      }
+      previous = query;
+      found = query ? matches : values;
+    }
+    return { items: found.slice(offset, offset + limit), total: found.length };
+  };
+}
+const readers = new WeakMap<string[], ReturnType<typeof createReferenceReader>>();
+function referenceReader(values: string[]) {
+  const existing = readers.get(values);
+  if (existing) return existing;
+  const read = createReferenceReader(values);
+  readers.set(values, read);
+  return read;
+}
+
+async function completeReferences(sessionId: string, original: Result, current: () => boolean): Promise<Result> {
+  const count = original.window?.reference_count;
+  if (!count) return original;
+  if (!Number.isSafeInteger(count) || count < 0 || count > 102405) throw new Error('关联候选数量无效，请重新读取。');
+  const key = referenceKey(original.kind);
+  const values: string[] = [];
+  for (let offset = 0; offset < count;) {
+    const limit = Math.min(256, count - offset);
+    const part = await api.runVerticalSecurityOperator({ session_id: sessionId, kind: original.kind, action: 'read' },
+      { offset, limit, references: true, revision: original.revision });
+    if (!current()) throw new Error('配置会话已改变，已停止读取候选。');
+    if (part.kind !== original.kind || part.revision !== original.revision || part.window?.revision !== original.revision
+      || part.window?.offset !== offset || part.window?.total !== count || part[key].length !== limit) {
+      throw new Error('关联候选版本已变化，请重新读取。');
+    }
+    values.push(...part[key]);
+    offset += limit;
+  }
+  return { ...original, [key]: values, window: original.window && { ...original.window, reference_count: undefined } };
+}
 const cloneRows = (rows: Row[]): Row[] => rows.map(row => ({ ...row }));
 const ipv4 = (value: string): number | null => {
   if (!/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(value)) return null;
@@ -68,11 +122,12 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
   const [autoPlan, setAutoPlan] = useState<(DspNetworkBinding & { sessionId: string; certificates: string[]; certificate: string; results: Record<Kind, Result> }) | null>(null);
   const [kind, setKind] = useState<Kind>('network');
   const [drafts, setDrafts] = useState(emptyPages);
+  const [pageNumbers, setPageNumbers] = useState<Partial<Record<Kind, number>>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [readErrors, setReadErrors] = useState<Partial<Record<Kind, string>>>({});
-  const [editor, setEditor] = useState<{ index: number | null; row: Row; advanced: boolean } | null>(null);
+  const [editor, setEditor] = useState<{ index: number | null; row: Row; advanced: boolean; existingInterfaces: string[] } | null>(null);
   const [confirm, setConfirm] = useState<'read' | 'save' | null>(null);
   const mounted = useRef(false);
   const generation = useRef(0);
@@ -88,7 +143,7 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
   useEffect(() => {
     currentSession.current = sessionId;
     generation.current += 1; active.current = false;
-    setDrafts(emptyPages()); setKind('network'); setEditor(null); setConfirm(null); setAutoPlan(null);
+    setDrafts(emptyPages()); setPageNumbers({}); setKind('network'); setEditor(null); setConfirm(null); setAutoPlan(null);
     attempted.current = new Set(); setReadErrors({});
     setBusy(false); setError(null); setNotice(null); notifyBusy(false);
     return () => { generation.current += 1; notifyBusy(false); };
@@ -96,6 +151,14 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
   useEffect(() => { disabledRef.current = disabled; }, [disabled]);
   const page = pages.find(item => item.key === kind)!;
   const draft = drafts[kind];
+  const partial = !draft.dirty && draft.result?.window && draft.result.window.total > draft.rows.length ? draft.result.window : undefined;
+  const total = partial?.total ?? draft.rows.length;
+  const currentPage = partial ? Math.floor(partial.offset / PAGE_SIZE) + 1
+    : Math.max(1, Math.min(pageNumbers[kind] ?? 1, Math.ceil(total / PAGE_SIZE)));
+  const pageOffset = (currentPage - 1) * PAGE_SIZE;
+  const visibleRows = (partial ? draft.rows : draft.rows.slice(pageOffset, pageOffset + PAGE_SIZE))
+    .map((row, index) => ({ row, index: index + pageOffset }));
+  const focusRow = (index: number) => setPageNumbers(previous => ({ ...previous, [kind]: Math.floor(index / PAGE_SIZE) + 1 }));
   const blocked = busy || disabled;
   const unavailable = blocked || !draft.result || draft.stale;
   const updateRows = (rows: Row[]) => {
@@ -103,38 +166,37 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
     setDrafts(previous => ({ ...previous, [kind]: { ...previous[kind], rows, dirty: true } }));
     setNotice(null); setError(null);
   };
-  const validateResult = (result: Result, target: Kind) => {
+  const validateResult = (result: Result, target: Kind, offset = 0, limit = PAGE_SIZE) => {
     if (result.kind !== target || !result.revision || !Array.isArray(result.rows)) throw new Error('装置配置结果不完整，请重新读取。');
+    const part = result.window;
+    if (part && (part.revision !== result.revision || part.offset !== offset || !Number.isSafeInteger(part.total)
+      || part.total < offset || part.total > 102400 || result.rows.length !== Math.min(limit, part.total - offset))) {
+      throw new Error('配置版本或分页已变化，请重新读取后再操作。');
+    }
   };
   const clearReadError = (target: Kind) => setReadErrors(previous => {
     const next = { ...previous }; delete next[target]; return next;
   });
   const loadInitial = useEffectEvent(async () => {
     if (!mounted.current || active.current || disabled || !sessionId || currentSession.current !== sessionId
-      || pages.every(item => attempted.current.has(item.key))) return;
+      || attempted.current.has(kind)) return;
     const token = generation.current;
     const current = () => mounted.current && token === generation.current && currentSession.current === sessionId;
+    attempted.current.add(kind);
     active.current = true; setBusy(true); onBusyChange?.(true);
     try {
-      for (const item of pages) {
-        if (!current() || disabledRef.current) break;
-        if (attempted.current.has(item.key)) continue;
-        attempted.current.add(item.key);
-        try {
-          const result = await api.runVerticalSecurityOperator({ session_id: sessionId, action: 'read', kind: item.key });
-          if (!current()) return;
-          validateResult(result, item.key);
-          setDrafts(previous => previous[item.key].dirty ? previous : {
-            ...previous, [item.key]: { result, rows: cloneRows(result.rows), dirty: false, stale: false },
-          });
-          clearReadError(item.key);
-        } catch (reason) {
-          if (!current()) return;
-          const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '读取失败，请核实装置状态。';
-          setReadErrors(previous => ({ ...previous, [item.key]: message }));
-          setDrafts(previous => ({ ...previous, [item.key]: { ...previous[item.key], stale: true } }));
-        }
-      }
+      const result = await api.runVerticalSecurityOperator({ session_id: sessionId, action: 'read', kind }, FIRST_PAGE);
+      if (!current()) return;
+      validateResult(result, kind);
+      setDrafts(previous => previous[kind].dirty ? previous : {
+        ...previous, [kind]: { result, rows: result.rows, dirty: false, stale: false },
+      });
+      clearReadError(kind);
+    } catch (reason) {
+      if (!current()) return;
+      const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '读取失败，请核实装置状态。';
+      setReadErrors(previous => ({ ...previous, [kind]: message }));
+      setDrafts(previous => ({ ...previous, [kind]: { ...previous[kind], stale: true } }));
     } finally {
       if (current()) { active.current = false; setBusy(false); onBusyChange?.(false); }
     }
@@ -145,26 +207,80 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
     // StrictMode 的首轮清理在发包前撤销微任务；每个会话每类只自动尝试一次。
     queueMicrotask(() => { if (!cancelled) void loadInitial(); });
     return () => { cancelled = true; };
-  }, [sessionId, disabled, busy]);
+  }, [sessionId, disabled, busy, kind]);
+
+  // 浏览使用会话内快照。只有第一次编辑需要补齐同一版本的所有行，确保去重、移动和整类上传不丢行。
+  const readSnapshot = async (offset: number, edit?: (rows: Row[]) => void) => {
+    if (!draft.result?.window || (!partial && !edit) || unavailable || active.current || !mounted.current || currentSession.current !== sessionId) return;
+    const original = draft.result;
+    const part = draft.result.window;
+    const token = generation.current;
+    const current = () => mounted.current && token === generation.current && currentSession.current === sessionId;
+    active.current = true; setBusy(true); onBusyChange?.(true); setError(null);
+    const rows: Row[] = partial ? [] : draft.rows;
+    try {
+      const end = !partial ? 0 : edit ? part.total : Math.min(part.total, offset + PAGE_SIZE);
+      for (let start = offset; start < end;) {
+        const limit = Math.min(edit ? 256 : PAGE_SIZE, end - start);
+        const result = await api.runVerticalSecurityOperator({ session_id: sessionId, action: 'read', kind },
+          { offset: start, limit, revision: part.revision });
+        if (!current() || disabledRef.current) return;
+        validateResult(result, kind, start, limit);
+        if (result.window?.total !== part.total || result.revision !== original.revision || result.rows.length !== limit) {
+          throw new Error('配置版本或分页已变化，请重新读取后再操作。');
+        }
+        rows.push(...result.rows);
+        start += limit;
+      }
+      const source = edit ? await completeReferences(sessionId, original, () => current() && !disabledRef.current) : original;
+      if (!current() || disabledRef.current) return;
+      const result = { ...source, rows, window: edit ? undefined : { ...part, offset } };
+      setDrafts(previous => ({ ...previous, [kind]: { ...previous[kind], result, rows } }));
+      focusRow(edit ? pageOffset : offset);
+    } catch (reason) {
+      if (current()) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+        setDrafts(previous => ({ ...previous, [kind]: { ...previous[kind], stale: true } }));
+      }
+      return;
+    } finally {
+      if (current()) { active.current = false; setBusy(false); onBusyChange?.(false); }
+    }
+    if (current() && !disabledRef.current) edit?.(rows);
+  };
+
+  const changePage = (value: number) => {
+    if (blocked || active.current || editor || confirm || value === currentPage) return;
+    const offset = (value - 1) * PAGE_SIZE;
+    if (offset < 0 || offset >= total) return;
+    if (partial) void readSnapshot(offset);
+    else focusRow(offset);
+  };
+  const withRows = (edit: (rows: Row[]) => void) => {
+    if (unavailable || active.current || !mounted.current || currentSession.current !== sessionId) return;
+    if (partial || draft.result?.window?.reference_count) void readSnapshot(0, edit);
+    else edit(draft.rows);
+  };
   const perform = async (action: 'read' | 'save') => {
     if (!mounted.current || active.current || disabled || !sessionId || currentSession.current !== sessionId) return;
-    if (action === 'save' && (!draft.result || draft.stale || !draft.dirty)) return;
+    if (action === 'save' && (!draft.result || draft.stale || !draft.dirty || partial)) return;
     const token = generation.current;
     const current = () => mounted.current && token === generation.current && currentSession.current === sessionId;
     if (action === 'read') attempted.current.add(kind);
     active.current = true; setBusy(true); onBusyChange?.(true); setConfirm(null); setError(null); setNotice(null);
     try {
-      const result = await api.runVerticalSecurityOperator({ session_id: sessionId, action, kind, ...(action === 'save' ? { revision: draft.result!.revision, rows: cloneRows(draft.rows) } : {}) });
+      const result = await api.runVerticalSecurityOperator({ session_id: sessionId, action, kind, ...(action === 'save' ? { revision: draft.result!.revision, rows: draft.rows } : {}) }, FIRST_PAGE);
       if (!current()) return;
       validateResult(result, kind);
       if (action === 'save' && !result.verified) throw new Error(result.message || '上传结果未完成回读核对，请重新读取后核实。');
       setDrafts(previous => {
-        const next = { ...previous, [kind]: { result, rows: cloneRows(result.rows), dirty: false, stale: false } };
+        const next = { ...previous, [kind]: { result, rows: result.rows, dirty: false, stale: false } };
         // 网络和隧道变更会影响其他页引用；保留其草稿，重新读取后才能上传。
         if (action === 'save' && kind === 'network') next.routes = { ...next.routes, stale: true };
         if (action === 'save' && kind === 'tunnels') next.policies = { ...next.policies, stale: true };
         return next;
       });
+      focusRow(0);
       clearReadError(kind);
       setNotice(action === 'save' ? '配置已上传并回读核对一致；业务生效情况请结合实际通信确认。' : '已读取装置配置。');
     } catch (reason) {
@@ -235,11 +351,16 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
       for (const item of pages) {
         if (!current() || disabledRef.current) return;
         if (!sameTarget()) throw new Error('DSP 连接目标已变化，请重新点击自动配置。');
-        const result = await api.runVerticalSecurityOperator({ session_id: sessionId, action: 'read', kind: item.key });
+        const result = await api.runVerticalSecurityOperator({ session_id: sessionId, action: 'read', kind: item.key }, FIRST_PAGE);
         if (!current()) return;
         validateResult(result, item.key);
-        results[item.key] = result;
+        results[item.key] = await completeReferences(sessionId, result, () => current() && !disabledRef.current);
+        if (!current() || disabledRef.current) return;
         attempted.current.add(item.key);
+        setDrafts(previous => previous[item.key].dirty ? previous : {
+          ...previous, [item.key]: { result, rows: result.rows, dirty: false, stale: false },
+        });
+        clearReadError(item.key);
       }
       const certificates = results.tunnels.certificates;
       if (!certificates.length) throw new Error('没有可用的主站加密网关证书，请先由管理员导入证书。');
@@ -268,13 +389,14 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
       const fresh = await readDspNetwork(() => current() && !disabledRef.current);
       if (!boundTarget() || fresh.target !== autoPlan.target || fresh.fingerprint !== autoPlan.fingerprint) throw new Error('DSP 网络配置已变化，请重新点击自动配置生成预览。');
       const rows = buildAutoConfig(fresh.addresses, autoPlan.certificate);
-      setDrafts(Object.fromEntries(pages.map(item => [item.key, { result: autoPlan.results[item.key], rows: cloneRows(rows[item.key]), dirty: true, stale: false }])) as Record<Kind, Draft>);
+      setPageNumbers({});
+      setDrafts(Object.fromEntries(pages.map(item => [item.key, { result: { ...autoPlan.results[item.key], window: undefined }, rows: cloneRows(rows[item.key]), dirty: true, stale: false }])) as Record<Kind, Draft>);
       setAutoPlan(null);
       console.info('[纵密自动配置] 开始依次上传网络、路由、隧道、策略');
       await uploadAutoConfig(sessionId, rows, request => {
         uploading.kind = request.kind;
         setKind(request.kind);
-        return api.runVerticalSecurityOperator(request);
+        return api.runVerticalSecurityOperator(request, FIRST_PAGE);
       }, () => current() && !disabledRef.current && boundTarget(), (target, result) => {
         setDrafts(previous => ({ ...previous, [target]: { result, rows: cloneRows(result.rows), dirty: false, stale: false } }));
         clearReadError(target);
@@ -301,23 +423,22 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
     }
   };
   const read = () => { if (!blocked) { if (draft.dirty) setConfirm('read'); else return perform('read'); } };
-  const startEdit = (index: number | null) => {
-    if (unavailable || active.current || !mounted.current || currentSession.current !== sessionId) return;
+  const startEdit = (index: number | null) => withRows(rows => {
+    focusRow(index ?? rows.length);
     setError(null);
-    const row = index === null ? Object.fromEntries(page.fields.map(field => [field.key, field.options?.[0]?.[0] ?? ''])) : { ...draft.rows[index] };
+    const row = index === null ? Object.fromEntries(page.fields.map(field => [field.key, field.options?.[0]?.[0] ?? ''])) : { ...rows[index] };
     if (index === null && kind === 'network') Object.assign(row, { description: 'network', vlan: '0' });
     if (index === null && kind === 'routes') Object.assign(row, { interface: draft.result?.interfaces[0] ?? '', vlan: '0' });
-    if (index === null && kind === 'tunnels') Object.assign(row, { name: 'test', id: nextId(draft.rows), backup_ip: '0.0.0.0', primary_certificate: draft.result?.certificates[0] ?? '', backup_certificate: 'cert2.pem', lifetime: '10000', capacity: '5000000' });
-    if (index === null && kind === 'policies') Object.assign(row, { id: nextId(draft.rows), tunnel_id: draft.result?.tunnel_ids[0] ?? '', source_port_start: '0', source_port_end: '65535', destination_port_start: '0', destination_port_end: '65535' });
-    setEditor({ index, row, advanced: kind === 'routes' && routeAdvancedKeys.some(key => !!row[key]) });
-  };
+    if (index === null && kind === 'tunnels') Object.assign(row, { name: 'test', id: nextId(rows), backup_ip: '0.0.0.0', primary_certificate: draft.result?.certificates[0] ?? '', backup_certificate: 'cert2.pem', lifetime: '10000', capacity: '5000000' });
+    if (index === null && kind === 'policies') Object.assign(row, { id: nextId(rows), tunnel_id: draft.result?.tunnel_ids[0] ?? '', source_port_start: '0', source_port_end: '65535', destination_port_start: '0', destination_port_end: '65535' });
+    const existingInterfaces = kind === 'network' ? ['eth0', 'eth6'].filter(name => rows.some(item => item.interface === name)) : [];
+    setEditor({ index, row, existingInterfaces, advanced: kind === 'routes' && routeAdvancedKeys.some(key => !!row[key]) });
+  });
   const choices = (field: Field) => {
     const options = field.reference ? (draft.result?.[field.reference] ?? []).map(value => ({ value, label: value })) : (field.options ?? []).filter(([value]) => !(kind === 'policies' && field.key === 'direction' && value === '0' && !draft.result?.bidirectional_allowed)).map(([value, label]) => ({ value, label }));
     // 原版新增列表不含管理口；已读取的 eth0/eth6 必须继续可编辑，不能静默换口。
     if (kind === 'network' && field.key === 'interface') {
-      for (const row of draft.rows) {
-        if (['eth0', 'eth6'].includes(row.interface) && !options.some(option => option.value === row.interface)) options.push({ value: row.interface, label: `${row.interface}（已有接口）` });
-      }
+      for (const name of editor?.existingInterfaces ?? []) options.push({ value: name, label: `${name}（已有接口）` });
     }
     const existing = editor?.row[field.key];
     // 未知值显式保留展示，不能静默替换成默认枚举或另一张证书。
@@ -341,7 +462,7 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
   const certificateMissing = kind === 'tunnels' && editor?.row.mode !== '2' && !draft.result?.certificates.length;
   const tunnelMissing = kind === 'policies' && !draft.result?.tunnel_ids.length;
   const applyEdit = () => {
-    if (!editor || unavailable) return;
+    if (!editor || unavailable || partial) return;
     if (certificateMissing) { setError('没有可用的加密网关证书，请由系统管理员先导入证书，再重新读取隧道配置。'); return; }
     if (tunnelMissing) { setError('没有可用隧道，请先上传隧道配置，再重新读取策略配置。'); return; }
     for (const field of page.fields) {
@@ -358,7 +479,7 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
         const inverse = address === null ? 0 : ~address >>> 0;
         if (address === null || (field.address === 'mask' && (inverse & (inverse + 1)) !== 0)) { setError(`请填写有效的“${field.label}”${field.address === 'mask' ? '，掩码必须连续' : '，格式为 IPv4'}。`); return; }
       }
-      if (!unusedCertificate(kind, field, editor.row) && (field.options || field.reference) && !choices(field).some(option => option.value === value && !option.label.endsWith('（原值，需核实）'))) { setError(`“${field.label}”原值不在当前装置可选范围，请核实后选择。`); return; }
+      if (!unusedCertificate(kind, field, editor.row) && (field.options || field.reference) && !(field.reference ? draft.result?.[field.reference].includes(value) : choices(field).some(option => option.value === value && !option.label.endsWith('（原值，需核实）')))) { setError(`“${field.label}”原值不在当前装置可选范围，请核实后选择。`); return; }
     }
     if ((kind === 'tunnels' || kind === 'policies') && draft.rows.some((row, index) => index !== editor.index && Number(row.id) === Number(editor.row.id))) { setError(`${kind === 'tunnels' ? '隧道' : '策略'} ID 已存在，请使用未占用的 ID。`); return; }
     if (kind === 'policies') {
@@ -370,16 +491,16 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
     }
     const duplicateKeys = page.fields.map(field => field.key).filter(key => !(kind === 'routes' && key === 'name') && !(kind === 'policies' && ['id', 'description'].includes(key)));
     if (kind !== 'tunnels' && draft.rows.some((row, index) => index !== editor.index && duplicateKeys.every(key => row[key] === editor.row[key]))) { setError('存在相同的配置条件，请检查后再确认。'); return; }
-    const rows = cloneRows(draft.rows);
+    const rows = draft.rows.slice();
     if (editor.index === null) rows.push({ ...editor.row }); else rows[editor.index] = { ...editor.row };
-    updateRows(rows); setEditor(null);
+    updateRows(rows); focusRow(editor.index ?? rows.length - 1); setEditor(null);
   };
-  const move = (index: number, offset: number) => {
-    if (index + offset < 0 || index + offset >= draft.rows.length) return;
-    const rows = cloneRows(draft.rows);
+  const move = (index: number, offset: number) => withRows(source => {
+    if (index + offset < 0 || index + offset >= source.length) return;
+    const rows = source.slice();
     [rows[index], rows[index + offset]] = [rows[index + offset], rows[index]];
-    updateRows(rows);
-  };
+    updateRows(rows); focusRow(index + offset);
+  });
   return <section className="security-operator" aria-label="纵密安全操作员工作台" aria-busy={busy}>
     <Tabs activeKey={kind} onChange={value => { if (!disabled && !active.current) { setKind(value as Kind); setEditor(null); setConfirm(null); setError(null); setNotice(null); } }} items={pages.map(item => ({ key: item.key, label: item.label, disabled: blocked }))} />
     <Card className="security-operator-panel">
@@ -387,24 +508,28 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
         <Button disabled={blocked} onClick={() => void prepareAutomatic()}>自动配置</Button>
         <Button disabled={blocked} onClick={read}>读取配置</Button>
         <Button disabled={unavailable} onClick={() => startEdit(null)}>新增</Button>
-        <Button type="primary" disabled={unavailable || !draft.dirty} onClick={() => setConfirm('save')}>上传配置</Button>
+        <Button type="primary" disabled={unavailable || !draft.dirty || !!partial} onClick={() => setConfirm('save')}>上传配置</Button>
       </Space></div>
       {draft.dirty && <Tag color="warning">未上传的草稿</Tag>}
-      <Table<{ row: Row; index: number }> size="small" rowKey="index" dataSource={draft.rows.map((row, index) => ({ row, index }))} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: page.fields.length * 140 + (kind === 'policies' ? 250 : 140) }} locale={{ emptyText: draft.result ? '暂无配置' : busy ? '正在读取配置…' : readErrors[kind] ? '读取失败，请手动刷新' : '等待自动读取' }} columns={[
+      <Table<{ row: Row; index: number }> size="small" rowKey="index" dataSource={visibleRows} pagination={{ current: currentPage, total, pageSize: PAGE_SIZE, showSizeChanger: false, onChange: changePage, disabled: blocked || !!(partial && draft.stale) }} scroll={{ x: page.fields.length * 140 + (kind === 'policies' ? 250 : 140) }} locale={{ emptyText: draft.result ? '暂无配置' : busy ? '正在读取配置…' : readErrors[kind] ? '读取失败，请手动刷新' : '等待自动读取' }} columns={[
         ...page.fields.map((field, index) => ({
           title: field.label, dataIndex: ['row', field.key], width: 140, ellipsis: true,
           fixed: index === 0 ? 'left' as const : undefined,
           className: index === 0 ? 'security-operator-identity' : undefined,
           render: (value: string) => field.options?.find(([code]) => code === value)?.[1] ?? (value || '—'),
         })),
-        { title: '操作', key: 'actions', className: 'security-operator-actions', width: kind === 'policies' ? 250 : 140, fixed: 'right' as const, render: (_: unknown, entry: { row: Row; index: number }) => <Space size="small"><Button size="small" disabled={unavailable} onClick={() => startEdit(entry.index)}>编辑</Button><Popconfirm title="从草稿删除此配置？" description="上传后才会改变装置配置。" disabled={unavailable} onConfirm={() => updateRows(draft.rows.filter((_, index) => index !== entry.index))}><Button size="small" danger disabled={unavailable}>删除</Button></Popconfirm>{kind === 'policies' && <><Button size="small" disabled={unavailable || entry.index === 0} onClick={() => move(entry.index, -1)}>上移</Button><Button size="small" disabled={unavailable || entry.index === draft.rows.length - 1} onClick={() => move(entry.index, 1)}>下移</Button></>}</Space> },
+        { title: '操作', key: 'actions', className: 'security-operator-actions', width: kind === 'policies' ? 250 : 140, fixed: 'right' as const, render: (_: unknown, entry: { row: Row; index: number }) => <Space size="small"><Button size="small" disabled={unavailable} onClick={() => startEdit(entry.index)}>编辑</Button><Popconfirm title="从草稿删除此配置？" description="上传后才会改变装置配置。" disabled={unavailable} onConfirm={() => withRows(rows => updateRows(rows.filter((_, index) => index !== entry.index)))}><Button size="small" danger disabled={unavailable}>删除</Button></Popconfirm>{kind === 'policies' && <><Button size="small" disabled={unavailable || entry.index === 0} onClick={() => move(entry.index, -1)}>上移</Button><Button size="small" disabled={unavailable || entry.index === total - 1} onClick={() => move(entry.index, 1)}>下移</Button></>}</Space> },
       ]} />
     </Card>
     {autoPlan && <Modal title="自动配置纵密装置" open width={1080} okText="依次上传并重启纵密" cancelText="取消" closable={!blocked} keyboard={!blocked} mask={{ closable: !blocked }} cancelButtonProps={{ disabled: blocked }} confirmLoading={busy} onCancel={() => { if (!blocked && !active.current) setAutoPlan(null); }} onOk={() => void performAutomatic()} okButtonProps={{ disabled: blocked || !autoPlan.certificate }}>
       <Alert type="warning" showIcon title="将按网络、路由、隧道、策略顺序覆盖配置并逐页上传" description="每页仅保留下方指定记录。四页全部上传并回读一致后，自动切换系统管理员账号重启纵密装置；任何一步失败立即停止，不重启 DSP。现有未上传草稿将被替换。" />
       <p>当前 DSP：<strong>{mode === 'remote' ? deviceLabel || autoPlan.target : autoPlan.target}</strong>。配置以本次从 DSP 读取的业务地址为准。</p>
       {mode === 'remote' && <Alert type="warning" showIcon title="修改网络或路由可能中断远程管理连接及业务通信。" />}
-      <p>主站证书<Select aria-label="自动配置主站证书" disabled={blocked} style={{ minWidth: 300 }} value={autoPlan.certificate || undefined} placeholder="请选择管理员已导入的主站证书" options={autoPlan.certificates.map(value => ({ value, label: value }))} onChange={certificate => { if (!blocked && !active.current) setAutoPlan(previous => previous ? { ...previous, certificate } : null); }} /></p>
+      <div>主站证书{autoPlan.certificates.length > 64 ? <WindowSelect aria-label="自动配置主站证书" getValue={identity} getLabel={identity}
+        read={referenceReader(autoPlan.certificates)} value={autoPlan.certificate || undefined} placeholder="请选择管理员已导入的主站证书"
+        disabled={blocked} style={{ minWidth: 300 }} onChange={certificate => {
+          if (certificate && !blocked && !active.current) setAutoPlan(previous => previous ? { ...previous, certificate } : null);
+        }} /> : <Select aria-label="自动配置主站证书" disabled={blocked} style={{ minWidth: 300 }} value={autoPlan.certificate || undefined} placeholder="请选择管理员已导入的主站证书" options={autoPlan.certificates.map(value => ({ value, label: value }))} onChange={certificate => { if (!blocked && !active.current) setAutoPlan(previous => previous ? { ...previous, certificate } : null); }} />}</div>
       {autoPlan.certificate && pages.map(item => <section key={item.key}><h4>{item.label}</h4><Table<Row> size="small" pagination={false} rowKey={(_, index) => String(index)} scroll={{ x: item.fields.length * 130 }} dataSource={buildAutoConfig(autoPlan.addresses, autoPlan.certificate)[item.key]} columns={item.fields.map(field => ({ title: field.label, dataIndex: field.key, width: 130, render: (value: string) => item.key === 'tunnels' && field.key === 'backup_certificate' ? '不使用' : field.options?.find(([code]) => code === value)?.[1] ?? (value || '—') }))} /></section>)}
     </Modal>}
     {editor && <Modal title={`${editor.index === null ? '新增' : '编辑'}${page.label}`} open width={760} onCancel={() => setEditor(null)} okText="确认草稿" cancelText="取消" onOk={applyEdit} okButtonProps={{ disabled: unavailable || certificateMissing || tunnelMissing }}>
@@ -419,7 +544,13 @@ export default function SecurityOperator({ sessionId, mode = 'direct', deviceId,
       {certificateMissing && <Alert type="warning" showIcon title="没有可用的加密网关证书，请由系统管理员先导入证书，再重新读取隧道配置。" />}
       {tunnelMissing && <Alert type="warning" showIcon title="没有可用隧道，请先上传隧道配置，再重新读取策略配置。" />}
       {kind === 'tunnels' && <p>{editor.row.mode === '2' ? '明通模式无需选择主备证书。' : editor.row.backup_ip === '0.0.0.0' ? '备地址为 0.0.0.0 表示不启用备用端，无需选择备证书。' : '主备证书均需选择装置中已有的加密网关证书。'}</p>}
-      <div className="security-operator-fields">{page.fields.filter(field => kind !== 'routes' || editor.advanced || !routeAdvancedKeys.includes(field.key)).map(field => <label key={field.key}><span>{field.label}{field.optional && !(kind === 'routes' && editor.advanced) ? '（选填）' : ''}</span>{field.options || field.reference ? <Select aria-label={field.label} value={editor.row[field.key] || undefined} options={choices(field)} placeholder={unusedCertificate(kind, field, editor.row) ? '当前配置不使用' : '请选择'} disabled={unavailable || unusedCertificate(kind, field, editor.row)} onChange={value => changeField(field, value)} /> : <Input aria-label={field.label} value={editor.row[field.key] ?? ''} type={field.numeric ? 'number' : 'text'} inputMode={field.numeric ? 'numeric' : undefined} min={field.numeric?.[0]} max={field.numeric?.[1]} step={field.numeric ? 1 : undefined} placeholder={field.address === 'ip' ? '请填写实际 IPv4 地址' : field.address === 'mask' ? '例如 255.255.255.0' : field.numeric ? `${field.numeric[0]}～${field.numeric[1]}` : undefined} maxLength={kind === 'network' && field.key === 'description' ? 10 : kind === 'routes' && field.key === 'name' ? 32 : 256} disabled={unavailable} onChange={event => changeField(field, event.target.value)} />}</label>)}</div>
+      <div className="security-operator-fields">{page.fields.filter(field => kind !== 'routes' || editor.advanced || !routeAdvancedKeys.includes(field.key)).map(field => <label key={field.key}><span>{field.label}{field.optional && !(kind === 'routes' && editor.advanced) ? '（选填）' : ''}</span>{field.reference && draft.result && draft.result[field.reference].length > 64
+        ? <WindowSelect aria-label={field.label} getValue={identity} getLabel={identity}
+          value={editor.row[field.key] || undefined} read={referenceReader(draft.result[field.reference])}
+          selectedLabel={editor.row[field.key] && !draft.result[field.reference].includes(editor.row[field.key])
+            ? editor.row[field.key] + (unusedCertificate(kind, field, editor.row) ? '（未使用）' : '（原值，需核实）') : undefined}
+          disabled={unavailable || unusedCertificate(kind, field, editor.row)} onChange={value => { if (value) changeField(field, value); }} />
+        : field.options || field.reference ? <Select aria-label={field.label} value={editor.row[field.key] || undefined} options={choices(field)} placeholder={unusedCertificate(kind, field, editor.row) ? '当前配置不使用' : '请选择'} disabled={unavailable || unusedCertificate(kind, field, editor.row)} onChange={value => changeField(field, value)} /> : <Input aria-label={field.label} value={editor.row[field.key] ?? ''} type={field.numeric ? 'number' : 'text'} inputMode={field.numeric ? 'numeric' : undefined} min={field.numeric?.[0]} max={field.numeric?.[1]} step={field.numeric ? 1 : undefined} placeholder={field.address === 'ip' ? '请填写实际 IPv4 地址' : field.address === 'mask' ? '例如 255.255.255.0' : field.numeric ? `${field.numeric[0]}～${field.numeric[1]}` : undefined} maxLength={kind === 'network' && field.key === 'description' ? 10 : kind === 'routes' && field.key === 'name' ? 32 : 256} disabled={unavailable} onChange={event => changeField(field, event.target.value)} />}</label>)}</div>
       {error && <Alert type="error" showIcon title={error} />}
     </Modal>}
     {confirm && <Modal title={confirm === 'read' ? '重新读取并放弃本页草稿？' : `上传${page.label}？`} open okText={confirm === 'read' ? '放弃并读取' : '确认上传'} cancelText="取消" onCancel={() => setConfirm(null)} onOk={() => perform(confirm)} okButtonProps={{ disabled: blocked }}>

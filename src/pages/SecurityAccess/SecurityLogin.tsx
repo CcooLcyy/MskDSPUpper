@@ -73,10 +73,10 @@ function useCredentialStatus(
       if (next !== interval) {
         if (timer !== undefined) window.clearInterval(timer);
         interval = next;
-        timer = next ? window.setInterval(() => void read(), next) : undefined;
+        timer = next ? window.setInterval(() => { if (!document.hidden) void read(); }, next) : undefined;
       }
     };
-    void read();
+    queueMicrotask(() => { void read(); });
     return () => { current = false; if (timer !== undefined) window.clearInterval(timer); };
   }, [key, mode, deviceId, connectionRevision, role, sessionId, edition, paused]);
   return { status: snapshot?.key === key ? snapshot.value : null, refresh: () => setEdition(value => value + 1) };
@@ -194,29 +194,32 @@ export default function SecurityLogin({ mode, deviceId, deviceLabel, connectionR
       setSession(null); setResult(null);
       if (invalidated && expectedRebootRef.current !== id) setError('纵密连接已失效或状态无法确认，请重新登录。');
     });
-    const lockSnapshot = api.getVerticalSecurityLoginLocks().then(locks => ({ locks, sampledAt: performance.now() }));
-    void Promise.all([api.getVerticalSecurityLoginCapabilities(), api.getVerticalSecurityCertificateProfile(), checkRetainedLogin(connectionRevision), lockSnapshot]).then(([available, configured, restored, snapshot]) => {
+    queueMicrotask(() => {
       if (!current) return;
-      const now = performance.now();
-      setLoginLocks(restoreLoginLocks(snapshot.locks, snapshot.sampledAt)); setLockClock(now);
-      if (snapshot.locks.length) console.info('[纵密登录] 已恢复装置返回的账号锁定等待');
-      setCapabilities(available); setProfile(configured);
-      setClientPath(configured.client_certificate_path ?? '');
-      setTrustPath(configured.trust_certificate_path ?? '');
-      setServerName(configured.server_name || '11.22.33.44');
-      setBuiltinMode(getBuiltinCertificateMode(configured));
-      if (restored && restored.role !== 1 && restored.role !== 2) {
-        clearRetainedLogin(restored.session_id!);
-        void api.logoutVerticalSecurity(restored.session_id!).catch(() => {});
-      } else if (restored && (restored.role === 1 || restored.role === 2) && getRetainedLogin() === restored && restored.mode === mode && restored.device_id === (mode === 'remote' ? deviceId : null)) {
-        sessionRef.current = restored.session_id;
-        setSession(restored); setResult(restored);
-        setRole(restored.role);
-        console.info('[纵密会话] 返回登录页，原连接检查通过');
-      }
-      restoringRef.current = null;
-    }).catch(() => { if (current) setError('读取纵密登录能力、证书配置或锁定状态失败，请离开此页后重试。'); })
-      .finally(() => { if (current) setInitializing(false); });
+      const lockSnapshot = api.getVerticalSecurityLoginLocks().then(locks => ({ locks, sampledAt: performance.now() }));
+      void Promise.all([api.getVerticalSecurityLoginCapabilities(), api.getVerticalSecurityCertificateProfile(), checkRetainedLogin(connectionRevision), lockSnapshot]).then(([available, configured, restored, snapshot]) => {
+        if (!current) return;
+        const now = performance.now();
+        setLoginLocks(restoreLoginLocks(snapshot.locks, snapshot.sampledAt)); setLockClock(now);
+        if (snapshot.locks.length) console.info('[纵密登录] 已恢复装置返回的账号锁定等待');
+        setCapabilities(available); setProfile(configured);
+        setClientPath(configured.client_certificate_path ?? '');
+        setTrustPath(configured.trust_certificate_path ?? '');
+        setServerName(configured.server_name || '11.22.33.44');
+        setBuiltinMode(getBuiltinCertificateMode(configured));
+        if (restored && restored.role !== 1 && restored.role !== 2) {
+          clearRetainedLogin(restored.session_id!);
+          void api.logoutVerticalSecurity(restored.session_id!).catch(() => {});
+        } else if (restored && (restored.role === 1 || restored.role === 2) && getRetainedLogin() === restored && restored.mode === mode && restored.device_id === (mode === 'remote' ? deviceId : null)) {
+          sessionRef.current = restored.session_id;
+          setSession(restored); setResult(restored);
+          setRole(restored.role);
+          console.info('[纵密会话] 返回登录页，原连接检查通过');
+        }
+        restoringRef.current = null;
+      }).catch(() => { if (current) setError('读取纵密登录能力、证书配置或锁定状态失败，请离开此页后重试。'); })
+        .finally(() => { if (current) setInitializing(false); });
+    });
     return () => {
       current = false;
       unsubscribe();

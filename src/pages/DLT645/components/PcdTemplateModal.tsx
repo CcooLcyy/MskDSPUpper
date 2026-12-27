@@ -1,3 +1,4 @@
+import { usePointBodyHeight } from '../../../components/protocol/point-window';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Empty, Input, Modal, Segmented, Space, Spin, Table, Tag, Typography } from 'antd';
 import { invoke } from '@tauri-apps/api/core';
@@ -44,6 +45,7 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
   const [tab, setTab] = useState<'point' | 'block'>('point');
   const [search, setSearch] = useState('');
   const { measure, leading } = useProtocolLayout();
+  const body = usePointBodyHeight();
   const [error, setError] = useState('');
   const [loadRevision, setLoadRevision] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -210,9 +212,9 @@ export default function PcdTemplateModal({ connectionName, readOnly, applying, s
                   title: '模板说明', content: <ul>{entry.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>,
                 })}>模板说明</Button>}
               </Space>
-              <div className="mt-table-area" style={{ marginTop: 12 }}>
-                <Table<PcdPreviewRow> rowKey="key" dataSource={visible} size="small" pagination={false}
-                  scroll={{ x: 740, y: '100%' }}
+              <div ref={body.measure} className="mt-table-area" style={{ marginTop: 12 }}>
+                <Table<PcdPreviewRow> virtual rowKey="key" dataSource={visible} size="small" pagination={false}
+                  scroll={{ x: 740, y: body.height }}
                   columns={[
                     { title: 'Tag / 数据块', key: 'name', width: 132, fixed: leading, render: (_, row) => row.kind === 'point' ? row.value.point.tag : row.value.name },
                     { title: 'DI', key: 'di', render: (_, row) => row.kind === 'point' ? row.value.point.di : row.value.block.block_di },

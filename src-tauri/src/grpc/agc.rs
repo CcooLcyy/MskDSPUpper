@@ -76,6 +76,18 @@ impl<'a> AgcClient<'a> {
         )
     }
 
+    pub async fn list_group_summaries(&self) -> Result<ListGroupsResponse> {
+        let read = super::read::ReadSession::open(self.conn, "AGC").await?;
+        read.unary("ListGroups", Empty {}, |channel, mut request| async move {
+            request.metadata_mut().insert("x-msk-group-summary", tonic::metadata::MetadataValue::from_static("1"));
+            AgcServiceClient::new(channel)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .list_groups(request)
+                .await
+        })
+        .await
+    }
+
     pub async fn delete_group(&self, group_name: String) -> Result<()> {
         let channel = self.conn.module_channel("AGC").await?;
         let mut client = AgcServiceClient::new(channel);

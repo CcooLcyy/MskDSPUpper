@@ -9,6 +9,9 @@ import * as views from '../../src/components/data-bus/data-bus-view.ts';
 import * as batchRoutes from '../../src/pages/DataBus/iec104-batch-routes.ts';
 import * as routeDraft from '../../src/pages/DataBus/route-draft.ts';
 import * as tags from '../../src/pages/DataBus/tag-directory.ts';
+import * as dataCenterQueries from '../../src/services/data-center-queries.ts';
+import * as calcRouting from '../../src/utils/calc-routing.ts';
+import * as calcEditor from '../../src/pages/Calc/editor-model.ts';
 import * as pointValue from '../../src/utils/control-point-value.ts';
 import * as target from '../../src/utils/module-ops-connection.ts';
 import { formatErrorText, RUNNING_STATE } from '../../src/utils/runtime-restart.ts';
@@ -92,12 +95,50 @@ function fixture(t, page, reads, search = '', component = {}) {
     },
     ...component.modules,
   };
+  if (['DataBus', 'Calc', 'ControlOrchestrator'].includes(page)) {
+    // 只替换设备入口，窗口调度、旧设备回退和数据总线操作沿用真实代码。
+    const loadWindowModule = (path) => {
+      const file = fileURLToPath(new URL('../../src/' + path, import.meta.url));
+      const module = new Module(file);
+      module.require = name => name === 'react' ? {
+        ...hooks,
+        useSyncExternalStore(subscribe, snapshot) {
+          hooks.useEffect(() => subscribe(() => {}), [subscribe]);
+          return snapshot();
+        },
+      } : modules[name] ?? {};
+      const compiled = ts.transpileModule(readFileSync(file, 'utf8'), {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+      });
+      module._compile('const window = require("clock"); const document = { ...window, visibilityState: "visible" };\n'
+        + compiled.outputText, file);
+      return module.exports;
+    };
+    modules['../../components/use-window-pages'] = loadWindowModule('components/use-window-pages.ts');
+    modules['../../services/data-center-pages'] = {
+      ...dataCenterQueries, ...dataCenterQueries.createDataCenterQueries(api, component.pageRead ?? (async () => null)),
+    };
+    modules['../../components/window-table'] = loadWindowModule('components/window-table.ts');
+    modules['../../components/WindowSelect'] = { default: 'WindowSelect' };
+    if (page !== 'DataBus') {
+      const desktop = {};
+      modules['../adapters'] = { api, resolveApiImplementation: () => component.invoke ? desktop : api };
+      modules['../adapters/tauri'] = { api: desktop };
+      modules['@tauri-apps/api/core'] = { invoke: component.invoke };
+      modules['../utils/module-ops-connection'] = target;
+      modules['./data-center-pages'] = modules['../../services/data-center-pages'];
+      modules['../utils/calc-routing'] = modules['../../utils/calc-routing'] = calcRouting;
+      modules['./editor-model'] = calcEditor;
+      modules['../../services/config-pages'] = loadWindowModule('services/config-pages.ts');
+    }
+  }
   const loaded = new Module(filename);
   loaded.require = (name) => modules[name] ?? {};
   const { outputText } = ts.transpileModule(readFileSync(filename, 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: false, jsx: ts.JsxEmit.ReactJSX },
   });
-  loaded._compile('const window = require("clock");\n' + outputText, filename);
+  const dataBusDocument = page === 'DataBus' ? 'const document = { ...window, visibilityState: "visible" };\n' : '';
+  loaded._compile('const window = require("clock");\n' + dataBusDocument + outputText, filename);
   const walk = (node) => {
     if (Array.isArray(node)) return node.forEach(walk);
     if (!node?.props || (node.type === 'Modal' && !node.props.open)) return;
@@ -147,11 +188,13 @@ test('RTU 核对不下发，重复确认只发送一次，重试只发送所选�
   }));
   const owner = { connName: links[0].config.conn_name, isCurrent: () => true };
   const writes = [];
+  const check = Promise.withResolvers();
   const ui = fixture(t, 'ModbusRTU', {
-    getModbusRtuTemplateContext: async conn_name => ({
-      link: links.find(row => row.config.conn_name === conn_name),
-      table: { conn_name, points: [point], revision: '1' }, runtime_generation: '9',
-    }),
+    getModbusRtuTemplateContext: async conn_name => {
+      const link = links.find(row => row.config.conn_name === conn_name);
+      if (link.conn_id === 2) await check.promise;
+      return { link, table: { conn_name, points: [point], revision: '1' }, runtime_generation: '9' };
+    },
     modbusRtuWritePoint: async ({ conn_id, engineering_value }) => {
       writes.push([conn_id, engineering_value]);
       return { status: ['accepted', 'rejected', 'unknown', 'accepted'][writes.length - 1], reason: '', request_id: '' };
@@ -173,6 +216,15 @@ test('RTU 核对不下发，重复确认只发送一次，重试只发送所选�
   assert.equal(action().disabled, true);
   ui.find('Input').onChange({ target: { value: '100' } });
   ui.find('Segmented').onChange('批量设置');
+  await ui.settle();
+  const pendingTable = ui.find('Table');
+  assert.equal(pendingTable.virtual, true);
+  assert.ok(!pendingTable.loading);
+  assert.equal(pendingTable.dataSource.length, 3);
+  assert.equal(pendingTable.rowSelection.getCheckboxProps(pendingTable.dataSource[1]).disabled, true);
+  assert.equal(action().disabled, true);
+  assert.deepEqual(writes, []);
+  check.resolve();
   await ui.settle();
   const selection = ui.find('Table').rowSelection;
   assert.deepEqual(selection.selectedRowKeys, [1]);
@@ -226,6 +278,29 @@ test('大站单次读取限制并发、保持顺序及部分失败，离开页�
   assert.equal(results[0].value, 1);
   assert.equal(results[1].status, 'rejected');
   assert.equal(results.at(-1).value, 60);
+});
+
+test('数据总线运行监视仅请求当前目的缓存窗口，刷新不枚举连接或下载路由', async (t) => {
+  const requests = [];
+  const ui = fixture(t, 'DataBus', {}, 'view=monitor', {
+    pageRead: async query => {
+      requests.push(query);
+      return {
+        total: 9000, available: 9000, revision: 'a', connections,
+        updates: Array.from({ length: query.limit }, (_, i) => ({
+          src_conn_id: 1, dst_conn_id: 2, src_tag: 'A' + i, dst_tag: 'B' + i,
+        })),
+      };
+    },
+  });
+  await ui.settle();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].kind, 'monitor');
+  assert.ok(requests[0].limit > 0 && requests[0].limit < 40);
+  assert.equal(ui.find('Table').dataSource.length, requests[0].limit);
+  await ui.poll();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(ui.calls, []);
 });
 
 test('数据总线轮询等待整批结束，部分成功只展示当轮数据，全失败保留上次结果', async (t) => {
@@ -326,7 +401,23 @@ test('编排列表初读和刷新失败不能执行或删除，重读成功后�
   assert.deepEqual(ui.calls, Array(3).fill('controlOrchestratorListSequences'));
 });
 
-test('编排点名只在编辑时读取，重试保留名称，跳过已知零点名连接', async (t) => {
+test('手工执行前核对所选编排，确认后发现设备端已变化就中止下发', async t => {
+  const sequence = { sequence_name: '已确认的编排', steps: [] };
+  const ui = fixture(t, 'ControlOrchestrator', {
+    controlOrchestratorListSequences: async () => [sequence],
+    controlOrchestratorGetSequence: async () => ({ ...sequence, trigger: { ...connections[0], tag: '新触发源' } }),
+  });
+  await ui.settle();
+  ui.find('Button', '执行').onClick();
+  await ui.settle();
+  ui.find('Modal').onOk();
+  await ui.settle();
+  assert.deepEqual(ui.calls, ['controlOrchestratorListSequences', 'controlOrchestratorGetSequence']);
+  assert.equal(ui.find('Modal'), undefined);
+  assert.equal(ui.find('Button', '执行').disabled, false);
+});
+
+test('编排新建仅核对模块目录，重试保留名称，未选择连接时不读取任意点名', async (t) => {
   const methods = {
     controlOrchestratorListSequences: async () => [],
     dcListConnections: async () => { throw new Error('连接目录暂时不可用'); },
@@ -345,7 +436,71 @@ test('编排点名只在编辑时读取，重试保留名称，跳过已知零�
   await ui.settle();
   assert.equal(ui.find('Modal').okButtonProps.disabled, false);
   assert.equal(ui.find('Input').value, '保留的编排名称');
-  assert.deepEqual(ui.calls, ['controlOrchestratorListSequences', 'dcListConnections', 'dcListConnections', 'dcGetConnTags']);
+  assert.deepEqual(ui.calls, ['controlOrchestratorListSequences', 'dcListConnections', 'dcListConnections']);
+});
+
+test('编排首屏仅读取一窗，打开编辑只核对本编排使用的端点', async t => {
+  const queries = [];
+  const sequence = { sequence_name: '当前编排', steps: [{
+    source: { ...connections[0], tag: '功率' }, step_name: '设点', use_trigger_value: true, timeout_ms: 1000,
+  }] };
+  const ui = fixture(t, 'ControlOrchestrator', {}, '', {
+    async invoke(method, query) {
+      assert.equal(method, 'control_orchestrator_query_sequences');
+      queries.push(query);
+      return { items: Array.from({ length: query.limit }, (_, i) => i ? { ...sequence, sequence_name: '编排' + i } : sequence),
+        total: 4000, revision: '1' };
+    },
+    async pageRead(query) {
+      queries.push(query);
+      const common = { total: 1, available: 1, revision: '1' };
+      if (query.kind === 'tags') return { ...common, points: [{ ...connections[0], tag: '功率' }] };
+      return { ...common, connections: [connections[0]] };
+    },
+  });
+  await ui.settle();
+  assert.equal(queries.length, 1);
+  assert.ok(queries[0].limit > 0 && queries[0].limit < 25);
+  assert.equal(ui.find('Table').dataSource.length, queries[0].limit);
+  ui.find('Button', '编辑').onClick();
+  await ui.settle();
+  const tags = queries.filter(row => row.kind === 'tags');
+  assert.equal(tags.length, 1);
+  assert.deepEqual(tags[0].connIds, [connections[0].conn_id]);
+  assert.deepEqual(tags[0].endpointTags, ['功率']);
+  assert.equal(ui.calls.length, 0);
+});
+
+test('计算首屏先查一个组名，读取可见计算项及其输入输出路由，点目录和完整配置保持按需', async t => {
+  const queries = [];
+  const item = calcEditor.itemToConfig(calcEditor.defaultItem('负荷'));
+  const ui = fixture(t, 'Calc', {}, '', {
+    async invoke(method, query) {
+      assert.equal(method, 'calc_query_groups');
+      queries.push(query);
+      if (!query.groupName) return { summaries: [{ group_name: '首组', item_count: 2000 }], revision: '1', total: 500 };
+      const items = Array.from({ length: query.limit }, (_, i) => ({ ...item, item_name: '负荷' + i }));
+      return { total: 2000, revision: '1', group: {
+        config: { group_name: '首组', items }, conn_id: 19, state: 1, items: [],
+      } };
+    },
+    async pageRead(query) {
+      queries.push(query);
+      assert.equal(query.kind, 'routes');
+      return { routes: [], revision: '2', total: 0, available: 7000 };
+    },
+  });
+  await ui.settle();
+  assert.equal(queries.length, 3);
+  assert.equal(queries[0].limit, 1);
+  assert.equal(queries[1].groupName, '首组');
+  assert.ok(queries[1].limit > 0 && queries[1].limit < 25);
+  assert.equal(ui.find('Table').dataSource.length, queries[1].limit);
+  assert.deepEqual(queries[2].connIds, [19]);
+  assert.ok(queries[2].endpointTags.includes('负荷0/result'));
+  assert.ok(queries[2].endpointTags.includes('负荷0/left_input'));
+  assert.ok(!queries[2].endpointTags.includes('负荷999/result'));
+  assert.equal(ui.calls.length, 0);
 });
 
 test('计算分组和路由必须同时读完，失败保留分组草稿且重试不保存', async (t) => {
@@ -383,6 +538,27 @@ test('计算分组和路由必须同时读完，失败保留分组草稿且重�
   assert.deepEqual(ui.calls, Array(4).fill(['calcListGroups', 'dcListRoutes']).flat());
 });
 
+test('删除可见计算项前重读整组，保留未加载的其余计算项及原有顺序', async t => {
+  const items = Array.from({ length: 50 }, (_, i) => calcEditor.itemToConfig(calcEditor.defaultItem('负荷' + i)));
+  let config = { group_name: '计算组', items, trigger_mode: 1, period_ms: 1000 };
+  const current = () => ({ state: 1, conn_id: 123, config, items: [] });
+  const ui = fixture(t, 'Calc', {
+    calcListGroups: async () => [current()],
+    calcGetGroup: async () => current(),
+    calcUpsertGroup: async next => { config = next; return current(); },
+    dcListRoutes: async () => [],
+  });
+  await ui.settle();
+  const table = ui.find('Table');
+  assert.ok(table.dataSource.length < items.length);
+  const actions = table.columns.find(column => column.key === 'actions').render(null, table.dataSource[0]);
+  actions.props.children[1].props.onClick();
+  await ui.dialogs.at(-1).onOk();
+  await ui.settle();
+  assert.equal(ui.calls.filter(name => name === 'calcUpsertGroup').length, 1);
+  assert.deepEqual(config.items, items.slice(1));
+});
+
 test('计算分组停机回执丢失时只回读，界面状态过期时不能反向启动', async (t) => {
   let state = 2;
   const current = () => ({ state, config: { group_name: '计算组', items: [] } });
@@ -401,6 +577,34 @@ test('计算分组停机回执丢失时只回读，界面状态过期时不能�
   await ui.settle();
   assert.equal(ui.find('Button', '停止分组').disabled, false);
   assert.deepEqual(ui.calls.filter(name => /Stop|Start/.test(name)), ['calcStopGroup']);
+});
+
+test('跨页全部删除先确认总数，第二页版本变化中止整批且不写残表', async (t) => {
+  const routes = Array.from({ length: 540 }, (_, index) => ({
+    src: { ...connections[0], tag: 'U' + index }, dst: { ...connections[1], tag: 'A' + index },
+  }));
+  const requests = [];
+  const ui = fixture(t, 'DataBus', {}, '', {
+    pageRead: async query => {
+      if (query.kind === 'connections') return { connections: [], total: 0, available: 0, revision: 'a' };
+      assert.equal(query.kind, 'routes');
+      assert.ok(query.hideInternal);
+      requests.push(query);
+      return {
+        routes: routes.slice(query.offset, query.offset + query.limit),
+        total: routes.length, available: routes.length, revision: query.offset >= 512 ? 'b' : 'a',
+      };
+    },
+  });
+  await ui.settle();
+  assert.equal(requests.length, 1);
+  assert.ok(ui.find('RouteTable').routes.length < 40);
+  ui.find('Dropdown').menu.onClick({ key: 'delete-all' });
+  assert.match(ui.dialogs[0].content, /540/);
+  await ui.dialogs[0].onOk();
+  await ui.settle();
+  assert.ok(requests.some(query => query.offset === 512));
+  assert.equal(ui.calls.includes('dcDeleteRoutes'), false);
 });
 
 test('路由加载失败不能展示新增第一条，重试只重读路由，空列表成功后开放新增', async (t) => {
@@ -456,7 +660,7 @@ test('恢复多组路由只核对所需标签，非当前组读取失败阻止�
   ui.find('Modal').onOk();
   await ui.settle();
   assert.equal(writes.length, 0);
-  methods.dcGetConnTags = async (id) => { ids.push(id); return { conn_id: id, tags: ['功率'] }; };
+  methods.dcGetConnTags = async (id) => { ids.push(id); return { conn_id: id, tags: id === 4 ? ['功率'] : ['电压'] }; };
   ui.find('Button', '连接标签读取失败，重试').onClick();
   await ui.settle();
   assert.equal(ids.length, 5);
@@ -468,6 +672,47 @@ test('恢复多组路由只核对所需标签，非当前组读取失败阻止�
   await ui.settle();
   assert.equal(writes.length, 1);
   assert.equal(writes[0].length, 2);
+  assert.deepEqual(ids.slice(5).toSorted((a, b) => a - b), [1, 2, 3, 4]);
+});
+
+test('恢复草稿只请求用到的标签，提交前标签被移除则整批中止', async t => {
+  const reads = [];
+  const routeQueries = [];
+  let changed = false;
+  const ui = fixture(t, 'DataBus', {}, '', {
+    async pageRead(query) {
+      const data = { revision: changed ? 'b' : 'a', total: 0, available: 0 };
+      if (query.kind === 'connections') {
+        return { ...data, total: 2, available: 2, connections: connections.slice(0, 2) };
+      }
+      if (query.kind === 'routes') {
+        if (query.connIds) routeQueries.push(query);
+        return { ...data, routes: [] };
+      }
+      reads.push(query);
+      const [id] = query.connIds;
+      const points = changed && id === 2 ? [] : [{ ...connections[id - 1], tag: '电压' }];
+      return { ...data, points, total: points.length, available: 3000 };
+    },
+  });
+  const directions = [{ ...routeDraft.createRouteDirectionDraft(1, 1, 2), sourceTags: ['电压'], destinationTags: ['电压'] }];
+  ui.drafts.set('routes', { activeId: 1, directions, initial: '[]', connections });
+  await ui.settle();
+  ui.find('Button', '继续编辑路由草稿').onClick();
+  await ui.settle();
+  assert.equal(ui.find('Modal').okButtonProps.disabled, false);
+  changed = true;
+  ui.find('Modal').onOk();
+  await ui.settle();
+  assert.equal(reads.length, 4);
+  for (const read of reads) assert.deepEqual(read.endpointTags, ['电压']);
+  assert.equal(routeQueries.length, 2);
+  for (const query of routeQueries) {
+    assert.deepEqual(query.connIds, [2]);
+    assert.deepEqual(query.endpointTags, ['电压']);
+  }
+  assert.equal(ui.calls.includes('dcUpsertRoutes'), false);
+  assert.deepEqual(ui.drafts.get('routes').directions, directions);
 });
 
 for (const pending of ['无', '同组自定义映射', '其他组', '样板缺源点']) {

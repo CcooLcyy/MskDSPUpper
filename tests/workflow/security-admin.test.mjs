@@ -33,12 +33,12 @@ function fixture(overrides = {}, options = {}) {
     ...overrides,
   };
   const implementation = api.runVerticalSecurityAdmin;
-  api.runVerticalSecurityAdmin = request => {
+  api.runVerticalSecurityAdmin = (request, window) => {
     if (initialSetup && request.action === 'list_certificates') {
       calls.push(request);
       return Promise.resolve({ certificates: [{ name: 'initial.cer', certificate_type: 5 }], tunnels: [], data: null, message: '初刷成功' });
     }
-    return implementation(request);
+    return implementation(request, window);
   };
   const react = {
     useState(initial) { const id = cursor++; if (!(id in slots)) slots[id] = typeof initial === 'function' ? initial() : initial; return [slots[id], value => { slots[id] = typeof value === 'function' ? value(slots[id]) : value; }]; },
@@ -47,7 +47,7 @@ function fixture(overrides = {}, options = {}) {
     useEffect(effect, deps) { const id = cursor++; if (!slots[id] || deps.some((v, i) => v !== slots[id].deps[i])) { slots[id]?.cleanup?.(); slots[id] = { deps, effect, cleanup: effect() }; effects.add(id); } },
   };
   const element = (type, p) => ({ type, props: p ?? {} });
-  const widgets = Object.fromEntries(['Alert', 'Button', 'Card', 'Select', 'Space', 'Table', 'Tag', 'Popconfirm', 'Tabs', 'Modal', 'Segmented', 'Empty'].map(name => [name, name]));
+  const widgets = Object.fromEntries(['Alert', 'Button', 'Card', 'Select', 'Space', 'Table', 'Tag', 'Popconfirm', 'Tabs', 'Modal', 'Segmented', 'Empty', 'Pagination'].map(name => [name, name]));
   widgets.Input = { TextArea: 'TextArea' };
   const loaded = new Module(filename);
   loaded.require = name => name === 'react' ? react : name === 'react/jsx-runtime' ? { jsx: element, jsxs: element, Fragment: 'Fragment' } : name === 'antd' ? widgets : name === '../../adapters' ? { api } : name === 'fixture-timers' ? timers : name.endsWith('.css') ? {} : require(name);
@@ -216,6 +216,37 @@ test('Tauri字符串拒绝保留装置详细原因', async () => {
 
 const tunnel = { id: 7, state: 3, hot_state: 1, local_ip: '192.0.2.1', peer_ip: '192.0.2.2', encrypt_count: '9007199254740993', decrypt_count: '2', encrypt_errors: '0', decrypt_errors: '0', error_info: null, algorithm: 'SM4' };
 function switchPage(f, page) { f.nodes().find(node => node.type === 'Tabs').props.onChange(page); f.render(); }
+
+test('管理员只取当前页，切隧道页面清除选中项，图示和轮询保持同一范围', async () => {
+  const windows = [];
+  const f = fixture({ runVerticalSecurityAdmin: async (request, window) => {
+    windows.push(window);
+    const cert = request.action === 'list_certificates';
+    const rows = Array.from({ length: 23 }, (_, i) => cert
+      ? { name: 'gw' + i + '.cer', certificate_type: 5 } : { ...tunnel, id: i + 1 });
+    return { [cert ? 'certificates' : 'tunnels']: rows.slice(window.offset, window.offset + window.limit),
+      window: { offset: window.offset, total: rows.length, revision: cert ? 'cert-v1' : 'tunnel-v1' } };
+  } });
+  const table = () => f.nodes().find(node => node.type === 'Table').props;
+  await f.settle();
+  assert.equal(table().dataSource.length, 10);
+  assert.equal(table().pagination.total, 23);
+  table().pagination.onChange(3); await f.settle();
+  assert.equal(table().dataSource[0].name, 'gw20.cer');
+  assert.deepEqual(windows.at(-1), { offset: 20, limit: 10, revision: 'cert-v1' });
+  switchPage(f, 'tunnels'); await f.settle();
+  table().rowSelection.onChange([1]); f.render();
+  assert.equal(f.button('重置选中隧道').props.disabled, false);
+  table().pagination.onChange(3); await f.settle();
+  assert.equal(f.button('重置选中隧道').props.disabled, true);
+  assert.deepEqual(windows.at(-1), { offset: 20, limit: 10, revision: 'tunnel-v1' });
+  f.nodes().find(node => node.type === 'Segmented').props.onChange('diagram'); f.render();
+  assert.equal(f.nodes().filter(node => node.type === 'button').length, 3);
+  assert.equal(f.nodes().find(node => node.type === 'Pagination').props.current, 3);
+  await f.tick();
+  assert.deepEqual(windows.at(-1), { offset: 20, limit: 10 });
+  f.unmount();
+});
 
 test('进入隧道页立即查询，停留期间每秒刷新，切走停止，列表与图示共享同一数据', async () => {
   const f = await settledFixture({ runVerticalSecurityAdmin: async request => { f.calls.push(request); return { message: '已读取', certificates: [], tunnels: [tunnel] }; } });

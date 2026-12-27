@@ -12,12 +12,12 @@ export type DashboardLoadOperations<
 > = {
   getModuleInfo: () => Promise<ModuleInfo[]>;
   getRunningModuleInfo: () => Promise<RunningModuleInfo[]>;
-  listIec104Links: () => Promise<Iec104Link[]>;
-  listModbusLinks: () => Promise<ModbusLink[]>;
-  listModbusTcpLinks: () => Promise<ModbusTcpLink[]>;
-  listDlt645Links: () => Promise<Dlt645Link[]>;
-  listAgcGroups: () => Promise<AgcGroup[]>;
-  listRoutes: () => Promise<Route[]>;
+  listIec104Links: () => Promise<Iec104Link[] | number>;
+  listModbusLinks: () => Promise<ModbusLink[] | number>;
+  listModbusTcpLinks: () => Promise<ModbusTcpLink[] | number>;
+  listDlt645Links: () => Promise<Dlt645Link[] | number>;
+  listAgcGroups: () => Promise<AgcGroup[] | number>;
+  listRoutes: () => Promise<Route[] | number>;
 };
 
 export type DashboardLoadResults<
@@ -32,13 +32,15 @@ export type DashboardLoadResults<
 > = {
   modules: SettledResult<ModuleInfo[]>;
   runningModules: SettledResult<RunningModuleInfo[]>;
-  iec104Links: SettledResult<Iec104Link[]>;
-  modbusLinks: SettledResult<ModbusLink[]>;
-  modbusTcpLinks: SettledResult<ModbusTcpLink[]>;
-  dlt645Links: SettledResult<Dlt645Link[]>;
-  agcGroups: SettledResult<AgcGroup[]>;
-  routes: SettledResult<Route[]>;
+  iec104Links: SettledResult<Iec104Link[] | number>;
+  modbusLinks: SettledResult<ModbusLink[] | number>;
+  modbusTcpLinks: SettledResult<ModbusTcpLink[] | number>;
+  dlt645Links: SettledResult<Dlt645Link[] | number>;
+  agcGroups: SettledResult<AgcGroup[] | number>;
+  routes: SettledResult<Route[] | number>;
 };
+
+type DashboardSnapshot = Partial<DashboardLoadResults<unknown, unknown, unknown, unknown, unknown, unknown, unknown, unknown>>;
 
 const skippedResult = (reason: unknown): PromiseRejectedResult => ({
   status: 'rejected',
@@ -65,13 +67,29 @@ export async function loadDashboardAfterRunningModules<
     AgcGroup,
     Route
   >,
+  { isCurrent = () => true, onProgress }: {
+    isCurrent?: () => boolean;
+    onProgress?: (snapshot: DashboardSnapshot, key: keyof DashboardSnapshot) => void;
+  } = {},
 ): Promise<DashboardLoadResults<ModuleInfo, RunningModuleInfo, Iec104Link, ModbusLink, ModbusTcpLink, Dlt645Link, AgcGroup, Route>> {
-  const [runningModules] = await Promise.allSettled([
-    operations.getRunningModuleInfo(),
-  ]);
+  let snapshot: DashboardSnapshot = {};
+  const read = async <T>(key: keyof DashboardSnapshot, operation: () => Promise<T>): Promise<SettledResult<T>> => {
+    if (!isCurrent()) throw new Error('总览读取目标已变化');
+    let result: SettledResult<T>;
+    try {
+      result = { status: 'fulfilled', value: await operation() };
+    } catch (reason) {
+      result = skippedResult(reason);
+    }
+    if (!isCurrent()) throw new Error('总览读取目标已变化');
+    snapshot = { ...snapshot, [key]: result };
+    onProgress?.(snapshot, key);
+    return result;
+  };
+  const runningModules = await read('runningModules', operations.getRunningModuleInfo);
 
   if (runningModules.status === 'rejected') {
-    const [modules] = await Promise.allSettled([operations.getModuleInfo()]);
+    const modules = await read('modules', operations.getModuleInfo);
     return {
       modules,
       runningModules,
@@ -84,14 +102,14 @@ export async function loadDashboardAfterRunningModules<
     };
   }
 
-  const [modules, iec104Links, modbusLinks, modbusTcpLinks, dlt645Links, agcGroups, routes] = await Promise.allSettled([
-    operations.getModuleInfo(),
-    operations.listIec104Links(),
-    operations.listModbusLinks(),
-    operations.listModbusTcpLinks(),
-    operations.listDlt645Links(),
-    operations.listAgcGroups(),
-    operations.listRoutes(),
+  const [modules, iec104Links, modbusLinks, modbusTcpLinks, dlt645Links, agcGroups, routes] = await Promise.all([
+    read('modules', operations.getModuleInfo),
+    read('iec104Links', operations.listIec104Links),
+    read('modbusLinks', operations.listModbusLinks),
+    read('modbusTcpLinks', operations.listModbusTcpLinks),
+    read('dlt645Links', operations.listDlt645Links),
+    read('agcGroups', operations.listAgcGroups),
+    read('routes', operations.listRoutes),
   ]);
 
   return {
@@ -107,8 +125,11 @@ export async function loadDashboardAfterRunningModules<
 }
 
 // 只有整组接口都读成功才有总数，避免把某个协议的失败当作零条连接。
-export function dashboardCounts(result?: Awaited<ReturnType<typeof loadDashboardAfterRunningModules>>) {
-  const count = (item?: SettledResult<unknown[]>) => item?.status === 'fulfilled' ? item.value.length : null;
+export function dashboardCounts(result?: DashboardSnapshot) {
+  const count = (item?: SettledResult<unknown[] | number>) => {
+    if (item?.status !== 'fulfilled') return null;
+    return typeof item.value === 'number' ? item.value : item.value.length;
+  };
   const protocols = [result?.iec104Links, result?.modbusLinks, result?.modbusTcpLinks, result?.dlt645Links].map(count);
   return {
     moduleCount: count(result?.modules),

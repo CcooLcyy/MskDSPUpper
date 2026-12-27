@@ -305,7 +305,7 @@ async fn resolve_update_target_with_selection(
     if let Some(remote) = remote {
         let (endpoint, _, _) = state.platform_auth.remote_credentials()?;
         validate_remote_update_target(remote, auth, &endpoint)?;
-        let devices = remote_access::list_devices(&state.platform_auth)
+        let devices = remote_access::devices_by_id(&state.platform_auth, &remote.device_id)
             .await.map_err(|error| remote_access::update_tunnel_end(Err(error)))?;
         let device = authorized_update_device(devices, &remote.device_id)?;
         let connection = if let Some(selected) = selected {

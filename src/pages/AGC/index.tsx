@@ -1,3 +1,4 @@
+import WindowedChunks from '../../components/WindowedChunks';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -47,6 +48,7 @@ import { CONTROL_VIEW_QUERY_KEY, normalizeControlView } from '../../components/c
 import ControlGroupList from '../../components/control/ControlGroupList';
 import UnavailableLogPanel from '../../components/protocol/UnavailableLogPanel';
 import RemoteReadState from '../../components/RemoteReadState';
+import { useControlWindowRead, useMemberWindow } from '../../components/control/use-member-window';
 import useControlGroups from '../../components/control/useControlGroups';
 import { createControlRuntimePoller, readControlPair } from '../../components/control/control-group-read';
 import ResizableSplit from '../../components/layout/ResizableSplit';
@@ -106,7 +108,8 @@ import '../../components/control/control-modal.css';
 const { Text } = Typography;
 
 const AGC_MODULE_NAME = 'AGC';
-const readAgcGroups = () => api.agcListGroups();
+const readAgcGroups = () => api.agcListGroups(true);
+const readAgcDetail = (name: string) => api.agcGetGroup(name);
 
 type AllocationMode = ControlAllocationMode;
 type AgcControlMode = 1 | 2;
@@ -401,7 +404,7 @@ const findReservedGroupEndpointTags = (config: AgcGroupConfig): string[] => {
   return reserved;
 };
 
-const collectObservedTags = (group: AgcGroupInfo | null): string[] => {
+const collectObservedTags = (group: AgcGroupInfo | null, members: AgcMemberConfig[]): string[] => {
   if (!group?.config) return [];
 
   const tags = new Set<string>();
@@ -417,7 +420,7 @@ const collectObservedTags = (group: AgcGroupInfo | null): string[] => {
   collectTag(group.config.outputs?.p_total_meas?.tag);
   collectTag(group.config.outputs?.p_total_target?.tag);
   collectTag(group.config.outputs?.p_total_error?.tag);
-  group.config.members.forEach((member) => {
+  members.forEach((member) => {
     collectTag(member.communication_state?.tag);
     for (const [kind] of AGC_MEMBER_BOOLEAN_INPUTS) collectTag(member[kind]?.tag);
     collectTag(member.p_meas?.tag);
@@ -479,7 +482,7 @@ const AGC: React.FC = () => {
   const {
     groups, selectedGroupName, selectGroup, setGroups, loading, groupRevision, connectionTarget,
     refreshGroups, confirmGroupState, canOperate, assertTarget, view: groupView, readStatus,
-  } = useControlGroups(AGC_MODULE_NAME, readAgcGroups, messageApi);
+  } = useControlGroups(AGC_MODULE_NAME, readAgcGroups, messageApi, readAgcDetail);
   const [runtimePoller] = useState(createControlRuntimePoller);
   const [runtimeRevision, setRuntimeRevision] = useState<number | null>(null);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
@@ -530,10 +533,10 @@ const AGC: React.FC = () => {
   const allMappingFields = collectMappingFields({ ...watchedGroup, members: [] });
   const commandMappingFields = allMappingFields.filter((field) => field.direction === 'input');
   const mappingFields = allMappingFields.filter((field) => field.direction === 'output');
-  const memberPointOptions = mappings.options.filter((option) => !(
-    option.endpoint.module_name === AGC_MODULE_NAME
-    && option.endpoint.conn_name === String(watchedGroup?.group_name ?? '').trim()
-  ));
+  const memberOwnerName = String(watchedGroup?.group_name ?? '').trim();
+  const memberPointOptions = useMemo(() => mappings.options.filter((option) =>
+    option.endpoint.module_name !== AGC_MODULE_NAME || option.endpoint.conn_name !== memberOwnerName),
+  [mappings.options, memberOwnerName]);
   const currentView = normalizeControlView(searchParams.get(CONTROL_VIEW_QUERY_KEY));
 
   const selectedGroup = useMemo(
@@ -578,36 +581,19 @@ const AGC: React.FC = () => {
 
   const getGroupState = useCallback(async (groupName: string): Promise<number | null> => {
     const group = await api.agcGetGroup(groupName);
+    if (group.config?.group_name !== groupName) throw new Error('AGC 控制组名称已变化');
     return group.state;
   }, []);
 
-  const runSelectedGroupStopped = useCallback(
-    async (operation: () => Promise<void>, groupName: string) => {
-      if (!selectedGroupName) {
-        await operation();
-        return {
-          stoppedBeforeRun: false,
-          restartedAfterRun: false,
-          retriedAfterRunningPrecondition: false,
-          restartError: null,
-        };
-      }
+  const { windowMembers, observeMember } = useMemberWindow(selectedGroup?.config?.members, currentView === 'strategy');
+  const observedRuntimeTags = useMemo(() => currentView === 'default-points'
+    ? [...new Set(selectedGroup?.default_points.map(point => point.tag.trim()).filter(Boolean) ?? [])]
+    : collectObservedTags(selectedGroup, windowMembers), [currentView, selectedGroup, windowMembers]);
+  const runtimeRead = useControlWindowRead(connectionTarget, selectedGroup, currentView);
+  const runtimeAllocation = useMemo(() => selectedGroup?.config
+    ? allocationModeLabel(selectedGroup.config.members) : '', [selectedGroup]);
 
-      const originalGroupName = editingGroup?.group_name ?? groupName;
-      return runWithRuntimeRestart({
-        initialState: selectedGroup?.state ?? null,
-        loadState: () => { assertTarget(); return getGroupState(originalGroupName); },
-        stop: () => { assertTarget(); return api.agcStopGroup(originalGroupName); },
-        run: operation,
-        start: () => { assertTarget(); return api.agcStartGroup(groupName); },
-        restoreStart: () => { assertTarget(); return api.agcStartGroup(originalGroupName); },
-        failOnRestartError: false,
-      });
-    },
-    [assertTarget, editingGroup?.group_name, getGroupState, selectedGroup?.state, selectedGroupName],
-  );
-
-  const refreshRuntime = useCallback(async () => {
+  const refreshRuntime = useCallback(async (foreground: boolean) => {
     const device = getModuleOpsConnectionChange();
     if (device.pending || groupRevision !== device.revision) return;
     const requestId = ++runtimeRequestIdRef.current;
@@ -617,7 +603,7 @@ const AGC: React.FC = () => {
       return;
     }
 
-    const tags = collectObservedTags(selectedGroup);
+    const tags = observedRuntimeTags;
     if (tags.length === 0) {
       setRuntimeUpdates({});
       setRuntimePublishedUpdates({});
@@ -627,17 +613,22 @@ const AGC: React.FC = () => {
       return;
     }
 
-    setRuntimeLoading(true);
+    if (foreground) setRuntimeLoading(true);
     try {
       const [destinationUpdates, sourceUpdates] = await readControlPair(
-        api.dcGetLatest(selectedGroup.conn_id, tags),
-        api.dcGetSourceLatest(selectedGroup.conn_id, tags),
+        typeof api.dcReadVisiblePoints === 'function'
+          ? runtimeRead.destination(selectedGroup.conn_id, tags)
+          : api.dcGetLatest(selectedGroup.conn_id, tags),
+        typeof api.dcReadVisiblePoints === 'function'
+          ? runtimeRead.source(selectedGroup.conn_id, tags)
+          : api.dcGetSourceLatest(selectedGroup.conn_id, tags),
       );
-      const nextUpdates = mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates);
       if (requestId !== runtimeRequestIdRef.current || device !== getModuleOpsConnectionChange()) return;
       setRuntimeRevision(device.revision);
-      setRuntimeUpdates(nextUpdates);
-      setRuntimePublishedUpdates(mergeControlRuntimeUpdates([], sourceUpdates));
+      if (runtimeRead.acceptPair(destinationUpdates, sourceUpdates)) {
+        setRuntimeUpdates(mergeControlRuntimeUpdates(destinationUpdates, sourceUpdates));
+        setRuntimePublishedUpdates(mergeControlRuntimeUpdates([], sourceUpdates));
+      }
       setRuntimeError(null);
       runtimeErrorToastRef.current = null;
     } catch (e) {
@@ -654,7 +645,7 @@ const AGC: React.FC = () => {
     } finally {
       if (requestId === runtimeRequestIdRef.current) setRuntimeLoading(false);
     }
-  }, [groupRevision, messageApi, selectedGroup]);
+  }, [groupRevision, messageApi, selectedGroup, observedRuntimeTags, runtimeRead]);
 
   useLayoutEffect(() => {
     runtimeRequestIdRef.current += 1;
@@ -1146,7 +1137,7 @@ const AGC: React.FC = () => {
     let cancelled = false;
     let reading = false;
     const timer = window.setInterval(() => {
-      if (reading || connectionTarget !== getModuleOpsConnectionChange()) return;
+      if (reading || globalThis.document?.hidden || connectionTarget !== getModuleOpsConnectionChange()) return;
       reading = true;
       void api.agcGetTuningStatus(selectedGroupName).then((status) => {
         if (cancelled || connectionTarget !== getModuleOpsConnectionChange()) return;
@@ -1172,15 +1163,15 @@ const AGC: React.FC = () => {
     let cancelled = false;
     void api.agcGetTuningStatus(selectedGroupName).then((status) => {
       if (cancelled || connectionTarget !== getModuleOpsConnectionChange()) return;
+      // 这里只探测是否已有调试任务。普通运行组若触发列表刷新，会反复进入本次探测。
       setTuningStatus(status.state === 2 ? normalizeAgcTuningStatusDecimalFields(status) : null);
-      if (status.state !== 2) void refreshGroups();
     }).catch(() => {
       // 正式控制运行时，调试状态查询失败不影响控制组运行。
     });
     return () => {
       cancelled = true;
     };
-  }, [connectionTarget, groupRevision, groupTuning, refreshGroups, selectedGroup?.conn_id, selectedGroup?.state, selectedGroupName, tuningModalOpen]);
+  }, [connectionTarget, groupRevision, groupTuning, selectedGroup?.conn_id, selectedGroup?.state, selectedGroupName, tuningModalOpen]);
 
   const switchMemberEditor = (open: () => void) => {
     if (memberSubmitting || groupSubmitting) return;
@@ -1365,12 +1356,6 @@ const AGC: React.FC = () => {
     setGroupSubmitting(true);
     let submittedConfig: AgcGroupConfig | null = null;
     try {
-      if (editingGroup && draftOriginal) {
-        const latest = await api.agcGetGroup(editingGroup.group_name);
-        if (latest.conn_id !== draftOriginal.connId || controlDraftFingerprint(latest.config) !== draftOriginal.fingerprint) {
-          throw new Error('控制组已被其他操作修改，请核对当前配置后重新编辑');
-        }
-      }
       const activeMember = memberEditorOpen ? await handleMemberSubmit() : null;
       if (memberEditorOpen && !activeMember) return;
       const submittedMembers = activeMember?.members ?? membersDraft;
@@ -1439,6 +1424,19 @@ const AGC: React.FC = () => {
       ];
       const plan = mappings.plan(planFields, [], config.group_name);
       const createOnly = !editingGroup;
+      // 选择组与编辑目标可能不同。校验成员和路由后，复用实际编辑组的最新状态决定是否停启。
+      assertTarget();
+      const currentGroup = editingGroup ? await api.agcGetGroup(editingGroup.group_name) : null;
+      assertTarget();
+      const originalGroupName = editingGroup?.group_name ?? config.group_name;
+      if (editingGroup && (currentGroup?.summary_only || currentGroup?.config?.group_name !== originalGroupName)) {
+        throw new Error('控制组详情已变化，请刷新后重新编辑');
+      }
+      if (currentGroup && draftOriginal && (
+        currentGroup.conn_id !== draftOriginal.connId || controlDraftFingerprint(currentGroup.config) !== draftOriginal.fingerprint
+      )) {
+        throw new Error('控制组已被其他操作修改，请核对当前配置后重新编辑');
+      }
       let routesSubmitted = 0;
       let refreshConfirmed = false;
       const saveGroup = async () => {
@@ -1458,15 +1456,15 @@ const AGC: React.FC = () => {
         });
         routesSubmitted = result.routesSubmitted;
       };
-      const restartResult = createOnly
-        ? await runWithRuntimeRestart({
-          initialState: null,
-          stop: () => { assertTarget(); return api.agcStopGroup(config.group_name); },
-          run: saveGroup,
-          start: () => { assertTarget(); return api.agcStartGroup(config.group_name); },
-          failOnRestartError: false,
-        })
-        : await runSelectedGroupStopped(saveGroup, config.group_name);
+      const restartResult = await runWithRuntimeRestart({
+        initialState: currentGroup?.state ?? null,
+        loadState: currentGroup ? () => { assertTarget(); return getGroupState(originalGroupName); } : undefined,
+        stop: () => { assertTarget(); return api.agcStopGroup(originalGroupName); },
+        run: saveGroup,
+        start: () => { assertTarget(); return api.agcStartGroup(config.group_name); },
+        restoreStart: () => { assertTarget(); return api.agcStartGroup(originalGroupName); },
+        failOnRestartError: false,
+      });
       console.info('AGC 控制组保存应答', {
         groupName: config.group_name,
         routeCount: routesSubmitted,
@@ -1640,7 +1638,7 @@ const AGC: React.FC = () => {
       stateColor: item.state === 2 ? 'var(--dsp-success)' : item.state === 3 ? 'var(--dsp-warning)' : 'var(--dsp-muted)',
       stateTagColor: STATE_MAP[item.state]?.color ?? 'default',
       commandMode: item.config?.p_cmd ? '有功目标' : '未配置',
-      memberCount: item.config?.members.length ?? 0,
+      memberCount: item.member_count ?? item.config?.members.length ?? 0,
       defaultPointCount: item.default_points.length,
     })),
     [groups],
@@ -1688,6 +1686,7 @@ const AGC: React.FC = () => {
           {groupView.empty ? (
             <ControlEmptyState moduleName="AGC" onCreate={openCreateGroup} />
           ) : !selectedGroup?.config ? <Text type="secondary">请选择配置有效的控制组</Text> : <AgcRuntimeOverview
+            observeMember={observeMember} windowMembers={windowMembers} observedTags={observedRuntimeTags}
             key={selectedGroup.config.group_name}
             group={selectedGroup}
             updates={runtimeUpdates}
@@ -1696,7 +1695,7 @@ const AGC: React.FC = () => {
             loading={runtimeLoading}
             maxAgeMs={Math.max(30000, (selectedConfig?.calculation_execution_period_seconds || 1) * 3000, (selectedConfig?.command_control_period_seconds || 4) * 3000)}
             controlModeLabel={CONTROL_MODE_LABELS[selectedConfig?.control_mode ?? 0] ?? '事件触发（兼容）'}
-            allocationLabel={allocationModeLabel(selectedGroup.config.members)}
+            allocationLabel={runtimeAllocation}
             commandModeLabel={VALUE_MODE_LABELS[selectedConfig?.p_cmd?.mode ?? 0] ?? '未指定'}
             runtimeAction={runtimeAction}
             groupBusy={!groupView.ready || runtimeAction !== null}
@@ -1892,7 +1891,7 @@ const AGC: React.FC = () => {
               {tuningStatus.candidate_profile?.members.length ? (
                 <Space direction="vertical" size={8} style={{ width: '100%', marginTop: 16 }}>
                   <Text strong>候选控制参数</Text>
-                  {tuningStatus.candidate_profile.members.map((member) => (
+                  <WindowedChunks items={tuningStatus.candidate_profile.members} rowHeight={240} size={4}>{slice => slice.map((member) => (
                     <Descriptions key={member.member_name} title={member.member_name} size="small" column={3} bordered>
                       <Descriptions.Item label="上调 P">
                         {formatDecimalDisplay(resolveAgcDecimalText(member, 'up_p_gain', 'up_p_gain_decimal'))}
@@ -1922,7 +1921,7 @@ const AGC: React.FC = () => {
                         {formatDecimalDisplay(resolveAgcDecimalText(member, 'max_ramp_kw_per_s', 'max_ramp_kw_per_s_decimal'))}
                       </Descriptions.Item>
                     </Descriptions>
-                  ))}
+                  ))}</WindowedChunks>
                 </Space>
               ) : null}
             </div>
@@ -2177,7 +2176,8 @@ const AGC: React.FC = () => {
                 disabled={groupSubmitting || mappings.loading || !!mappings.error} onClick={openCreateMember}>添加成员</Button>
             </div>
             {membersDraft.length === 0 && <Text type="secondary">暂无成员，请添加</Text>}
-            {membersDraft.map((member, index) => {
+            <WindowedChunks items={membersDraft} rowHeight={210} size={5}>{(slice, offset) => slice.map((member, position) => {
+              const index = offset + position;
               const communication = mappings.getEndpoints({ label: '', tag: member.communication_state?.tag ?? '', direction: 'input' });
               const measurement = mappings.getEndpoints({ label: '', tag: member.p_meas?.tag ?? '', direction: 'input' });
               const setpoint = mappings.getEndpoints({ label: '', tag: member.p_set?.signal?.tag ?? '', direction: 'output' });
@@ -2219,7 +2219,7 @@ const AGC: React.FC = () => {
                 })}
                 {member.controllable ? bindings('设定点', setpoint) : <div className="agc-group-member__point control-group-member__point"><Text type="secondary">设定点</Text><Text type="secondary">仅测量</Text></div>}
               </article>;
-            })}
+            })}</WindowedChunks>
           </div>
               ) },
               { key: 'report', label: '数据上送', forceRender: true, children: (
@@ -2284,6 +2284,7 @@ const AGC: React.FC = () => {
         <AgcMemberEditor
           key={editingMemberIndex ?? 'new'}
           form={memberForm} allocationMode={allocationMode}
+          group={mappings.paged ? { moduleName: AGC_MODULE_NAME, groupName: String(watchedGroup?.group_name ?? '').trim() } : undefined}
           options={memberPointOptions} endpoints={memberEndpoints}
           loading={mappings.loading} error={mappings.error} warning={mappings.warning}
           submitting={memberSubmitting || groupSubmitting}

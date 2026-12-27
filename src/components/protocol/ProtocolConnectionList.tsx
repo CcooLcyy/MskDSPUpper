@@ -1,3 +1,4 @@
+import WindowedChunks from '../WindowedChunks';
 import React from 'react';
 import { Button, Card, List, Popconfirm, Space, Tooltip, Typography } from 'antd';
 import { CopyOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -88,8 +89,8 @@ function ProtocolConnectionList<T extends ProtocolConnectionListItemBase>({
       )}
     >
       <div className="protocol-connection-list-scroll" style={{ flex: '1 1 auto', minHeight: 0, minWidth: 0, overflowY: 'auto', padding: '0 8px' }}>
-        <List
-          dataSource={links}
+        <WindowedChunks items={links} rowHeight={82}>{slice => <List
+          dataSource={slice}
           locale={{ emptyText }}
           renderItem={(item) => {
             const connName = getConnName(item);
@@ -185,7 +186,7 @@ function ProtocolConnectionList<T extends ProtocolConnectionListItemBase>({
               </List.Item>
             );
           }}
-        />
+        />}</WindowedChunks>
       </div>
       <div style={{ padding: '8px' }}>
         <Button type="primary" block icon={<PlusOutlined />} onClick={onCreate} disabled={actionsDisabled}>

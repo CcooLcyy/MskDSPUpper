@@ -8,7 +8,8 @@ use crate::grpc::data_center::{
 };
 use crate::proto::data_center_proto::{
     point_value, ConnectionInfo, GetLatestRequest, GetSourceLatestRequest, ListRoutesRequest,
-    PointUpdate, SourcePointUpdate, ThroughputSnapshot,
+    query_page_request::Kind as PageKind, PointUpdate, QueryPageRequest, QueryPageResponse,
+    SourcePointUpdate, ThroughputSnapshot,
 };
 use crate::state::AppState;
 
@@ -251,6 +252,138 @@ impl RouteDto {
 }
 
 // ── Tauri Commands ──
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PageQuery {
+    kind: String,
+    offset: u32,
+    limit: u32,
+    conn_ids: Vec<u32>,
+    module_name: String,
+    search: String,
+    hide_internal: bool,
+    search_owner: bool,
+    src_conn_id: u32,
+    src_tag: String,
+    dst_conn_id: u32,
+    dst_tag: String,
+    either_conn_id: u32,
+    endpoint_tags: Vec<String>,
+    conn_names: Vec<String>,
+}
+
+impl PageQuery {
+    fn into_request(self) -> Result<QueryPageRequest, String> {
+        let kind = match self.kind.as_str() {
+            "connections" => PageKind::Connections,
+            "modules" => PageKind::Modules,
+            "tags" => PageKind::Tags,
+            "routes" => PageKind::Routes,
+            "monitor" => PageKind::Monitor,
+            _ => return Err("数据总线查询类别无效".into()),
+        };
+        if self.limit > 512 || self.conn_ids.contains(&0) {
+            return Err("数据总线窗口长度或连接编号无效".into());
+        }
+        Ok(QueryPageRequest {
+            kind: kind as i32,
+            offset: self.offset,
+            limit: self.limit,
+            conn_ids: self.conn_ids,
+            module_name: self.module_name,
+            search: self.search,
+            hide_internal: self.hide_internal,
+            search_owner: self.search_owner,
+            src_conn_id: self.src_conn_id,
+            src_tag: self.src_tag,
+            dst_conn_id: self.dst_conn_id,
+            dst_tag: self.dst_tag,
+            either_conn_id: self.either_conn_id,
+            endpoint_tags: self.endpoint_tags,
+            conn_names: self.conn_names,
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct DataCenterPageDto {
+    total: u32,
+    available: u32,
+    revision: String,
+    connections: Vec<ConnectionInfoDto>,
+    points: Vec<EndpointDto>,
+    routes: Vec<RouteDto>,
+    updates: Vec<PointUpdateDto>,
+}
+
+fn page_endpoint(endpoint: crate::proto::data_center_proto::Endpoint) -> Result<EndpointDto, String> {
+    if endpoint.tag.is_empty() || endpoint.module_name.is_empty() || endpoint.conn_name.is_empty() {
+        return Err("数据总线分页端点缺少稳定身份".into());
+    }
+    Ok(EndpointDto {
+        conn_id: (endpoint.conn_id != 0).then_some(endpoint.conn_id),
+        module_name: endpoint.module_name,
+        conn_name: endpoint.conn_name,
+        tag: endpoint.tag,
+    })
+}
+
+impl DataCenterPageDto {
+    fn decode(request: &QueryPageRequest, page: QueryPageResponse) -> Result<Self, String> {
+        let count = match request.kind() {
+            PageKind::Connections | PageKind::Modules => page.connections.len(),
+            PageKind::Tags => page.points.len(),
+            PageKind::Routes => page.routes.len(),
+            PageKind::Monitor => page.updates.len(),
+            _ => return Err("数据总线响应类别无效".into()),
+        };
+        if page.revision.is_empty() || page.total > page.available
+            || count != page.total.saturating_sub(request.offset).min(request.limit) as usize
+        {
+            return Err("数据总线分页长度、总数或版本不一致，请刷新".into());
+        }
+        let owners = request.conn_ids.iter().copied().collect::<std::collections::HashSet<_>>();
+        if page.points.iter().any(|point| {
+            point.conn_id == 0 || (!owners.is_empty() && !owners.contains(&point.conn_id))
+        }) {
+            return Err("数据总线返回的点位与所选连接不符".into());
+        }
+        let routes = page.routes.into_iter().map(|route| {
+            Ok(RouteDto {
+                src: page_endpoint(route.src.ok_or("分页路由缺少源端")?)?,
+                dst: page_endpoint(route.dst.ok_or("分页路由缺少目的端")?)?,
+            })
+        }).collect::<Result<_, String>>()?;
+        Ok(Self {
+            total: page.total,
+            available: page.available,
+            revision: page.revision,
+            connections: page.connections.into_iter().map(Into::into).collect(),
+            points: page.points.into_iter().map(page_endpoint).collect::<Result<_, _>>()?,
+            routes,
+            updates: page.updates.into_iter().map(Into::into).collect(),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn dc_query_page(
+    state: State<'_, AppState>,
+    query: PageQuery,
+) -> Result<Option<DataCenterPageDto>, String> {
+    let request = query.into_request()?;
+    let page = DataCenterClient::new(&state.conn_manager)
+        .query_page(request.clone())
+        .await
+        .map_err(|error| {
+            tracing::warn!(kind = request.kind, offset = request.offset, error = %error, "数据总线分页读取失败");
+            error.to_string()
+        })?;
+    tracing::debug!(kind = request.kind, offset = request.offset, limit = request.limit,
+        legacy = page.is_none(), "数据总线分页查询完成");
+    page.map(|response| DataCenterPageDto::decode(&request, response)).transpose()
+}
 
 #[tauri::command]
 pub async fn dc_list_connections(
@@ -498,6 +631,49 @@ pub async fn dc_get_throughput_snapshot(
 #[cfg(test)]
 mod connection_tests {
     use super::*;
+
+    // 不能把页长不足、空版本或跨连接的响应交给编辑器拼成完整配置。
+    #[test]
+    fn checks_page_identity_and_length() {
+        use crate::proto::data_center_proto::{Endpoint, QueryPageResponse};
+        let request: PageQuery = serde_json::from_value(serde_json::json!({
+            "kind": "tags", "connIds": [17], "offset": 25, "limit": 10, "searchOwner": true
+        })).unwrap();
+        let request = request.into_request().unwrap();
+        assert!(request.search_owner);
+        let mut page = QueryPageResponse {
+            revision: "3/2".into(), total: 26, available: 50, ..Default::default()
+        };
+        assert!(DataCenterPageDto::decode(&request, page.clone()).is_err());
+        page.points.push(Endpoint {
+            conn_id: 4, tag: "电压".into(), module_name: "ModbusRTU".into(),
+            conn_name: "逆变器".into(),
+        });
+        assert!(DataCenterPageDto::decode(&request, page.clone()).is_err());
+        page.points[0].conn_id = 17;
+        let dto = DataCenterPageDto::decode(&request, page.clone()).unwrap();
+        assert_eq!(dto.points[0].conn_id, Some(17));
+        assert_eq!(dto.points[0].conn_name, "逆变器");
+        page.revision.clear();
+        assert!(DataCenterPageDto::decode(&request, page).is_err());
+    }
+
+    // 单独统计路由时不允许返回整张表，也拒绝未识别的请求类型。
+    #[test]
+    fn count_query_cannot_return_rows() {
+        use crate::proto::data_center_proto::{QueryPageResponse, Route};
+        let parse = |kind| serde_json::from_value::<PageQuery>(serde_json::json!({
+            "kind": kind, "offset": 0, "limit": 0
+        })).unwrap().into_request();
+        assert!(parse("other").is_err());
+        let request = parse("routes").unwrap();
+        let mut response = QueryPageResponse {
+            revision: "9".into(), total: 1300, available: 1300, ..Default::default()
+        };
+        assert_eq!(DataCenterPageDto::decode(&request, response.clone()).unwrap().total, 1300);
+        response.routes.push(Route::default());
+        assert!(DataCenterPageDto::decode(&request, response).is_err());
+    }
 
     // 标签数量未知时省略字段，显式零仍可与旧设备的未知数区分。
     #[test]

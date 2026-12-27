@@ -14,6 +14,9 @@ import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import { normalizeProtocolView, PROTOCOL_VIEW_QUERY_KEY } from '../../components/protocol/protocol-view';
 import { useProtocolRealtime } from '../../components/protocol/protocol-realtime';
 import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
+import type { PointPageQuery } from '../../adapters/types';
+import { checkPointTable } from '../../components/protocol/point-page';
+import { usePointSource } from '../../components/protocol/use-point-source';
 import RemoteReadState from '../../components/RemoteReadState';
 import { usePointTableOwner, usePointTableRead, usePointTableState } from '../../components/protocol/point-table-owner';
 import { useVisiblePointRows } from '../../components/protocol/visible-point-rows';
@@ -118,6 +121,8 @@ interface LinkFormValues {
 
 const readLinkChanges = (cursor: string) => api.modbusTcpListLinkChanges(cursor);
 
+const getPointTable = (connName: string, page?: PointPageQuery) => api.modbusTcpGetPointTable(connName, page);
+
 const ModbusTCP: React.FC = () => {
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
@@ -147,29 +152,30 @@ const ModbusTCP: React.FC = () => {
   const pointTableOwner = usePointTableOwner(selectedConn, selectedLink?.conn_id, linkGeneration, pointLoadRequestRef);
   const [pointModalOpen, setPointModalOpen] = usePointTableState(pointTableOwner, false);
   const [points, setPoints] = usePointTableState<ModbusPoint[]>(pointTableOwner, []);
-  const readPoints = useCallback(async (connName: string, requestId: number) => {
-    const table = await api.modbusTcpGetPointTable(connName);
-    if (requestId !== pointLoadRequestRef.current) return;
-    if (table.conn_name !== connName) throw new Error('下位机返回的点表连接不匹配');
-    setPoints(table.points.map(normalizeModbusPointEngineeringFields));
-  }, [setPoints]);
+  const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY));
+  const pointSource = usePointSource({
+    canAct: currentView === 'config' && linksReady && !writing,
+    owner: pointTableOwner, request: pointLoadRequestRef, get: getPointTable,
+    normalize: normalizeModbusPointEngineeringFields, setPoints,
+  });
+  const { readPoints, writeGuard } = pointSource;
+  const pointCount = pointSource.page?.point_count ?? points.length;
   const { loadPoints, pointsLoading, pointTableReady, pointTableError } = usePointTableRead(
     pointTableOwner, pointLoadRequestRef, markPointTableFailure, readPoints, '加载 ModbusTCP 点表失败',
   );
-  const pointWriteBlocked = !linksReady || !pointTableReady;
+  const pointWriteBlocked = !linksReady || !pointTableReady || pointSource.preparing;
   const [templateModalOpen, setTemplateModalOpen] = usePointTableState(pointTableOwner, false);
   const [templateContext, setTemplateContext] = usePointTableState<ModbusTemplateContext<ModbusTcpLinkInfo> | null>(pointTableOwner, null);
-  const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY));
-  const { observeTag, realtimeTags, realtimeSession } = useVisiblePointRows(
+  const { observeTag, setRealtimeOrder, realtimeTags, realtimeSession } = useVisiblePointRows(
     currentView === 'config' && !writing && pointTableReady ? pointTableOwner : null,
   );
   const {
     realtimeByTag,
-    realtimeRevisionByTag,
+    cells: realtimeCells,
     loading: realtimeLoading,
     error: realtimeError,
     retry: retryRealtime,
-  } = useProtocolRealtime(selectedLink?.conn_id ?? null, realtimeTags, 'source', realtimeSession);
+  } = useProtocolRealtime(selectedLink?.conn_id ?? null, realtimeTags, 'source', realtimeSession, true);
 
   const pointFunction = Form.useWatch('function', pointForm);
   const pointTag = Form.useWatch('tag', pointForm);
@@ -192,7 +198,7 @@ const ModbusTCP: React.FC = () => {
   const pointTagDuplicate = pointTagTrimmed.length > 0 && points.some(
     (point, index) => index !== editingPointIndex && point.tag.trim() === pointTagTrimmed,
   );
-  const actionsDisabled = !linksReady || pointsLoading
+  const actionsDisabled = !linksReady || pointsLoading || pointSource.preparing
     || pointSubmitting
     || linkSubmitting
     || runtimeAction !== null
@@ -264,7 +270,7 @@ const ModbusTCP: React.FC = () => {
     const initialState = await getLinkState(selectedConn);
     const originallyRunning = initialState === 2;
     const result = await runSelectedLinkStopped(
-      () => api.modbusTcpUpsertPointTable(selectedConn, nextPoints, true, metadata),
+      () => api.modbusTcpUpsertPointTable(selectedConn, nextPoints, true, metadata, writeGuard()),
       { initialState, restartAfterRun: originallyRunning && restartAfterRun && nextPoints.length > 0 },
     );
 
@@ -278,7 +284,7 @@ const ModbusTCP: React.FC = () => {
       }
     }
     return result;
-  }, [getLinkState, messageApi, runSelectedLinkStopped, selectedConn]);
+  }, [getLinkState, messageApi, runSelectedLinkStopped, selectedConn, writeGuard]);
 
   const openCreateLink = useCallback(() => {
     setEditingLink(null);
@@ -446,6 +452,7 @@ const ModbusTCP: React.FC = () => {
       try {
         const sourceContext = await api.getModbusTcpTemplateContext(sourceConnName);
         const table = sourceContext.table;
+        checkPointTable(table, sourceConnName, true);
         if (table.points.length > 0 || table.template_bindings_json) {
           if (table.template_bindings_json) {
             const destination = await api.getModbusTcpTemplateContext(nextConnName);
@@ -664,8 +671,10 @@ const ModbusTCP: React.FC = () => {
           setPointModalOpen(false);
           return;
         }
+        pointSource.adopt(current.table);
+      } else {
+        setPoints(nextPoints);
       }
-      setPoints(nextPoints);
       setPointModalOpen(false);
       messageApi.success(editingPointIndex === null ? '点位已添加' : '点位已更新');
       if (result.restartError) {
@@ -677,7 +686,7 @@ const ModbusTCP: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPointModalOpen, pointWriteBlocked, setPoints, pointTableOwner, editingPointIndex, messageApi, pointDraft.stale, pointForm, points, refreshLinks, savePointTablePreservingRuntime, selectedConn, submitPointDraft]);
+  }, [setPointModalOpen, pointWriteBlocked, setPoints, pointTableOwner, pointSource, editingPointIndex, messageApi, pointDraft.stale, pointForm, points, refreshLinks, savePointTablePreservingRuntime, selectedConn, submitPointDraft]);
 
   const handleDeletePoint = useCallback(async (index: number) => {
     if (!selectedConn || pointSubmitting) {
@@ -705,7 +714,7 @@ const ModbusTCP: React.FC = () => {
       if (!pointTableOwner?.isCurrent() || context.link.conn_id !== pointTableOwner.connId) return;
       if (!context.link.config) throw Error('连接配置不存在');
       setTemplateContext(context);
-      setPoints(context.table.points);
+      pointSource.adopt(context.table);
       setTemplateModalOpen(true);
     } catch (error) { messageApi.error(`读取设备点表失败：${String(error)}`); }
     finally { setPointSubmitting(false); }
@@ -731,9 +740,9 @@ const ModbusTCP: React.FC = () => {
         const current = await api.getModbusTcpTemplateContext(selectedConn);
         currentTarget = current.runtime_generation === context.runtime_generation && !!pointTableOwner?.isCurrent()
           && current.link.conn_id === pointTableOwner.connId;
-      } catch { /* 目标已断开或切换时保留新页面。 */ }
+        if (currentTarget) pointSource.adopt(current.table);
+      } catch { currentTarget = false; }
       if (currentTarget) {
-        setPoints(saved.points);
         await refreshLinks({ silent: true });
         messageApi.success('平台点表及模板来源已保存');
       } else { messageApi.success('原下位机的点表及模板来源已保存，当前设备页面未刷新'); }
@@ -761,11 +770,13 @@ const ModbusTCP: React.FC = () => {
     }
   }, [setPoints, messageApi, pointSubmitting, refreshLinks, savePointTablePreservingRuntime, selectedConn]);
 
+  const needsPointTable = currentView === 'config';
   useEffect(() => {
+    if (!needsPointTable) return;
     if (selectedConn && pointTableOwner) {
       void loadPoints(selectedConn);
     }
-  }, [selectedConn, pointTableOwner, loadPoints]);
+  }, [selectedConn, pointTableOwner, loadPoints, needsPointTable]);
 
   const listReadError = !linksReady && (
     <RemoteReadState label="Modbus TCP 连接列表" compact loading={loading} error={refreshError}
@@ -922,10 +933,10 @@ const ModbusTCP: React.FC = () => {
                 label="地址基准"
                 tooltip={PARAMETER_HELP.modbus.addressBase}
                 name="address_base"
-                extra={editingLink && points.length > 0 ? '已有点位时不能直接切换地址基准。' : undefined}
+                extra={editingLink && pointCount > 0 ? '已有点位时不能直接切换地址基准。' : undefined}
                 rules={[{ required: true, message: '请选择地址基准' }]}
               >
-                <Select disabled={Boolean(editingLink && points.length > 0)} options={ADDRESS_BASE_OPTIONS} />
+                <Select disabled={Boolean(editingLink && pointCount > 0)} options={ADDRESS_BASE_OPTIONS} />
               </Form.Item>
             </Col>
           </Row>
@@ -1194,7 +1205,7 @@ const ModbusTCP: React.FC = () => {
             <div className="modbus-connection-shell">
               <ConnectionConfig
                 link={selectedLink}
-                pointCount={pointTableReady ? points.length : null}
+                pointCount={pointTableReady ? pointCount : null}
                 pointsLoading={pointsLoading}
                 busy={actionsDisabled}
                 runtimeAction={runtimeAction}
@@ -1207,16 +1218,24 @@ const ModbusTCP: React.FC = () => {
 
           <ProtocolReadBoundary
             label="Modbus TCP 点表" loading={pointsLoading || (!!selectedConn && !pointTableOwner)} error={pointTableError}
-            hasData={points.length > 0}
+            hasData={pointCount > 0}
             onRetry={selectedConn && linksReady && !writing ? () => void loadPoints(selectedConn) : undefined}
           >
+            {(pointSource.preparing || pointSource.error) && (
+              <RemoteReadState label="完整点表" compact loading={pointSource.preparing}
+                error={pointSource.error} onRetry={selectedConn ? () => void loadPoints(selectedConn) : undefined} />
+            )}
             <PointTable
               key={selectedConn ?? 'no-connection'}
               points={points}
               selectedConn={selectedConn}
               observeTag={observeTag}
-              realtimeByTag={realtimeByTag}
-              realtimeRevisionByTag={realtimeRevisionByTag}
+              setRealtimeOrder={setRealtimeOrder}
+              readPage={pointSource.read}
+              reloadPage={selectedConn && linksReady && !writing ? () => void loadPoints(selectedConn) : undefined}
+              runComplete={pointSource.run}
+              pointCount={pointCount}
+              realtimeCells={realtimeCells}
               realtimeLoading={realtimeLoading}
               pointsLoading={pointsLoading}
               readConfirmed={!pointWriteBlocked}

@@ -35,7 +35,7 @@ const ControlRuntimeStatus = ({
   const status = offline ? 'offline' : summary.state;
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => { if (!document.hidden) setNowMs(Date.now()); }, 1000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -83,7 +83,8 @@ const ControlRuntimeStatus = ({
       }}>{expanded ? '收起点值明细' : '查看点值明细'}</Button>}
     </Space>
     {details && expanded && <Table
-      aria-label="运行点值明细" size="small" rowKey="tag" pagination={false} scroll={{ x: 720 }}
+      aria-label="运行点值明细" virtual={tags.length > 16} size="small" rowKey="tag" pagination={false}
+      scroll={{ x: 720, y: tags.length > 16 ? 320 : undefined }}
       dataSource={describeControlRuntimePoints(updates, tags, nowMs, ageLimit)}
       columns={[
         { title: '点位', dataIndex: 'tag', fixed: 'left', width: 156, render: (tag: string) => <span style={{ overflowWrap: 'anywhere' }}>{tag}</span> },

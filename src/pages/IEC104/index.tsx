@@ -1,3 +1,5 @@
+import { selectPointRange } from './point-selection';
+import WindowedChunks from '../../components/WindowedChunks';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -43,10 +45,17 @@ import {
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useSearchParams } from 'react-router-dom';
+import RealtimeCell from '../../components/protocol/RealtimeCell';
+import { checkPointTable, comparePointTags, pointKey, pointTag as decodePointTag } from '../../components/protocol/point-page';
+import { isEmptyRow, pointRowKey, usePointWindow, useWindowColumns } from '../../components/protocol/point-window';
 import Iec104PointTable from './PointTable';
 import { pointTableWidth, useProtocolLayout } from '../../components/protocol/use-protocol-layout';
+import type { PointPageQuery } from '../../adapters/types';
+import { usePointSource, useCompleteAction } from '../../components/protocol/use-point-source';
 import RemoteReadState from '../../components/RemoteReadState';
 import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
+import WindowSelect from '../../components/WindowSelect';
+import { collectDataCenterPages, queryConnectionPage, queryPointPage } from '../../services/data-center-pages';
 import { readDataCenterConnections } from '../../utils/data-center-reads';
 import { usePointTableOwner, usePointTableRead, usePointTableState } from '../../components/protocol/point-table-owner';
 import { useVisiblePointRows } from '../../components/protocol/visible-point-rows';
@@ -337,6 +346,9 @@ const buildDataBusConnectionOptions = (connections: DcConnectionInfo[]): DataBus
     }))
     .sort((left, right) => left.label.localeCompare(right.label, 'zh-CN'));
 
+const readImportConnections = (offset: number, limit: number, search: string) =>
+  queryConnectionPage({ offset, limit, search });
+
 const normalizeImportedTagPart = (value: string) =>
   value
     .trim()
@@ -620,6 +632,13 @@ const isSimulationSupported = (config: Iec104LinkConfig | null | undefined): boo
 
 const readLinkChanges = (cursor: string) => api.iec104ListLinkChanges(cursor);
 
+const getPointTable = (connName: string, page?: PointPageQuery) => api.iec104GetPointTable(connName, page);
+const normalizePoint = (point: Iec104Point) => normalizeIec104PointEngineeringFields(
+  normalizeIec104FixedValueFields(normalizeRemoteControlFields(point)),
+);
+
+const iec104RowKey = (point: Iec104Point) => pointRowKey(point, row => row.tag);
+
 const IEC104: React.FC = () => {
   const { can, switching } = useAppMode();
   const online = can('runtime.read');
@@ -633,6 +652,7 @@ const IEC104: React.FC = () => {
   const [pointTypeFilter, setPointTypeFilter] = useState<number>();
   const [ioaCategoryFilter, setIoaCategoryFilter] = useState<IoaCategoryFilterKey>();
   const [pointSearch, setPointSearch] = useState('');
+  const [pointSort, setPointSort] = useState<'ascend' | 'descend' | undefined>('ascend');
   const [pointTableView, setPointTableView] = useState<'config' | 'runtime'>('config');
   const { measure: measureWorkspace, leading, compact, trailing } = useProtocolLayout();
   const importLayout = useProtocolLayout();
@@ -779,6 +799,7 @@ const IEC104: React.FC = () => {
   const [pointModalOpen, setPointModalOpen] = usePointTableState(pointTableOwner, false);
   const [points, setPoints] = usePointTableState<Iec104Point[]>(pointTableOwner, []);
   const [importPointModalOpen, setImportPointModalOpen] = usePointTableState(pointTableOwner, false);
+  const [importPaged, setImportPaged] = usePointTableState(pointTableOwner, false);
   const [dataBusConnectionOptions, setDataBusConnectionOptions] = usePointTableState<DataBusConnectionOption[]>(pointTableOwner, []);
   const [dataBusEndpointOptions, setDataBusEndpointOptions] = usePointTableState<DataBusEndpointOption[]>(pointTableOwner, []);
   const [dataBusEndpointLoading, setDataBusEndpointLoading] = usePointTableState(pointTableOwner, false);
@@ -789,43 +810,59 @@ const IEC104: React.FC = () => {
   const [simulationSnapshot, setSimulationSnapshot] = usePointTableState<Iec104SimulationSnapshot | null>(pointTableOwner, null);
   const [snapshotError, setSnapshotError] = usePointTableState<string | null>(pointTableOwner, null);
   const [snapshotLoading, setSnapshotLoading] = usePointTableState(pointTableOwner, false);
-  const snapshotRequest = useRef<number | null>(null);
-  const readSimulation = useCallback(async (connName: string, requestId: number) => {
-    if (!selectedSlaveStation || !pointTableOwner?.isCurrent() || snapshotRequest.current === requestId) return;
-    snapshotRequest.current = requestId;
+  const snapshotRequest = useRef(0);
+  const snapshotQueue = useRef<Promise<void> | null>(null);
+  const completeSimulation = useRef<typeof pointTableOwner>(null);
+  const readSimulation = useCallback((connName: string, tags?: string[]) => {
+    if (!selectedSlaveStation || !pointTableOwner?.isCurrent() || (tags && !tags.length)) return;
+    if (tags && completeSimulation.current === pointTableOwner) return;
+    const sequence = ++snapshotRequest.current;
+    const current = () => pointTableOwner.isCurrent() && sequence === snapshotRequest.current;
     setSnapshotLoading(true);
-    try {
-      const snapshot = await api.iec104GetSimulationSnapshot(connName);
-      if (requestId !== pointLoadRequestRef.current) return;
-      if (snapshot.conn_name !== connName) throw new Error('下位机返回的模拟值连接不匹配');
-      setSimulationSnapshot(snapshot);
-      setSnapshotError(null);
-    } catch (error) {
-      if (requestId === pointLoadRequestRef.current) setSnapshotError(formatErrorText(error) || '模拟值读取失败');
-    } finally {
-      if (snapshotRequest.current === requestId) {
-        snapshotRequest.current = null;
-        setSnapshotLoading(false);
+    const previous = snapshotQueue.current;
+    snapshotQueue.current = (async () => {
+      await previous;
+      if (!current()) return;
+      try {
+        const snapshot = await api.iec104GetSimulationSnapshot(connName, tags);
+        if (!current()) return;
+        if (snapshot.conn_name !== connName) throw new Error('下位机返回的模拟值连接不匹配');
+        if (!tags || snapshot.total === undefined) completeSimulation.current = pointTableOwner;
+        setSimulationSnapshot(snapshot);
+        setSnapshotError(null);
+      } catch (error) {
+        if (current()) setSnapshotError(formatErrorText(error) || '模拟值读取失败');
+      } finally {
+        if (current()) setSnapshotLoading(false);
       }
-    }
+    })();
   }, [pointTableOwner, selectedSlaveStation, setSimulationSnapshot, setSnapshotLoading, setSnapshotError]);
-  const readPoints = useCallback(async (connName: string, requestId: number) => {
-    const table = await api.iec104GetPointTable(connName);
-    if (requestId !== pointLoadRequestRef.current) return;
-    if (table.conn_name !== connName) throw new Error('下位机返回的点表连接不匹配');
-    setPoints(table.points.map((point) => normalizeIec104PointEngineeringFields(
-      normalizeIec104FixedValueFields(normalizeRemoteControlFields(point)),
-    )));
-    // 主站没有模拟值。子站快照失败独立提示，不把已成功读取的点表误判为失败。
-    void readSimulation(connName, requestId);
-  }, [readSimulation, setPoints]);
+  const replacePoints = useCallback((rows: Iec104Point[]) => {
+    if (!pointTableOwner?.isCurrent()) return;
+    // 换表后模拟值可能被移除或重建。迟到的旧快照也不能再被这一版点表采用。
+    snapshotRequest.current++;
+    completeSimulation.current = null;
+    setSimulationSnapshot(null);
+    setSnapshotError(null);
+    setSnapshotLoading(false);
+    setPoints(rows);
+  }, [pointTableOwner, setPoints, setSimulationSnapshot, setSnapshotError, setSnapshotLoading]);
+  const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY), true);
+  const pointSource = usePointSource({
+    canAct: currentView === 'config' && linksReady && !writing,
+    owner: pointTableOwner, request: pointLoadRequestRef, get: getPointTable,
+    normalize: normalizePoint, setPoints: replacePoints,
+    defaultSort: 'ascend',
+  });
+  const { readPoints, writeGuard } = pointSource;
+  const pointCount = pointSource.page?.point_count ?? points.length;
   const { loadPoints, pointsLoading, pointTableRead } = usePointTableRead(
     pointTableOwner, pointLoadRequestRef, markPointTableFailure, readPoints, '加载 IEC104 点表失败',
   );
   const activePointTableRead = pointTableRead?.connName === selectedConn ? pointTableRead : null;
   const pointTableReady = activePointTableRead !== null && activePointTableRead.error === null;
   const pointTableError = activePointTableRead?.error;
-  const pointWriteBlocked = !linksReady || !pointTableReady;
+  const pointWriteBlocked = !linksReady || !pointTableReady || pointSource.preparing;
   const importReadBlocked = pointWriteBlocked || dataBusEndpointLoading || !!dataBusEndpointError;
   const simulationReadBlocked = pointWriteBlocked || snapshotLoading || !!snapshotError;
   const soeReplayEnabled = selectedLink?.config?.soe_replay_enabled === true;
@@ -838,7 +875,6 @@ const IEC104: React.FC = () => {
   const pointSoeAvailable = canUseIec104Soe({
     ioa: pointIoa, point_type: pointType, business_type: pointBusinessType,
   }, selectedSlaveStation);
-  const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY), true);
   const showLocalEndpointFields = linkRole !== ROLE_CLIENT;
   const showRemotePortField = linkRole !== ROLE_SERVER;
   const localEndpointIpSpan = 9;
@@ -851,12 +887,12 @@ const IEC104: React.FC = () => {
   const realtimeConnId = currentView === 'config' && pointTableView === 'runtime'
     ? selectedLink?.conn_id ?? null
     : null;
-  const { observeTag, realtimeTags, realtimeSession } = useVisiblePointRows(
+  const { observeTag, setRealtimeOrder, realtimeTags, realtimeSession } = useVisiblePointRows(
     pointTableReady && !writing && realtimeConnId !== null ? pointTableOwner : null,
   );
   const {
     realtimeByTag,
-    realtimeRevisionByTag,
+    cells: realtimeCells,
     loading: realtimeLoading,
     error: realtimeError,
     retry: retryRealtime,
@@ -865,6 +901,7 @@ const IEC104: React.FC = () => {
     realtimeTags,
     realtimeQueryMode,
     realtimeSession,
+    true,
   );
   useEffect(() => {
     if (selectedConn) {
@@ -874,6 +911,18 @@ const IEC104: React.FC = () => {
       });
     }
   }, [selectedConn, realtimeConnId]);
+  // 已模拟的点无需查询 DataCenter，但仍要跟踪其可见范围。
+  const simulationRows = useVisiblePointRows(
+    selectedSlaveStation && pointTableReady && !writing && realtimeConnId !== null && !simulationModalOpen
+      ? pointTableOwner : null,
+  );
+  const { observeTag: observeSimulation, setRealtimeOrder: setSimulationOrder, realtimeTags: simulationTags } = simulationRows;
+  useLayoutEffect(() => {
+    if (!selectedConn || !selectedSlaveStation || !pointTableReady || writing) return;
+    if (simulationModalOpen) readSimulation(selectedConn);
+    else if (realtimeConnId !== null) readSimulation(selectedConn, simulationTags);
+  }, [selectedConn, selectedSlaveStation, pointTableReady, writing, simulationModalOpen, readSimulation,
+    realtimeConnId, simulationTags]);
   const activeSimulationSnapshot = selectedSlaveStation && simulationSnapshot?.conn_name === selectedConn
     ? simulationSnapshot
     : null;
@@ -890,7 +939,7 @@ const IEC104: React.FC = () => {
       pointCount: simulationUpdatesByTag.size,
     });
   }, [selectedConn, simulationUpdatesByTag]);
-  const visiblePoints = useMemo(
+  const filteredPoints = useMemo(
     () => {
       const normalizedSearch = pointSearch.trim().toLocaleLowerCase();
       return points.filter((point) => (
@@ -906,6 +955,20 @@ const IEC104: React.FC = () => {
     },
     [ioaCategoryFilter, pointSearch, pointTypeFilter, points],
   );
+  const sortedPoints = useMemo(() => pointSort
+    ? [...filteredPoints].sort((a, b) => (a.ioa - b.ioa) * (pointSort === 'ascend' ? 1 : -1))
+    : [...filteredPoints].sort(comparePointTags), [filteredPoints, pointSort]);
+  const pointWindow = usePointWindow(pointSource.read, sortedPoints, {
+    search: pointSearch.trim(), point_type: pointTypeFilter, ioa_category: ioaCategoryFilter, sort: pointSort,
+  }, currentView === 'config');
+  const visiblePoints = pointWindow.rows;
+  useLayoutEffect(() => {
+    if (pointTableView !== 'runtime') return;
+    const loaded = pointWindow.loaded;
+    setSimulationOrder?.(loaded.map(point => point.tag));
+    setRealtimeOrder?.(loaded.filter(point => !simulationUpdatesByTag.has(point.tag)
+      || (selectedSlaveStation && point.fixed_value_enabled === true)).map(point => point.tag));
+  }, [pointWindow.loaded, setRealtimeOrder, setSimulationOrder, simulationUpdatesByTag, selectedSlaveStation, pointTableView]);
   const hasPointFilters = Boolean(pointSearch.trim() || pointTypeFilter !== undefined || ioaCategoryFilter !== undefined);
   const pointFilterCount = Number(Boolean(pointSearch.trim()))
     + Number(pointTypeFilter !== undefined)
@@ -925,6 +988,7 @@ const IEC104: React.FC = () => {
     }
   }, [clearPointFilters, selectedConn, setPointDeleteConfirmMode]);
   const connectionActionsDisabled = simulationLoading
+    || pointSource.preparing
     || !linksReady
     || linkMutation !== null
     || manualSimulationConn !== null
@@ -937,15 +1001,15 @@ const IEC104: React.FC = () => {
     || batchPointModalOpen
     || importPointModalOpen
     || ioaAdjustModalOpen;
-  const actionsDisabled = connectionActionsDisabled || pointsLoading || snapshotLoading;
+  const actionsDisabled = connectionActionsDisabled || pointsLoading;
   const pointActionsDisabled = actionsDisabled || !pointTableReady;
-  const pointDeleteDisabled = points.length === 0 || pointActionsDisabled;
+  const pointDeleteDisabled = pointCount === 0 || pointActionsDisabled;
   const showPointSelectionActions = pointTableView === 'config' && selectedPointTags.length > 0;
   const hiddenSelectedPointCount = useMemo(() => {
-    if (selectedPointTags.length === 0 || !hasPointFilters) return 0;
+    if (!pointSource.complete || selectedPointTags.length === 0 || !hasPointFilters) return 0;
     const visibleTags = new Set(visiblePoints.map((point) => point.tag));
     return selectedPointTags.filter((tag) => !visibleTags.has(tag)).length;
-  }, [hasPointFilters, selectedPointTags, visiblePoints]);
+  }, [pointSource.complete, hasPointFilters, selectedPointTags, visiblePoints]);
   const selectedPointDeleteDisabled = pointDeleteDisabled
     || pointTableView !== 'config'
     || selectedPointTags.length === 0;
@@ -994,6 +1058,15 @@ const IEC104: React.FC = () => {
         })),
     [dataBusEndpointOptions, importSourceConnId],
   );
+  const readImportEndpoints = useCallback(async (offset: number, limit: number, search: string) => {
+    const page = await queryPointPage({ offset, limit, search, connIds: importSourceConnId ? [Number(importSourceConnId)] : [] });
+    return {
+      ...page,
+      items: page.items.map(item => ({
+        ...item, value: item.connId + ':' + item.tag, label: item.moduleName + '/' + item.connName + ' : ' + item.tag,
+      })),
+    };
+  }, [importSourceConnId]);
   const importRoutesTriggerCommands = isMasterStationConfig(selectedLink?.config);
   const importStationRole = isSlaveStationConfig(selectedLink?.config) ? 'slave' : 'master';
   const hasRemoteControlImportDrafts = importPointDrafts.some((draft) =>
@@ -1236,7 +1309,16 @@ const IEC104: React.FC = () => {
     const isCurrent = () => owner.isCurrent() && endpointRequest.current === request;
     setDataBusEndpointLoading(true);
     try {
-      const connections = await api.dcListConnections();
+      const probe = await queryConnectionPage({ offset: 0, limit: 1 });
+      if (!isCurrent()) return;
+      const connections = probe.legacySnapshot;
+      setImportPaged(!connections);
+      if (!connections) {
+        setDataBusConnectionOptions([]);
+        setDataBusEndpointOptions([]);
+        setDataBusEndpointError(null);
+        return;
+      }
       const results = await readDataCenterConnections(connections, async (connection) => {
         const connTags = await api.dcGetConnTags(connection.conn_id);
         if (connTags.conn_id !== connection.conn_id) throw new Error('返回的标签与来源连接不匹配');
@@ -1266,18 +1348,27 @@ const IEC104: React.FC = () => {
         setDataBusEndpointLoading(false);
       }
     }
-  }, [pointTableOwner, setDataBusConnectionOptions, setDataBusEndpointOptions, setDataBusEndpointError, setDataBusEndpointLoading]);
+  }, [pointTableOwner, setImportPaged, setDataBusConnectionOptions, setDataBusEndpointOptions, setDataBusEndpointError, setDataBusEndpointLoading]);
 
+  const needsPointTable = currentView === 'config' || currentView === 'soe';
   useEffect(() => {
     setManualSimulationConn(null);
+    if (!needsPointTable) return;
     if (selectedConn && pointTableOwner) {
       void loadPoints(selectedConn);
     }
-  }, [selectedConn, pointTableOwner, loadPoints]);
+  }, [selectedConn, pointTableOwner, loadPoints, needsPointTable]);
 
   useEffect(() => {
-    setSelectedPointTags((current) => current.filter((tag) => points.some((point) => point.tag === tag)));
-  }, [points]);
+    if (!pointSource.complete) return;
+    const valid = new Set(points.map(point => point.tag));
+    setSelectedPointTags(current => current.filter(tag => valid.has(tag)));
+  }, [points, pointSource.complete]);
+
+  useEffect(() => {
+    setSelectedPointTags([]);
+    completeSimulation.current = null;
+  }, [pointTableOwner]);
 
   useEffect(() => {
     if (pointType === 2) {
@@ -1481,10 +1572,11 @@ const IEC104: React.FC = () => {
         await api.iec104UpsertLink(config, createOnly);
         if (editingLink && !isSlaveStationConfig(config)) {
           const table = await api.iec104GetPointTable(config.conn_name);
+          checkPointTable(table, config.conn_name, true);
           if (table.points.some((point) => point.fixed_value_enabled)) {
             const nextPoints = table.points.map((point) => normalizeIec104FixedValueFields(point, false));
-            await api.iec104UpsertPointTable(config.conn_name, nextPoints, true);
-            if (pointTableOwner?.connName === config.conn_name) setPoints(nextPoints);
+            await api.iec104UpsertPointTable(config.conn_name, nextPoints, true, { expectedRevision: table.page?.revision });
+            if (pointTableOwner?.connName === config.conn_name) await loadPoints(config.conn_name);
             console.info('IEC104 连接改为非从站后已解除逐点固定值，保留原数值及倍率偏移', {
               connName: config.conn_name,
             });
@@ -1543,7 +1635,7 @@ const IEC104: React.FC = () => {
     } finally {
       setLinkSubmitting(false);
     }
-  }, [linksReady, switching, editingTargetChanged, setPoints, pointTableOwner, editingLink, editingLinkInfo, online, linkForm, linkFormDraft, linkSubmitting, messageApi, refreshLinks, runSelectedLinkStopped]);
+  }, [linksReady, switching, editingTargetChanged, loadPoints, pointTableOwner, editingLink, editingLinkInfo, online, linkForm, linkFormDraft, linkSubmitting, messageApi, refreshLinks, runSelectedLinkStopped]);
 
   const handleDeleteLink = useCallback(
     async (connName: string) => {
@@ -1615,6 +1707,7 @@ const IEC104: React.FC = () => {
         let pointCopyError: unknown = null;
         try {
           const pointTable = await api.iec104GetPointTable(sourceConnName);
+          checkPointTable(pointTable, sourceConnName, true);
           if (pointTable.points.length > 0) {
             await api.iec104UpsertPointTable(
               nextConnName,
@@ -1772,9 +1865,8 @@ const IEC104: React.FC = () => {
 
     setPointSubmitting(true);
     try {
-      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true));
-      setPoints(newPoints);
-      setSimulationSnapshot(null);
+      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true, writeGuard()));
+      replacePoints(newPoints);
       if (batchPointDraft.read(batchPointDraftKey) === submittedDraft) batchPointDraft.clear(batchPointDraftKey);
       setBatchPointModalOpen(false);
       console.info('IEC104 批量添加点位完成', {
@@ -1799,7 +1891,7 @@ const IEC104: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [pointWriteBlocked, setPoints, setSimulationSnapshot, batchPointCategory, batchPointDraft, batchPointDraftKey, batchPointDraftSession, batchPointResult, batchPointStartIoa, batchPointStep, messageApi, pointSubmitting, points, runSelectedLinkStopped, selectedConn]);
+  }, [pointWriteBlocked, writeGuard, replacePoints, batchPointCategory, batchPointDraft, batchPointDraftKey, batchPointDraftSession, batchPointResult, batchPointStartIoa, batchPointStep, messageApi, pointSubmitting, points, runSelectedLinkStopped, selectedConn]);
 
   const openImportPointModal = useCallback(() => {
     setImportSourceConnId(undefined);
@@ -1894,8 +1986,9 @@ const IEC104: React.FC = () => {
       messageApi.info('请先在点表中勾选需要调整 IOA 的点位');
       return;
     }
+    const pointsByTag = new Map(points.map(point => [point.tag, point]));
     const selected = selectedPointTags
-      .map((tag) => points.find((point) => point.tag === tag))
+      .map((tag) => pointsByTag.get(tag))
       .filter((point): point is Iec104Point => Boolean(point));
     if (selected.length === 0) return;
     const selectedKeys = new Set(selected.map((point) => point.tag));
@@ -1941,7 +2034,8 @@ const IEC104: React.FC = () => {
       messageApi.info('请先在点表中勾选需要批量编辑的点位');
       return;
     }
-    const selected = points.filter((point) => selectedPointTags.includes(point.tag));
+    const selectedTags = new Set(selectedPointTags);
+    const selected = points.filter((point) => selectedTags.has(point.tag));
     if (selected.length === 0) {
       messageApi.info('当前勾选的点位已不存在，请重新选择');
       setSelectedPointTags([]);
@@ -1993,9 +2087,8 @@ const IEC104: React.FC = () => {
     const submittedDraft = batchEditDraft.read(batchEditDraftKey);
     setPointSubmitting(true);
     try {
-      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true));
-      setPoints(newPoints);
-      setSimulationSnapshot(null);
+      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true, writeGuard()));
+      replacePoints(newPoints);
       if (batchEditDraft.read(batchEditDraftKey) === submittedDraft) batchEditDraft.clear(batchEditDraftKey);
       setBatchEditModalOpen(false);
       setSelectedPointTags([]);
@@ -2017,7 +2110,7 @@ const IEC104: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [pointWriteBlocked, setPoints, setSimulationSnapshot, batchEditConflict, batchEditDraft, batchEditDraftKey, batchEditDraftSession, batchEditHasChanges, batchEditPatch, batchEditPlan, messageApi, pointSubmitting, runSelectedLinkStopped, selectedConn]);
+  }, [pointWriteBlocked, writeGuard, replacePoints, batchEditConflict, batchEditDraft, batchEditDraftKey, batchEditDraftSession, batchEditHasChanges, batchEditPatch, batchEditPlan, messageApi, pointSubmitting, runSelectedLinkStopped, selectedConn]);
 
   const reorderIoaAdjustDrafts = useCallback((fromKey: string, toKey: string) => {
     if (fromKey === toKey) return;
@@ -2113,8 +2206,8 @@ const IEC104: React.FC = () => {
     }));
     setPointSubmitting(true);
     try {
-      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true));
-      setPoints(newPoints);
+      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true, writeGuard()));
+      replacePoints(newPoints);
       if (ioaDraft.read(ioaDraftKey) === submittedDraft) ioaDraft.clear(ioaDraftKey);
       setIoaAdjustModalOpen(false);
       setSelectedPointTags([]);
@@ -2129,7 +2222,7 @@ const IEC104: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [pointWriteBlocked, setPoints, ioaAdjustDrafts, ioaAdjustValidation, ioaDraft, ioaDraftConflict, ioaDraftKey, ioaDraftSession, messageApi, pointSubmitting, points, runSelectedLinkStopped, selectedConn]);
+  }, [pointWriteBlocked, writeGuard, replacePoints, ioaAdjustDrafts, ioaAdjustValidation, ioaDraft, ioaDraftConflict, ioaDraftKey, ioaDraftSession, messageApi, pointSubmitting, points, runSelectedLinkStopped, selectedConn]);
 
   const handlePointIoaCategoryChange = useCallback(
     (nextCategory: IoaCategoryKey) => {
@@ -2212,7 +2305,7 @@ const IEC104: React.FC = () => {
       } else {
         newPoints = [...points, newPoint];
       }
-      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true));
+      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true, writeGuard()));
       messageApi.success(editingPointIndex !== null ? '点位已更新' : '点位已添加');
       console.info('IEC104 已保存逐点固定上报值配置，保留原倍率与偏移', {
         connName: selectedConn, tag: newPoint.tag, ioa: newPoint.ioa,
@@ -2225,7 +2318,7 @@ const IEC104: React.FC = () => {
       }
       finishDraft();
       setPointModalOpen(false);
-      setPoints(newPoints);
+      replacePoints(newPoints);
     } catch (e) {
       if (e && typeof e === 'object' && 'errorFields' in e) {
         return;
@@ -2234,7 +2327,7 @@ const IEC104: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPointModalOpen, pointWriteBlocked, setPoints, selectedConn, pointForm, pointFormDraft, pointFixedValueAvailable, soeReplayEnabled, savedPointSoeEnabled,
+  }, [setPointModalOpen, pointWriteBlocked, writeGuard, replacePoints, selectedConn, pointForm, pointFormDraft, pointFixedValueAvailable, soeReplayEnabled, savedPointSoeEnabled,
     editingPointIndex, points, messageApi, pointSubmitting, runSelectedLinkStopped]);
 
   const openCopyPoint = useCallback((index: number) => {
@@ -2287,29 +2380,29 @@ const IEC104: React.FC = () => {
       setPointSubmitting(true);
       try {
         const newPoints = points.filter((_p, i) => i !== index);
-        const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true));
+        const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true, writeGuard()));
         messageApi.success('点位已删除');
         if (restartResult.restartError) {
           messageApi.warning(`点表已保存，但重新启动失败: ${formatErrorText(restartResult.restartError)}`);
         } else if (restartResult.stoppedBeforeRun) {
           messageApi.success('点表已保存并重新启动链路');
         }
-        setPoints(newPoints);
+        replacePoints(newPoints);
       } catch (e) {
         messageApi.error(`删除失败: ${e}`);
       } finally {
         setPointSubmitting(false);
       }
     },
-    [setPoints, selectedConn, points, messageApi, pointSubmitting, runSelectedLinkStopped],
+    [writeGuard, replacePoints, selectedConn, points, messageApi, pointSubmitting, runSelectedLinkStopped],
   );
 
   const handleDeleteAllPoints = useCallback(async () => {
     if (!selectedConn || pointSubmitting) return;
     setPointSubmitting(true);
     try {
-      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, [], true));
-      setPoints([]);
+      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, [], true, writeGuard()));
+      replacePoints([]);
       messageApi.success('全部点位已删除');
       if (restartResult.restartError) {
         messageApi.warning(`点表已保存，但重新启动失败: ${formatErrorText(restartResult.restartError)}`);
@@ -2321,7 +2414,7 @@ const IEC104: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPoints, messageApi, pointSubmitting, selectedConn, runSelectedLinkStopped]);
+  }, [writeGuard, replacePoints, messageApi, pointSubmitting, selectedConn, runSelectedLinkStopped]);
 
   const handleDeleteSelectedPoints = useCallback(async () => {
     if (!selectedConn || pointSubmitting || selectedPointTags.length === 0) return;
@@ -2337,9 +2430,8 @@ const IEC104: React.FC = () => {
     const newPoints = points.filter((point) => !selectedTags.has(point.tag));
     setPointSubmitting(true);
     try {
-      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true));
-      setPoints(newPoints);
-      setSimulationSnapshot(null);
+      const restartResult = await runSelectedLinkStopped(() => api.iec104UpsertPointTable(selectedConn, newPoints, true, writeGuard()));
+      replacePoints(newPoints);
       setSelectedPointTags([]);
       console.info('IEC104 已批量删除选中点位', {
         connName: selectedConn,
@@ -2356,7 +2448,7 @@ const IEC104: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPoints, setSimulationSnapshot, messageApi, pointSubmitting, points, runSelectedLinkStopped, selectedConn, selectedPointTags]);
+  }, [writeGuard, replacePoints, messageApi, pointSubmitting, points, runSelectedLinkStopped, selectedConn, selectedPointTags]);
 
   const pointDeleteMenuItems: MenuProps['items'] = [
     {
@@ -2371,11 +2463,11 @@ const IEC104: React.FC = () => {
     },
   ];
 
-  const handlePointDeleteMenuClick = useCallback(({ key }: { key: string }) => {
+  const handlePointDeleteMenuClick = useCompleteAction(pointSource.run, ({ key }: { key: string }) => {
     if (key === 'all' || key === 'selected') {
       setPointDeleteConfirmMode(key);
     }
-  }, [setPointDeleteConfirmMode]);
+  });
 
   const handlePointDeleteConfirm = useCallback(() => {
     const mode = pointDeleteConfirmMode;
@@ -2410,7 +2502,7 @@ const IEC104: React.FC = () => {
     },
   ];
 
-  const handlePointAddMenuClick = useCallback(({ key }: { key: string }) => {
+  const handlePointAddMenuClick = useCompleteAction(pointSource.run, ({ key }: { key: string }) => {
     if (key === 'single') {
       openCreatePoint();
     } else if (key === 'batch') {
@@ -2418,7 +2510,7 @@ const IEC104: React.FC = () => {
     } else if (key === 'import') {
       openImportPointModal();
     }
-  }, [openBatchPointModal, openCreatePoint, openImportPointModal]);
+  });
 
   const handleImportSourceConnChange = useCallback((value: string | undefined) => {
     setImportSourceConnId(value);
@@ -2431,7 +2523,7 @@ const IEC104: React.FC = () => {
   }, []);
 
   const handleSelectImportEndpoints = useCallback(
-    (values: string[]) => {
+    (values: string[], chosen?: DataBusEndpointOption) => {
       setSelectedImportEndpointValues(values);
       setImportPointDrafts((prev) => {
         const prevMap = new Map(prev.map((item) => [item.sourceValue, item]));
@@ -2450,7 +2542,7 @@ const IEC104: React.FC = () => {
             continue;
           }
 
-          const sourcePoint = dataBusEndpointOptions.find((item) => item.value === value);
+          const sourcePoint = chosen?.value === value ? chosen : dataBusEndpointOptions.find((item) => item.value === value);
           if (!sourcePoint) {
             continue;
           }
@@ -2677,6 +2769,24 @@ const IEC104: React.FC = () => {
     let routesSkipped = 0;
 
     try {
+      if (importPaged) {
+        // 只核对本次要写入和引用的标签。所有核对均在停链及写入之前完成。
+        const expected = new Map(importPointDrafts.map(item => [item.sourceValue, item.sourceEndpoint]));
+        const endpointTags = [...new Set([...draftTags, ...importPointDrafts.map(item => item.sourceEndpoint.tag)])];
+        const rows = await collectDataCenterPages(
+          (offset, limit) => queryPointPage({ endpointTags, offset, limit }),
+          () => !!pointTableOwner?.isCurrent(),
+        );
+        for (const row of rows) {
+          if (row.connId !== selectedLink?.conn_id && draftTags.has(row.tag.trim())) {
+            throw new Error('标签 ' + row.tag + ' 已被其他连接占用，请调整后再导入');
+          }
+          const key = row.connId + ':' + row.tag;
+          const source = expected.get(key);
+          if (source?.module_name === row.moduleName && source.conn_name === row.connName) expected.delete(key);
+        }
+        if (expected.size) throw new Error('来源连接或标签已变化，请重新选择来源点位');
+      }
       newPoints = [...points, ...normalizedPoints];
       const importRoutes = buildImportedPointRoutes(
         importPointDrafts.map((draft) => ({
@@ -2702,13 +2812,13 @@ const IEC104: React.FC = () => {
       const restartResult = await runSelectedLinkStopped(async () => {
         const saveResult = await saveImportedPointsWithRoutes({
           routes: importRoutes,
-          savePointTable: () => api.iec104UpsertPointTable(selectedConn, newPoints, true),
+          savePointTable: () => api.iec104UpsertPointTable(selectedConn, newPoints, true, writeGuard()),
           deleteRoutes: (routes) => api.dcDeleteRoutes(routes),
           saveRoutes: (routes) => api.dcUpsertRoutes(routes, false),
         });
         routesCreated = saveResult.routesCreated;
       });
-      setPoints(newPoints);
+      replacePoints(newPoints);
       setImportPointModalOpen(false);
       console.info('IEC104 从现有点位添加完成', {
         connName: selectedConn,
@@ -2736,7 +2846,7 @@ const IEC104: React.FC = () => {
             ? e.operationError
             : null;
       if (routeSaveError) {
-        setPoints(newPoints);
+        replacePoints(newPoints);
         console.error('IEC104 从现有点位添加时创建 DataCenter 路由失败，点表已保存', {
           connName: selectedConn,
           pointCount: normalizedPoints.length,
@@ -2757,9 +2867,13 @@ const IEC104: React.FC = () => {
       setImportSubmitting(false);
     }
   }, [
-    setPoints,
+    replacePoints,
+    writeGuard,
     setImportPointModalOpen,
     importReadBlocked,
+    importPaged,
+    pointTableOwner,
+    selectedLink?.conn_id,
     importPointDrafts,
     importSubmitting,
     importValidation.errorCount,
@@ -2838,7 +2952,30 @@ const IEC104: React.FC = () => {
     },
   ];
 
-  const pointIndexByTag = useMemo(() => new Map(points.map((point, index) => [point.tag, index])), [points]);
+  const rowAction = useCompleteAction(pointSource.run, (action: 'edit' | 'copy' | 'delete', tag: string) => {
+    const originalIndex = points.findIndex(point => point.tag === tag);
+    if (originalIndex < 0) return;
+    if (action === 'edit') openEditPoint(originalIndex);
+    else if (action === 'copy') openCopyPoint(originalIndex);
+    else void handleDeletePoint(originalIndex);
+  });
+  const selectAllPoints = useCompleteAction(pointSource.run, () => {
+    setSelectedPointTags(current => [...new Set([...current, ...sortedPoints.map(point => point.tag)])]);
+  });
+  const selectRange = useCompleteAction(pointSource.run, (start: string, end: string, checked: boolean) => {
+    setSelectedPointTags(current => selectPointRange(sortedPoints, current, start, end, checked));
+  });
+  const selectRows = useCallback((tag: string, checked: boolean, anchor?: string) => {
+    if (anchor !== undefined && anchor !== tag) {
+      selectRange(anchor, tag, checked);
+      return;
+    }
+    setSelectedPointTags(current => checked ? [...new Set([...current, tag])] : current.filter(item => item !== tag));
+  }, [selectRange]);
+  const showSimulation = useCompleteAction(pointSource.run, () => setSimulationModalOpen(true));
+  const adjustIoa = useCompleteAction(pointSource.run, openIoaAdjustModal);
+  const editBatch = useCompleteAction(pointSource.run, openBatchEditModal);
+  const addFirstPoint = useCompleteAction(pointSource.run, openCreatePoint);
   const pointColumns: ColumnsType<Iec104Point> = useMemo(() => {
     const tagColumn = {
       title: 'Tag (标签)',
@@ -2856,17 +2993,18 @@ const IEC104: React.FC = () => {
       dataIndex: 'ioa',
       key: 'ioa',
       width: compact ? 184 : 230,
-      defaultSortOrder: 'ascend' as const,
-      render: (ioa: number) => {
+      sortOrder: pointSort ?? null,
+      render: (ioa: number, record: Iec104Point) => {
         const category = getIoaCategoryFilterByIoa(ioa);
         return (
           <Space size={6} wrap>
+            {observeSimulation && <span ref={observeSimulation} data-realtime-tag={record.tag} />}
             <span>{`${ioa} (${formatIoaHex(ioa)})`}</span>
             <Tag color={category === 'unclassified' ? 'default' : 'blue'}>{getIoaCategoryLabel(category)}</Tag>
           </Space>
         );
       },
-      sorter: (left: Iec104Point, right: Iec104Point) => left.ioa - right.ioa,
+      sorter: true,
     };
     const typeColumn = {
       title: '类型 (Type)',
@@ -2900,55 +3038,67 @@ const IEC104: React.FC = () => {
       key: 'realtime_value',
       align: 'right' as const,
       width: 160,
-      render: (_value: unknown, record: Iec104Point) => {
-        const display = resolveIec104RuntimeDisplay(
-          record.tag,
-          simulationUpdatesByTag,
-          realtimeByTag[record.tag],
-          selectedSlaveStation && record.fixed_value_enabled === true,
-        );
-        const revision = display.simulated ? undefined : realtimeRevisionByTag[record.tag]?.value;
-        if (!selectedSlaveStation) return renderProtocolRealtimeValueCell(display.update, revision);
+      render: (_value: unknown, record: Iec104Point) => (
+        <RealtimeCell cells={realtimeCells} tag={record.tag} field="value">
+          {(update, cellRevision) => {
+            const display = resolveIec104RuntimeDisplay(
+              record.tag,
+              simulationUpdatesByTag,
+              update,
+              selectedSlaveStation && record.fixed_value_enabled === true,
+            );
+            const revision = display.simulated ? undefined : cellRevision;
+            if (!selectedSlaveStation) return renderProtocolRealtimeValueCell(display.update, revision);
 
-        const preview = resolveIec104SlaveReportPreview(record, display);
-        if (record.fixed_value_enabled && preview) {
-          return <Tooltip title="固定上报值">{renderProtocolRealtimePointValueCell(preview, undefined)}</Tooltip>;
-        }
-        return renderProtocolRealtimePointValueCell(preview ?? undefined, revision);
-      },
+            const preview = resolveIec104SlaveReportPreview(record, display);
+            if (record.fixed_value_enabled && preview) {
+              return <Tooltip title="固定上报值">{renderProtocolRealtimePointValueCell(preview, undefined)}</Tooltip>;
+            }
+            return renderProtocolRealtimePointValueCell(preview ?? undefined, revision);
+          }}
+        </RealtimeCell>
+      ),
     };
     const realtimeTimestampColumn = {
       title: selectedSlaveStation ? '源值时间' : '时间',
       key: 'realtime_ts',
       width: 130,
-      render: (_value: unknown, record: Iec104Point) => {
-        const display = resolveIec104RuntimeDisplay(
-          record.tag,
-          simulationUpdatesByTag,
-          realtimeByTag[record.tag],
-          selectedSlaveStation && record.fixed_value_enabled === true,
-        );
-        return renderProtocolRealtimeTimestampCell(
-          display.update,
-          display.simulated ? undefined : realtimeRevisionByTag[record.tag]?.timestamp,
-        );
-      },
+      render: (_value: unknown, record: Iec104Point) => (
+        <RealtimeCell cells={realtimeCells} tag={record.tag} field="timestamp">
+          {(update, cellRevision) => {
+            const display = resolveIec104RuntimeDisplay(
+              record.tag,
+              simulationUpdatesByTag,
+              update,
+              selectedSlaveStation && record.fixed_value_enabled === true,
+            );
+            return renderProtocolRealtimeTimestampCell(
+              display.update,
+              display.simulated ? undefined : cellRevision,
+            );
+          }}
+        </RealtimeCell>
+      ),
     };
     const realtimeQualityColumn = {
       title: selectedSlaveStation ? '源值质量' : '质量',
       key: 'realtime_quality',
       width: 100,
-      render: (_value: unknown, record: Iec104Point) => {
-        const display = resolveIec104RuntimeDisplay(
-          record.tag,
-          simulationUpdatesByTag,
-          realtimeByTag[record.tag],
-          selectedSlaveStation && record.fixed_value_enabled === true,
-        );
-        return display.simulated
-          ? <Tag color="warning">模拟</Tag>
-          : renderProtocolRealtimeQualityCell(display.update, realtimeRevisionByTag[record.tag]?.quality);
-      },
+      render: (_value: unknown, record: Iec104Point) => (
+        <RealtimeCell cells={realtimeCells} tag={record.tag} field="quality">
+          {(update, cellRevision) => {
+            const display = resolveIec104RuntimeDisplay(
+              record.tag,
+              simulationUpdatesByTag,
+              update,
+              selectedSlaveStation && record.fixed_value_enabled === true,
+            );
+            return display.simulated
+              ? <Tag color="warning">模拟</Tag>
+              : renderProtocolRealtimeQualityCell(display.update, cellRevision);
+          }}
+        </RealtimeCell>
+      ),
     };
     const fixedValueColumn = {
       title: '固定上报值',
@@ -2973,10 +3123,6 @@ const IEC104: React.FC = () => {
       width: 108,
       fixed: trailing,
       render: (_value: unknown, record: Iec104Point) => {
-        const originalIndex = pointIndexByTag.get(record.tag);
-        if (originalIndex === undefined) {
-          return null;
-        }
         return (
           <Space size={2}>
             <Tooltip title="编辑点位">
@@ -2986,7 +3132,7 @@ const IEC104: React.FC = () => {
                 icon={<EditOutlined />}
                 aria-label={`编辑点位 ${record.tag}`}
                 disabled={pointActionsDisabled}
-                onClick={() => openEditPoint(originalIndex)}
+                onClick={() => rowAction('edit', record.tag)}
               />
             </Tooltip>
             <Tooltip title="复制点位">
@@ -2996,10 +3142,10 @@ const IEC104: React.FC = () => {
                 icon={<CopyOutlined />}
                 aria-label={`复制点位 ${record.tag}`}
                 disabled={pointActionsDisabled}
-                onClick={() => openCopyPoint(originalIndex)}
+                onClick={() => rowAction('copy', record.tag)}
               />
             </Tooltip>
-            <Popconfirm title="确认删除该点位？" disabled={pointActionsDisabled} okButtonProps={{ disabled: pointActionsDisabled }} onConfirm={() => void handleDeletePoint(originalIndex)}>
+            <Popconfirm title="确认删除该点位？" disabled={pointActionsDisabled} okButtonProps={{ disabled: pointActionsDisabled }} onConfirm={() => rowAction('delete', record.tag)}>
               <Tooltip title="删除点位">
                 <Button
                   type="text"
@@ -3061,27 +3207,29 @@ const IEC104: React.FC = () => {
     compact,
     leading,
     trailing,
-    handleDeletePoint,
-    openCopyPoint,
-    openEditPoint,
+    rowAction,
     pointTableView,
-    pointIndexByTag,
+    pointSort,
+    observeSimulation,
     observeTag,
-    realtimeByTag,
-    realtimeRevisionByTag,
+    realtimeCells,
     simulationUpdatesByTag,
     selectedSlaveStation,
   ]);
 
-  const handlePointSelectionChange = useCallback((tags: string[]) => setSelectedPointTags(tags), []);
+  const windowColumns = useWindowColumns(pointColumns, pointWindow.binding);
+  const selectedRowKeys = useMemo(() => selectedPointTags.map(pointKey), [selectedPointTags]);
+  const handlePointSelectionChange = useCallback((keys: string[]) => {
+    setSelectedPointTags(keys.map(decodePointTag).filter((tag): tag is string => tag !== undefined));
+  }, []);
   const pointTableEmptyText = useMemo(() => {
     if (!pointTableReady) return pointTableError ? '点表读取失败' : '正在读取点表';
     if (!linksReady) return '连接列表待确认';
-    if (points.length > 0) {
+    if (pointCount > 0) {
       return <Space direction="vertical" size={4}><Text type="secondary">没有符合当前筛选条件的点位</Text>{hasPointFilters ? <Button type="link" size="small" onClick={clearPointFilters}>清除筛选</Button> : null}</Space>;
     }
-    return <Space direction="vertical" size={6}><Text type="secondary">暂无点位</Text><Button type="primary" size="small" icon={<PlusOutlined />} disabled={pointActionsDisabled} onClick={openCreatePoint}>添加第一点位</Button></Space>;
-  }, [points.length, hasPointFilters, clearPointFilters, pointTableReady, pointTableError, linksReady, pointActionsDisabled, openCreatePoint]);
+    return <Space direction="vertical" size={6}><Text type="secondary">暂无点位</Text><Button type="primary" size="small" icon={<PlusOutlined />} disabled={pointActionsDisabled} onClick={addFirstPoint}>添加第一点位</Button></Space>;
+  }, [pointCount, hasPointFilters, clearPointFilters, pointTableReady, pointTableError, linksReady, pointActionsDisabled, addFirstPoint]);
 
   const importPointColumns: ColumnsType<ImportedPointDraft> = [
     {
@@ -3305,7 +3453,7 @@ const IEC104: React.FC = () => {
   const stateInfo = STATE_MAP[selectedLink?.state ?? 0] ?? STATE_MAP[0];
   const retryPointRead = selectedConn && linksReady && !writing ? () => void loadPoints(selectedConn) : undefined;
   const retrySimulationRead = selectedConn && !pointWriteBlocked && !simulationLoading && !writing
-    ? () => void readSimulation(selectedConn, pointLoadRequestRef.current) : undefined;
+    ? () => void readSimulation(selectedConn, simulationModalOpen ? undefined : simulationTags) : undefined;
   const simulationReadState = selectedSlaveStation && (
     <RemoteReadState label="IEC104 模拟值" compact loading={snapshotLoading} error={snapshotError}
       stale={!!activeSimulationSnapshot?.points.length} onRetry={retrySimulationRead} />
@@ -3329,9 +3477,9 @@ const IEC104: React.FC = () => {
       )}
       {currentView === 'soe' && selectedConn && (
         <RemoteReadState label="IEC104 点表" compact loading={pointsLoading || !pointTableOwner}
-          error={pointTableError} stale={points.length > 0} onRetry={retryPointRead} />
+          error={pointTableError} stale={pointCount > 0} onRetry={retryPointRead} />
       )}
-      {currentView === 'config' && pointTableView === 'runtime' && !simulationModalOpen && simulationReadState}
+      {currentView === 'config' && pointTableView === 'runtime' && !simulationModalOpen && snapshotError && simulationReadState}
 
       {currentView === 'config' ? (
         <section ref={measureWorkspace} className="iec104-point-workspace">
@@ -3407,7 +3555,7 @@ const IEC104: React.FC = () => {
           <div className="iec104-point-toolbar">
             <div className="iec104-point-heading">
               <Text strong>点表</Text>
-              {pointTableReady ? <Text type="secondary">{hasPointFilters ? `显示 ${visiblePoints.length}/${points.length} 个点位` : `${points.length} 个点位`}</Text> : null}
+              {pointTableReady ? <Text type="secondary">{hasPointFilters ? `显示 ${pointWindow.count}/${pointCount} 个点位` : `${pointCount} 个点位`}</Text> : null}
               {pointTableView === 'runtime' && realtimeLoading && selectedConn ? <Text type="secondary">实时数据连接中</Text> : null}
             </div>
             {pointTableReady ? (
@@ -3419,7 +3567,7 @@ const IEC104: React.FC = () => {
                   placeholder="搜索 Tag 或 IOA"
                   aria-label="搜索 Tag 或 IOA"
                   value={pointSearch}
-                  disabled={points.length === 0}
+                  disabled={pointCount === 0 || pointSource.preparing}
                   onChange={(event) => setPointSearch(event.target.value)}
                 />
                 <Button
@@ -3437,6 +3585,7 @@ const IEC104: React.FC = () => {
               <div className="iec104-point-commands">
                 <Segmented<'config' | 'runtime'>
                   size="small"
+                  disabled={pointSource.preparing}
                   value={pointTableView}
                   options={[{ label: '配置视图', value: 'config' }, { label: '运行视图', value: 'runtime' }]}
                   onChange={setPointTableView}
@@ -3445,7 +3594,7 @@ const IEC104: React.FC = () => {
                   size="small"
                   icon={<ThunderboltOutlined />}
                   disabled={pointActionsDisabled}
-                  onClick={() => setSimulationModalOpen(true)}
+                  onClick={showSimulation}
                 >
                   模拟数据
                 </Button>
@@ -3454,7 +3603,7 @@ const IEC104: React.FC = () => {
                     <Popconfirm
                       title={pointDeleteConfirmMode === 'all' ? '确认删除全部点位？' : '确认删除选中点位？'}
                       description={pointDeleteConfirmMode === 'all'
-                        ? `当前连接的 ${points.length} 个点位将被清空`
+                        ? `当前连接的 ${pointCount} 个点位将被清空`
                         : `当前选中的 ${selectedPointTags.length} 个点位将被删除${hiddenSelectedPointCount > 0 ? `，其中 ${hiddenSelectedPointCount} 个不在当前筛选结果中` : ''}`}
                       open={pointDeleteConfirmMode !== null && !pointDeleteConfirmDisabled}
                       okButtonProps={{ disabled: pointDeleteConfirmDisabled }}
@@ -3495,12 +3644,12 @@ const IEC104: React.FC = () => {
                 已选 {selectedPointTags.length} 个{hiddenSelectedPointCount > 0 ? ` · 筛选外 ${hiddenSelectedPointCount} 个` : ''}
               </Text> : null}
               {showPointSelectionActions || ioaConfigDraft ? (
-                <Button size="small" icon={<ThunderboltOutlined />} disabled={pointActionsDisabled} onClick={openIoaAdjustModal}>
+                <Button size="small" icon={<ThunderboltOutlined />} disabled={pointActionsDisabled} onClick={adjustIoa}>
                   IOA 调整{ioaConfigDraft ? ' · 有草稿' : ''}
                 </Button>
               ) : null}
               {showPointSelectionActions || batchEditConfigDraft ? (
-                <Button size="small" icon={<EditOutlined />} disabled={pointActionsDisabled} onClick={openBatchEditModal}>
+                <Button size="small" icon={<EditOutlined />} disabled={pointActionsDisabled} onClick={editBatch}>
                   批量编辑{batchEditConfigDraft ? ' · 有草稿' : ''}
                 </Button>
               ) : null}
@@ -3515,7 +3664,7 @@ const IEC104: React.FC = () => {
                 value={ioaCategoryFilter}
                 options={IOA_CATEGORY_FILTER_OPTIONS}
                 onChange={setIoaCategoryFilter}
-                disabled={points.length === 0}
+                disabled={pointCount === 0 || pointSource.preparing}
                 className="iec104-point-filter-select"
               />
               <Select<number>
@@ -3525,10 +3674,10 @@ const IEC104: React.FC = () => {
                 value={pointTypeFilter}
                 options={Object.entries(POINT_TYPE_LABELS).map(([value, label]) => ({ value: Number(value), label }))}
                 onChange={setPointTypeFilter}
-                disabled={points.length === 0}
+                disabled={pointCount === 0 || pointSource.preparing}
                 className="iec104-point-filter-select"
               />
-              <Button type="text" size="small" icon={<ClearOutlined />} disabled={!hasPointFilters} onClick={clearPointFilters}>清除筛选</Button>
+              <Button type="text" size="small" icon={<ClearOutlined />} disabled={!hasPointFilters || pointSource.preparing} onClick={clearPointFilters}>清除筛选</Button>
             </div>
           ) : null}
           {selectedConn === null ? (
@@ -3539,15 +3688,25 @@ const IEC104: React.FC = () => {
           ) : (
             <ProtocolReadBoundary
               label="IEC104 点表" loading={pointsLoading || !pointTableOwner}
-              error={pointTableError} hasData={points.length > 0} onRetry={retryPointRead}
+              error={pointTableError} hasData={pointCount > 0} onRetry={retryPointRead}
             >
+              <RemoteReadState compact label="点表分页" loading={pointWindow.loading} error={pointWindow.error} onRetry={retryPointRead} />
+              <RemoteReadState compact label="完整点表" loading={pointSource.preparing} error={pointSource.error} onRetry={retryPointRead} />
               <Iec104PointTable
-                columns={pointColumns}
+                key={JSON.stringify([pointWindow.key, selectedConn, linkGeneration])}
+                binding={pointWindow.binding}
+                restoreScroll={pointWindow.restoreScroll}
+                columns={windowColumns}
                 points={visiblePoints}
-                selectedTags={pointTableReady ? selectedPointTags : []}
+                rowKey={iec104RowKey}
+                isPlaceholder={isEmptyRow}
+                selectAll={pointSource.read ? selectAllPoints : undefined}
+                selectRows={selectRows}
+                onSort={pointSource.preparing ? undefined : setPointSort}
+                selectedTags={pointTableReady ? selectedRowKeys : []}
                 selectionEnabled={!pointWriteBlocked && pointTableView === 'config'}
                 onSelectionChange={handlePointSelectionChange}
-                loading={pointsLoading || (pointTableView === 'runtime' && realtimeLoading)}
+                loading={pointsLoading}
                 runtime={pointTableView === 'runtime'}
                 emptyText={pointTableEmptyText}
               />
@@ -3698,6 +3857,7 @@ const IEC104: React.FC = () => {
             onBusyChange={setSimulationLoading} />}
         </CapabilityGate>
         <Table
+          virtual
           size="small"
           rowKey="tag"
           pagination={false}
@@ -4504,6 +4664,7 @@ const IEC104: React.FC = () => {
           ) : null}
 
           <Table<BatchPointDraft>
+            virtual
             size="small"
             rowKey="key"
             pagination={{
@@ -4641,7 +4802,10 @@ const IEC104: React.FC = () => {
               <span>新 IOA</span>
               <span>状态</span>
             </div>
-            {ioaAdjustDrafts.map((draft, index) => {
+            <WindowedChunks items={ioaAdjustDrafts} rowHeight={58}
+              pinnedIndex={ioaAdjustDrafts.findIndex(item => item.key === (ioaAdjustDragKey ?? ioaAdjustPointerReorder.activeKey))}>
+              {(slice, offset) => slice.map((draft, position) => {
+              const index = offset + position;
               const issue = ioaAdjustValidation.issues.get(draft.key);
               const changed = draft.ioa !== draft.originalIoa;
               return (
@@ -4689,7 +4853,8 @@ const IEC104: React.FC = () => {
                   {issue ? <Text type="danger" className="iec104-ioa-adjust-status">{issue}</Text> : changed ? <Tag color="orange">将修改</Tag> : <Tag>保持</Tag>}
                 </div>
               );
-            })}
+              })}
+            </WindowedChunks>
           </div>
           <Text type="secondary">
             变更 {ioaAdjustValidation.changedCount} 个，保持 {ioaAdjustDrafts.length - ioaAdjustValidation.changedCount} 个；冲突 {ioaAdjustValidation.issues.size} 个。
@@ -4737,7 +4902,12 @@ const IEC104: React.FC = () => {
                 <Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
                   来源连接
                 </Text>
-                <Select
+                {importPaged ? <WindowSelect<DcConnectionInfo, string>
+                  allowClear read={readImportConnections} getValue={item => String(item.conn_id)}
+                  getLabel={item => item.module_name + '/' + item.conn_name} placeholder="先选择来源连接"
+                  value={importSourceConnId} disabled={importSubmitting || importReadBlocked}
+                  onChange={handleImportSourceConnChange} style={{ width: '100%' }}
+                /> : <Select
                   allowClear
                   showSearch
                   style={{ width: '100%' }}
@@ -4751,7 +4921,7 @@ const IEC104: React.FC = () => {
                   filterOption={(input, option) =>
                     String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())
                   }
-                />
+                />}
               </div>
             </Col>
             <Col xs={24} sm={16}>
@@ -4759,7 +4929,13 @@ const IEC104: React.FC = () => {
                 <Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
                   来源点位
                 </Text>
-                <Select
+                {importPaged ? <WindowSelect<DataBusEndpointOption, string>
+                  key={importSourceConnId} mode="multiple" allowClear read={readImportEndpoints}
+                  getValue={item => item.value} getLabel={item => item.label} style={{ width: '100%' }}
+                  placeholder={importSourceConnId ? '选择一个或多个来源点位' : '请先选择来源连接'}
+                  value={selectedImportEndpointValues} onChange={handleSelectImportEndpoints}
+                  disabled={importReadBlocked || !importSourceConnId || importSubmitting}
+                /> : <Select
                   mode="multiple"
                   allowClear
                   showSearch
@@ -4773,11 +4949,11 @@ const IEC104: React.FC = () => {
                   loading={dataBusEndpointLoading}
                   disabled={importReadBlocked || !importSourceConnId || importSubmitting}
                   notFoundContent={importReadBlocked ? null : importSourceConnId ? '该连接暂无可导入点位' : '请先选择来源连接'}
-                  onChange={handleSelectImportEndpoints}
+                  onChange={values => handleSelectImportEndpoints(values)}
                   filterOption={(input, option) =>
                     String(option?.label ?? '').toLowerCase().includes(input.toLowerCase())
                   }
-                />
+                />}
                 <Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
                   已选 {importPointDrafts.length} 个点位，可在下方表格继续修改或删除。
                 </Text>
@@ -4887,7 +5063,9 @@ const IEC104: React.FC = () => {
                 </Space>
               </div>
               <div className="iec104-ioa-allocation-list">
-                {importPointDrafts.map((draft, index) => (
+                <WindowedChunks items={importPointDrafts} rowHeight={36}
+                  pinnedIndex={importPointDrafts.findIndex(item => item.key === (importDragKey ?? importPointerReorder.activeKey))}>
+                  {(slice, offset) => slice.map((draft, position) => (
                   <div
                     className={`iec104-ioa-allocation-item${importPointerReorder.activeKey === draft.key ? ' is-dragging' : ''}`}
                     key={draft.key}
@@ -4911,12 +5089,13 @@ const IEC104: React.FC = () => {
                     onDragEnd={() => setImportDragKey(null)}
                   >
                     <HolderOutlined className="iec104-ioa-drag-handle" />
-                    <span className="iec104-ioa-order">{index + 1}</span>
+                    <span className="iec104-ioa-order">{offset + position + 1}</span>
                     <Text ellipsis={{ tooltip: draft.tag }} className="iec104-ioa-allocation-tag">{draft.tag}</Text>
                     <Text type="secondary" className="iec104-ioa-allocation-source">{draft.sourceLabel}</Text>
                     <Tag color="blue">{draft.ioa > 0 ? `${draft.ioa} (${formatIoaHex(draft.ioa)})` : '待分配'}</Tag>
                   </div>
-                ))}
+                  ))}
+                </WindowedChunks>
               </div>
             </div>
           ) : null}
@@ -4946,7 +5125,8 @@ const IEC104: React.FC = () => {
               dataSource={importPointDrafts}
               pagination={false}
               size="small"
-              scroll={{ x: pointTableWidth(importPointColumns), y: 'min(44dvh, 360px)' }}
+              virtual
+              scroll={{ x: pointTableWidth(importPointColumns), y: 340 }}
               rowClassName={(record) => (importValidation.rowIssues.has(record.key) ? 'iec104-import-row-error' : '')}
               locale={{
                 emptyText: importSourceConnId ? '请选择需要导入的来源点位' : '请先选择来源连接',

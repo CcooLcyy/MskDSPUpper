@@ -388,7 +388,7 @@ async fn authorize_maintenance_target(
 ) -> Result<(ConnectionTarget, ModuleOpsMaintenanceTarget), String> {
     let (selection, target) = selected_target(&state.conn_manager, Some(&target))?;
     if let ModuleOpsMaintenanceTarget::Remote { device_id, .. } = &target {
-        let devices = remote_access::list_devices(&state.platform_auth)
+        let devices = remote_access::devices_by_id(&state.platform_auth, device_id)
             .await
             .map_err(|_| "无法核对当前平台设备的 SSH 权限")?;
         let device = authorized_update_device(devices, device_id)?;

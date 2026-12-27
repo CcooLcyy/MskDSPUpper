@@ -98,6 +98,9 @@
 }
 
 .remote-ops-files {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -120,9 +123,26 @@
   overflow-wrap: anywhere;
 }
 
-.remote-ops-list {
+.remote-ops-directory-window {
+  flex: 1 0 150px;
+  height: 0;
+  min-height: 150px;
   margin: 12px 0;
-  overflow-x: auto;
+  overflow: auto;
+  overflow-anchor: none;
+}
+
+.remote-ops-list .ant-table-thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.remote-ops-list .ant-table-tbody > tr > td.ant-table-cell {
+  padding-block: 4px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
 
 .remote-ops-list .ant-btn-link {
@@ -131,8 +151,14 @@
   max-width: 100%;
   padding: 0;
   text-align: left;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+}
+
+.remote-ops-list .ant-btn-link > span:last-child,
+.remote-ops-list .remote-ops-file-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .remote-ops-preview {

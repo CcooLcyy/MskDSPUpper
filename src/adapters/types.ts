@@ -477,7 +477,22 @@ export interface VerticalSecurityAdminRequest {
   tunnel_id?: number;
 }
 
+export interface VerticalSecurityWindow {
+  references?: boolean;
+  offset: number;
+  limit: number;
+  revision?: string;
+}
+
+export interface VerticalSecurityPage {
+  reference_count?: number;
+  offset: number;
+  total: number;
+  revision: string;
+}
+
 export interface VerticalSecurityAdminResult {
+  window?: VerticalSecurityPage;
   message: string;
   status: string | null;
   certificates: VerticalSecurityAdminCertificate[];
@@ -495,6 +510,7 @@ export interface VerticalSecurityOperatorRequest {
   rows?: VerticalSecurityOperatorRow[];
 }
 export interface VerticalSecurityOperatorResult {
+  window?: VerticalSecurityPage;
   kind: VerticalSecurityOperatorKind;
   revision: string;
   rows: VerticalSecurityOperatorRow[];
@@ -659,13 +675,45 @@ export interface Iec104Point {
   soe_enabled?: boolean;
 }
 
+export interface PointPageQuery {
+  tags?: string[];
+  offset: number;
+  limit: number;
+  search?: string;
+  sort?: 'ascend' | 'descend';
+  point_type?: number;
+  ioa_category?: string;
+  function?: number;
+  data_type?: number;
+  di?: string;
+  access?: number;
+  blocks?: boolean;
+}
+
+export interface PointPageInfo {
+  offset: number;
+  total: number;
+  unfiltered_total: number;
+  revision: string;
+  point_count: number;
+  block_count: number;
+}
+
+export interface PointWriteGuard {
+  expectedRevision?: string;
+  committed?: (revision: string | null) => void;
+}
+
 export interface Iec104PointTable {
+  page?: PointPageInfo;
   conn_name: string;
   points: Iec104Point[];
 }
 
 /** IEC104 SOE 历史事件查询记录。时间戳为 Unix 毫秒，界面按北京时间显示。 */
 export interface Iec104SoeRecord {
+  /** 新设备按查询时的点表返回，空字符串表示 IOA 未配置。 */
+  point_tag?: string;
   event_sequence: number;
   conn_name: string;
   ioa: number;
@@ -859,6 +907,7 @@ export interface Iec104SimulationPoint extends Iec104ManualSimulationPoint {
 }
 
 export interface Iec104SimulationSnapshot {
+  total?: number;
   conn_name: string;
   points: Iec104SimulationPoint[];
 }
@@ -962,6 +1011,7 @@ export interface ModbusPoint {
 }
 
 export interface ModbusPointTable {
+  page?: PointPageInfo;
   conn_name: string;
   points: ModbusPoint[];
   /** uint64字符串；旧下位机缺省0，不允许模板来源操作。 */
@@ -1117,6 +1167,7 @@ export interface Dlt645Block {
 }
 
 export interface Dlt645PointTable {
+  page?: PointPageInfo;
   conn_name: string;
   points: Dlt645Point[];
   blocks: Dlt645Block[];
@@ -1414,6 +1465,8 @@ export interface AgcDefaultPointInfo {
 }
 
 export interface AgcGroupInfo {
+  summary_only?: boolean;
+  member_count?: number;
   config: AgcGroupConfig | null;
   conn_id: number;
   state: number;
@@ -1574,6 +1627,8 @@ export interface AvcDefaultPointInfo {
 }
 
 export interface AvcGroupInfo {
+  summary_only?: boolean;
+  member_count?: number;
   config: AvcGroupConfig | null;
   conn_id: number;
   state: number;

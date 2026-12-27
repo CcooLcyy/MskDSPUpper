@@ -381,7 +381,7 @@ async fn resolve_remote_vertical_security(
     let (endpoint, _, generation) = auth
         .remote_credentials()
         .map_err(|_| "平台登录已失效，请重新登录")?;
-    let device = remote_access::list_devices(auth)
+    let device = remote_access::devices_by_id(auth, id)
         .await
         .map_err(|_| "无法读取当前平台设备及授权，请检查平台登录和网络")?
         .into_iter()

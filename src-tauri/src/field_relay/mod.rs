@@ -6,7 +6,7 @@ use crate::{
     proto::module_manager_proto::{
         module_manage_client::ModuleManageClient, Empty, PlatformAccessStatus,
     },
-    remote_access::{list_devices, platform_channel, RemoteDevice},
+    remote_access::{devices_by_id, platform_channel, RemoteDevice},
     state::AppState,
 };
 use parking_lot::Mutex;
@@ -305,7 +305,7 @@ impl Context<'_> {
             return Err(AUTH_CHANGED);
         }
         check_config(&status, &endpoint)?;
-        let devices = list_devices(self.auth).await.map_err(|error| {
+        let devices = devices_by_id(self.auth, &observed.id).await.map_err(|error| {
             error
                 .downcast_ref::<tonic::Status>()
                 .map_or(PLATFORM_UNAVAILABLE, |status| {

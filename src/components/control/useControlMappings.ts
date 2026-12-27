@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../adapters';
 import type { DcConnectionInfo, DcEndpoint, DcRoute, Dlt645Point, ModbusPoint } from '../../adapters';
 import { POINT_TYPE_SINGLE } from '../../pages/IEC104/batch-edit';
@@ -11,7 +11,9 @@ import { formatErrorText } from '../../utils/runtime-restart';
 import { getAppMode } from '../../offline/mode';
 import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import { readDataCenterConnections } from '../../utils/data-center-reads';
+import { collectDataCenterPages, queryConnectionPage, queryRoutePage } from '../../services/data-center-pages';
 import { readControlPair } from './control-group-read';
+import { readControlMappingDirectory } from './control-mapping-directory';
 
 export interface ControlMappingDraft {
   routes: DcRoute[];
@@ -27,27 +29,40 @@ const isModbusBooleanSource = (point: ModbusPoint) => point.data_type === MODBUS
 const isDlt645BooleanSource = (point: Pick<Dlt645Point, 'data_type' | 'access'>) =>
   point.data_type === 1 && (point.access === 1 || point.access === 3);
 
-async function loadBooleanSourceTags(connection: DcConnectionInfo, readIec104Links: typeof api.iec104ListLinks, isCurrent: () => boolean) {
+export async function loadBooleanSourceTags(
+  connection: DcConnectionInfo, readIec104Links: typeof api.iec104ListLinks,
+  isCurrent: () => boolean, wanted?: string[],
+) {
+  const page = wanted ? { tags: wanted, offset: 0, limit: wanted.length } : undefined;
+  if (page?.limit === 0) return [];
   const { module_name: moduleName, conn_name: connName } = connection;
   switch (moduleName) {
     case 'ModbusRTU':
     case 'ModbusTCP': {
       const loadTable = moduleName === 'ModbusRTU' ? api.modbusRtuGetPointTable : api.modbusTcpGetPointTable;
-      const table = await loadTable(connName);
+      const table = await loadTable(connName, page);
       if (table.conn_name !== connName) throw new Error('返回的 Modbus 点表连接不匹配');
       return table.points.filter(isModbusBooleanSource).map((point) => point.tag);
     }
     case 'DLT645': {
-      const { conn_name, points, blocks } = await api.dlt645GetPointTable(connName);
+      const { conn_name, points, blocks, page: info } = await api.dlt645GetPointTable(connName, page);
+      let matchingBlocks = blocks;
+      if (page && info?.block_count && isCurrent()) {
+        const blockTable = await api.dlt645GetPointTable(connName, { ...page, blocks: true });
+        if (blockTable.conn_name !== connName || blockTable.page?.revision !== info.revision) {
+          throw new Error('DLT645 点表已变化，请刷新');
+        }
+        matchingBlocks = blockTable.blocks;
+      }
       if (conn_name !== connName) throw new Error('返回的 DLT645 点表连接不匹配');
-      return [...points, ...blocks.flatMap((block) => block.items)]
+      return [...points, ...matchingBlocks.flatMap((block) => block.items)]
         .filter(isDlt645BooleanSource).map((point) => point.tag);
     }
     case 'IEC104': {
       // 主站（station_role = 1）把接收的单点遥信发布到 DataCenter。
       const link = (await readIec104Links()).find(({ config }) => config?.conn_name === connName);
       if (!isCurrent() || link?.config?.station_role !== 1) return [];
-      const table = await api.iec104GetPointTable(connName);
+      const table = await api.iec104GetPointTable(connName, page);
       if (table.conn_name !== connName) throw new Error('返回的 IEC104 点表连接不匹配');
       return table.points
         .filter((point) => point.point_type === POINT_TYPE_SINGLE).map((point) => point.tag);
@@ -58,6 +73,8 @@ async function loadBooleanSourceTags(connection: DcConnectionInfo, readIec104Lin
 }
 
 export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBaseline = false) {
+  const groupConnection = useRef<number | undefined>(undefined);
+  const [paged, setPaged] = useState(false);
   const [groupName, setGroupName] = useState('');
   const [routes, setRoutes] = useState<DcRoute[]>([]);
   const [options, setOptions] = useState<ControlMappingPointOption[]>([]);
@@ -67,6 +84,7 @@ export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBa
   const [warning, setWarning] = useState<string | null>(null);
   const requestRef = useRef(0);
   const initializedRef = useRef(false);
+  const baselineLoaded = useRef(false);
   const editedRef = useRef(edited);
 
   useLayoutEffect(() => () => { requestRef.current += 1; }, []);
@@ -82,15 +100,39 @@ export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBa
     setWarning(null);
     if (reset) {
       initializedRef.current = false;
+      baselineLoaded.current = !!draft;
       editedRef.current = draft?.edited ?? {};
       setEdited(editedRef.current);
       setRoutes(draft?.routes ?? []);
       setOptions([]);
     }
+    // 首次加载失败后重试仍需建立基线。已有草稿或编辑时，刷新选项不得扩大待删除范围。
+    const acceptBaseline = (baseline: DcRoute[]) => {
+      if (!baselineLoaded.current || (!draft && !preserveBaseline && Object.keys(editedRef.current).length === 0)) {
+        setRoutes(baseline);
+        baselineLoaded.current = true;
+      }
+      initializedRef.current = true;
+    };
     try {
-      const [connections, existingRoutes] = await readControlPair(
-        api.dcListConnections(), api.dcListRoutes(0, '', 0, ''),
+      // 新端打开配置时仅取本组保存所需的路由基线，候选点在展开选择器时才读。
+      const { connId: id, legacySnapshot } = await readControlMappingDirectory(
+        queryConnectionPage, isCurrent, moduleName, nextGroupName, groupConnection.current,
       );
+      if (!isCurrent()) return;
+      if (!legacySnapshot) {
+        const baseline = id ? await collectDataCenterPages((offset, limit) =>
+          queryRoutePage({ connIds: [id], offset, limit }), isCurrent) : [];
+        if (!isCurrent()) return;
+        groupConnection.current = id;
+        acceptBaseline(baseline);
+        setOptions([]);
+        setPaged(true);
+        return;
+      }
+      setPaged(false);
+      const connections = legacySnapshot;
+      const existingRoutes = await api.dcListRoutes(0, '', 0, '');
       if (!isCurrent()) return;
       let iec104Links: ReturnType<typeof api.iec104ListLinks> | undefined;
       const readIec104Links = () => {
@@ -124,9 +166,7 @@ export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBa
         setWarning(`${failures.length} 个连接的点位加载失败，可刷新重试；已有映射仍完整显示。`);
         console.warn('控制组部分外部点位加载失败', { 模块: moduleName, 控制组: nextGroupName, 失败数量: failures.length });
       }
-      // 编辑期间刷新选项不扩大待删除基线，避免清理用户尚未看过的新路由。
-      if (!draft && (reset || (!preserveBaseline && Object.keys(editedRef.current).length === 0))) setRoutes(existingRoutes);
-      initializedRef.current = true;
+      acceptBaseline(existingRoutes);
       console.info('控制组已有映射加载完成', { 模块: moduleName, 控制组: nextGroupName, 路由数量: existingRoutes.length });
     } catch (loadError) {
       if (!isCurrent()) return;
@@ -140,11 +180,29 @@ export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBa
 
   const open = useCallback(async (nextGroupName: string, connId?: number, draft?: ControlMappingDraft) => {
     console.info('打开控制组映射编辑', { 模块: moduleName, 控制组: nextGroupName, 连接编号: connId });
+    groupConnection.current = connId;
     await load(nextGroupName, true, draft);
   }, [load, moduleName]);
   const refresh = useCallback(async () => { await load(groupName, false); }, [groupName, load]);
-  const getEndpoints = (field: ControlMappingField): DcEndpoint[] =>
-    edited[controlMappingFieldKey(field)] ?? getControlMappingEndpoints(routes, moduleName, groupName, field);
+  // 配置弹窗一次构建索引，避免每个成员的每个信号再次扫描全部路由。
+  const index = useMemo(() => {
+    const entries = new Map<string, DcRoute[]>();
+    for (const route of routes) {
+      for (const direction of ['input', 'output'] as const) {
+        const local = direction === 'input' ? route.dst : route.src;
+        if (local.module_name !== moduleName || local.conn_name !== groupName) continue;
+        const key = controlMappingFieldKey({ direction, tag: local.tag, label: '' });
+        const list = entries.get(key);
+        if (list) list.push(route);
+        else entries.set(key, [route]);
+      }
+    }
+    return entries;
+  }, [routes, moduleName, groupName]);
+  const getEndpoints = (field: ControlMappingField): DcEndpoint[] => {
+    const key = controlMappingFieldKey(field);
+    return edited[key] ?? getControlMappingEndpoints(index.get(key) ?? [], moduleName, groupName, field);
+  };
   const setEndpoints = (field: ControlMappingField, endpoints: DcEndpoint[]) => {
     const key = controlMappingFieldKey(field);
     const next = { ...editedRef.current, [key]: endpoints };
@@ -157,7 +215,7 @@ export default function useControlMappings(moduleName: 'AGC' | 'AVC', preserveBa
     // 最终保存可能刚完成组内成员编辑，使用最新草稿避免 React 状态更新前遗漏绑定。
     return buildControlMappingPlan({ moduleName, groupName: actualGroupName, fields, baselineRoutes: routes, edited: editedRef.current, bindings, clearedFields });
   };
-  return { moduleName, groupName, options, routes, edited, loading, error, warning, changed: Object.keys(edited).length > 0, open, refresh, getEndpoints, setEndpoints, plan };
+  return { moduleName, groupName, paged, options, routes, edited, loading, error, warning, changed: Object.keys(edited).length > 0, open, refresh, getEndpoints, setEndpoints, plan };
 }
 
 export type ControlMappingsDraft = ReturnType<typeof useControlMappings>;

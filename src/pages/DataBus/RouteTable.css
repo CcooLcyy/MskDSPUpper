@@ -16,3 +16,15 @@
   overflow-wrap: anywhere;
   white-space: normal;
 }
+
+.data-bus-route-table.data-bus-paged-table {
+  --dc-height: 68px;
+}
+
+.data-bus-paged-table .data-bus-route-endpoint > .ant-typography {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

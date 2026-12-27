@@ -1,4 +1,4 @@
-import type { LowerUpdateRemoteTarget } from './types';
+import type { LowerUpdateRemoteTarget, PointPageQuery, PointWriteGuard } from './types';
 import type { ModbusPointTableSaveOptions, ModbusTemplateContext, ModbusTemplateApplyResult } from './types';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
@@ -99,6 +99,7 @@ import type {
   VerticalSecurityPasswordChangeResult,
   VerticalSecurityAdminRequest,
   VerticalSecurityAdminResult,
+  VerticalSecurityWindow,
   VerticalSecurityOperatorRequest,
   VerticalSecurityOperatorResult,
   VerticalSecurityCertificateFile,
@@ -357,10 +358,10 @@ export const api = {
     invoke<boolean>('is_vertical_security_login_active', { connectionId }),
   changeVerticalSecurityPassword: (request: VerticalSecurityPasswordChangeRequest) =>
     invoke<VerticalSecurityPasswordChangeResult>('change_vertical_security_password', { request }),
-  runVerticalSecurityOperator: (request: VerticalSecurityOperatorRequest) =>
-    invoke<VerticalSecurityOperatorResult>('run_vertical_security_operator', { request }),
-  runVerticalSecurityAdmin: (request: VerticalSecurityAdminRequest) =>
-    invoke<VerticalSecurityAdminResult>('run_vertical_security_admin', { request }),
+  runVerticalSecurityOperator: (request: VerticalSecurityOperatorRequest, window?: VerticalSecurityWindow) =>
+    invoke<VerticalSecurityOperatorResult>('run_vertical_security_operator', { request, window }),
+  runVerticalSecurityAdmin: (request: VerticalSecurityAdminRequest, window?: VerticalSecurityWindow) =>
+    invoke<VerticalSecurityAdminResult>('run_vertical_security_admin', { request, window }),
   chooseVerticalSecurityCertificateFile: async (): Promise<VerticalSecurityCertificateFile | null> => {
     const path = await open({ title: '选择导入纵密装置的证书', multiple: false, directory: false,
       filters: [{ name: '证书', extensions: ['cer', 'crt', 'pem'] }] });
@@ -402,10 +403,16 @@ export const api = {
     invoke<void>('iec104_start_link', { connName }),
   iec104StopLink: (connName: string) =>
     invoke<void>('iec104_stop_link', { connName }),
-  iec104UpsertPointTable: (connName: string, points: Iec104Point[], replace: boolean) =>
-    invoke<void>('iec104_upsert_point_table', { connName, points, replace }),
-  iec104GetPointTable: (connName: string) =>
-    invoke<Iec104PointTable>('iec104_get_point_table', { connName }),
+  iec104UpsertPointTable: async (
+    connName: string, points: Iec104Point[], replace: boolean, guard?: PointWriteGuard,
+  ) => {
+    const revision = await invoke<string | null>('iec104_upsert_point_table', {
+      connName, points, replace, expectedRevision: guard?.expectedRevision,
+    });
+    guard?.committed?.(revision);
+  },
+  iec104GetPointTable: (connName: string, page?: PointPageQuery) =>
+    invoke<Iec104PointTable>('iec104_get_point_table', { connName, page }),
   iec104SendTimeSync: (connName: string, tsMs: number) =>
     invoke<void>('iec104_send_time_sync', { connName, tsMs }),
   iec104GenerateSimulationValues: (connName: string, options: Iec104SimulationGenerateOptions) =>
@@ -414,8 +421,8 @@ export const api = {
       mode: options.mode,
       boolMode: options.boolMode,
     }),
-  iec104GetSimulationSnapshot: (connName: string) =>
-    invoke<Iec104SimulationSnapshot>('iec104_get_simulation_snapshot', { connName }),
+  iec104GetSimulationSnapshot: (connName: string, tags?: string[]) =>
+    invoke<Iec104SimulationSnapshot>('iec104_get_simulation_snapshot', { connName, tags }),
   iec104SetSimulationValues: (connName: string, points: Iec104ManualSimulationPoint[]) =>
     invoke<Iec104SimulationSnapshot>('iec104_set_simulation_values', { connName, points }),
   iec104ApplySimulationValues: (connName: string) =>
@@ -481,10 +488,16 @@ export const api = {
     invoke<ModbusTemplateContext<ModbusLinkInfo>>('get_modbus_rtu_template_context', { connName }),
   applyModbusRtuTemplate: (connName: string, points: ModbusPoint[], options: ModbusPointTableSaveOptions, expectedConfig: ModbusLinkConfig, runtimeGeneration: string) =>
     invoke<ModbusTemplateApplyResult>('apply_modbus_rtu_template', { connName, points, options, expectedConfig, runtimeGeneration }),
-  modbusRtuUpsertPointTable: (connName: string, points: ModbusPoint[], replace: boolean, options?: ModbusPointTableSaveOptions) =>
-    invoke<void>('modbus_rtu_upsert_point_table', { connName, points, replace, expectedRevision: options?.expected_revision, templateBindingsJson: options?.template_bindings_json }),
-  modbusRtuGetPointTable: (connName: string) =>
-    invoke<ModbusPointTable>('modbus_rtu_get_point_table', { connName }),
+  modbusRtuUpsertPointTable: async (
+    connName: string, points: ModbusPoint[], replace: boolean, options?: ModbusPointTableSaveOptions, guard?: PointWriteGuard,
+  ) => {
+    const revision = await invoke<string | null>('modbus_rtu_upsert_point_table', {
+      connName, points, replace, options, expectedRevision: guard?.expectedRevision ?? options?.expected_revision,
+    });
+    guard?.committed?.(revision);
+  },
+  modbusRtuGetPointTable: (connName: string, page?: PointPageQuery) =>
+    invoke<ModbusPointTable>('modbus_rtu_get_point_table', { connName, page }),
   modbusRtuWritePoint: (input: ModbusRtuWriteInput) =>
     invoke<ModbusRtuWriteResult>('modbus_rtu_write_point', { input }),
 
@@ -507,10 +520,16 @@ export const api = {
     invoke<ModbusTemplateContext<ModbusTcpLinkInfo>>('get_modbus_tcp_template_context', { connName }),
   applyModbusTcpTemplate: (connName: string, points: ModbusPoint[], options: ModbusPointTableSaveOptions, expectedConfig: ModbusTcpLinkConfig, runtimeGeneration: string) =>
     invoke<ModbusTemplateApplyResult>('apply_modbus_tcp_template', { connName, points, options, expectedConfig, runtimeGeneration }),
-  modbusTcpUpsertPointTable: (connName: string, points: ModbusPoint[], replace: boolean, options?: ModbusPointTableSaveOptions) =>
-    invoke<void>('modbus_tcp_upsert_point_table', { connName, points, replace, expectedRevision: options?.expected_revision, templateBindingsJson: options?.template_bindings_json }),
-  modbusTcpGetPointTable: (connName: string) =>
-    invoke<ModbusPointTable>('modbus_tcp_get_point_table', { connName }),
+  modbusTcpUpsertPointTable: async (
+    connName: string, points: ModbusPoint[], replace: boolean, options?: ModbusPointTableSaveOptions, guard?: PointWriteGuard,
+  ) => {
+    const revision = await invoke<string | null>('modbus_tcp_upsert_point_table', {
+      connName, points, replace, options, expectedRevision: guard?.expectedRevision ?? options?.expected_revision,
+    });
+    guard?.committed?.(revision);
+  },
+  modbusTcpGetPointTable: (connName: string, page?: PointPageQuery) =>
+    invoke<ModbusPointTable>('modbus_tcp_get_point_table', { connName, page }),
 
   dlt645UpdateConfig: (mqtt: Dlt645MqttConfig) =>
     invoke<Dlt645UpdateConfigResponse>('dlt645_update_config', { mqtt }),
@@ -531,14 +550,16 @@ export const api = {
     invoke<void>('dlt645_start_link', { connName }),
   dlt645StopLink: (connName: string) =>
     invoke<void>('dlt645_stop_link', { connName }),
-  dlt645UpsertPointTable: (
-    connName: string,
-    points: Dlt645Point[],
-    blocks: Dlt645Block[],
-    replace: boolean,
-  ) => invoke<void>('dlt645_upsert_point_table', { connName, points, blocks, replace }),
-  dlt645GetPointTable: (connName: string) =>
-    invoke<Dlt645PointTable>('dlt645_get_point_table', { connName }),
+  dlt645UpsertPointTable: async (
+    connName: string, points: Dlt645Point[], blocks: Dlt645Block[], replace: boolean, guard?: PointWriteGuard,
+  ) => {
+    const revision = await invoke<string | null>('dlt645_upsert_point_table', {
+      connName, points, blocks, replace, expectedRevision: guard?.expectedRevision,
+    });
+    guard?.committed?.(revision);
+  },
+  dlt645GetPointTable: (connName: string, page?: PointPageQuery) =>
+    invoke<Dlt645PointTable>('dlt645_get_point_table', { connName, page }),
 
   dcListConnections: async (includeTagCounts = false): Promise<DcConnectionInfo[]> => {
     const connections = await invoke<DcConnectionInfo[]>('dc_list_connections');
@@ -614,7 +635,7 @@ export const api = {
     invoke<AgcGroupInfo>('agc_upsert_group', { config, createOnly }),
   agcGetGroup: (groupName: string) =>
     invoke<AgcGroupInfo>('agc_get_group', { groupName }),
-  agcListGroups: () => invoke<AgcGroupInfo[]>('agc_list_groups'),
+  agcListGroups: (summaryOnly = false) => invoke<AgcGroupInfo[]>('agc_list_groups', { summaryOnly }),
   agcDeleteGroup: (groupName: string) =>
     invoke<void>('agc_delete_group', { groupName }),
   agcStartGroup: (groupName: string) =>
@@ -638,13 +659,13 @@ export const api = {
     invoke<AvcGroupInfo>('avc_upsert_group', { config, createOnly }),
   avcRenameGroup: (oldGroupName: string, newGroupName: string) =>
     invoke<AvcGroupInfo>('avc_rename_group', { oldGroupName, newGroupName }),
-  avcGetGroup: (groupName: string) =>
-    invoke<AvcGroupInfo>('avc_get_group', { groupName }),
+  avcGetGroup: (groupName: string, summaryOnly = false) =>
+    invoke<AvcGroupInfo>('avc_get_group', { groupName, summaryOnly }),
   avcGetLocalVoltagePolicy: (groupName: string) =>
     invoke<AvcLocalVoltagePolicyInfo>('avc_get_local_voltage_policy', { groupName }),
   avcApplyLocalVoltagePolicy: (groupName: string, policy: AvcLocalVoltagePolicy) =>
     invoke<AvcLocalVoltagePolicyInfo>('avc_apply_local_voltage_policy', { groupName, policy }),
-  avcListGroups: () => invoke<AvcGroupInfo[]>('avc_list_groups'),
+  avcListGroups: (summaryOnly = false) => invoke<AvcGroupInfo[]>('avc_list_groups', { summaryOnly }),
   avcDeleteGroup: (groupName: string) =>
     invoke<void>('avc_delete_group', { groupName }),
   avcStartGroup: (groupName: string) =>

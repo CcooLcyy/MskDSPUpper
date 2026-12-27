@@ -56,10 +56,12 @@ enum ConnectionCommand {
     },
     Admin {
         request: AdminRequest,
+        window: Option<super::SecurityWindow>,
         result: oneshot::Sender<Result<AdminResult, String>>,
     },
     Operator {
         request: super::operator::OperatorRequest,
+        window: Option<super::SecurityWindow>,
         result: oneshot::Sender<Result<super::operator::OperatorResult, String>>,
     },
 }
@@ -149,6 +151,7 @@ impl SecurityLoginManager {
             let mut stream = stream;
             let mut unexpected = [0_u8; 1];
             let mut catalog = Vec::new();
+            let mut tables = super::windows::SessionTables::default();
             let mut operator_state = super::operator::OperatorState::default();
             loop {
                 let command = tokio::select! { biased;
@@ -229,7 +232,7 @@ impl SecurityLoginManager {
                             break;
                         }
                     }
-                    ConnectionCommand::Operator { request, mut result } => {
+                    ConnectionCommand::Operator { request, window, mut result } => {
                         let permitted = kind == ConnectionKind::Authenticated
                             && weak.upgrade().is_some_and(|m| {
                                 let mut inner = m.inner.lock();
@@ -242,6 +245,11 @@ impl SecurityLoginManager {
                             let _ = result.send(Err("安全操作员会话已失效或权限不足".into()));
                             break;
                         }
+                        if let Some(page) = window.as_ref().filter(|page| page.cached()) {
+                            if result.send(tables.operator_page(&request.kind, page)).is_err() { break; }
+                            continue;
+                        }
+                        tables.invalidate_operator(&request.kind, request.action == "save");
                         let outcome = tokio::select! { biased;
                           _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err(admin::AdminError{message:"配置操作已取消；若上传已发送，请重新读取装置核对".into(),fatal:true}),
                           _ = tokio::time::sleep_until(deadline.into()) => Err(admin::AdminError{message:"配置会话已到期，结果未确认，请重新登录后读取核对".into(),fatal:true}),
@@ -254,11 +262,16 @@ impl SecurityLoginManager {
                                 if let Some(entry) = m.inner.lock().connections.remove(&actor_id) { entry.close(); }
                             }
                         }
-                        let delivered = result.send(outcome.map_err(|e| e.message)).is_ok();
+                        let response = outcome.map_err(|e| e.message).and_then(|value| match window {
+                            Some(page) => tables.store_operator(value, &page),
+                            None => Ok(value),
+                        });
+                        let delivered = result.send(response).is_ok();
                         if fatal || !delivered { break; }
                     }
                     ConnectionCommand::Admin {
                         request,
+                        window,
                         mut result,
                     } => {
                         if result.is_closed() {
@@ -278,6 +291,11 @@ impl SecurityLoginManager {
                             let _ = result.send(Err("系统管理员会话已失效或权限不足".into()));
                             break;
                         }
+                        if let Some(page) = window.as_ref().filter(|page| page.cached()) {
+                            if result.send(tables.admin_page(&request.action, page)).is_err() { break; }
+                            continue;
+                        }
+                        tables.invalidate_admin(&request.action);
                         let outcome = tokio::select! { biased;
                           _ = wait_session_cancel(&cancelled, target_changes.as_ref()) => Err(admin::AdminError{message:"管理员操作已取消；若请求已发送，请核对装置状态".into(),fatal:true}),
                           _ = tokio::time::sleep_until(deadline.into()) => Err(admin::AdminError{message:"管理员会话已到期；请核对装置状态".into(),fatal:true}),
@@ -315,7 +333,11 @@ impl SecurityLoginManager {
                                 return;
                             }
                         }
-                        let delivered = result.send(outcome.map_err(|e| e.message)).is_ok();
+                        let response = outcome.map_err(|e| e.message).and_then(|value| match window {
+                            Some(page) => tables.store_admin(&request.action, value, &page),
+                            None => Ok(value),
+                        });
+                        let delivered = result.send(response).is_ok();
                         if end_session || !delivered {
                             break;
                         }
@@ -333,7 +355,14 @@ impl SecurityLoginManager {
     }
 
     pub(super) async fn run_admin(&self, request: AdminRequest) -> Result<AdminResult, String> {
+        self.run_admin_window(request, None).await
+    }
+
+    pub(super) async fn run_admin_window(
+        &self, request: AdminRequest, window: Option<super::SecurityWindow>,
+    ) -> Result<AdminResult, String> {
         request.validate()?;
+        if let Some(page) = &window { page.validate(&request.action)?; }
         let id = request.session_id.clone();
         let commands = {
             let mut inner = self.inner.lock();
@@ -376,7 +405,7 @@ impl SecurityLoginManager {
         };
         let (result, reply) = oneshot::channel();
         commands
-            .try_send(ConnectionCommand::Admin { request, result })
+            .try_send(ConnectionCommand::Admin { request, window, result })
             .map_err(|_| "管理员会话不可用，请重新登录")?;
         let outcome = reply
             .await
@@ -386,7 +415,14 @@ impl SecurityLoginManager {
     }
 
     pub(super) async fn run_operator(&self, request: super::operator::OperatorRequest) -> Result<super::operator::OperatorResult, String> {
+        self.run_operator_window(request, None).await
+    }
+
+    pub(super) async fn run_operator_window(
+        &self, request: super::operator::OperatorRequest, window: Option<super::SecurityWindow>,
+    ) -> Result<super::operator::OperatorResult, String> {
         request.validate()?;
+        if let Some(page) = &window { page.validate(&request.action)?; }
         let id = request.session_id.clone();
         let commands = {
             let mut inner = self.inner.lock();
@@ -410,7 +446,7 @@ impl SecurityLoginManager {
         }
         let mut guard = Guard { manager: self, id, completed: false };
         let (result, reply) = oneshot::channel();
-        commands.try_send(ConnectionCommand::Operator { request, result }).map_err(|_| "安全操作员会话不可用，请重新登录")?;
+        commands.try_send(ConnectionCommand::Operator { request, window, result }).map_err(|_| "安全操作员会话不可用，请重新登录")?;
         let outcome = reply.await.map_err(|_| "配置操作结果未确认，请重新登录并读取核对".to_string())?;
         guard.completed = true;
         outcome

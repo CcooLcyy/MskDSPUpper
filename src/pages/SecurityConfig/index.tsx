@@ -224,7 +224,7 @@ const SecurityConfig: React.FC = () => {
           setConnectionView({ revision, maintenance });
           return;
         }
-        const devices = await invoke<PlatformDevice[]>('remote_list_devices');
+        const devices = await invoke<PlatformDevice[]>('remote_list_devices', { deviceId: target.device_id });
         if (!current) return;
         const device = devices.find(item => item.device_id === target.device_id);
         const error = !device?.online
@@ -239,7 +239,7 @@ const SecurityConfig: React.FC = () => {
         setConnectionView({ revision, error: String(error) });
       }
     }
-    void loadConnection();
+    queueMicrotask(() => { if (current) void loadConnection(); });
     return () => { current = false; };
   }, [desktop, targetChange, readAttempt]);
 
@@ -261,28 +261,31 @@ const SecurityConfig: React.FC = () => {
     let active = true;
     const revision = targetChange.revision;
     const isCurrent = () => active && getModuleOpsConnectionChange().revision === revision;
-    void invoke<NetworkReadResult>('read_module_ops_vertical_security_network', { target }).then(result => {
+    queueMicrotask(() => {
       if (!isCurrent()) return;
-      if (result.state !== 'configured') {
+      void invoke<NetworkReadResult>('read_module_ops_vertical_security_network', { target }).then(result => {
+        if (!isCurrent()) return;
+        if (result.state !== 'configured') {
+          if (!addressesEdited.current) form.resetFields();
+          const description = result.state === 'incomplete'
+            ? MISSING_NETWORK_FILE_DESCRIPTION[result.missing_file]
+            : undefined;
+          setNetworkRead({ revision, state: result.state, description });
+          return;
+        }
+        if (addressesEdited.current) {
+          setNetworkRead({ revision, state: 'edited' });
+          return;
+        }
+        const values: Partial<SecurityConfigValues> = {};
+        for (const name of SCRIPT_PREVIEW_FIELDS) values[name] = result.addresses[name];
+        form.setFieldsValue(values);
+        setNetworkRead({ revision, state: 'filled' });
+      }).catch(error => {
+        if (!isCurrent()) return;
         if (!addressesEdited.current) form.resetFields();
-        const description = result.state === 'incomplete'
-          ? MISSING_NETWORK_FILE_DESCRIPTION[result.missing_file]
-          : undefined;
-        setNetworkRead({ revision, state: result.state, description });
-        return;
-      }
-      if (addressesEdited.current) {
-        setNetworkRead({ revision, state: 'edited' });
-        return;
-      }
-      const values: Partial<SecurityConfigValues> = {};
-      for (const name of SCRIPT_PREVIEW_FIELDS) values[name] = result.addresses[name];
-      form.setFieldsValue(values);
-      setNetworkRead({ revision, state: 'filled' });
-    }).catch(error => {
-      if (!isCurrent()) return;
-      if (!addressesEdited.current) form.resetFields();
-      setNetworkRead({ revision, state: 'failed', description: String(error) });
+        setNetworkRead({ revision, state: 'failed', description: String(error) });
+      });
     });
     return () => { active = false; };
   }, [canReadNetwork, form, target, targetKey, targetChange.revision]);

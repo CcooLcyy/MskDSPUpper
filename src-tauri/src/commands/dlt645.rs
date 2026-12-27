@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::grpc::dlt645::Dlt645Client;
+use crate::grpc::read::{PointPageInfo, PointPageQuery};
 use crate::proto::dlt645_proto::{
     AppendPointTableRequest, Block, BlockItem, GetConfigResponse, LinkConfig, LinkInfo, MqttConfig as ProtoMqttConfig,
     Point, PointTable, UpdateConfigResponse,
@@ -102,6 +103,8 @@ pub struct Dlt645BlockDto {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Dlt645PointTableDto {
     pub conn_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PointPageInfo>,
     pub points: Vec<Dlt645PointDto>,
     pub blocks: Vec<Dlt645BlockDto>,
 }
@@ -256,6 +259,7 @@ impl From<PointTable> for Dlt645PointTableDto {
     fn from(table: PointTable) -> Self {
         Self {
             conn_name: table.conn_name,
+            page: table.page.map(Into::into),
             points: table.points.into_iter().map(|point| point.into()).collect(),
             blocks: table.blocks.into_iter().map(|block| block.into()).collect(),
         }
@@ -536,15 +540,17 @@ pub async fn dlt645_upsert_point_table(
     points: Vec<Dlt645PointDto>,
     blocks: Vec<Dlt645BlockDto>,
     replace: bool,
-) -> Result<(), String> {
+    expected_revision: Option<String>,
+) -> Result<Option<String>, String> {
     tracing::info!(protocol = "DLT645", conn_name = %conn_name, point_count = points.len(), block_count = blocks.len(), replace, "开始保存协议点表");
     let client = Dlt645Client::new(&state.conn_manager);
-    client
+    let revision = client
         .upsert_point_table(
             conn_name.clone(),
             points.into_iter().map(|point| point.to_proto()).collect(),
             replace,
             blocks.into_iter().map(|block| block.to_proto()).collect(),
+            expected_revision,
         )
         .await
         .map_err(|error| {
@@ -552,17 +558,18 @@ pub async fn dlt645_upsert_point_table(
             error.to_string()
         })?;
     tracing::info!(protocol = "DLT645", conn_name = %conn_name, "保存协议点表完成");
-    Ok(())
+    Ok(revision)
 }
 
 #[tauri::command]
 pub async fn dlt645_get_point_table(
     state: State<'_, AppState>,
     conn_name: String,
+    page: Option<PointPageQuery>,
 ) -> Result<Dlt645PointTableDto, String> {
     let client = Dlt645Client::new(&state.conn_manager);
     let table = client
-        .get_point_table(conn_name.clone())
+        .get_point_table_page(conn_name.clone(), page)
         .await
         .map_err(|error| {
             tracing::error!(protocol = "DLT645", conn_name = %conn_name, error = %error, "获取协议点表失败");
@@ -646,6 +653,7 @@ pub async fn dlt645_apply_pcd_template(
         conn_name: conn_name.clone(),
         points: expected.table.points.iter().map(Dlt645PointDto::to_proto).collect(),
         blocks: expected.table.blocks.iter().map(Dlt645BlockDto::to_proto).collect(),
+        page: None,
     };
     let verify_link = |link: &LinkInfo| {
         if link.conn_id != conn_id || link.config.as_ref() != Some(&config) {
@@ -653,14 +661,16 @@ pub async fn dlt645_apply_pcd_template(
         }
         Ok(())
     };
-    let (initial, table) = tokio::try_join!(
+    let (initial, mut table) = tokio::try_join!(
         client.get_link(conn_name.clone()),
         client.get_point_table(conn_name.clone()),
     )
     .map_err(|error| error.to_string())?;
     check_current()?;
     verify_link(&initial)?;
-    if table != expected_table || initial.state != expected.link.state {
+    if table.page.take().map(PointPageInfo::from) != expected.table.page
+        || table != expected_table || initial.state != expected.link.state
+    {
         return Err("设备点表或连接状态已变化，请重新预览".into());
     }
     if !matches!(initial.state, 1 | 2) {
@@ -680,6 +690,7 @@ pub async fn dlt645_apply_pcd_template(
                 conn_name: conn_name.clone(),
                 expected_conn_id: conn_id,
                 expected_link_config: Some(config.clone()),
+                expected_revision: expected.table.page.as_ref().map(|page| page.revision.clone()),
                 points: selection.points.iter().map(Dlt645PointDto::to_proto).collect(),
                 blocks: selection.blocks.iter().map(Dlt645BlockDto::to_proto).collect(),
             })

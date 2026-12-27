@@ -3,7 +3,7 @@ use tauri::State;
 
 use crate::grpc::control_orchestrator::ControlOrchestratorClient;
 use crate::proto::control_orchestrator_proto::{
-    step_verification, CommandStep, StepVerification, WorkflowConfig,
+    step_verification, CommandStep, QuerySequencesRequest, QuerySequencesResponse, StepVerification, WorkflowConfig,
 };
 use crate::proto::data_center_proto::{point_value, Endpoint, PointValue};
 use crate::state::AppState;
@@ -232,6 +232,45 @@ pub async fn control_orchestrator_list_sequences(
         .map_err(|error| error.to_string())
 }
 
+#[derive(Serialize)]
+pub struct SequencePageDto {
+    items: Vec<WorkflowConfigDto>,
+    total: u32,
+    revision: String,
+}
+
+impl SequencePageDto {
+    fn decode(query: &QuerySequencesRequest, page: QuerySequencesResponse) -> Result<Self, String> {
+        let expected = page.total.saturating_sub(query.offset).min(query.limit) as usize;
+        if page.revision == 0 || page.configs.len() != expected
+            || page.configs.iter().any(|config| config.sequence_name.is_empty() || !(1..=8).contains(&config.steps.len()))
+        {
+            return Err("编排分页长度、内容或版本无效，请刷新".into());
+        }
+        Ok(Self {
+            items: page.configs.into_iter().map(Into::into).collect(),
+            total: page.total,
+            revision: page.revision.to_string(),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn control_orchestrator_query_sequences(
+    state: State<'_, AppState>, offset: u32, limit: u32,
+) -> Result<Option<SequencePageDto>, String> {
+    if limit > 512 {
+        return Err("编排分页长度超过 512".into());
+    }
+    let query = QuerySequencesRequest { offset, limit };
+    ControlOrchestratorClient::new(&state.conn_manager)
+        .query_sequences(query.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|page| SequencePageDto::decode(&query, page))
+        .transpose()
+}
+
 #[tauri::command]
 pub async fn control_orchestrator_delete_sequence(
     state: State<'_, AppState>,
@@ -266,4 +305,22 @@ pub async fn control_orchestrator_execute_sequence(
         reason: response.reason,
         failed_command_status: response.failed_command_status,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_page_rejects_truncated_rows_and_preserves_revision() {
+        let query = QuerySequencesRequest { offset: 2, limit: 5 };
+        let mut page = QuerySequencesResponse { total: 3, revision: u64::MAX, ..Default::default() };
+        assert!(SequencePageDto::decode(&query, page.clone()).is_err());
+        page.configs.push(WorkflowConfig {
+            sequence_name: "C".into(), steps: vec![CommandStep::default()], ..Default::default()
+        });
+        let decoded = SequencePageDto::decode(&query, page).unwrap();
+        assert_eq!(decoded.items[0].sequence_name, "C");
+        assert_eq!(decoded.revision, u64::MAX.to_string());
+    }
 }

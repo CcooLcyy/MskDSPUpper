@@ -121,7 +121,7 @@ export default function SecurityAccess() {
           setLoadingConnection(true);
           updateConnection(current);
         }
-        const devices = await invoke<PlatformDevice[]>('remote_list_devices');
+        const devices = await invoke<PlatformDevice[]>('remote_list_devices', { deviceId: targetId });
         if (!isCurrent()) return;
         updateConnection({ ...current, device: devices.find(device => device.device_id === targetId) });
       } else {
@@ -144,11 +144,14 @@ export default function SecurityAccess() {
   useEffect(() => {
     mountedRef.current = true;
     let current = true;
-    void api.getVerticalSecurityAccessCapabilities().then(value => {
-      if (current) setCapabilities(value);
-    }).catch(cause => { if (current) setCapabilityError(`读取访问能力失败：${cause}`); });
-    void loadConnection();
-    const timer = desktop ? window.setInterval(() => { void loadConnection(); }, 10000) : undefined;
+    queueMicrotask(() => {
+      if (!current) return;
+      void api.getVerticalSecurityAccessCapabilities().then(value => {
+        if (current) setCapabilities(value);
+      }).catch(cause => { if (current) setCapabilityError(`读取访问能力失败：${cause}`); });
+      void loadConnection();
+    });
+    const timer = desktop ? window.setInterval(() => { if (!document.hidden) void loadConnection(); }, 10000) : undefined;
     const unsubscribe = desktop ? subscribeModuleOpsConnectionChange(() => {
       connectionGenerationRef.current += 1;
       connectionPendingRef.current = false;

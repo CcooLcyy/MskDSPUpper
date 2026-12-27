@@ -14,7 +14,8 @@ export type CalcRoutePlan = {
 };
 export type CalcRouteApi = Pick<typeof tauriApi,
   'calcGetGroup' | 'calcStopGroup' | 'calcStartGroup' | 'calcUpsertGroup' | 'dcUpsertRoutes' | 'dcDeleteRoutes'>
-  & Partial<Pick<typeof tauriApi, 'dcListRoutes'>>;
+  & Partial<Pick<typeof tauriApi, 'dcListRoutes'>>
+  & { readCalcAssociations?: (name: string, connId: number, tags: string[]) => Promise<DcRoute[]> };
 
 const isAggregate = calcUsesOperandList;
 
@@ -92,11 +93,13 @@ export function buildCalcRoutePlan(options: {
 }
 
 /** 初次保存保护本项基线；重试接受自身可能完成的部分写入，但不覆盖外部新增或删除。 */
-async function verifyRouteBaseline(plan: CalcRoutePlan, api: CalcRouteApi, retry: boolean): Promise<void> {
+async function verifyRouteBaseline(plan: CalcRoutePlan, api: CalcRouteApi, retry: boolean, connId: number): Promise<void> {
   const protection = plan.protection;
   if (!protection) return;
-  if (!api.dcListRoutes) throw new Error('缺少路由读取接口，无法确认已有点位关联');
-  const latest = await api.dcListRoutes(0, '', 0, '');
+  const latest = api.readCalcAssociations
+    ? await api.readCalcAssociations(protection.groupName, connId, [...protection.inputTags, ...protection.outputTags])
+    : await api.dcListRoutes?.(0, '', 0, '');
+  if (!latest) throw new Error('缺少路由读取接口，无法确认已有点位关联');
   const isLocal = (endpoint: DcEndpoint): boolean => endpoint.module_name === 'Calc' && endpoint.conn_name === protection.groupName;
   const inputTags = new Set(protection.inputTags);
   const outputTags = new Set(protection.outputTags);
@@ -184,7 +187,7 @@ export async function saveCalcWithRoutes(options: {
   const current = await api.calcGetGroup(config.group_name);
   if (canonical(current.config) !== canonical(expectedConfig)) throw new Error('计算分组配置已被外部变更，请重新加载后再保存，当前草稿已保留');
   if (current.state === 3) throw new Error('计算分组处于待删除状态');
-  await verifyRouteBaseline(plan, api, false);
+  await verifyRouteBaseline(plan, api, false, current.conn_id);
   const wasRunning = current.state === 2;
   try {
     await ensureStopped(config.group_name, api);
@@ -219,7 +222,7 @@ export async function retryCalcRoutes(error: CalcSaveError, api: CalcRouteApi): 
   const current = await api.calcGetGroup(error.config.group_name);
   if (canonical(current.config) !== canonical(error.config)) throw new Error('已保存的计算配置又发生变化，请重新加载后处理，旧重试计划未执行');
   if (current.state === 3) throw new Error('计算分组处于待删除状态');
-  await verifyRouteBaseline(error.plan, api, true);
+  await verifyRouteBaseline(error.plan, api, true, current.conn_id);
   if (error.phase === 'routes') {
     try {
       await ensureStopped(error.config.group_name, api);

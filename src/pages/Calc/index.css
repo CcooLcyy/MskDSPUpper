@@ -67,6 +67,25 @@
   width: 260px;
 }
 
+.calc-point-select {
+  width: 100%;
+}
+
+.calc-list-card .dsp-config-window {
+  --dc-height: 78px;
+}
+
+.calc-input-section .dsp-draft-scroll .calc-operand-editor {
+  height: var(--draft-effective, var(--draft-row));
+  box-sizing: border-box;
+}
+
+.calc-expression-points .ant-space-item,
+.calc-advanced > div {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
+}
+
 .calc-list-card,
 .calc-new-editor {
   flex: 0 0 auto;
@@ -412,6 +431,10 @@
 }
 
 @container (max-width: 620px) {
+  .calc-input-section .dsp-draft-scroll {
+    --draft-effective: 144px;
+  }
+
   .calc-operand-editor {
     grid-template-columns: 60px minmax(0, 1fr) 32px;
     gap: 8px 12px;
@@ -448,6 +471,15 @@
 }
 
 @container calc-page (max-width: 760px) {
+  .calc-list-card .dsp-config-window {
+    --dc-height: 136px;
+  }
+
+  .calc-list-card .dsp-config-window .ant-table-tbody::before,
+  .calc-list-card .dsp-config-window .ant-table-tbody::after {
+    display: block;
+  }
+
   .calc-group-toolbar {
     gap: 8px;
     padding: 12px;
@@ -525,6 +557,10 @@
 }
 
 @container calc-page (max-width: 480px) {
+  .calc-list-card .dsp-config-window {
+    --dc-height: 164px;
+  }
+
   .calc-page-header,
   .calc-editor-head {
     gap: 8px;
@@ -538,7 +574,7 @@
     width: 100%;
   }
 
-  .calc-group-toolbar .ant-select {
+  .calc-group-toolbar .dsp-window-select {
     width: 100% !important;
   }
 

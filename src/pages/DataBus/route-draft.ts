@@ -96,9 +96,9 @@ export function routeEndpoint({ module_name, conn_name, conn_id }: DcConnectionI
   return { module_name, conn_name, conn_id, tag };
 }
 
-function pairRoute(draft: RouteDirectionDraft, pair: DraftPair, connections: DcConnectionInfo[]): DcRoute | null {
-  const src = connections.find((connection) => connection.conn_id === draft.sourceConnId);
-  const dst = connections.find((connection) => connection.conn_id === draft.destinationConnId);
+function pairRoute(draft: RouteDirectionDraft, pair: DraftPair, connections: ReadonlyMap<number, DcConnectionInfo>): DcRoute | null {
+  const src = connections.get(draft.sourceConnId ?? 0);
+  const dst = connections.get(draft.destinationConnId ?? 0);
   if (!src || !dst || !pair.sourceTag || !pair.destinationTag) return null;
   return {
     src: routeEndpoint(src, pair.sourceTag),
@@ -107,8 +107,9 @@ function pairRoute(draft: RouteDirectionDraft, pair: DraftPair, connections: DcC
 }
 
 export function buildDirectionRoutes(draft: RouteDirectionDraft, connections: DcConnectionInfo[]): DcRoute[] {
+  const byId = new Map(connections.map(row => [row.conn_id, row]));
   return getDraftPairs(draft).flatMap((pair) => {
-    const route = pairRoute(draft, pair, connections);
+    const route = pairRoute(draft, pair, byId);
     return route ? [route] : [];
   });
 }
@@ -117,8 +118,9 @@ export function buildDirectionRoutes(draft: RouteDirectionDraft, connections: Dc
 export function classifyDraftRoutes(
   drafts: RouteDirectionDraft[], connections: DcConnectionInfo[], existing: DcRoute[] | ReadonlySet<string>,
 ): ClassifiedDraftRoute[] {
+  const byId = new Map(connections.map(row => [row.conn_id, row]));
   const entries = drafts.flatMap((draft) => getDraftPairs(draft).flatMap((pair) => {
-    const route = pairRoute(draft, pair, connections);
+    const route = pairRoute(draft, pair, byId);
     return route ? [{ route, directionId: draft.id, kind: pair.kind, id: pair.id }] : [];
   }));
   const existingKeys = Array.isArray(existing) ? indexExistingRoutes(existing).keys : existing;

@@ -1,0 +1,36 @@
+.dsp-config-window {
+  overflow: auto;
+  max-height: clamp(210px, 52dvh, 780px);
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+
+.dsp-config-window thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.dsp-config-window .ant-table-tbody::before,
+.dsp-config-window .ant-table-tbody::after {
+  content: "";
+  display: table-row;
+}
+
+.dsp-config-window .ant-table-tbody::before {
+  height: calc(var(--dc-skip, 0) * var(--dc-height));
+}
+
+.dsp-config-window .ant-table-tbody::after {
+  height: calc(var(--dc-rest, 0) * var(--dc-height));
+}
+
+.dsp-config-window .ant-table-tbody > .ant-table-row {
+  height: var(--dc-height);
+}
+
+.dsp-config-window .ant-table-tbody > .ant-table-row > td {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

@@ -57,13 +57,16 @@ export default function BackupHistory({
   }, []);
   useEffect(() => {
     let current = true;
-    const pending = page.kind === 'devices'
-      ? invoke<DeviceList>('list_config_backup_devices', { query: page.query })
-      : invoke<VersionList>('list_config_backups', { query: page.query });
-    void pending.then(data => {
-      if (current) setResult({ page, data });
-    }).catch((reason: unknown) => {
-      if (current) setResult({ page, error: backupError(reason) });
+    queueMicrotask(() => {
+      if (!current) return;
+      const pending = page.kind === 'devices'
+        ? invoke<DeviceList>('list_config_backup_devices', { query: page.query })
+        : invoke<VersionList>('list_config_backups', { query: page.query });
+      void pending.then(data => {
+        if (current) setResult({ page, data });
+      }).catch((reason: unknown) => {
+        if (current) setResult({ page, error: backupError(reason) });
+      });
     });
     return () => { current = false; };
   }, [page]);

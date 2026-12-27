@@ -1,4 +1,5 @@
 import { Alert, Button, Card, Select, Space, Tag, Typography } from 'antd';
+import PagedEndpointSelect from './PagedEndpointSelect';
 import { ReloadOutlined } from '@ant-design/icons';
 import type { ControlMappingsDraft } from './useControlMappings';
 import { controlEndpointKey, controlMappingFieldKey } from '../../utils/control-mapping-editor';
@@ -29,7 +30,7 @@ export default function ControlMappingsEditor({ mapping, fields, groupName = map
       {uniqueFields.map((field) => {
         const selected = mapping.getEndpoints(field);
         const options = new Map(mapping.options.map((option) => [option.value, option]));
-        selected.forEach((endpoint) => {
+        if (!mapping.paged) selected.forEach((endpoint) => {
           const value = controlEndpointKey(endpoint);
           if (!options.has(value)) options.set(value, {
             value,
@@ -51,13 +52,18 @@ export default function ControlMappingsEditor({ mapping, fields, groupName = map
             <Tag>{field.direction === 'input' ? '数据来源 → 控制组' : '控制组 → 发送目标'}</Tag>
             {showLocalTags && <Typography.Text code>{field.tag}</Typography.Text>}
           </Space>
-          <Select mode="multiple" showSearch allowClear style={{ width: '100%' }} loading={mapping.loading}
+          {mapping.paged ? <PagedEndpointSelect
+            group={{ moduleName: mapping.moduleName, groupName }} selected={selected}
+            label={field.label + (field.direction === 'input' ? '数据来源' : '发送目标')}
+            placeholder={field.direction === 'input' ? '选择外部数据来源' : '选择外部发送目标'}
+            disabled={mapping.loading || Boolean(mapping.error)} onChange={endpoints => mapping.setEndpoints(field, endpoints)}
+          /> : <Select mode="multiple" showSearch allowClear style={{ width: '100%' }} loading={mapping.loading}
             disabled={mapping.loading || Boolean(mapping.error)} optionFilterProp="label"
             aria-label={`${field.label}${field.direction === 'input' ? '数据来源' : '发送目标'}`}
             placeholder={field.direction === 'input' ? '选择外部数据来源；清空可解除已有映射' : '选择外部发送目标；清空可解除已有映射'}
             value={selected.map(controlEndpointKey)} options={externalOptions}
             onChange={(values: string[]) => mapping.setEndpoints(field, values.map((value) => options.get(value)!.endpoint))}
-          />
+          />}
         </div>;
       })}
   </>;

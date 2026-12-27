@@ -46,6 +46,7 @@ const server = await createServer({ configFile: false, root, cacheDir: path.join
     return `
     window.agcFixture={groups:[{config:${JSON.stringify(historical)},state:1,conn_id:10,default_points:[]}],routes:${JSON.stringify(oldRoutes)},saves:[],routeWrites:[],routeDeletes:[]};
     const fixture=()=>window.agcFixture;
+    export const resolveApiImplementation=()=>api;
     export const api={
       agcListGroups:async()=>structuredClone(fixture().groups),
       agcGetGroup:async name=>structuredClone(fixture().groups.find(g=>g.config.group_name===name)),

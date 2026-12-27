@@ -42,7 +42,7 @@ function fixture() {
     return { row, detach };
   };
   return {
-    subscribe, attach,
+    subscribe, attach, setOrder: rows.setOrder,
     current: () => observer,
     changes: () => changes,
     snapshot: rows.getSnapshot,
@@ -162,4 +162,31 @@ test('四个协议页共用可见点查询，单点和数据块仅运行列注�
   assert.match(read('pages/DLT645/index.tsx'), /\[blocks, setBlocks\] = usePointTableState/);
   assert.match(read('pages/DLT645/index.tsx'), /const writing = [^;]*templateApplying/);
   assert.match(read('pages/DLT645/index.tsx'), /setApplying=\{setTemplateApplying\}/);
+});
+
+test('按实际排序的上下窗口预取，低于半屏再补，快速跳转与过滤不会查询中间行', () => {
+  const f = fixture();
+  const tags = Array.from({ length: 100 }, (_, i) => 'T' + i);
+  f.setOrder(tags);
+  const rows = tags.map(tag => f.attach(tag));
+  const stop = f.subscribe();
+  const see = first => f.current().report(...rows.map(({ row }, i) => [row, i >= first && i < first + 10]));
+  see(30);
+  f.flush();
+  assert.deepEqual(f.tags(), tags.slice(20, 50));
+  see(34);
+  f.flush();
+  assert.equal(f.changes(), 1);
+  see(36);
+  f.flush();
+  assert.deepEqual(f.tags(), tags.slice(26, 56));
+  see(55);
+  see(85);
+  f.flush();
+  assert.deepEqual(f.tags(), tags.slice(75));
+  assert.equal(f.changes(), 3);
+  f.setOrder(tags.slice(85, 95));
+  f.flush();
+  assert.deepEqual(f.tags(), tags.slice(85, 95));
+  stop();
 });

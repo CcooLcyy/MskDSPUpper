@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useState } from 'react';
 import {
   Button,
   Card,
@@ -23,18 +23,18 @@ import {
   SearchOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import type { DcSourcePointUpdate, Dlt645Point, Dlt645Block, Dlt645BlockItem } from '../../../adapters';
+import type { Dlt645Point, Dlt645Block, Dlt645BlockItem } from '../../../adapters';
 import { resolveDlt645EngineeringDecimalText } from '../dlt645-decimal';
 import { describeDlt645Bool } from '../dlt645-form-rules';
 import ResponsiveActions from '../../../components/layout/ResponsiveActions';
 import { pointTableWidth, useProtocolLayout } from '../../../components/protocol/use-protocol-layout';
 import { formatDecimalDisplay } from '../../../utils/realtime-value';
-import {
-  type ProtocolRealtimeCellRevision,
-  renderProtocolRealtimeQualityCell,
-  renderProtocolRealtimeTimestampCell,
-  renderProtocolRealtimeValueCell,
-} from '../../../components/protocol/protocol-realtime';
+import type { RealtimeCells } from '../../../components/protocol/protocol-realtime';
+import RemoteReadState from '../../../components/RemoteReadState';
+import { useCompleteAction, type CompleteAction, type PointPageReader } from '../../../components/protocol/use-point-source';
+import { pointKey } from '../../../components/protocol/point-page';
+import { isEmptyRow, pointRowKey, usePointWindow, useWindowColumns, usePointBodyHeight } from '../../../components/protocol/point-window';
+import RealtimeCell from '../../../components/protocol/RealtimeCell';
 
 const { Text } = Typography;
 
@@ -59,12 +59,17 @@ type PointTableView = 'config' | 'runtime';
 
 interface Props {
   points: Dlt645Point[];
+  pointCount: number;
+  blockCount: number;
+  runComplete: CompleteAction;
+  reloadPage?: () => void;
+  readPage?: PointPageReader<Dlt645Point>;
+  readBlockPage?: PointPageReader<Dlt645Block>;
+  setRealtimeOrder?: (tags: readonly string[]) => void;
   blocks: Dlt645Block[];
   selectedConn: string | null;
   observeTag?: React.RefCallback<HTMLSpanElement>;
-  realtimeByTag: Record<string, DcSourcePointUpdate>;
-  realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
-  realtimeLoading: boolean;
+  realtimeCells: RealtimeCells;
   pointsLoading?: boolean;
   readConfirmed: boolean;
   actionsDisabled?: boolean;
@@ -80,13 +85,11 @@ interface Props {
 }
 
 const PointTable: React.FC<Props> = ({
-  points,
-  blocks,
+  points, pointCount, readPage, reloadPage, runComplete, setRealtimeOrder,
+  blocks, blockCount, readBlockPage,
   selectedConn,
   observeTag,
-  realtimeByTag,
-  realtimeRevisionByTag,
-  realtimeLoading,
+  realtimeCells,
   pointsLoading = false,
   readConfirmed,
   actionsDisabled = false,
@@ -128,13 +131,13 @@ const PointTable: React.FC<Props> = ({
     [accessFilter, dataTypeFilter, normalizedDiSearch, normalizedTagSearch, points],
   );
 
-  const visibleBlockItems = (block: Dlt645Block): Dlt645BlockItem[] => block.items.filter((item) => (
+  const visibleBlockItems = useCallback((block: Dlt645Block): Dlt645BlockItem[] => block.items.filter((item) => (
     (!normalizedTagSearch || item.tag.toLocaleLowerCase().includes(normalizedTagSearch))
     && (dataTypeFilter === undefined || item.data_type === dataTypeFilter)
     && (accessFilter === undefined || item.access === accessFilter)
-  ));
+  )), [normalizedTagSearch, dataTypeFilter, accessFilter]);
 
-  const visibleBlocks = blocks.filter((block) => {
+  const visibleBlocks = useMemo(() => blocks.filter((block) => {
     const diMatches = !normalizedDiSearch || block.block_di.toLocaleLowerCase().includes(normalizedDiSearch);
     if (!diMatches) {
       return false;
@@ -143,7 +146,35 @@ const PointTable: React.FC<Props> = ({
       return true;
     }
     return visibleBlockItems(block).length > 0;
+  }), [blocks, normalizedDiSearch, normalizedTagSearch, dataTypeFilter, accessFilter, visibleBlockItems]);
+
+  const [tab, setTab] = useState('points');
+  const [expanded, setExpanded] = useState<readonly React.Key[]>([]);
+  const filter = { search: tagSearch.trim(), di: diSearch.trim(), data_type: dataTypeFilter, access: accessFilter };
+  const single = usePointWindow(readPage, visiblePoints, filter, tab === 'points');
+  const groups = usePointWindow(readBlockPage, visibleBlocks, filter, tab === 'blocks');
+  const activePage = tab === 'points' ? single : groups;
+  const pointBody = usePointBodyHeight();
+  const blockBody = usePointBodyHeight();
+  useLayoutEffect(() => {
+    if (!setRealtimeOrder) return;
+    const opened = new Set(expanded);
+    setRealtimeOrder(tableView !== 'runtime' ? [] : tab === 'points'
+      ? single.loaded.map(point => point.tag)
+      : groups.loaded.flatMap(block => opened.has(pointKey(block.block_di)) ? visibleBlockItems(block).map(item => item.tag) : []));
+  }, [expanded, groups.loaded, setRealtimeOrder, single.loaded, tab, tableView, visibleBlockItems]);
+
+  const pointAction = useCompleteAction(runComplete, (action: 'edit' | 'copy' | 'delete', tag: string) => {
+    const index = points.findIndex(point => point.tag === tag);
+    if (index >= 0) ({ edit: onEditPoint, copy: onCopyPoint, delete: onDeletePoint })[action](index);
   });
+  const blockAction = useCompleteAction(runComplete, (action: 'edit' | 'delete', di: string) => {
+    const index = blocks.findIndex(block => block.block_di === di);
+    if (index >= 0) (action === 'edit' ? onEditBlock : onDeleteBlock)(index);
+  });
+  const createPoint = useCompleteAction(runComplete, onAddPoint);
+  const createBlock = useCompleteAction(runComplete, onAddBlock);
+  const clearPoints = useCompleteAction(runComplete, onDeleteAllPoints);
 
   const clearFilters = (): void => {
     setTagSearch('');
@@ -155,18 +186,9 @@ const PointTable: React.FC<Props> = ({
   const renderTag = (value: string) => tableView === 'runtime'
     ? <span key={value} ref={observeTag} data-realtime-tag={value}><Text strong>{value}</Text></span>
     : <Text strong>{value}</Text>;
-  const renderRealtimeValue = (tag: string): React.ReactNode => {
-    const update = realtimeByTag[tag];
-    return renderProtocolRealtimeValueCell(update, realtimeRevisionByTag[tag]?.value);
-  };
-  const renderRealtimeTimestamp = (tag: string): React.ReactNode => {
-    const update = realtimeByTag[tag];
-    return renderProtocolRealtimeTimestampCell(update, realtimeRevisionByTag[tag]?.timestamp);
-  };
-  const renderRealtimeQuality = (tag: string): React.ReactNode => {
-    const update = realtimeByTag[tag];
-    return renderProtocolRealtimeQualityCell(update, realtimeRevisionByTag[tag]?.quality);
-  };
+  const renderRealtimeValue = (tag: string) => <RealtimeCell cells={realtimeCells} tag={tag} field="value" />;
+  const renderRealtimeTimestamp = (tag: string) => <RealtimeCell cells={realtimeCells} tag={tag} field="timestamp" />;
+  const renderRealtimeQuality = (tag: string) => <RealtimeCell cells={realtimeCells} tag={tag} field="quality" />;
 
   const pointColumns: ColumnsType<Dlt645Point> = (() => {
     const tagColumn = {
@@ -251,10 +273,6 @@ const PointTable: React.FC<Props> = ({
       width: 112,
       fixed: trailing,
       render: (_value: unknown, record: Dlt645Point) => {
-        const originalIndex = points.indexOf(record);
-        if (originalIndex < 0) {
-          return null;
-        }
         return (
           <Space size={4}>
             <Tooltip title="编辑点位">
@@ -264,7 +282,7 @@ const PointTable: React.FC<Props> = ({
                 icon={<EditOutlined />}
                 aria-label={`编辑点位 ${record.tag}`}
                 disabled={actionsDisabled}
-                onClick={() => onEditPoint(originalIndex)}
+                onClick={() => pointAction('edit', record.tag)}
               />
             </Tooltip>
             <Tooltip title="复制点位">
@@ -274,13 +292,13 @@ const PointTable: React.FC<Props> = ({
                 icon={<CopyOutlined />}
                 aria-label={`复制点位 ${record.tag}`}
                 disabled={actionsDisabled}
-                onClick={() => onCopyPoint(originalIndex)}
+                onClick={() => pointAction('copy', record.tag)}
               />
             </Tooltip>
             <Popconfirm
               title="确认删除该点位？"
               okButtonProps={{ disabled: actionsDisabled }}
-              onConfirm={() => onDeletePoint(originalIndex)}
+              onConfirm={() => pointAction('delete', record.tag)}
               disabled={actionsDisabled}
             >
               <Tooltip title="删除点位">
@@ -430,10 +448,6 @@ const PointTable: React.FC<Props> = ({
       width: 80,
       fixed: trailing,
       render: (_value: unknown, record: Dlt645Block) => {
-        const originalIndex = blocks.indexOf(record);
-        if (originalIndex < 0) {
-          return null;
-        }
         return (
           <Space size={4}>
             <Tooltip title="编辑数据块">
@@ -443,13 +457,13 @@ const PointTable: React.FC<Props> = ({
                 icon={<EditOutlined />}
                 aria-label={`编辑数据块 ${record.block_di}`}
                 disabled={actionsDisabled}
-                onClick={() => onEditBlock(originalIndex)}
+                onClick={() => blockAction('edit', record.block_di)}
               />
             </Tooltip>
             <Popconfirm
               title="确认删除该数据块？"
               okButtonProps={{ disabled: actionsDisabled }}
-              onConfirm={() => onDeleteBlock(originalIndex)}
+              onConfirm={() => blockAction('delete', record.block_di)}
               disabled={actionsDisabled}
             >
               <Tooltip title="删除数据块">
@@ -472,20 +486,23 @@ const PointTable: React.FC<Props> = ({
       : [blockDiColumn, dataLengthColumn, itemsCountColumn, actionColumn];
   })();
 
+  const singleColumns = useWindowColumns(pointColumns, single.binding);
+  const groupColumns = useWindowColumns(blockColumns, groups.binding);
   const expandedBlockRow = (record: Dlt645Block): React.ReactNode => (
     <Table<Dlt645BlockItem>
       rowKey={(item, index) => `${item.tag}-${index ?? 0}`}
+      virtual={record.items.length > 24}
       columns={blockItemColumns}
       dataSource={visibleBlockItems(record)}
       pagination={false}
       size="small"
-      scroll={{ x: pointTableWidth(blockItemColumns) }}
+      scroll={{ x: pointTableWidth(blockItemColumns), y: record.items.length > 24 ? 260 : undefined }}
       locale={{ emptyText: hasFilters ? '没有符合当前筛选条件的子项' : '暂无子项' }}
     />
   );
 
   const pointEmptyText = selectedConn && !readConfirmed ? '点表待确认' : selectedConn ? (
-    points.length > 0 ? (
+    pointCount > 0 ? (
       <Space direction="vertical" size={4}>
         <Text type="secondary">没有符合当前筛选条件的点位</Text>
         {hasFilters ? <Button type="link" size="small" onClick={clearFilters}>清除筛选</Button> : null}
@@ -493,7 +510,7 @@ const PointTable: React.FC<Props> = ({
     ) : (
       <Space direction="vertical" size={6}>
         <Text type="secondary">暂无点位</Text>
-        <Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={onAddPoint}>
+        <Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={createPoint}>
           添加第一个点位
         </Button>
       </Space>
@@ -501,7 +518,7 @@ const PointTable: React.FC<Props> = ({
   ) : <Text type="secondary">请先选择连接</Text>;
 
   const blockEmptyText = selectedConn && !readConfirmed ? '点表待确认' : selectedConn ? (
-    blocks.length > 0 ? (
+    blockCount > 0 ? (
       <Space direction="vertical" size={4}>
         <Text type="secondary">没有符合当前筛选条件的数据块</Text>
         {hasFilters ? <Button type="link" size="small" onClick={clearFilters}>清除筛选</Button> : null}
@@ -509,14 +526,13 @@ const PointTable: React.FC<Props> = ({
     ) : (
       <Space direction="vertical" size={6}>
         <Text type="secondary">暂无数据块</Text>
-        <Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={onAddBlock}>
+        <Button type="primary" size="small" icon={<PlusOutlined />} disabled={actionsDisabled} onClick={createBlock}>
           添加第一个数据块
         </Button>
       </Space>
     )
   ) : <Text type="secondary">请先选择连接</Text>;
 
-  const loading = pointsLoading || (tableView === 'runtime' && realtimeLoading);
   const pointScrollX = pointTableWidth(pointColumns);
   const blockScrollX = pointTableWidth(blockColumns, 48);
   const dataTypeOptions = Object.entries(DATA_TYPE_LABELS).map(([value, label]) => ({ value: Number(value), label }));
@@ -524,18 +540,19 @@ const PointTable: React.FC<Props> = ({
   const tabItems = [
     {
       key: 'points',
-      label: `单点配置 (${points.length})`,
+      label: `单点配置 (${pointCount})`,
       children: (
         <div className="protocol-tabs-pane">
-          <div className="protocol-table-scroll protocol-table-fill">
+          <div key={single.key} ref={pointBody.measure} className="protocol-table-scroll protocol-table-fill">
             <Table<Dlt645Point>
-              rowKey={(record, index) => `${record.tag}-${record.di}-${index ?? 0}`}
-              columns={pointColumns}
-              dataSource={visiblePoints}
-              loading={loading}
+              virtual={!single.binding} ref={single.binding?.attach ?? single.restoreScroll} onRow={single.binding?.onRow}
+              rowKey={record => pointRowKey(record, row => row.tag)}
+              columns={singleColumns}
+              dataSource={single.rows}
+              loading={pointsLoading && !single.rows.length}
               pagination={false}
               size="small"
-              scroll={{ x: pointScrollX, y: '100%' }}
+              scroll={{ x: pointScrollX, y: pointBody.height }}
               locale={{ emptyText: pointEmptyText }}
             />
           </div>
@@ -544,19 +561,24 @@ const PointTable: React.FC<Props> = ({
     },
     {
       key: 'blocks',
-      label: `数据块配置 (${blocks.length})`,
+      label: `数据块配置 (${blockCount})`,
       children: (
         <div className="protocol-tabs-pane">
-          <div className="protocol-table-scroll protocol-table-fill">
+          <div key={groups.key} ref={blockBody.measure} className="protocol-table-scroll protocol-table-fill">
             <Table<Dlt645Block>
-              rowKey={(record, index) => `${record.block_di}-${index ?? 0}`}
-              columns={blockColumns}
-              dataSource={visibleBlocks}
-              loading={loading}
+              virtual={!groups.binding} ref={groups.binding?.attach ?? groups.restoreScroll} onRow={groups.binding?.onRow}
+              rowKey={record => pointRowKey(record, row => row.block_di)}
+              columns={groupColumns}
+              dataSource={groups.rows}
+              loading={pointsLoading && !groups.rows.length}
               pagination={false}
               size="small"
-              scroll={{ x: blockScrollX, y: '100%' }}
-              expandable={{ expandedRowRender: expandedBlockRow, columnWidth: 48 }}
+              scroll={{ x: blockScrollX, y: blockBody.height }}
+              expandable={{
+                expandedRowRender: expandedBlockRow, columnWidth: 48,
+                rowExpandable: record => !isEmptyRow(record), expandedRowKeys: expanded,
+                onExpandedRowsChange: setExpanded,
+              }}
               locale={{ emptyText: blockEmptyText }}
             />
           </div>
@@ -572,7 +594,9 @@ const PointTable: React.FC<Props> = ({
           <span>点表配置 (Tag -&gt; DI)</span>
           {selectedConn ? (
             <Text type="secondary">
-              {selectedConn} · 显示 {visiblePoints.length}/{points.length} 个点位 · {visibleBlocks.length}/{blocks.length} 个数据块
+              {selectedConn} · {tab === 'points'
+                ? '显示 ' + single.count + '/' + pointCount + ' 个点位'
+                : '显示 ' + groups.count + '/' + blockCount + ' 个数据块'}
             </Text>
           ) : null}
         </Space>
@@ -611,16 +635,16 @@ const PointTable: React.FC<Props> = ({
           >
             <Popconfirm
               title="确认删除全部点位？"
-              description={`当前连接的 ${points.length} 个点位将被清空，数据块配置会保留`}
-              okButtonProps={{ disabled: !selectedConn || points.length === 0 || actionsDisabled }}
-              onConfirm={onDeleteAllPoints}
-              disabled={!selectedConn || points.length === 0 || actionsDisabled}
+              description={`当前连接的 ${pointCount} 个点位将被清空，数据块配置会保留`}
+              okButtonProps={{ disabled: !selectedConn || pointCount === 0 || actionsDisabled }}
+              onConfirm={clearPoints}
+              disabled={!selectedConn || pointCount === 0 || actionsDisabled}
             >
               <Button
                 danger
                 size="small"
                 icon={<DeleteOutlined />}
-                disabled={!selectedConn || points.length === 0 || actionsDisabled}
+                disabled={!selectedConn || pointCount === 0 || actionsDisabled}
               >
                 删除全部点位
               </Button>
@@ -628,7 +652,7 @@ const PointTable: React.FC<Props> = ({
           </Space>
           <Space className="dlt645-point-primary-actions dlt645-point-toolbar__group" size={8} wrap>
             <ResponsiveActions breakpoint={880}>
-              <Button size="small" icon={<PlusOutlined />} onClick={onAddBlock} disabled={!selectedConn || actionsDisabled}>
+              <Button size="small" icon={<PlusOutlined />} onClick={createBlock} disabled={!selectedConn || actionsDisabled}>
                 添加数据块
               </Button>
               {onApplyTemplate && tableView === 'config' && (
@@ -641,7 +665,7 @@ const PointTable: React.FC<Props> = ({
               type="primary"
               size="small"
               icon={<PlusOutlined />}
-              onClick={onAddPoint}
+              onClick={createPoint}
               disabled={!selectedConn || actionsDisabled}
             >
               添加点位
@@ -661,7 +685,7 @@ const PointTable: React.FC<Props> = ({
             prefix={<SearchOutlined />}
             placeholder="搜索 Tag"
             value={tagSearch}
-            disabled={!selectedConn || (points.length === 0 && blocks.length === 0)}
+            disabled={!selectedConn || (pointCount === 0 && blockCount === 0)}
             onChange={(event) => setTagSearch(event.target.value)}
             style={{ width: 150 }}
           />
@@ -671,7 +695,7 @@ const PointTable: React.FC<Props> = ({
             prefix={<SearchOutlined />}
             placeholder="搜索 DI"
             value={diSearch}
-            disabled={!selectedConn || (points.length === 0 && blocks.length === 0)}
+            disabled={!selectedConn || (pointCount === 0 && blockCount === 0)}
             onChange={(event) => setDiSearch(event.target.value)}
             style={{ width: 150 }}
           />
@@ -682,7 +706,7 @@ const PointTable: React.FC<Props> = ({
             value={dataTypeFilter}
             options={dataTypeOptions}
             onChange={setDataTypeFilter}
-            disabled={!selectedConn || (points.length === 0 && blocks.length === 0)}
+            disabled={!selectedConn || (pointCount === 0 && blockCount === 0)}
             style={{ width: 130 }}
           />
           <Select<number>
@@ -692,7 +716,7 @@ const PointTable: React.FC<Props> = ({
             value={accessFilter}
             options={accessOptions}
             onChange={setAccessFilter}
-            disabled={!selectedConn || (points.length === 0 && blocks.length === 0)}
+            disabled={!selectedConn || (pointCount === 0 && blockCount === 0)}
             style={{ width: 130 }}
           />
           <Button type="text" size="small" icon={<ClearOutlined />} disabled={!hasFilters} onClick={clearFilters}>
@@ -700,8 +724,9 @@ const PointTable: React.FC<Props> = ({
           </Button>
         </div>
       ) : null}
+      <RemoteReadState compact label="点表分页" loading={activePage.loading} error={activePage.error} onRetry={reloadPage} />
       <div className="dlt645-point-tabs" ref={measure}>
-        <Tabs className="app-view-tabs" items={tabItems} size="small" />
+        <Tabs className="app-view-tabs" activeKey={tab} onChange={setTab} destroyOnHidden items={tabItems} size="small" />
       </div>
     </Card>
   );

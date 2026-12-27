@@ -10,7 +10,8 @@ test('IEC104 复制点位打开弹窗并保留原 Tag', () => {
   assert.match(iec104Source, /tag: source\.tag/);
   assert.match(iec104Source, /useEffect\(\(\) => \{[\s\S]*pointForm\.setFields\(\[\{ name: 'tag', errors: \['该标签已存在'\] \}\]\)/);
   assert.match(iec104Source, /setPointModalOpen\(true\)/);
-  assert.match(iec104Source, /onClick=\{\(\) => openCopyPoint\(originalIndex\)\}/);
+  assert.match(iec104Source, /onClick=\{\(\) => rowAction\('copy', record\.tag\)\}/);
+  assert.match(iec104Source, /rowAction = useCompleteAction\(pointSource\.run,[\s\S]*points\.findIndex\(point => point\.tag === tag\)[\s\S]*action === 'copy'\) openCopyPoint\(originalIndex\)/);
 });
 
 // 验证 IEC104 复制点位仍然保留自动选择可用 IOA 的路径。

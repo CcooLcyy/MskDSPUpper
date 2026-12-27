@@ -1,6 +1,7 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircleOutlined } from '@ant-design/icons';
-import { Button, Empty, Popconfirm, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Checkbox, Empty, Popconfirm, Table, Tag, Tooltip, Typography } from 'antd';
+import type { CSSProperties } from 'react';
 import type { ColumnsType, TableRowSelection } from 'antd/es/table/interface';
 import type { DcRoute } from '../../adapters';
 import './RouteTable.css';
@@ -10,6 +11,8 @@ const SELECTION_COLUMN_WIDTH = 48;
 
 interface RouteTableProps {
   routes: DcRoute[];
+  windowRows?: { total: number; show: (first: number, last: number) => void; style: CSSProperties };
+  onSelectAll?: (selected: boolean) => void;
   readOnly?: boolean;
   rowKey: (route: DcRoute) => string;
   selectedRowKeys: string[];
@@ -23,14 +26,38 @@ const endpointLabel = (endpoint: DcRoute['src']): string =>
 
 const renderEndpoint = (endpoint: DcRoute['src']) => (
   <div className="data-bus-route-endpoint">
-    <Text strong>{endpointLabel(endpoint)}</Text>
+    <Text strong title={endpointLabel(endpoint)}>{endpointLabel(endpoint)}</Text>
     <Text type="secondary" style={{ display: 'block', fontSize: 12 }}>conn_id {endpoint.conn_id ?? '-'}</Text>
   </div>
 );
 
-function RouteTable({ routes, readOnly = false, rowKey, selectedRowKeys, onSelectionChange, onDelete, onClearFilters }: RouteTableProps) {
+function RouteTable({ routes, windowRows, onSelectAll, readOnly = false, rowKey, selectedRowKeys, onSelectionChange, onDelete, onClearFilters }: RouteTableProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [bodyHeight, setBodyHeight] = useState(180);
+  const show = windowRows?.show;
+  const total = windowRows?.total;
+
+  useLayoutEffect(() => {
+    const body = containerRef.current?.querySelector<HTMLElement>('.ant-table-body');
+    if (!body || !show) return;
+    body.scrollTop = 0;
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      if (body.clientHeight <= 0) return;
+      show(Math.floor(body.scrollTop / 68), Math.ceil((body.scrollTop + body.clientHeight) / 68) - 1);
+    };
+    const scroll = () => { if (!frame) frame = window.requestAnimationFrame(update); };
+    const observer = new ResizeObserver(scroll);
+    observer.observe(body);
+    body.addEventListener('scroll', scroll, { passive: true });
+    scroll();
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+      body.removeEventListener('scroll', scroll);
+    };
+  }, [show]);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -77,10 +104,15 @@ function RouteTable({ routes, readOnly = false, rowKey, selectedRowKeys, onSelec
   const rowSelection = useMemo<TableRowSelection<DcRoute>>(() => ({
     columnWidth: SELECTION_COLUMN_WIDTH,
     fixed: 'left',
+    preserveSelectedRowKeys: total !== undefined,
+    columnTitle: total !== undefined ? <Checkbox aria-label="全选筛选结果" disabled={readOnly || !total}
+      checked={total > 0 && selectedRowKeys.length === total}
+      indeterminate={selectedRowKeys.length > 0 && selectedRowKeys.length !== total}
+      onChange={event => onSelectAll?.(event.target.checked)} /> : undefined,
     getCheckboxProps: readOnly ? () => ({ disabled: true }) : undefined,
     selectedRowKeys,
     onChange: (keys) => onSelectionChange(keys.map(String)),
-  }), [selectedRowKeys, onSelectionChange, readOnly]);
+  }), [selectedRowKeys, onSelectionChange, readOnly, onSelectAll, total]);
   const scroll = useMemo(() => ({
     x: columns.reduce((total, column) => total + (typeof column.width === 'number' ? column.width : 0), SELECTION_COLUMN_WIDTH),
     y: bodyHeight,
@@ -94,9 +126,9 @@ function RouteTable({ routes, readOnly = false, rowKey, selectedRowKeys, onSelec
   }), [onClearFilters]);
 
   return (
-    <div ref={containerRef} className="data-bus-route-table">
+    <div ref={containerRef} className={windowRows ? 'data-bus-route-table data-bus-paged-table' : 'data-bus-route-table'} style={windowRows?.style}>
       <Table<DcRoute>
-        virtual
+        virtual={!windowRows}
         rowKey={rowKey}
         rowSelection={rowSelection}
         columns={columns}

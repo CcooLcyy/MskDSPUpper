@@ -55,12 +55,14 @@ try {
   for (const viewport of [{ width: 2560, height: 1349 }, { width: 1440, height: 900 }, { width: 1280, height: 720 }]) {
     await page.setViewportSize(viewport);
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__template-scroll`);
-    await page.locator('.ant-table-body .ant-table-row').first().waitFor();
-    assert.equal(await page.locator('.ant-table-body .ant-table-row').getByRole('checkbox', { checked: true }).count(), 0, '首次打开不自动勾选');
+    const body = page.locator('.mt-table-area .ant-table-tbody-virtual-holder');
+    const mounted = body.locator('.ant-table-row[data-row-key]');
+    await mounted.first().waitFor();
+    assert.ok(await mounted.count() < template.points.length, '大模板预览只挂载可见区域附近的行');
+    assert.equal(await mounted.getByRole('checkbox', { checked: true }).count(), 0, '首次打开不自动勾选');
     assert.equal(await page.getByRole('button', { name: '默认选择', exact: true }).count(), 0, '不再提供默认选择按钮');
     assert.equal(await page.getByRole('button', { name: '应用所选变更', exact: true }).isDisabled(), true, '没有选择时不能保存');
     await page.waitForTimeout(400);
-    const body = page.locator('.mt-table-area .ant-table-body');
     const metrics = await body.evaluate(el => {
       el.scrollTop = el.scrollHeight;
       const area = el.closest('.mt-table-area').getBoundingClientRect();
@@ -70,7 +72,8 @@ try {
     try {
       assert.ok(metrics.height > 50, '点表必须有可用的滚动高度');
       assert.ok(metrics.bottom <= metrics.areaBottom + 1, `滚动条下端被裁切：${JSON.stringify(metrics)}`);
-      const last = body.locator('tbody .ant-table-row').last();
+      const last = mounted.filter({ hasText: template.points.at(-1).tag }).last();
+      await last.waitFor();
       await last.scrollIntoViewIfNeeded();
       const rowBox = await last.boundingBox();
       assert.ok(rowBox.y + rowBox.height <= metrics.areaBottom + 1, '最后一行必须完整显示');
@@ -82,14 +85,14 @@ try {
       assert.equal(await body.evaluate(el => el.scrollTop), top, '到达底部后滚动位置应保持不变');
       await page.getByRole('textbox', { name: '搜索点位', exact: true }).fill(template.points.at(-1).tag);
       await page.waitForTimeout(150);
-      assert.ok(await body.locator('tbody .ant-table-row').count() > 0, '筛选后保留匹配行');
+      assert.ok(await mounted.count() > 0, '筛选后保留匹配行');
       await page.getByRole('textbox', { name: '搜索点位', exact: true }).fill('不存在的点位');
       await page.getByText('没有匹配点位', { exact: true }).waitFor();
       const footer = await page.locator('.mt-footer').boundingBox();
       assert.ok(footer.y + footer.height <= viewport.height, '空结果时底部操作栏保持可见');
       await page.getByRole('button', { name: /取\s*消/ }).click();
       await page.getByRole('button', { name: '打开模板', exact: true }).click();
-      await body.locator('tbody .ant-table-row').first().waitFor();
+      await mounted.first().waitFor();
       assert.equal(await body.getByRole('checkbox', { checked: true }).count(), 0, '重新打开仍不自动勾选');
       assert.equal(await body.evaluate(el => el.scrollTop), 0, '重新打开后从顶部显示');
       results.push({ viewport, status: 'passed', metrics });

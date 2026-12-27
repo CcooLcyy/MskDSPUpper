@@ -36,8 +36,9 @@ function fixture(implementation = async request => response(request.kind, reques
     if (name === '../../adapters') return { api: {
       getLowerUpdateCredentials: async () => null,
       getVerticalSecurityNetwork: request => { networkCalls.push(request); return networkImplementation(request); },
-      runVerticalSecurityOperator: request => { calls.push(request); return implementation(request); },
+      runVerticalSecurityOperator: (request, window) => { calls.push(request); return implementation(request, window); },
     } };
+    if (name.endsWith('/WindowSelect')) return { __esModule: true, default: 'WindowSelect' };
     if (name.endsWith('platform-auth-api')) return { isPlatformDesktop: () => Boolean(maintenance) };
     if (name.endsWith('module-ops-connection')) return moduleConnection;
     if (name.endsWith('module-ops-maintenance')) return {
@@ -72,10 +73,11 @@ function fixture(implementation = async request => response(request.kind, reques
   return { calls, busyChanges, networkCalls, remoteNetworkCalls, setNetworkImplementation: value => { networkImplementation = value; }, render, nodes, button, table, modal, switchPage, rowActions, change, read, edit, settle, setImplementation: value => { implementation = value; }, strictReplay: () => { effects.forEach(id => slots[id]?.cleanup?.()); effects.forEach(id => { slots[id].cleanup = slots[id].effect(); }); render(); }, unmount: () => effects.forEach(id => slots[id]?.cleanup?.()) };
 }
 
-// 每个原有手动操作用例先验证四项初读，再建立独立业务调用基线。
+// 手动操作用例显式激活各页，确保建立各自的独立已读基线。
 async function settledFixture(implementation) {
   const f = fixture();
-  await f.settle();
+  for (const kind of kinds) { f.switchPage(kind); await f.settle(); }
+  f.switchPage('network');
   assert.deepEqual(f.calls, initialReads());
   assert.equal(f.button('读取配置').props.disabled, false);
   f.calls.length = 0;
@@ -83,20 +85,27 @@ async function settledFixture(implementation) {
   return f;
 }
 
-test('进入会话依序自动读取四页各一次，切页和重渲染不重复或上传', async () => {
+test('只自动读取当前激活页，首次到达各读一次，重访和重渲染不重复或上传', async () => {
   const f = fixture();
   const tabs = f.nodes().find(node => node.type === 'Tabs');
   assert.deepEqual(tabs.props.items.map(item => item.label), ['网络配置', '路由配置', '隧道配置', '策略配置']);
-  await f.settle(); assert.deepEqual(f.calls, initialReads());
-  for (const kind of kinds) { f.switchPage(kind); assert.equal(f.button('新增').props.disabled, false); assert.equal(f.button('上传配置').props.disabled, true); }
+  await f.settle(); assert.deepEqual(f.calls, initialReads().slice(0, 1));
+  for (const [index, kind] of kinds.entries()) {
+    f.switchPage(kind); await f.settle();
+    assert.deepEqual(f.calls, initialReads().slice(0, index + 1));
+    assert.equal(f.button('新增').props.disabled, false);
+    assert.equal(f.button('上传配置').props.disabled, true);
+  }
+  for (const kind of kinds) { f.switchPage(kind); await f.settle(); }
   f.render(); await f.settle(); assert.deepEqual(f.calls, initialReads());
 });
 
-test('初读全过程串行且保持忙状态，阻止编辑、重复读取并通知父级禁止退出', async () => {
+test('每个活动页初读时保持忙状态，阻止编辑、重复读取并通知父级禁止退出', async () => {
   const pending = [];
   const f = fixture(request => new Promise(resolve => pending.push({ request, resolve })));
   await f.settle();
   for (let index = 0; index < kinds.length; index += 1) {
+    f.switchPage(kinds[index]); await f.settle();
     assert.deepEqual(f.calls, initialReads().slice(0, index + 1));
     assert.equal(f.button('读取配置').props.disabled, true);
     assert.equal(f.button('新增').props.disabled, true);
@@ -104,35 +113,37 @@ test('初读全过程串行且保持忙状态，阻止编辑、重复读取并�
     assert.equal(f.busyChanges.at(-1), true);
     await f.button('读取配置').props.onClick(); assert.equal(f.calls.length, index + 1);
     pending[index].resolve(response(kinds[index])); await f.settle();
+    assert.equal(f.busyChanges.at(-1), false);
   }
   assert.deepEqual(f.calls, initialReads());
   assert.equal(f.button('读取配置').props.disabled, false);
   assert.equal(f.busyChanges.at(-1), false);
-  assert.ok(f.busyChanges.slice(f.busyChanges.indexOf(true), -1).every(value => value === true));
+  assert.deepEqual(f.busyChanges.slice(f.busyChanges.indexOf(true)), kinds.flatMap(() => [true, false]));
 });
 
-test('StrictMode效果重放在发送前取消旧微任务，四项初读不重复', async () => {
+test('StrictMode效果重放在发送前取消旧微任务，未激活标签不初读', async () => {
   const f = fixture(); f.strictReplay(); await f.settle();
-  assert.deepEqual(f.calls, initialReads());
-  f.render(); await f.settle(); assert.deepEqual(f.calls, initialReads());
+  assert.deepEqual(f.calls, initialReads().slice(0, 1));
+  f.render(); await f.settle(); assert.deepEqual(f.calls, initialReads().slice(0, 1));
 });
 
 test('初始禁用等待解禁后初读，之后禁用切换不重复读取', async () => {
   const f = fixture(undefined, { disabled: true });
   await f.settle(); assert.deepEqual(f.calls, []);
   assert.equal(f.button('新增').props.disabled, true); await f.read(); assert.deepEqual(f.calls, []);
-  f.render({ disabled: false }); await f.settle(); assert.deepEqual(f.calls, initialReads());
+  f.render({ disabled: false }); await f.settle(); assert.deepEqual(f.calls, initialReads().slice(0, 1));
   f.render({ disabled: true }); await f.settle(); f.render({ disabled: false }); await f.settle();
-  assert.deepEqual(f.calls, initialReads());
+  assert.deepEqual(f.calls, initialReads().slice(0, 1));
 });
 
 test('单页初读失败保留该页错误并继续其它页，不自动重试，手动读取成功清除', async () => {
   let failed = true;
   const f = fixture(async request => { if (request.kind === 'routes' && failed) throw new Error('路由初读失败'); return response(request.kind); });
-  await f.settle(); assert.deepEqual(f.calls, initialReads());
-  f.switchPage('routes'); assert.ok(f.nodes().some(node => node.type === 'Alert' && node.props.title === '路由配置自动读取失败' && node.props.description === '路由初读失败'));
+  await f.settle(); assert.deepEqual(f.calls, initialReads().slice(0, 1));
+  f.switchPage('routes'); await f.settle(); assert.ok(f.nodes().some(node => node.type === 'Alert' && node.props.title === '路由配置自动读取失败' && node.props.description === '路由初读失败'));
   assert.equal(f.button('新增').props.disabled, true);
-  f.switchPage('tunnels'); assert.equal(f.button('新增').props.disabled, false);
+  f.switchPage('tunnels'); await f.settle(); assert.equal(f.button('新增').props.disabled, false);
+  f.switchPage('policies'); await f.settle();
   f.switchPage('routes'); await f.settle(); assert.deepEqual(f.calls, initialReads());
   failed = false; await f.read();
   assert.deepEqual(f.calls, [...initialReads(), { session_id: 'session-a', action: 'read', kind: 'routes' }]);
@@ -140,13 +151,13 @@ test('单页初读失败保留该页错误并继续其它页，不自动重试�
   assert.ok(!f.nodes().some(node => node.type === 'Alert' && node.props.title === '路由配置自动读取失败'));
 });
 
-test('初读中途禁用暂停后续请求，恢复仅读取未尝试页', async () => {
+test('初读中途禁用暂停后续请求，恢复不读取未激活页', async () => {
   let resolveNetwork;
   const f = fixture(request => request.kind === 'network' ? new Promise(resolve => { resolveNetwork = resolve; }) : Promise.resolve(response(request.kind)));
   await f.settle(); assert.deepEqual(f.calls, initialReads().slice(0, 1));
   f.render({ disabled: true }); resolveNetwork(response('network')); await f.settle();
   assert.deepEqual(f.calls, initialReads().slice(0, 1));
-  f.render({ disabled: false }); await f.settle(); assert.deepEqual(f.calls, initialReads());
+  f.render({ disabled: false }); await f.settle(); assert.deepEqual(f.calls, initialReads().slice(0, 1));
   assert.equal(f.button('新增').props.disabled, false);
 });
 
@@ -160,9 +171,10 @@ test('换会话启动新初读，旧会话和卸载后的迟到结果不能覆�
   assert.equal(f.table().props.dataSource.length, 0); assert.equal(f.calls.length, 2);
   pending[1].resolve(response('network', [{ ...network, ip: '192.0.2.2' }])); await f.settle();
   assert.equal(f.table().props.dataSource[0].row.ip, '192.0.2.2');
+  f.switchPage('routes'); await f.settle();
   assert.deepEqual(f.calls, [...initialReads().slice(0, 1), ...initialReads('session-b').slice(0, 2)]);
   f.unmount(); pending[2].resolve(response('routes')); await f.settle();
-  assert.equal(f.calls.length, 3); assert.equal(f.table().props.dataSource[0].row.ip, '192.0.2.2');
+  assert.equal(f.calls.length, 3); assert.equal(f.table().props.dataSource.length, 0);
 });
 
 test('草稿切页保留，编辑不写装置，上传明确确认并携带原revision', async () => {
@@ -245,10 +257,97 @@ const confirmDraft = f => { f.modal().props.onOk(); f.render(); };
 // 使用各页独立的装置回读结果，验证编辑事件不会触发设备上传。
 async function loadedPage(kind, rows = [], extra = {}) {
   const f = fixture(async request => request.kind === kind ? { ...response(kind, rows), ...extra } : response(request.kind));
-  await f.settle(); assert.deepEqual(f.calls, initialReads());
-  f.calls.length = 0; f.switchPage(kind);
+  await f.settle(); assert.deepEqual(f.calls, initialReads().slice(0, 1));
+  f.switchPage(kind); await f.settle();
+  assert.deepEqual(f.calls.map(call => call.kind), kind === 'network' ? ['network'] : ['network', kind]);
+  f.calls.length = 0;
   return f;
 }
+
+test('浏览仅取本页，跨页移动先按同一版本分批补齐草稿，上传保留未展示的策略', async () => {
+  const all = Array.from({ length: 300 }, (_, i) => policy(String(i + 1)));
+  const windows = [];
+  const f = fixture(async (request, window) => {
+    if (request.kind !== 'policies') return response(request.kind);
+    const rows = request.rows ?? all;
+    windows.push(window);
+    return { ...response(request.kind, rows.slice(window.offset, window.offset + window.limit)),
+      window: { offset: window.offset, total: rows.length, revision: 'revision-1' } };
+  });
+  await f.settle(); f.switchPage('policies'); await f.settle();
+  assert.deepEqual(windows, [{ offset: 0, limit: 10 }]);
+  assert.equal(f.table().props.dataSource.length, 10);
+  assert.equal(f.table().props.pagination.total, 300);
+  f.table().props.pagination.onChange(2); await f.settle();
+  assert.deepEqual(windows.at(-1), { offset: 10, limit: 10, revision: 'revision-1' });
+  assert.equal(f.table().props.dataSource[0].index, 10);
+  f.rowActions(0).find(node => node.type === 'Button' && node.props.children === '上移').props.onClick();
+  await f.settle();
+  assert.equal(f.table().props.dataSource.at(-1).row.id, '11');
+  assert.ok(windows.slice(2).every(page => page.limit <= 256 && page.revision === 'revision-1'));
+  f.button('上传配置').props.onClick(); f.render(); await f.modal().props.onOk(); f.render();
+  const save = f.calls.at(-1);
+  assert.equal(save.action, 'save');
+  assert.equal(save.revision, 'revision-1');
+  const expected = all.slice();
+  [expected[9], expected[10]] = [expected[10], expected[9]];
+  assert.deepEqual(save.rows, expected);
+});
+
+test('小表删除后全量草稿仍可提交，大量隧道候选只在编辑时按版本补齐', async () => {
+  const ids = Array.from({ length: 301 }, (_, i) => String(i + 1));
+  const rows = [{ ...policy('1'), tunnel_id: '301' }];
+  const windows = [];
+  const f = fixture(async (request, window) => {
+    if (request.kind !== 'policies') return response(request.kind);
+    windows.push(window);
+    if (window.references) {
+      return { ...response(request.kind, []), tunnel_ids: ids.slice(window.offset, window.offset + window.limit),
+        window: { offset: window.offset, total: ids.length, revision: 'revision-1' } };
+    }
+    return { ...response(request.kind, rows), tunnel_ids: [ids[0]],
+      window: { offset: 0, total: rows.length, reference_count: ids.length, revision: 'revision-1' } };
+  });
+  await f.settle(); f.switchPage('policies'); await f.settle();
+  assert.deepEqual(windows, [{ offset: 0, limit: 10 }]);
+  f.edit(0); await f.settle();
+  assert.ok(windows.length > 2);
+  assert.ok(windows.slice(1).every(page => page.limit <= 256 && page.references && page.revision === 'revision-1'));
+  const picker = field(f, '隧道 ID');
+  assert.equal(picker.type, 'WindowSelect');
+  assert.equal(picker.props.value, '301');
+  assert.deepEqual((await picker.props.read(0, 10, '301')).items, ['301']);
+  confirmDraft(f);
+  assert.equal(f.modal(), undefined);
+  f.rowActions(0).find(node => node.type === 'Popconfirm').props.onConfirm(); f.render();
+  assert.equal(f.table().props.dataSource.length, 0);
+  assert.equal(f.button('上传配置').props.disabled, false);
+  assert.ok(f.calls.every(call => call.action === 'read'));
+});
+
+test('删除完整单页快照的一条记录不会将短草稿误判为部分加载', async () => {
+  const f = await loadedPage('network', [network], { window: { total: 1, offset: 0, revision: 'revision-1' } });
+  f.rowActions(0).find(node => node.type === 'Popconfirm').props.onConfirm(); f.render();
+  assert.equal(f.table().props.pagination.total, 0);
+  assert.equal(f.button('上传配置').props.disabled, false);
+  assert.deepEqual(f.calls, []);
+});
+
+test('补齐草稿遇到版本变化时阻止删除和上传', async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => policy(String(i + 1)));
+  const f = fixture(async (request, window) => {
+    if (request.kind !== 'policies') return response(request.kind);
+    const revision = window.revision ? 'changed' : 'revision-1';
+    return { ...response(request.kind, rows.slice(window.offset, window.offset + window.limit)), revision,
+      window: { offset: window.offset, total: rows.length, revision } };
+  });
+  await f.settle(); f.switchPage('policies'); await f.settle();
+  f.rowActions(0).find(node => node.type === 'Popconfirm').props.onConfirm(); await f.settle();
+  assert.equal(f.table().props.dataSource[0].row.id, '1');
+  assert.equal(f.button('上传配置').props.disabled, true);
+  assert.ok(f.calls.every(call => call.action === 'read'));
+  assert.ok(f.nodes().some(node => node.type === 'Alert' && String(node.props.title).includes('版本')));
+});
 
 test('网络接口恢复原版下拉，兼容已读取的eth0和eth6及CONFIG类型', async () => {
   const f = await loadedPage('network', [network, { ...network, description: 'backup', interface: 'eth6', interface_type: 'BACKUP' }], { interfaces: ['eth0', 'eth6'] });

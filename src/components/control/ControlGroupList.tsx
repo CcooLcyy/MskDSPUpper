@@ -1,3 +1,4 @@
+import WindowedChunks from '../WindowedChunks';
 import React from 'react';
 import { Button, Card, List, Space, Tag, Typography } from 'antd';
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -54,8 +55,8 @@ const ControlGroupList: React.FC<ControlGroupListProps> = ({
     }
   >
     <div style={{ flex: '1 1 auto', minWidth: 0, minHeight: 0, overflowY: 'auto', scrollbarGutter: 'stable' }}>
-      <List
-        dataSource={items}
+      <WindowedChunks items={items} rowHeight={86}>{slice => <List
+        dataSource={slice}
         locale={{ emptyText }}
         renderItem={(item) => {
           const isActive = item.name === selectedName;
@@ -91,7 +92,7 @@ const ControlGroupList: React.FC<ControlGroupListProps> = ({
             </List.Item>
           );
         }}
-      />
+      />}</WindowedChunks>
     </div>
     {ready && <div style={{ padding: '8px 12px', borderTop: '1px solid var(--dsp-divider)' }}>
       <Button block icon={<PlusOutlined />} onClick={onCreate}>

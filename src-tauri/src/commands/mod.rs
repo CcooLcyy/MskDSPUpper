@@ -24,6 +24,7 @@ pub mod lower_update_task;
 pub mod modbus_rtu;
 pub mod modbus_rtu_write;
 pub mod modbus_tcp;
+pub mod protocol_count;
 pub mod modbus_templates;
 pub mod module_ops;
 pub mod platform_access;

@@ -44,7 +44,7 @@ export default function SecurityLoginPage() {
     let mounted = true;
     let reading = false;
     const readTarget = async () => {
-      if (reading) return;
+      if (reading || globalThis.document?.hidden) return;
       reading = true;
       try {
         const target = await invoke<LoginTarget>('get_vertical_security_login_target');
@@ -61,7 +61,13 @@ export default function SecurityLoginPage() {
     };
     void readTarget();
     const timer = window.setInterval(() => { void readTarget(); }, 10000);
-    return () => { mounted = false; window.clearInterval(timer); };
+    const resume = () => { void readTarget(); };
+    globalThis.document?.addEventListener('visibilitychange', resume);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+      globalThis.document?.removeEventListener('visibilitychange', resume);
+    };
   }, [change.pending, change.revision, desktop, online, refresh]);
 
   const connectedRemotely = target?.mode === 'remote';

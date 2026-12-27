@@ -6,8 +6,8 @@ type TagSnapshot = {
   failed: ReadonlySet<number>;
 };
 
-export function describeTagCount(connection: DcConnectionInfo, snapshot: TagSnapshot) {
-  const count = snapshot.tags.get(connection.conn_id)?.length ?? connection.tag_count;
+export function describeTagCount(connection: DcConnectionInfo, snapshot?: TagSnapshot) {
+  const count = snapshot?.tags.get(connection.conn_id)?.length ?? connection.tag_count;
   return count === undefined ? '标签数待查询' : `${count} 个标签`;
 }
 

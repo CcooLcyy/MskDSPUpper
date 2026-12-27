@@ -171,6 +171,19 @@ function protectedFixture(options) {
   return f;
 }
 
+test('窗口编辑时完整复核新旧输入输出标签，分页读取失败不启动写操作', async () => {
+  const f = protectedFixture();
+  const scope = f.plan.protection;
+  f.api.readCalcAssociations = async (name, _connId, tags) => {
+    assert.equal(name, scope.groupName);
+    assert.deepEqual(tags, [...scope.inputTags, ...scope.outputTags]);
+    f.calls.push('核对关联');
+    throw new Error('版本变化');
+  };
+  await assert.rejects(saveCalcWithRoutes(f.options), /版本变化/);
+  assert.deepEqual(f.calls, ['读取', '核对关联']);
+});
+
 // 验证当前计算项被外部改绑时在停止、配置写入之前终止。
 test('保存前检测本项路由发生外部变化', async () => {
   const f = protectedFixture();

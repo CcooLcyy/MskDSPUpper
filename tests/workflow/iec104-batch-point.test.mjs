@@ -262,6 +262,6 @@ test('IEC104 page exposes batch point entry', () => {
   assert.doesNotMatch(pageSource, /统一业务类型/);
   assert.match(pageSource, /business_type: draft\.business_type/);
   assert.match(pageSource, /const newPoints = \[\.\.\.points, \.\.\.normalizedPoints\]/);
-  assert.match(pageSource, /runSelectedLinkStopped\(\(\) => api\.iec104UpsertPointTable\(selectedConn, newPoints, true\)\)/);
+  assert.match(pageSource, /runSelectedLinkStopped\(\(\) => api\.iec104UpsertPointTable\(selectedConn, newPoints, true, writeGuard\(\)\)\)/);
   assert.match(pageSource, /pagination=\{\{[\s\S]*defaultPageSize: 100/);
 });

@@ -97,8 +97,12 @@ function DeviceAlarms() {
     let active = true;
     let timer: number | undefined;
 
-    async function load() {
+    async function load(poll = false) {
       if (!active || ackInFlight.current) return;
+      if (poll && globalThis.document?.hidden) {
+        timer = window.setTimeout(() => void load(true), REFRESH_INTERVAL_MS);
+        return;
+      }
       setReading(true);
       let canPoll = query.active_only;
       try {
@@ -118,7 +122,7 @@ function DeviceAlarms() {
       } finally {
         if (active) {
           setReading(false);
-          if (canPoll) timer = window.setTimeout(() => void load(), REFRESH_INTERVAL_MS);
+          if (canPoll) timer = window.setTimeout(() => void load(true), REFRESH_INTERVAL_MS);
         }
       }
     }

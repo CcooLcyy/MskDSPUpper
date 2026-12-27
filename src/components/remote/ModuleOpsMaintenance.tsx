@@ -51,13 +51,16 @@ function MaintenanceEditor({ revision, busy, onBusyChange, onSaved }: {
   useEffect(() => {
     let active = true;
     mounted.current = true;
-    void getModuleOpsMaintenance().then(value => {
-      if (active) setSettings(value);
-    }).catch(() => {
-      if (active) setLoadFailed(true);
+    queueMicrotask(() => {
+      if (!active || getModuleOpsConnectionChange().revision !== revision) return;
+      void getModuleOpsMaintenance().then(value => {
+        if (active) setSettings(value);
+      }).catch(() => {
+        if (active) setLoadFailed(true);
+      });
     });
     return () => { active = false; mounted.current = false; };
-  }, [loadAttempt]);
+  }, [loadAttempt, revision]);
 
   const run = async (operation: () => Promise<void>, success: string, failure: string) => {
     const isCurrent = () => mounted.current && getModuleOpsConnectionChange().revision === revision;

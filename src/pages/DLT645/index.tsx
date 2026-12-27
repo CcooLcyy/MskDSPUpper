@@ -21,6 +21,9 @@ import PcdTemplateModal from './components/PcdTemplateModal';
 import { useAppMode } from '../../offline/app-mode-context';
 import { useProtocolRealtime } from '../../components/protocol/protocol-realtime';
 import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
+import type { PointPageQuery } from '../../adapters/types';
+import { checkPointTable } from '../../components/protocol/point-page';
+import { usePointSource } from '../../components/protocol/use-point-source';
 import RemoteReadState from '../../components/RemoteReadState';
 import { usePointTableOwner, usePointTableRead, usePointTableState } from '../../components/protocol/point-table-owner';
 import { useVisiblePointRows } from '../../components/protocol/visible-point-rows';
@@ -116,6 +119,8 @@ const validateEngineeringDecimal = (
 
 const readLinkChanges = (cursor: string) => api.dlt645ListLinkChanges(cursor);
 
+const getPointTable = (connName: string, page?: PointPageQuery) => api.dlt645GetPointTable(connName, page);
+
 const DLT645: React.FC = () => {
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
   const [linkSubmitting, setLinkSubmitting] = useState(false);
@@ -153,38 +158,38 @@ const DLT645: React.FC = () => {
   const [points, setPoints] = usePointTableState<Dlt645Point[]>(pointTableOwner, []);
   const [blockModalOpen, setBlockModalOpen] = usePointTableState(pointTableOwner, false);
   const [blocks, setBlocks] = usePointTableState<Dlt645Block[]>(pointTableOwner, []);
-  const readPoints = useCallback(async (connName: string, requestId: number) => {
-    const table = await api.dlt645GetPointTable(connName);
-    if (requestId !== pointLoadRequestRef.current) return;
-    if (table.conn_name !== connName) throw new Error('下位机返回的点表连接不匹配');
-    const nextPoints = table.points.map(normalizeDlt645PointEngineeringFields);
-    const nextBlocks = table.blocks.map(normalizeDlt645Block);
-    setPoints(nextPoints);
-    setBlocks(nextBlocks);
-  }, [setPoints, setBlocks]);
+  const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY));
+  const pointSource = usePointSource({
+    canAct: currentView === 'config' && linksReady && !writing,
+    owner: pointTableOwner, request: pointLoadRequestRef, get: getPointTable,
+    normalize: normalizeDlt645PointEngineeringFields, setPoints,
+    normalizeBlock: normalizeDlt645Block, setBlocks,
+  });
+  const { readPoints, writeGuard } = pointSource;
+  const pointCount = pointSource.page?.point_count ?? points.length;
+  const blockCount = pointSource.page?.block_count ?? blocks.length;
   const { loadPoints: loadPointTable, pointsLoading, pointTableReady, pointTableError } = usePointTableRead(
     pointTableOwner, pointLoadRequestRef, markPointTableFailure, readPoints, '加载 DLT645 点表失败',
   );
-  const pointWriteBlocked = !linksReady || !pointTableReady;
+  const pointWriteBlocked = !linksReady || !pointTableReady || pointSource.preparing;
   const [templateConnection, setTemplateConnection] = usePointTableState<string | null>(pointTableOwner, null);
   const templateAvailable = desktopRuntime && can('runtime.control')
     && selectedLink?.config?.protocol_variant === 2 && (selectedLink.state === 1 || selectedLink.state === 2);
   const templateOpen = templateConnection !== null && templateConnection === selectedConn && templateAvailable;
   const modalOpen = linkModalOpen || pointModalOpen || blockModalOpen || templateOpen;
-  const actionsDisabled = !linksReady || pointsLoading
+  const actionsDisabled = !linksReady || pointsLoading || pointSource.preparing
     || linkSubmitting
     || pointSubmitting
     || blockSubmitting
     || runtimeAction !== null
     || linkMutation !== null
     || modalOpen;
-  const currentView = normalizeProtocolView(searchParams.get(PROTOCOL_VIEW_QUERY_KEY));
-  const { observeTag, realtimeTags, realtimeSession } = useVisiblePointRows(
+  const { observeTag, setRealtimeOrder, realtimeTags, realtimeSession } = useVisiblePointRows(
     currentView === 'config' && !writing && pointTableReady ? pointTableOwner : null,
   );
   const {
     realtimeByTag,
-    realtimeRevisionByTag,
+    cells: realtimeCells,
     loading: realtimeLoading,
     error: realtimeError,
     retry: retryRealtime,
@@ -193,6 +198,7 @@ const DLT645: React.FC = () => {
     realtimeTags,
     'source',
     realtimeSession,
+    true,
   );
 
   const protocolVariant = Form.useWatch('protocol_variant', linkForm);
@@ -465,6 +471,7 @@ const DLT645: React.FC = () => {
       let pointCopyError: unknown = null;
       try {
         const pointTable = await api.dlt645GetPointTable(sourceConnName);
+        checkPointTable(pointTable, sourceConnName, true);
         if (pointTable.points.length > 0 || pointTable.blocks.length > 0) {
           await api.dlt645UpsertPointTable(
             nextConnName,
@@ -670,7 +677,7 @@ const DLT645: React.FC = () => {
       const newPoints = editingPointIndex !== null
         ? points.map((point, index) => (index === editingPointIndex ? newPoint : point))
         : [...points, newPoint];
-      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, newPoints, blocks, true));
+      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, newPoints, blocks, true, writeGuard()));
       clearSubmittedDraft();
       setPoints(newPoints);
       setPointModalOpen(false);
@@ -685,7 +692,7 @@ const DLT645: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPointModalOpen, pointWriteBlocked, setPoints, blocks, editingPointIndex, messageApi, pointDraft.stale, pointForm, pointSubmitting, points, selectedConn, runSelectedLinkStopped, submitPointDraft]);
+  }, [setPointModalOpen, pointWriteBlocked, writeGuard, setPoints, blocks, editingPointIndex, messageApi, pointDraft.stale, pointForm, pointSubmitting, points, selectedConn, runSelectedLinkStopped, submitPointDraft]);
 
   const handleDeletePoint = useCallback(async (index: number) => {
     if (!selectedConn || pointSubmitting) {
@@ -694,7 +701,7 @@ const DLT645: React.FC = () => {
     setPointSubmitting(true);
     try {
       const newPoints = points.filter((_point, pointIndex) => pointIndex !== index);
-      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, newPoints, blocks, true));
+      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, newPoints, blocks, true, writeGuard()));
       setPoints(newPoints);
       messageApi.success('点位已删除');
       if (restartResult.restartError) {
@@ -707,7 +714,7 @@ const DLT645: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPoints, blocks, messageApi, pointSubmitting, points, selectedConn, runSelectedLinkStopped]);
+  }, [writeGuard, setPoints, blocks, messageApi, pointSubmitting, points, selectedConn, runSelectedLinkStopped]);
 
   // ── Block CRUD ──
 
@@ -717,7 +724,7 @@ const DLT645: React.FC = () => {
     }
     setPointSubmitting(true);
     try {
-      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, [], blocks, true));
+      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, [], blocks, true, writeGuard()));
       setPoints([]);
       messageApi.success('全部点位已删除');
       if (restartResult.restartError) {
@@ -730,7 +737,7 @@ const DLT645: React.FC = () => {
     } finally {
       setPointSubmitting(false);
     }
-  }, [setPoints, blocks, messageApi, pointSubmitting, selectedConn, runSelectedLinkStopped]);
+  }, [writeGuard, setPoints, blocks, messageApi, pointSubmitting, selectedConn, runSelectedLinkStopped]);
 
   const openCreateBlock = useCallback(() => {
     setEditingBlockIndex(null);
@@ -800,7 +807,7 @@ const DLT645: React.FC = () => {
       const newBlocks = editingBlockIndex !== null
         ? blocks.map((block, index) => (index === editingBlockIndex ? newBlock : block))
         : [...blocks, newBlock];
-      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, points, newBlocks, true));
+      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, points, newBlocks, true, writeGuard()));
       setBlocks(newBlocks);
       setBlockModalOpen(false);
       messageApi.success(editingBlockIndex !== null ? '数据块已更新' : '数据块已添加');
@@ -814,7 +821,7 @@ const DLT645: React.FC = () => {
     } finally {
       setBlockSubmitting(false);
     }
-  }, [setBlockModalOpen, pointWriteBlocked, setBlocks, blocks, blockForm, blockSubmitting, editingBlockIndex, messageApi, points, selectedConn, runSelectedLinkStopped]);
+  }, [setBlockModalOpen, pointWriteBlocked, writeGuard, setBlocks, blocks, blockForm, blockSubmitting, editingBlockIndex, messageApi, points, selectedConn, runSelectedLinkStopped]);
 
   const handleDeleteBlock = useCallback(async (index: number) => {
     if (!selectedConn || blockSubmitting) {
@@ -823,7 +830,7 @@ const DLT645: React.FC = () => {
     setBlockSubmitting(true);
     try {
       const newBlocks = blocks.filter((_block, blockIndex) => blockIndex !== index);
-      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, points, newBlocks, true));
+      const restartResult = await runSelectedLinkStopped(() => api.dlt645UpsertPointTable(selectedConn, points, newBlocks, true, writeGuard()));
       setBlocks(newBlocks);
       messageApi.success('数据块已删除');
       if (restartResult.restartError) {
@@ -836,15 +843,17 @@ const DLT645: React.FC = () => {
     } finally {
       setBlockSubmitting(false);
     }
-  }, [setBlocks, blockSubmitting, blocks, messageApi, points, selectedConn, runSelectedLinkStopped]);
+  }, [writeGuard, setBlocks, blockSubmitting, blocks, messageApi, points, selectedConn, runSelectedLinkStopped]);
 
   // ── Effects ──
 
+  const needsPointTable = currentView === 'config';
   useEffect(() => {
+    if (!needsPointTable) return;
     if (selectedConn && pointTableOwner) {
       void loadPointTable(selectedConn);
     }
-  }, [selectedConn, pointTableOwner, loadPointTable]);
+  }, [selectedConn, pointTableOwner, loadPointTable, needsPointTable]);
 
   // ── Link Modal ──
 
@@ -1489,9 +1498,9 @@ const DLT645: React.FC = () => {
               <ConnectionConfig
                 link={selectedLink}
                 selectedConn={selectedConn}
-                pointCount={pointTableReady ? points.length : null}
+                pointCount={pointTableReady ? pointCount : null}
                 pointsLoading={pointsLoading}
-                blockCount={blocks.length}
+                blockCount={blockCount}
                 busy={actionsDisabled}
                 runtimeAction={runtimeAction}
                 globalAction={<MqttConfigPanel readOnly={!linksReady} />}
@@ -1504,17 +1513,26 @@ const DLT645: React.FC = () => {
 
           <ProtocolReadBoundary
             label="DLT645 点表" loading={pointsLoading || (!!selectedConn && !pointTableOwner)} error={pointTableError}
-            hasData={points.length > 0 || blocks.length > 0}
+            hasData={pointCount > 0 || blockCount > 0}
             onRetry={selectedConn && linksReady && !writing ? () => void loadPointTable(selectedConn) : undefined}
           >
+            {(pointSource.preparing || pointSource.error) && (
+              <RemoteReadState label="完整点表" compact loading={pointSource.preparing}
+                error={pointSource.error} onRetry={selectedConn ? () => void loadPointTable(selectedConn) : undefined} />
+            )}
             <PointTable
               points={points}
               blocks={blocks}
               selectedConn={selectedConn}
               observeTag={observeTag}
-              realtimeByTag={realtimeByTag}
-              realtimeRevisionByTag={realtimeRevisionByTag}
-              realtimeLoading={realtimeLoading}
+              setRealtimeOrder={setRealtimeOrder}
+              readPage={pointSource.read}
+              reloadPage={selectedConn && linksReady && !writing ? () => void loadPointTable(selectedConn) : undefined}
+              runComplete={pointSource.run}
+              pointCount={pointCount}
+              readBlockPage={pointSource.readBlocks}
+              blockCount={blockCount}
+              realtimeCells={realtimeCells}
               pointsLoading={pointsLoading}
               readConfirmed={!pointWriteBlocked}
               actionsDisabled={actionsDisabled || pointWriteBlocked}

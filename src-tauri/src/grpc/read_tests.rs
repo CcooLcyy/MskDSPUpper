@@ -23,6 +23,7 @@ use rtu::modbus_rtu_service_server::{ModbusRtuService, ModbusRtuServiceServer};
 #[derive(Clone, Default)]
 struct Device {
     points: Arc<Mutex<Vec<dc::ReadVisiblePointsRequest>>>,
+    pages: Arc<Mutex<Vec<dc::QueryPageRequest>>>,
     links: Arc<Mutex<Vec<String>>>,
     writes: Arc<AtomicU64>,
     route_requests: Arc<Mutex<Vec<dc::ListRoutesRequest>>>,
@@ -37,7 +38,7 @@ struct Device {
 impl AgcService for Device {
     async fn list_groups(
         &self,
-        _: Request<agc::Empty>,
+        request: Request<agc::Empty>,
     ) -> Result<Response<agc::ListGroupsResponse>, Status> {
         self.group_reads.fetch_add(1, Ordering::Relaxed);
         let interrupt = self.interrupt_group_read.lock().take();
@@ -45,9 +46,12 @@ impl AgcService for Device {
             interrupt.notify_one();
             std::future::pending::<()>().await;
         }
-        Ok(Response::new(agc::ListGroupsResponse {
-            groups: vec![agc::GroupInfo { conn_id: 81, ..Default::default() }],
-        }))
+        let mut group = agc::GroupInfo { conn_id: 81, ..Default::default() };
+        if let Some(value) = request.metadata().get("x-msk-group-summary") {
+            assert_eq!(value, "1");
+            group.summary_member_count = Some(3000);
+        }
+        Ok(Response::new(agc::ListGroupsResponse { groups: vec![group] }))
     }
 }
 
@@ -58,6 +62,36 @@ fn check_metadata<T>(request: &Request<T>) {
 
 #[tonic::async_trait]
 impl DataCenterService for Device {
+    async fn query_page(
+        &self,
+        request: Request<dc::QueryPageRequest>,
+    ) -> Result<Response<dc::QueryPageResponse>, Status> {
+        check_metadata(&request);
+        let query = request.into_inner();
+        self.pages.lock().push(query.clone());
+        if query.search == "旧设备" {
+            return Err(Status::unimplemented("设备没有分页接口"));
+        }
+        if query.limit > 512 {
+            return Err(Status::invalid_argument("窗口过大"));
+        }
+        let mut response = dc::QueryPageResponse {
+            total: 614,
+            available: 614,
+            revision: "1/4".into(),
+            ..Default::default()
+        };
+        for i in query.offset..query.offset.saturating_add(query.limit).min(response.total) {
+            response.points.push(dc::Endpoint {
+                conn_id: query.conn_ids[0],
+                module_name: "RTU".into(),
+                conn_name: "逆变器".into(),
+                tag: format!("目标点位{i}"),
+            });
+        }
+        Ok(Response::new(response))
+    }
+
     async fn list_connections(
         &self,
         request: Request<dc::Empty>,
@@ -198,8 +232,30 @@ impl ModbusRtuService for Device {
         request: Request<rtu::GetPointTableRequest>,
     ) -> Result<Response<rtu::PointTable>, Status> {
         check_metadata(&request);
+        let request = request.into_inner();
+        let page = if request.conn_name == "分页" {
+            let page = request.page.expect("缺少点表分页参数");
+            assert_eq!(page.offset, 17000);
+            assert_eq!(page.limit, 80);
+            assert_eq!(page.function, Some(3));
+            assert_eq!(page.data_type, Some(2));
+            assert_eq!(page.search, "功率");
+            assert_eq!(page.sort, "descend");
+            assert_eq!(page.selection.unwrap().tags, vec!["功率A", "功率B"]);
+            Some(rtu::PointPageInfo {
+                offset: 17000,
+                total: 24000,
+                unfiltered_total: 50000,
+                point_count: 50000,
+                revision: "9".into(),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
         Ok(Response::new(rtu::PointTable {
-            conn_name: request.into_inner().conn_name,
+            conn_name: request.conn_name,
+            page,
             revision: 9,
             ..Default::default()
         }))
@@ -212,6 +268,12 @@ impl ModbusRtuService for Device {
         self.writes.fetch_add(1, Ordering::Relaxed);
         assert!(request.metadata().get("x-msk-accept-gzip").is_none());
         assert!(request.metadata().get("grpc-encoding").is_none());
+        if request.get_ref().conn_name == "版本回执" {
+            assert_eq!(request.get_ref().expected_revision, Some(9));
+            let mut response = Response::new(rtu::Empty {});
+            response.metadata_mut().insert("x-msk-point-table-revision", "10".parse().unwrap());
+            return Ok(response);
+        }
         let interrupt = self.interrupt_write.lock().take();
         if let Some(interrupt) = interrupt {
             interrupt.notify_one();
@@ -265,9 +327,19 @@ impl ModbusRtuService for Device {
                 ..Default::default()
             }));
         }
+        if let Some(value) = request.metadata().get("x-msk-link-count-only") {
+            assert_eq!(value, "1");
+            if self.links.lock().is_empty() {
+                return Ok(Response::new(rtu::ListLinksResponse {
+                    total_links: Some(8000),
+                    ..Default::default()
+                }));
+            }
+        }
         Ok(Response::new(rtu::ListLinksResponse {
             links: vec![rtu::LinkInfo { conn_id: 8, ..Default::default() }],
             restore_progress: None,
+            total_links: None,
         }))
     }
 }
@@ -294,6 +366,83 @@ async fn device(gzip: bool) -> (ConnectionManager, Device) {
 
 fn tags() -> Vec<String> {
     ["投运", "功率", "电压"].map(str::to_owned).into()
+}
+
+// 同一读取入口保留压缩协商、分页条件、版本和总数，旧设备的整表不能冒充一页。
+#[tokio::test]
+async fn point_table_pages_preserve_filters_and_legacy_presence() {
+    let (manager, _) = device(false).await;
+    let client = ModbusRtuClient::new(&manager);
+    let input: PointPageQuery = serde_json::from_value(serde_json::json!({
+        "offset": 17000, "limit": 80, "function": 3,
+        "data_type": 2, "search": "功率", "sort": "descend", "tags": ["功率A", "功率B"]
+    })).unwrap();
+    let table = client.get_point_table_page("分页".into(), Some(input.clone())).await.unwrap();
+    let page = PointPageInfo::from(table.page.unwrap());
+    assert_eq!(page.total, 24000);
+    assert_eq!(page.point_count, 50000);
+    assert_eq!(page.revision, "9");
+    let legacy = client.get_point_table_page("旧设备".into(), Some(input)).await.unwrap();
+    assert!(legacy.page.is_none());
+    assert_eq!(legacy.revision, 9);
+}
+
+// 保存以服务端回执为准，预读只能给出更新前的版本。
+#[tokio::test]
+async fn point_table_save_returns_committed_revision() {
+    let (manager, device) = device(false).await;
+    let client = ModbusRtuClient::new(&manager);
+    let saved = client
+        .upsert_point_table("版本回执".into(), vec![], true, Some(9), None)
+        .await
+        .unwrap();
+    assert_eq!(saved.as_deref(), Some("10"));
+    assert_eq!(device.writes.load(Ordering::Relaxed), 1);
+    assert!(saved_revision(&Response::new(rtu::Empty {})).is_none());
+    assert!(check_revision(None, "9").is_err());
+    assert!(check_revision(Some("10"), "9").is_err());
+}
+
+// 未分类是显式的零值，缺省筛选与选择未分类不能互换。
+#[test]
+fn point_page_maps_iec104_and_dlt645_filters() {
+    let input: PointPageQuery = serde_json::from_value(serde_json::json!({
+        "offset": 0, "limit": 100, "ioa_category": "unclassified", "point_type": 2
+    })).unwrap();
+    let iec: crate::proto::iec104_proto::PointPageQuery = input.into();
+    assert_eq!(iec.ioa_category, Some(0));
+    assert_eq!(iec.point_type, Some(2));
+    let input: PointPageQuery = serde_json::from_value(serde_json::json!({
+        "offset": 200, "limit": 50, "di": "ff00", "blocks": true, "access": 1
+    })).unwrap();
+    let dlt: crate::proto::dlt645_proto::PointPageQuery = input.into();
+    assert!(dlt.blocks);
+    assert_eq!(dlt.di, "ff00");
+    assert_eq!(dlt.access, Some(1));
+}
+
+// 计数读取保留旧设备的列表降级和 RTU 恢复提示，不能改变原始列表行为。
+#[tokio::test]
+async fn link_counts_accept_legacy_lists_and_reject_partial_restore() {
+    let (manager, device) = device(false).await;
+    let client = ModbusRtuClient::new(&manager);
+    assert_eq!(client.link_count().await.unwrap(), 8000);
+    assert_eq!(client.list_links().await.unwrap().len(), 1);
+    device.links.lock().push("旧设备".into());
+    assert_eq!(client.link_count().await.unwrap(), 1);
+    device.links.lock().push("全量恢复".into());
+    assert!(client.link_count().await.unwrap_err().to_string().contains("正在恢复"));
+}
+
+// 只有摘要请求附带元数据，连续的常规列表仍读完整配置。
+#[tokio::test]
+async fn group_summaries_do_not_change_full_reads() {
+    let (manager, _) = device(false).await;
+    manager.update_module_addr("AGC", &manager.manager_addr());
+    let client = AgcClient::new(&manager);
+    let summary = client.list_group_summaries().await.unwrap();
+    assert_eq!(summary.groups[0].summary_member_count, Some(3000));
+    assert_eq!(client.list_groups().await.unwrap().groups[0].summary_member_count, None);
 }
 
 // 进入控制策略、离开再返回，第二次请求已经送达，但原隧道在回包前关闭。
@@ -452,6 +601,35 @@ async fn remote_template_check_recovers_before_one_uncompressed_write() {
     assert_eq!(error.downcast_ref::<Status>().unwrap().code(), Code::Unimplemented);
     assert_eq!(opens(), 2);
     assert_eq!(device.writes.load(Ordering::Relaxed), 1);
+}
+
+// 只读窗口按偏移取数，不补查完整连接表。参数错误不降级，明确不支持才按会话记忆。
+#[tokio::test]
+async fn data_center_page_queries_keep_window_and_fallback_only_on_unimplemented() {
+    use crate::proto::data_center_proto::{query_page_request::Kind, QueryPageRequest};
+    let (manager, device) = device(true).await;
+    let client = DataCenterClient::new(&manager);
+    let mut query = QueryPageRequest {
+        kind: Kind::Tags as i32,
+        conn_ids: vec![91],
+        offset: 610,
+        limit: 513,
+        ..Default::default()
+    };
+    let error = client.query_page(query.clone()).await.unwrap_err();
+    assert_eq!(error.downcast_ref::<Status>().unwrap().code(), Code::InvalidArgument);
+    query.limit = 10;
+    let page = client.query_page(query.clone()).await.unwrap().unwrap();
+    assert_eq!(page.total, 614);
+    assert_eq!(page.points.len(), 4);
+    assert_eq!(page.points[0].tag, "目标点位610");
+    assert_eq!(page.points[3].conn_id, 91);
+    assert_eq!(device.connection_reads.load(Ordering::Relaxed), 0);
+    query.search = "旧设备".into();
+    assert!(client.query_page(query.clone()).await.unwrap().is_none());
+    assert!(client.query_page(query).await.unwrap().is_none());
+    assert_eq!(device.pages.lock().len(), 3);
+    assert_eq!(manager.read_state.entries.lock()[&("DataCenter", "QueryPage")].totals.calls, 1);
 }
 
 // 验证路由摘要跨端一致，完整端点不重复查连接，旧格式只补查一次，三种只读请求均可计量。

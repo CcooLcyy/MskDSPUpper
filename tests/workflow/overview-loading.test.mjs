@@ -92,3 +92,55 @@ test('dashboard keeps partial configuration results after address refresh', asyn
     moduleCount: null, runningModuleCount: null, protocolLinkCount: null, agcGroupCount: null, routeCount: null,
   });
 });
+
+test('总览直接接收服务端计数，成功零值和局部失败可区分', async () => {
+  const result = await loadDashboardAfterRunningModules({
+    getRunningModuleInfo: async () => [], getModuleInfo: async () => [],
+    listIec104Links: async () => 0, listModbusLinks: async () => 2,
+    listModbusTcpLinks: async () => 3, listDlt645Links: async () => 4,
+    listAgcGroups: async () => 0, listRoutes: async () => 10000,
+  });
+  assert.equal(dashboardCounts(result).protocolLinkCount, 9);
+  assert.equal(dashboardCounts(result).routeCount, 10000);
+  assert.equal(dashboardCounts(result).agcGroupCount, 0);
+});
+
+test('总览优先给出就绪指标，较慢的统计完整返回前保持未知', async () => {
+  const slow = deferred();
+  const fast = deferred();
+  const snapshots = [];
+  const result = loadDashboardAfterRunningModules({
+    getRunningModuleInfo: async () => [{}], getModuleInfo: async () => [{}, {}],
+    listIec104Links: () => slow.promise, listModbusLinks: async () => 2,
+    listModbusTcpLinks: async () => 3, listDlt645Links: async () => 4,
+    listAgcGroups: async () => 0, listRoutes: async () => 10000,
+  }, { onProgress(snapshot, key) {
+    const counts = dashboardCounts(snapshot);
+    snapshots.push([key, counts]);
+    if (counts.routeCount !== null && counts.agcGroupCount !== null) fast.resolve(counts);
+  } });
+  const first = await fast.promise;
+  assert.equal(snapshots[0][0], 'runningModules');
+  assert.equal(snapshots[0][1].runningModuleCount, 1);
+  assert.equal(first.protocolLinkCount, null);
+  assert.equal(first.agcGroupCount, 0);
+  assert.equal(first.routeCount, 10000);
+  slow.resolve(1);
+  assert.equal(dashboardCounts(await result).protocolLinkCount, 10);
+});
+
+test('总览等待模块地址时已换设备，不发起旧目标后续读取', async () => {
+  const running = deferred();
+  const calls = [];
+  let current = true;
+  const read = async () => { calls.push('read'); return []; };
+  const result = loadDashboardAfterRunningModules({
+    getRunningModuleInfo: () => running.promise, getModuleInfo: read,
+    listIec104Links: read, listModbusLinks: read, listModbusTcpLinks: read,
+    listDlt645Links: read, listAgcGroups: read, listRoutes: read,
+  }, { isCurrent: () => current, onProgress: () => calls.push('render') });
+  current = false;
+  running.resolve([]);
+  await assert.rejects(result, /目标已变化/);
+  assert.deepEqual(calls, []);
+});

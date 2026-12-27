@@ -152,7 +152,10 @@ test('lower update restores verified cached packages when the page opens', () =>
   assert.match(backendSource, /pub async fn list_cached_lower_updates\(/);
   assert.match(tauriAdapterSource, /listCachedLowerUpdates[\s\S]*?invoke<[^>]+>\('list_cached_lower_updates'/);
   assert.match(pageSource, /api\.listCachedLowerUpdates\(channel, platform\)/);
-  assert.match(pageSource, /cachedPackages\.map/);
+  assert.match(pageSource, /visibleCachedPackages = cachedPackages\.slice\(/);
+  assert.match(pageSource, /visibleCachedPackages\.map/);
+  assert.match(pageSource, /total=\{cachedPackages\.length\}/);
+  assert.match(pageSource, /activeUpdateTab !== 'lower'/);
   assert.match(pageSource, /handleDeployCachedPackage\(cachedPackage\)/);
   assert.match(pageSource, /downloaded_at/);
   assert.match(pageSource, /无法确认线上最新版本，缓存版本可能不是最新/);

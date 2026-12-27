@@ -95,6 +95,10 @@ pub struct DefaultPointInfoDto {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct GroupInfoDto {
     pub config: Option<GroupConfigDto>,
+    #[serde(default)]
+    pub member_count: u32,
+    #[serde(default)]
+    pub summary_only: bool,
     pub conn_id: u32,
     pub state: i32,
     pub last_error: String,
@@ -296,6 +300,10 @@ impl From<DefaultPointInfo> for DefaultPointInfoDto {
 impl From<GroupInfo> for GroupInfoDto {
     fn from(group: GroupInfo) -> Self {
         Self {
+            member_count: group.summary_member_count.unwrap_or_else(|| {
+                group.config.as_ref().map_or(0, |config| config.members.len() as u32)
+            }),
+            summary_only: group.summary_member_count.is_some(),
             config: group.config.map(Into::into),
             conn_id: group.conn_id,
             state: group.state,
@@ -734,11 +742,12 @@ pub async fn avc_rename_group(
 pub async fn avc_get_group(
     state: State<'_, AppState>,
     group_name: String,
+    summary_only: Option<bool>,
 ) -> Result<GroupInfoDto, String> {
     validate_group_name_argument(&group_name)?;
     let client = AvcClient::new(&state.conn_manager);
     let group = client
-        .get_group(group_name.trim().to_string())
+        .get_group_view(group_name.trim().to_string(), summary_only.unwrap_or_default())
         .await
         .map_err(|status| {
             let error = format_avc_error(status);
@@ -794,9 +803,18 @@ pub async fn avc_apply_local_voltage_policy(
 }
 
 #[tauri::command]
-pub async fn avc_list_groups(state: State<'_, AppState>) -> Result<Vec<GroupInfoDto>, String> {
+pub async fn avc_list_groups(
+    state: State<'_, AppState>,
+    summary_only: Option<bool>,
+) -> Result<Vec<GroupInfoDto>, String> {
     let client = AvcClient::new(&state.conn_manager);
-    let groups = client.list_groups().await.map_err(|status| {
+    let summary_only = summary_only.unwrap_or_default();
+    let groups = if summary_only {
+        client.list_group_summaries().await
+    } else {
+        client.list_groups().await
+    }
+    .map_err(|status| {
         let error = format_avc_error(status);
         tracing::error!(control = "AVC", error = %error, "获取控制组列表失败");
         error
@@ -804,6 +822,7 @@ pub async fn avc_list_groups(state: State<'_, AppState>) -> Result<Vec<GroupInfo
     tracing::info!(
         control = "AVC",
         group_count = groups.groups.len(),
+        summary_only,
         "获取控制组列表完成"
     );
     Ok(groups.groups.into_iter().map(Into::into).collect())
@@ -865,6 +884,36 @@ pub async fn avc_stop_group(state: State<'_, AppState>, group_name: String) -> R
 
 #[cfg(test)]
 mod tests {
+    // 零成员摘要与旧下位机完整配置有不同含义，旧设备仍从成员数组取数量。
+    #[test]
+    fn group_dto_marks_only_explicit_summaries() {
+        let summary = super::GroupInfoDto::from(super::GroupInfo {
+            summary_member_count: Some(0),
+            config: Some(super::GroupConfig {
+                group_name: "就地".into(),
+                voltage_meas: Some(super::SignalSpec { unit: "kV".into(), ..Default::default() }),
+                ..Default::default()
+            }),
+            remote_enabled: true,
+            ..Default::default()
+        });
+        assert!(summary.summary_only);
+        assert_eq!(summary.member_count, 0);
+        assert!(summary.remote_enabled);
+        let config = summary.config.unwrap();
+        assert_eq!(config.group_name, "就地");
+        assert_eq!(config.voltage_meas.unwrap().unit, "kV");
+        let full = super::GroupInfoDto::from(super::GroupInfo {
+            config: Some(super::GroupConfig {
+                members: vec![Default::default(), Default::default()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(!full.summary_only);
+        assert_eq!(full.member_count, 2);
+    }
+
     use super::{
         format_local_voltage_policy_error, validate_group_config, GroupConfigDto, LocalVoltagePolicy,
         LocalVoltagePolicyDto, LocalVoltagePolicyInfo, LocalVoltagePolicyInfoDto,

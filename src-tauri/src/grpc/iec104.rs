@@ -8,7 +8,7 @@ use crate::proto::iec104_proto::{
     iec104_service_client::Iec104ServiceClient, CommunicationMode, DeleteLinkRequest, Empty, GetLinkRequest,
     GetPointTableRequest, LinkConfig, LinkInfo, Point, PointTable, RenameLinkRequest,
     SendTimeSyncRequest, SetSimulationValuesRequest, SimulationPeriodicReportRequest,
-    SimulationPeriodicStatus, SimulationPoint, SimulationRequest, SimulationSnapshot, StartLinkRequest, StopLinkRequest, UpsertLinkRequest,
+    SimulationPeriodicStatus, SimulationPoint, SimulationRequest, SimulationSelection, SimulationSnapshot, StartLinkRequest, StopLinkRequest, UpsertLinkRequest,
     UpsertPointTableRequest, QuerySoeRequest, QuerySoeResponse,
 };
 use crate::proto::iec104_proto::{FrameEvent, SubscribeAllFramesRequest, SubscribeFramesRequest};
@@ -144,7 +144,7 @@ impl<'a> Iec104Client<'a> {
     }
 
     super::read::protocol_reads!(
-        "IEC104", iec104_proto, Iec104ServiceClient, 4 * 1024 * 1024
+        "IEC104", iec104_proto, Iec104ServiceClient, 64 * 1024 * 1024
     );
 
     pub async fn delete_link(&self, conn_name: String) -> Result<()> {
@@ -173,17 +173,24 @@ impl<'a> Iec104Client<'a> {
         conn_name: String,
         points: Vec<Point>,
         replace: bool,
-    ) -> Result<()> {
-        let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
-        client
+        expected_revision: Option<String>,
+    ) -> Result<Option<String>> {
+        let read = ReadSession::open(self.conn, "IEC104").await?;
+        if let Some(expected) = expected_revision.as_deref() {
+            let page = super::read::PointPageQuery::first_row();
+            let actual = Self::read_point_table(&read, conn_name.clone(), Some(page)).await?;
+            super::read::check_revision(actual.page.as_ref().map(|p| p.revision.as_str()), expected)?;
+        }
+        let response = Iec104ServiceClient::new(read.checked_channel()?)
+            .max_encoding_message_size(64 * 1024 * 1024)
             .upsert_point_table(UpsertPointTableRequest {
                 conn_name,
                 points,
                 replace,
+                expected_revision,
             })
             .await?;
-        Ok(())
+        Ok(super::read::saved_revision(&response))
     }
 
     pub async fn send_time_sync(&self, conn_name: String, ts_ms: i64) -> Result<()> {
@@ -202,9 +209,10 @@ impl<'a> Iec104Client<'a> {
         bool_mode: i32,
     ) -> Result<SimulationSnapshot> {
         let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
+        let mut client = Iec104ServiceClient::new(channel)
+            .max_decoding_message_size(64 * 1024 * 1024);
         Ok(client
-            .generate_simulation_values(SimulationRequest { conn_name, mode, bool_mode })
+            .generate_simulation_values(SimulationRequest { conn_name, mode, bool_mode, selection: None })
             .await?
             .into_inner())
     }
@@ -215,31 +223,46 @@ impl<'a> Iec104Client<'a> {
         points: Vec<SimulationPoint>,
     ) -> Result<SimulationSnapshot> {
         let channel = self.conn.module_channel("IEC104").await?;
-        let mut client = Iec104ServiceClient::new(channel);
+        let mut client = Iec104ServiceClient::new(channel)
+            .max_encoding_message_size(64 * 1024 * 1024)
+            .max_decoding_message_size(64 * 1024 * 1024);
         Ok(client
             .set_simulation_values(SetSimulationValuesRequest { conn_name, points })
             .await?
             .into_inner())
     }
 
-    pub async fn get_simulation_snapshot(&self, conn_name: String) -> Result<SimulationSnapshot> {
-        super::read::read_rpc!(
-            self.conn, "IEC104", Iec104ServiceClient, get_simulation_snapshot,
-            SimulationRequest { conn_name, mode: 0, bool_mode: 0 },
-        )
+    pub async fn get_simulation_snapshot(
+        &self,
+        conn_name: String,
+        tags: Option<Vec<String>>,
+    ) -> Result<SimulationSnapshot> {
+        let request = SimulationRequest {
+            conn_name,
+            selection: tags.map(|tags| SimulationSelection { tags }),
+            ..Default::default()
+        };
+        let read = ReadSession::open(self.conn, "IEC104").await?;
+        read.unary("GetSimulationSnapshot", request, |channel, request| async move {
+            Iec104ServiceClient::new(channel)
+                .max_decoding_message_size(64 * 1024 * 1024)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .get_simulation_snapshot(request)
+                .await
+        }).await
     }
 
     pub async fn apply_simulation_values(&self, conn_name: String) -> Result<()> {
         let channel = self.conn.module_channel("IEC104").await?;
         let mut client = Iec104ServiceClient::new(channel);
-        client.apply_simulation_values(SimulationRequest { conn_name, mode: 0, bool_mode: 0 }).await?;
+        client.apply_simulation_values(SimulationRequest { conn_name, ..Default::default() }).await?;
         Ok(())
     }
 
     pub async fn clear_simulation_values(&self, conn_name: String) -> Result<()> {
         let channel = self.conn.module_channel("IEC104").await?;
         let mut client = Iec104ServiceClient::new(channel);
-        client.clear_simulation_values(SimulationRequest { conn_name, mode: 0, bool_mode: 0 }).await?;
+        client.clear_simulation_values(SimulationRequest { conn_name, ..Default::default() }).await?;
         Ok(())
     }
 
@@ -261,15 +284,19 @@ impl<'a> Iec104Client<'a> {
     pub async fn get_simulation_periodic_status(&self, conn_name: String) -> Result<SimulationPeriodicStatus> {
         super::read::read_rpc!(
             self.conn, "IEC104", Iec104ServiceClient, get_simulation_periodic_status,
-            SimulationRequest { conn_name, mode: 0, bool_mode: 0 },
+            SimulationRequest { conn_name, ..Default::default() },
         )
     }
 
     pub async fn query_soe(&self, request: QuerySoeRequest) -> Result<QuerySoeResponse> {
-        super::read::read_rpc!(
-            self.conn, "IEC104", Iec104ServiceClient, query_soe,
-            request,
-        )
+        let read = ReadSession::open(self.conn, "IEC104").await?;
+        read.unary("QuerySoe", request, |channel, request| async move {
+            Iec104ServiceClient::new(channel)
+                .max_decoding_message_size(64 * 1024 * 1024)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .query_soe(request)
+                .await
+        }).await
     }
 }
 
@@ -312,6 +339,7 @@ mod communication_mode_tests {
             Ok(Response::new(wire::ListLinksResponse {
                 links: Vec::new(),
                 supports_communication_mode: supported,
+                total_links: None,
             }))
         }
 

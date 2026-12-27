@@ -27,6 +27,7 @@ if (process.env.MODULE_OPS_UI_BASELINE) {
 const entry = path.join(output, 'entry.tsx');
 const mockAdapter = path.join(output, 'adapter.ts').replaceAll('\\', '/');
 await fs.writeFile(mockAdapter, `import {invoke} from '@tauri-apps/api/core';
+export const resolveApiImplementation=()=>api;
 export const api={setManagerAddr:(addr,forceReconnect)=>invoke('set_manager_addr',{addr,forceReconnect}),
 getModuleInfo:()=>invoke('get_module_info'),getRunningModuleInfo:()=>invoke('get_running_module_info'),
 saveAppSetting:(key,value)=>invoke('save_app_setting',{key,value}),
@@ -93,7 +94,7 @@ try {
   await page.addInitScript(() => {
     const state = window.__moduleOpsMock = {
       mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false, directId: '',
-      lookups: [], replies: [], backupQueries: [], deviceQueries: [], frameSwitches: [],
+      lookups: [], replies: [], backupQueries: [], deviceQueries: [], directoryQueries: [], frameSwitches: [],
       relaySwitches: [], relayState: 'relaying', platformWrites: [], revision: 1,
       coverage: { schema_version: 2, address_state: 'ready', device_state: 'ready' },
       devices: [
@@ -190,12 +191,18 @@ try {
           return { request_id: args.requestId, state: state.replies.shift() ?? 'applied', extension: state.extension };
         }
         if (command === 'remote_list_devices') {
+          state.directoryQueries.push(args);
           if (state.delayDirectory) {
             const previous = state.devices;
             return new Promise(resolve => { state.finishDirectory = () => resolve(previous); });
           }
           if (state.failDirectory) throw new Error('无设备列表权限');
-          return state.devices;
+          if (args?.deviceId) return state.devices.filter(row => row.device_id === args.deviceId);
+          if (!args?.window) throw new Error('未按范围查询授权设备');
+          const { offset, limit, search } = args.window;
+          const rows = state.devices.filter(row => [row.device_id, row.display_name, row.device_sn]
+            .some(value => value.toLowerCase().includes(search.toLowerCase())));
+          return { items: rows.slice(offset, offset + limit), total: rows.length, revision: 'fixture-v1' };
         }
         if (command === 'get_lower_platform_access_config' || command === 'set_lower_platform_access_config') {
           if (command === 'set_lower_platform_access_config') {
@@ -380,6 +387,34 @@ try {
   await directSummary.getByText('登录平台与设备接入平台不同', { exact: true }).waitFor();
   assert.equal(await directoryReads(), beforeSwitch);
   results.push('直连切换账号丢弃旧授权列表，跨平台不查询他方目录');
+
+  await open();
+  await page.evaluate(() => {
+    const mock = window.__moduleOpsMock;
+    mock.devices = Array.from({ length: 3000 }, (_, index) => ({
+      ...mock.devices[0], device_id: 'device-' + index, device_sn: 'SN-' + index, display_name: '同名远程设备',
+    }));
+  });
+  await page.getByText('平台远程', { exact: true }).click();
+  await page.getByLabel('平台远程设备', { exact: true }).click();
+  const options = page.getByRole('listbox', { name: '授权设备' });
+  await options.getByText('SN-0', { exact: true }).waitFor();
+  await options.evaluate(list => {
+    list.scrollTop = list.scrollHeight / 2;
+    list.dispatchEvent(new Event('scroll'));
+    list.scrollTop = list.scrollHeight;
+    list.dispatchEvent(new Event('scroll'));
+  });
+  await options.getByText('SN-2999', { exact: true }).waitFor();
+  const windows = await page.evaluate(() => window.__moduleOpsMock.directoryQueries.map(row => row.window).filter(Boolean));
+  assert.ok(windows.every(row => row.limit <= 32 && (row.offset < 32 || row.offset >= 2968)));
+  assert.ok(await options.getByRole('option').count() <= 32);
+  await page.locator('.module-ops-device-select input').fill('SN-1871');
+  await options.getByText('SN-1871', { exact: true }).click();
+  await page.waitForFunction(() => window.__moduleOpsMock.directoryQueries.some(row => row.deviceId === 'device-1871'));
+  await page.getByRole('button', { name: '连接所选设备', exact: true }).click();
+  await page.waitForFunction(() => window.__moduleOpsMock.selected === 'device-1871');
+  results.push('远程设备仅加载视口，快速跳到底部跳过中间范围，跨窗口全局搜索后按 ID 核对并连接');
 
   await open();
   await page.evaluate(() => { window.__moduleOpsMock.devices[0].via_relay = true; });

@@ -175,16 +175,67 @@ test('运行点值双路读取有一路先失败时等待另一路结束，跨�
   stop();
   const stopSecond = poller.start(async () => { calls.push('乙'); });
   stopSecond();
-  const stopThird = poller.start(async () => { calls.push('丙'); });
+  const foreground = [];
+  const stopThird = poller.start(async (manual) => { calls.push('丙'); foreground.push(manual); });
   slow.resolve([]);
   await setImmediate();
   assert.deepEqual(calls, ['甲', '丙']);
   t.mock.timers.tick(2000);
   await setImmediate();
   assert.deepEqual(calls, ['甲', '丙', '丙']);
+  await poller.refresh();
+  assert.deepEqual(foreground, [true, false, true]);
   stopThird();
   t.mock.timers.tick(4000);
   poller.refresh();
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.deepEqual(await readControlPair(Promise.resolve('目的'), Promise.resolve('源')), ['目的', '源']);
+});
+
+test('摘要列表只取选中组详情，旧设备全量结果复用，换组的迟到详情不得覆盖新一轮读取', async t => {
+  const summary = name => ({ config: { group_name: name }, summary_only: true });
+  const calls = [];
+  const pending = Promise.withResolvers();
+  const reader = createControlGroupReader(async () => [summary('甲'), summary('乙'), { config: { group_name: '旧' } }],
+    () => true, assert.fail, async name => {
+      calls.push(name);
+      if (name === '乙') return pending.promise;
+      return { config: { group_name: name, members: [1] }, summary_only: false };
+    });
+  t.after(reader.subscribe(() => {}));
+  await setImmediate();
+  assert.deepEqual(calls, ['甲']);
+  assert.deepEqual(reader.getSnapshot().groups[0].config.members, [1]);
+  reader.selectGroup('旧');
+  assert.deepEqual(calls, ['甲']);
+  reader.selectGroup('乙');
+  assert.equal(reader.canOperate(), false);
+  await reader.refreshGroups('甲');
+  pending.resolve({ config: { group_name: '乙' } });
+  await setImmediate();
+  assert.deepEqual(calls, ['甲', '乙', '甲']);
+  assert.equal(reader.getSnapshot().selectedGroupName, '甲');
+  assert.equal(reader.canOperate(), true);
+});
+
+test('组详情与摘要的连接不同则保留上一组，只读等待重试，刷新后重试请求的组', async t => {
+  const summary = (name, id) => ({ config: { group_name: name }, conn_id: id, summary_only: true });
+  const names = [];
+  const errors = [];
+  const reader = createControlGroupReader(async () => [summary('甲', 3), summary('乙', 4)],
+    () => true, error => errors.push(error), async name => {
+      names.push(name);
+      return { config: { group_name: name }, conn_id: names.length === 3 ? 4 : 3 };
+    });
+  t.after(reader.subscribe(() => {}));
+  await setImmediate();
+  reader.selectGroup('乙');
+  await setImmediate();
+  assert.equal(reader.canOperate(), false);
+  assert.equal(reader.getSnapshot().selectedGroupName, '甲');
+  assert.match(errors[0], /归属/);
+  await reader.refreshGroups();
+  assert.deepEqual(names, ['甲', '乙', '乙']);
+  assert.equal(reader.canOperate(), true);
+  assert.equal(reader.getSnapshot().selectedGroupName, '乙');
 });

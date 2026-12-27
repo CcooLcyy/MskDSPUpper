@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { UNSAFE_DataRouterContext, useBlocker } from 'react-router-dom';
 import { Alert, App, Button, Input, Modal, Progress, Radio, Segmented, Space, Spin, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -33,6 +33,7 @@ type Phase = 'edit' | 'review' | 'sending' | 'done';
 type Row = { link: ModbusLinkInfo; target?: WriteTarget; issue?: string };
 type Receipt = ModbusRtuWriteResult | 'sending';
 const { Text } = Typography;
+const connectionOrder = new Intl.Collator('zh-CN', { numeric: true });
 const rowId = (row: Row) => row.link.conn_id;
 const statusLabels = {
   accepted: ['success', '写应答成功'], rejected: ['error', '写入失败'],
@@ -49,7 +50,7 @@ async function deviceLabel(endpoint?: string) {
   }
   const list = await invoke<Array<{
     device_id: string; display_name: string; online: boolean; allow_grpc: boolean;
-  }>>('remote_list_devices');
+  }>>('remote_list_devices', { deviceId: status.device_id });
   const device = list.find(item => item.device_id === status.device_id);
   if (!device?.allow_grpc) throw Error('当前平台设备不可访问或未授权 gRPC');
   if (!device.online) throw Error('当前平台设备离线');
@@ -93,6 +94,7 @@ export default function WritePointModal({ link, links, point, revision, owner, r
   const [stopping, setStopping] = useState(false);
   const mounted = useRef(false);
   const submitting = useRef(false);
+  const readingBatch = useRef(false);
   const stopped = useRef(false);
   const current = () => mounted.current && owner.isCurrent() && getAppMode() === 'online'
     && getModuleOpsConnectionChange().revision === revision && !getModuleOpsConnectionChange().pending;
@@ -124,29 +126,56 @@ export default function WritePointModal({ link, links, point, revision, owner, r
   }, [desktopRuntime, endpoint, link, owner, point, revision]);
 
   const changeScope = async (multiple: boolean) => {
-    if (scanning || !single || !current() || blocked) return;
+    if (readingBatch.current || !single || !current() || blocked) return;
     setBatch(multiple);
     setError('');
     if (!multiple || others) return;
+    readingBatch.current = true;
     setScanning(true);
     const candidates = links.filter(l => l.conn_id !== link.conn_id && l.config)
-      .sort((a, b) => a.config!.conn_name.localeCompare(b.config!.conn_name, 'zh-CN', { numeric: true }));
-    const results = await readDataCenterConnections(candidates, async candidate => {
-      if (candidate.state !== RUNNING_STATE) throw Error('连接未运行');
-      const context = await api.getModbusRtuTemplateContext(candidate.config!.conn_name);
-      return prepareWriteTarget(candidate, point, context, single);
-    }, current);
-    if (results && current()) {
-      setOthers(results.map((result, i) => result.status === 'fulfilled'
-        ? { link: result.value.link, target: result.value }
-        : { link: candidates[i], issue: formatErrorText(result.reason) }));
-      setScanning(false);
+      .sort((a, b) => connectionOrder.compare(a.config!.conn_name, b.config!.conn_name));
+    // 先给出全部连接的位置。后台分批核对完整上下文，未核对完成时不开放选择或下发。
+    const rows: Row[] = candidates.map(link => ({ link }));
+    setOthers(rows.slice());
+    try {
+      let start = 0;
+      while (start < candidates.length && current()) {
+        const group = candidates.slice(start, start + (start ? 32 : 8));
+        const results = await readDataCenterConnections(group, async candidate => {
+          if (candidate.state !== RUNNING_STATE) throw Error('连接未运行');
+          const context = await api.getModbusRtuTemplateContext(candidate.config!.conn_name);
+          return prepareWriteTarget(candidate, point, context, single);
+        }, current);
+        if (!results || !current()) return;
+        results.forEach((result, i) => {
+          rows[start + i] = result.status === 'fulfilled'
+            ? { link: result.value.link, target: result.value }
+            : { link: group[i], issue: formatErrorText(result.reason) };
+        });
+        start += group.length;
+        setOthers(rows.slice());
+      }
+    } finally {
+      readingBatch.current = false;
+      if (mounted.current) setScanning(false);
     }
   };
 
-  const rows: Row[] = [{ link: single?.link ?? link, target: single }, ...(batch ? others ?? [] : [])];
-  const chosen = rows.filter(row => row.target && (!batch || selected.includes(rowId(row))));
-  const planned = retry.length ? chosen.filter(row => retry.includes(rowId(row))) : chosen;
+  const rows = useMemo<Row[]>(() => [
+    { link: single?.link ?? link, target: single }, ...(batch ? others ?? [] : []),
+  ], [single, link, batch, others]);
+  const checked = useMemo(() => rows.filter(row => row.target || row.issue !== undefined).length, [rows]);
+  const eligible = useMemo(() => rows.filter(row => row.target), [rows]);
+  const chosen = useMemo(() => {
+    if (!batch) return eligible;
+    const ids = new Set(selected);
+    return eligible.filter(row => ids.has(rowId(row)));
+  }, [batch, eligible, selected]);
+  const planned = useMemo(() => {
+    if (!retry.length) return chosen;
+    const ids = new Set(retry);
+    return chosen.filter(row => ids.has(rowId(row)));
+  }, [retry, chosen]);
   const { preview, error: validation } = displayPreview(point, value);
   const failed = chosen.filter(row => {
     const receipt = receipts[rowId(row)];
@@ -156,18 +185,18 @@ export default function WritePointModal({ link, links, point, revision, owner, r
   const reviewing = phase === 'review';
   const sending = phase === 'sending';
   const complete = phase === 'done';
-  const targets = planned.map(row => row.target!);
-  const selectionError = writeSelectionError(targets);
-  const valid = !blocked && !!preview && !!single && !scanning && targets.length > 0 && !selectionError;
+  const targets = useMemo(() => planned.map(row => row.target!), [planned]);
+  const selectionError = useMemo(() => writeSelectionError(targets), [targets]);
+  const valid = !blocked && !!preview && !!single && !scanning && checked === rows.length && targets.length > 0 && !selectionError;
   const close = () => { if (!submitting.current) onClose(); };
   const review = (ids: number[] = []) => {
-    if (!valid || !current() || submitting.current) return;
+    if (!valid || !current() || readingBatch.current || submitting.current) return;
     setRetry(ids);
     setError('');
     setPhase('review');
   };
   const submit = async () => {
-    if (!reviewing || !valid || !preview || !current() || submitting.current) return;
+    if (!reviewing || !valid || !preview || !current() || readingBatch.current || submitting.current) return;
     submitting.current = true;
     stopped.current = false;
     setStopping(false);
@@ -178,6 +207,17 @@ export default function WritePointModal({ link, links, point, revision, owner, r
       for (const row of planned) delete next[rowId(row)];
       return next;
     });
+    // 同一帧内的多台回执只触发一轮结果表更新。完成前主动提交最后一批。
+    let pending: Record<number, Receipt> = {};
+    let frame: number | undefined;
+    const flush = () => {
+      frame = undefined;
+      const updates = pending;
+      pending = {};
+      if (mounted.current && owner.isCurrent() && Object.keys(updates).length) {
+        setReceipts(previous => ({ ...previous, ...updates }));
+      }
+    };
     try {
       await sendWrites(targets, preview.value, {
         current, stopped: () => stopped.current,
@@ -186,12 +226,16 @@ export default function WritePointModal({ link, links, point, revision, owner, r
           if (result !== 'sending') console.info('Modbus RTU 手动写点回执', {
             连接编号: id, 标签: point.tag, 工程量: preview.value, 结果: result.status, 请求编号: result.request_id,
           });
-          if (mounted.current && owner.isCurrent()) setReceipts(previous => ({ ...previous, [id]: result }));
+          if (!mounted.current || !owner.isCurrent()) return;
+          pending[id] = result;
+          if (frame === undefined && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(flush);
         },
       });
     } catch (cause) {
       if (current()) setError(formatErrorText(cause));
     } finally {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      flush();
       submitting.current = false;
       if (mounted.current) {
         setPhase('done');
@@ -213,7 +257,7 @@ export default function WritePointModal({ link, links, point, revision, owner, r
     { title: '串口', width: 128, render: (_, row) => portName(row.link.config!) },
     { title: '从站', width: 60, render: (_, row) => row.link.config?.device_id },
     { title: sending || complete ? '写入结果' : '核对结果', render: (_, row) => {
-      if (row.issue) return <Text type="secondary">{row.issue}</Text>;
+      if (!row.target) return <Text type="secondary">{row.issue ?? '等待核对'}</Text>;
       if (editing || reviewing) return row.link.communication_state === 1
         ? <Text type="success">写点匹配</Text> : <Text type="warning">写点匹配，通信状态待确认</Text>;
       const result = receipts[rowId(row)];
@@ -282,8 +326,8 @@ export default function WritePointModal({ link, links, point, revision, owner, r
         <Text>原始值 <b>{preview.raw}</b></Text>
         {preview.rounded && <Text type="warning">取整后对应 {preview.display} {single.unit}</Text>}
       </div>}
-      {editing && batch && <Text type="secondary">{scanning ? '正在读取其他连接的点表…'
-        : '可选 ' + rows.filter(row => row.target).length + ' 台，共 ' + rows.length + ' 台。只可选择写点定义和来源一致的连接。'}</Text>}
+      {editing && batch && <Text type="secondary">{scanning ? '正在核对其他连接的点表，已核对 ' + checked + ' / ' + rows.length + ' 台'
+        : '可选 ' + eligible.length + ' 台，共 ' + rows.length + ' 台。只可选择写点定义和来源一致的连接。'}</Text>}
       {selectionError && <Text type="danger">{selectionError}</Text>}
       {reviewing && <Alert showIcon type="warning" title="请避开自动调节。手动写入可能中止同一连接上一条控制命令的重试或回读。"
         description="系统只校验编码范围，请核对设备允许的取值。每台设备独立执行，已成功的写入不会回滚。" />}
@@ -296,7 +340,7 @@ export default function WritePointModal({ link, links, point, revision, owner, r
         </Space>
         {sending && <Progress percent={Math.round(100 * completed.length / chosen.length)} showInfo={false} />}
       </div>}
-      <Table<Row> rowKey={rowId} size="small" pagination={false} loading={scanning} columns={columns}
+      <Table<Row> virtual rowKey={rowId} size="small" pagination={false} columns={columns}
         dataSource={editing ? rows : reviewing ? planned : chosen}
         scroll={{ x: 570, y: 235 }}
         rowSelection={editing && batch ? {

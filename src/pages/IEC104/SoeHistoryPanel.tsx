@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePointBodyHeight } from '../../components/protocol/point-window';
 import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
 import ResponsiveActions from '../../components/layout/ResponsiveActions';
 import { pointTableWidth, useProtocolLayout } from '../../components/protocol/use-protocol-layout';
@@ -10,11 +11,12 @@ import { api, type Iec104Point, type Iec104SoeQuery, type Iec104SoeRecord } from
 const { Text } = Typography;
 const PAGE_SIZE = 100;
 
-const formatBeijingTime = (tsMs: number): string => new Intl.DateTimeFormat('zh-CN', {
+const beijingTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit',
-}).format(new Date(tsMs));
+});
+const formatBeijingTime = (tsMs: number): string => beijingTime.format(tsMs);
 
 const parseBeijingInput = (value: string): number | null => {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
@@ -53,13 +55,17 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady })
   const loadRef = useRef<(beforeEventSequence?: number, silent?: boolean) => Promise<void>>(() => Promise.resolve());
   const requestIdRef = useRef(0);
   const busyRef = useRef(false);
+  const [browsingHistory, setBrowsingHistory] = useState(false);
+  const activeCursor = useRef<number | undefined>(undefined);
   const failedCursor = useRef<number | undefined>(undefined);
   const pointNameByIoa = useMemo(
     () => new Map(points.map((point) => [point.ioa, point.tag.trim()])),
     [points],
   );
   const getPointName = useCallback(
-    (ioa: number): string => pointNameByIoa.get(ioa) || (pointTableReady ? '未配置' : '点表待确认'),
+    (row: Iec104SoeRecord): string => row.point_tag != null
+      ? row.point_tag.trim() || '未配置'
+      : pointNameByIoa.get(row.ioa) || (pointTableReady ? '未配置' : '点表待确认'),
     [pointNameByIoa, pointTableReady],
   );
 
@@ -88,7 +94,13 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady })
       if (requestId !== requestIdRef.current) return;
       setError(null);
       failedCursor.current = undefined;
-      setRows(page.events);
+      activeCursor.current = beforeEventSequence;
+      setBrowsingHistory(beforeEventSequence !== undefined);
+      setRows(previous => previous.length === page.events.length && previous.every((row, index) => {
+        const next = page.events[index];
+        return row.event_sequence === next.event_sequence && row.ioa === next.ioa && row.point_tag === next.point_tag
+          && row.state === next.state && row.ts_ms === next.ts_ms && row.quality === next.quality && row.acknowledged === next.acknowledged;
+      }) ? previous : page.events);
       setTotalCount(page.total_count);
       setUnacknowledgedCount(page.unacknowledged_count);
       setHasMore(page.has_more);
@@ -117,19 +129,24 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady })
     queueMicrotask(() => {
       if (active) void loadRef.current();
     });
-    const timer = window.setInterval(() => { void loadRef.current(undefined, true); }, 5000);
+    const poll = () => {
+      if (document.visibilityState === 'visible' && activeCursor.current === undefined) void loadRef.current(undefined, true);
+    };
+    const timer = window.setInterval(poll, 5000);
+    document.addEventListener('visibilitychange', poll);
     return () => {
       active = false;
       requestIdRef.current += 1;
       busyRef.current = false;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
     };
   }, [connName]);
 
   const exportRows = useCallback((items: Iec104SoeRecord[], filename: string) => {
     const header = ['事件序号', 'IOA', '名称', '状态', '事件时标（北京时间）', '品质', '确认状态'];
     const lines = [header, ...items.map((row) => [
-      row.event_sequence, row.ioa, getPointName(row.ioa), stateLabel(row.state), formatBeijingTime(row.ts_ms), qualityLabel(row.quality), row.acknowledged ? '已确认' : '未确认',
+      row.event_sequence, row.ioa, getPointName(row), stateLabel(row.state), formatBeijingTime(row.ts_ms), qualityLabel(row.quality), row.acknowledged ? '已确认' : '未确认',
     ])].map((line) => line.map(csvCell).join(','));
     const blob = new Blob([`\ufeff${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -167,10 +184,16 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady })
   }, [buildQuery, connName, exportRows, messageApi]);
 
   const { measure, leading, secondary } = useProtocolLayout();
+  const { measure: sizeBody, height } = usePointBodyHeight();
+  const measureTable = useCallback((el: HTMLDivElement | null) => {
+    const stopWidth = measure(el);
+    const stopHeight = sizeBody(el);
+    return () => { stopWidth?.(); stopHeight?.(); };
+  }, [measure, sizeBody]);
   const columns = useMemo<ColumnsType<Iec104SoeRecord>>(() => [
     { title: '事件序号', dataIndex: 'event_sequence', key: 'sequence', width: 110, fixed: leading },
     { title: 'IOA', dataIndex: 'ioa', key: 'ioa', width: 90, fixed: secondary },
-    { title: '名称', key: 'name', width: 180, ellipsis: true, render: (_value: unknown, row: Iec104SoeRecord) => getPointName(row.ioa) },
+    { title: '名称', key: 'name', width: 180, ellipsis: true, render: (_value: unknown, row: Iec104SoeRecord) => getPointName(row) },
     { title: '状态', dataIndex: 'state', key: 'state', width: 90, render: (value: boolean) => stateLabel(value) },
     { title: '事件时标（北京时间）', dataIndex: 'ts_ms', key: 'ts', width: 210, render: (value: number) => formatBeijingTime(value) },
     { title: '品质', dataIndex: 'quality', key: 'quality', width: 90, render: (value: number) => qualityLabel(value) },
@@ -205,11 +228,11 @@ const SoeHistoryPanel: React.FC<Props> = ({ connName, points, pointTableReady })
         <Space wrap size={[24, 8]} style={{ marginBottom: 12 }}>
           <Statistic title="缓存总数" value={totalCount} suffix="条" />
           <Statistic title="未确认" value={unacknowledgedCount} suffix="条" />
-          <Text type="secondary">每 5 秒自动刷新{lastRefreshAt ? ` · 最近 ${formatBeijingTime(lastRefreshAt)}` : ''}</Text>
+          <Text type="secondary">{!browsingHistory ? '每 5 秒自动刷新' : '正在查看历史页，点击刷新返回最新记录'}{lastRefreshAt ? ` · 最近 ${formatBeijingTime(lastRefreshAt)}` : ''}</Text>
         </Space>
-        <div ref={measure} className="protocol-table-scroll protocol-table-fill">
-          <Table<Iec104SoeRecord> rowKey="event_sequence" size="small" loading={loading} columns={columns} dataSource={rows} pagination={false}
-            scroll={{ x: pointTableWidth(columns), y: '100%' }} locale={{ emptyText: '暂无 SOE 记录' }} />
+        <div ref={measureTable} className="protocol-table-scroll protocol-table-fill">
+          <Table<Iec104SoeRecord> virtual rowKey="event_sequence" size="small" columns={columns} dataSource={rows} pagination={false}
+            scroll={{ x: pointTableWidth(columns), y: height }} locale={{ emptyText: '暂无 SOE 记录' }} />
         </div>
         {hasMore ? <Button type="link" size="small" disabled={loading} onClick={() => void load(rows[rows.length - 1]?.event_sequence)}>加载更早记录</Button> : null}
       </ProtocolReadBoundary>

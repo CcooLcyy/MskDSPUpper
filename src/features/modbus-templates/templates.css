@@ -51,6 +51,7 @@
 .mt-table-area .ant-table-container { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .mt-table-area .ant-table-wrapper { height: 100%; }
 .mt-table-area .ant-table-header { flex-shrink: 0; }
+.mt-table-area .ant-table-tbody-virtual-holder,
 .mt-table-area .ant-table-body { flex: 1; min-height: 0; overscroll-behavior: contain; }
 .mt-summary { padding-top: 8px; font: var(--dsp-caption); }
 .mt-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; font-variant-numeric: tabular-nums; }

@@ -47,6 +47,48 @@ function emptyRealtime(): ProtocolRealtimeState {
 
 const EMPTY_REALTIME_STATE = emptyRealtime();
 
+type Field = keyof ProtocolRealtimeCellRevision;
+
+// 订阅只在有单元格挂载时存在，缓冲区中的点只更新数据，不触发表格渲染。
+function createRealtimeCells(
+  connId: number | null | undefined, mode: ProtocolRealtimeQueryMode,
+  session: VisiblePointSession | undefined, enabled: boolean,
+) {
+  let current = EMPTY_REALTIME_STATE;
+  const mounted = new Map<string, Map<Field, Set<() => void>>>();
+  return {
+    read: (tag: string) => current.realtimeByTag[tag],
+    revision: (tag: string, field: Field) => current.realtimeRevisionByTag[tag]?.[field],
+    subscribe(tag: string, field: Field, notify: () => void) {
+      const fields = mounted.get(tag) ?? new Map<Field, Set<() => void>>();
+      mounted.set(tag, fields);
+      const listeners = fields.get(field) ?? new Set<() => void>();
+      fields.set(field, listeners);
+      listeners.add(notify);
+      return () => {
+        listeners.delete(notify);
+        if (!listeners.size) fields.delete(field);
+        if (!fields.size) mounted.delete(tag);
+      };
+    },
+    publish(next: ProtocolRealtimeState, query: RealtimeQuery) {
+      if (!enabled || query.connId !== connId || query.mode !== mode || query.session !== session) return;
+      const before = current;
+      current = next;
+      mounted.forEach((fields, tag) => {
+        if (before.realtimeByTag[tag] === next.realtimeByTag[tag]) return;
+        fields.forEach((listeners, field) => {
+          if (before.realtimeRevisionByTag[tag]?.[field] !== next.realtimeRevisionByTag[tag]?.[field]) {
+            listeners.forEach(notify => notify());
+          }
+        });
+      });
+    },
+  };
+}
+
+export type RealtimeCells = ReturnType<typeof createRealtimeCells>;
+
 function normalizeTags(tags: string[]): string[] {
   // Tags are DataCenter keys; preserve whitespace because it is part of the exact tag identity.
   return Array.from(new Set(tags.filter((tag) => tag.length > 0)));
@@ -215,7 +257,9 @@ export function useProtocolRealtime(
   tags: string[],
   mode: ProtocolRealtimeQueryMode = 'source',
   session?: VisiblePointSession,
+  cellsOnly = false,
 ): {
+  cells: RealtimeCells;
   realtimeByTag: Record<string, DcSourcePointUpdate>;
   realtimeRevisionByTag: Record<string, ProtocolRealtimeCellRevision>;
   loading: boolean;
@@ -234,6 +278,9 @@ export function useProtocolRealtime(
   const retryRef = useRef<(() => void) | null>(null);
   const published = useRef<RealtimeResult | null>(null);
   const [result, setResult] = useState<RealtimeResult | null>(null);
+  // 同一视图换窗口时保留交集；方向或连接变化时同步隔离，避免短暂显示旧设备数据。
+  const cells = useMemo(() => createRealtimeCells(sourceConnId, mode, session, realtimeEnabled),
+    [sourceConnId, mode, session, realtimeEnabled]);
 
   useEffect(() => {
     if (!query) return undefined;
@@ -251,6 +298,11 @@ export function useProtocolRealtime(
       const last = published.current;
       if (last?.query === query && last.realtime === realtime && last.error === error) return;
       published.current = { query, realtime, error };
+      if (cellsOnly) {
+        cells.publish(realtime, query);
+        if (last?.query === query && last.error === error
+          && Boolean(Object.keys(last.realtime.realtimeByTag).length) === Boolean(Object.keys(realtime.realtimeByTag).length)) return;
+      }
       setResult(published.current);
     };
 
@@ -310,11 +362,12 @@ export function useProtocolRealtime(
       retryRef.current = null;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, cells, cellsOnly]);
 
   const current = query && result?.query === query ? result : null;
   const visible = useMemo(() => query ? visibleState(query, result) : EMPTY_REALTIME_STATE, [query, result]);
   return {
+    cells,
     ...visible,
     loading: query !== null && current === null && visible === EMPTY_REALTIME_STATE,
     error: current?.error ?? null,
@@ -361,12 +414,12 @@ export function formatProtocolRealtimeTimestamp(tsMs: number): string {
 
 function renderProtocolRealtimeCell(
   content: React.ReactNode,
-  revision: number | null | undefined,
+  _revision: number | null | undefined,
   options?: { monospace?: boolean },
 ): React.ReactNode {
   const className = options?.monospace ? 'protocol-realtime-cell protocol-realtime-cell--mono' : 'protocol-realtime-cell';
   return (
-    <span key={`protocol-realtime-${revision ?? 0}`} className={className}>
+    <span className={className}>
       {content}
     </span>
   );

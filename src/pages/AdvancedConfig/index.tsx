@@ -16,6 +16,7 @@ import {
   Input,
   message,
   Modal,
+  Pagination,
   Progress,
   Segmented,
   Select,
@@ -401,6 +402,8 @@ const AdvancedConfigPage: React.FC = () => {
   const { modal } = App.useApp();
   const { snapshot: platformAuth } = usePlatformAuth();
   const [remoteSshUser, setRemoteSshUser] = useState('megsky');
+  const [searchParams] = useSearchParams();
+  const activeUpdateTab = normalizeSoftwareUpdateView(searchParams.get(SOFTWARE_UPDATE_VIEW_QUERY_KEY));
   const desktop = '__TAURI_INTERNALS__' in window;
   const connection = React.useSyncExternalStore(subscribeModuleOpsConnectionChange, getModuleOpsConnectionChange);
   const endpoint = platformAuth.settings?.grpc_endpoint;
@@ -414,13 +417,13 @@ const AdvancedConfigPage: React.FC = () => {
     }
     const devices = await invoke<Array<{
       device_id: string; display_name: string; online: boolean; allow_ssh: boolean;
-    }>>('remote_list_devices');
+    }>>('remote_list_devices', { deviceId: status.device_id });
     const device = devices.find(item => item.device_id === status.device_id);
     if (!device?.allow_ssh) throw new Error('当前平台设备不可访问或未授权 SSH');
     if (!device.online) throw new Error('当前平台设备离线');
     return { endpoint, device_id: status.device_id, displayName: device.display_name || status.device_id };
   }, [endpoint]);
-  const selection = usePolledRead(desktop && !connection.pending ? readSelection : null, connection.revision, 3000);
+  const selection = usePolledRead(activeUpdateTab === 'lower' && desktop && !connection.pending ? readSelection : null, connection.revision, 3000);
   const remoteSelection = selection.data ?? null;
   const remoteSelectionReady = !desktop || (selection.data !== undefined && !selection.error);
   const [connectionHistory, setConnectionHistory] = useState(() => readLowerUpdateConnectionHistory(
@@ -431,8 +434,6 @@ const AdvancedConfigPage: React.FC = () => {
     ?? readLowerUpdateConnectionSettings(getAppSetting(LOWER_UPDATE_CONNECTION_SETTING_KEY)));
   const [connectionHistorySearch, setConnectionHistorySearch] = useState('');
   const [credentialReadRevision, setCredentialReadRevision] = useState(0);
-  const [searchParams] = useSearchParams();
-  const activeUpdateTab = normalizeSoftwareUpdateView(searchParams.get(SOFTWARE_UPDATE_VIEW_QUERY_KEY));
   const pageRegion = React.useRef<HTMLDivElement>(null);
   const sourceRegion = React.useRef<HTMLDivElement>(null);
   const [detailColumns, setDetailColumns] = useState(1);
@@ -477,6 +478,10 @@ const AdvancedConfigPage: React.FC = () => {
   const [activeManifest, setActiveManifest] = useState<LowerUpdateManifest | null>(null);
   const [downloadResult, setDownloadResult] = useState<LowerUpdateDownloadResult | null>(null);
   const [cachedPackages, setCachedPackages] = useState<LowerUpdateCachedPackage[]>([]);
+  const cachePageSize = 4;
+  const [cachePage, setCachePage] = useState(1);
+  const currentCachePage = Math.min(cachePage, Math.max(1, Math.ceil(cachedPackages.length / cachePageSize)));
+  const visibleCachedPackages = cachedPackages.slice((currentCachePage - 1) * cachePageSize, currentCachePage * cachePageSize);
   const [cacheFreshness, setCacheFreshness] = useState<LowerUpdateCacheFreshness>('unknown');
   const [onlineLowerUpdateManifest, setOnlineLowerUpdateManifest] = useState<LowerUpdateManifest | null>(null);
   const [onlineLowerUpdateCheckedAt, setOnlineLowerUpdateCheckedAt] = useState<number | null>(null);
@@ -489,6 +494,7 @@ const AdvancedConfigPage: React.FC = () => {
   const lowerUpdateSelectionRef = React.useRef({ platform, channel });
   React.useEffect(() => {
     lowerUpdateSelectionRef.current = { platform, channel };
+    setCachePage(1);
   }, [platform, channel]);
   const deploymentPageMountedRef = React.useRef(true);
   React.useEffect(() => {
@@ -547,24 +553,26 @@ const AdvancedConfigPage: React.FC = () => {
     let cancelled = false;
     const token = guard.begin();
     setIsLoadingSavedSshPassword(true);
-    void api.getRemoteLowerUpdateCredentials({ endpoint: remoteEndpoint, device_id: remoteDeviceId }, remoteSshUser.trim())
-      .then(credentials => {
-        if (cancelled || !credentials) return;
-        if (guard.canApply(token, 'ssh')) {
-          setTargetSshPassword(current => current || credentials.ssh_password);
-          if (!credentials.is_platform_default) {
-            setRememberPassword(true);
-            setHasSavedRemoteCredentials(true);
+    const timer = window.setTimeout(() => {
+      void api.getRemoteLowerUpdateCredentials({ endpoint: remoteEndpoint, device_id: remoteDeviceId }, remoteSshUser.trim())
+        .then(credentials => {
+          if (cancelled || !credentials) return;
+          if (guard.canApply(token, 'ssh')) {
+            setTargetSshPassword(current => current || credentials.ssh_password);
+            if (!credentials.is_platform_default) {
+              setRememberPassword(true);
+              setHasSavedRemoteCredentials(true);
+            }
           }
-        }
-        if (guard.canApply(token, 'sudo')) {
-          setReuseSshPasswordForSudo(credentials.reuse_ssh_password_for_sudo);
-          setTargetSudoPassword(current => current || (credentials.reuse_ssh_password_for_sudo ? '' : credentials.sudo_password));
-        }
-      })
-      .catch(() => { if (!cancelled) messageApi.warning('读取已保存密码失败，请手动输入'); })
-      .finally(() => { if (!cancelled) setIsLoadingSavedSshPassword(false); });
-    return () => { cancelled = true; };
+          if (guard.canApply(token, 'sudo')) {
+            setReuseSshPasswordForSudo(credentials.reuse_ssh_password_for_sudo);
+            setTargetSudoPassword(current => current || (credentials.reuse_ssh_password_for_sudo ? '' : credentials.sudo_password));
+          }
+        })
+        .catch(() => { if (!cancelled) messageApi.warning('读取已保存密码失败，请手动输入'); })
+        .finally(() => { if (!cancelled) setIsLoadingSavedSshPassword(false); });
+    }, 180);
+    return () => { cancelled = true; window.clearTimeout(timer); };
   }, [remoteIdentity, remoteEndpoint, remoteDeviceId, remoteSshUser, remoteSelectionReady, messageApi]);
   const targetInstallDirValidation = validateInstallDir(targetInstallDir);
   const hasSshPasswordValidationError = lowerUpdateAuthMethod === 'password' && targetSshPassword.length === 0;
@@ -640,9 +648,13 @@ const AdvancedConfigPage: React.FC = () => {
   }, [channel, platform, messageApi]);
 
   React.useEffect(() => {
-    void refreshCachedLowerUpdates();
-    return () => { cacheReadRequestRef.current += 1; };
-  }, [refreshCachedLowerUpdates]);
+    if (activeUpdateTab !== 'lower') return;
+    // 缓存读取会核实本地安装包，合并首轮效果重放和下载结果恢复，避免重复扫描。
+    let current = true;
+    queueMicrotask(() => { if (current) void refreshCachedLowerUpdates(); });
+    return () => { current = false; cacheReadRequestRef.current += 1; };
+  }, [activeUpdateTab, lowerUpdateAutoChannelStatus.downloadResult?.package_path,
+    lowerUpdateAutoChannelStatus.downloadResult?.sha256, refreshCachedLowerUpdates]);
 
   React.useEffect(() => {
     if (activeManifest?.local_import || isImportingLocalUpdate) return;
@@ -688,13 +700,7 @@ const AdvancedConfigPage: React.FC = () => {
   }, [cachedPackages, onlineLowerUpdateManifest]);
 
   React.useEffect(() => {
-    if (lowerUpdateAutoChannelStatus.downloadResult) {
-      void refreshCachedLowerUpdates();
-    }
-  }, [lowerUpdateAutoChannelStatus.downloadResult, refreshCachedLowerUpdates]);
-
-  React.useEffect(() => {
-    if (!remoteSelectionReady || remoteSelection || !rememberPassword || !targetUploadAccountValidation.ok) {
+    if (activeUpdateTab !== 'lower' || !remoteSelectionReady || remoteSelection || !rememberPassword || !targetUploadAccountValidation.ok) {
       if (!remoteSelection) setIsLoadingSavedSshPassword(false);
       return;
     }
@@ -702,29 +708,32 @@ const AdvancedConfigPage: React.FC = () => {
     const guard = credentialReadGuardRef.current;
     const token = guard.begin();
     setIsLoadingSavedSshPassword(true);
-    void api.getLowerUpdateCredentials(targetUploadAccount.trim(), true)
-      .then((credentials) => {
-        if (cancelled) return;
-        if (lowerUpdateAuthMethod === 'password' && credentials.ssh_password !== null && guard.canApply(token, 'ssh')) {
-          setTargetSshPassword((current) => current || credentials.ssh_password || '');
-        }
-        if ((lowerUpdateAuthMethod === 'certificate' || !reuseSshPasswordForSudo)
-          && credentials.sudo_password !== null && guard.canApply(token, 'sudo')) {
-          setTargetSudoPassword((current) => current || credentials.sudo_password || '');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) messageApi.warning('读取已保存密码失败，请手动输入');
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setIsLoadingSavedSshPassword(false);
-        }
-      });
+    const timer = window.setTimeout(() => {
+      void api.getLowerUpdateCredentials(targetUploadAccount.trim(), true)
+        .then((credentials) => {
+          if (cancelled) return;
+          if (lowerUpdateAuthMethod === 'password' && credentials.ssh_password !== null && guard.canApply(token, 'ssh')) {
+            setTargetSshPassword((current) => current || credentials.ssh_password || '');
+          }
+          if ((lowerUpdateAuthMethod === 'certificate' || !reuseSshPasswordForSudo)
+            && credentials.sudo_password !== null && guard.canApply(token, 'sudo')) {
+            setTargetSudoPassword((current) => current || credentials.sudo_password || '');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) messageApi.warning('读取已保存密码失败，请手动输入');
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setIsLoadingSavedSshPassword(false);
+          }
+        });
+    }, 180);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [remoteSelectionReady, remoteSelection, credentialReadRevision, lowerUpdateAuthMethod, targetUploadAccount, rememberPassword, reuseSshPasswordForSudo, targetUploadAccountValidation.ok, messageApi]);
+  }, [activeUpdateTab, remoteSelectionReady, remoteSelection, credentialReadRevision, lowerUpdateAuthMethod, targetUploadAccount, rememberPassword, reuseSshPasswordForSudo, targetUploadAccountValidation.ok, messageApi]);
 
   const handleClearSavedCredentials = async (clearInputs = true): Promise<void> => {
     if (!remoteSelectionReady || isDeployingLowerUpdate || isCheckingLowerUpdate || isClearingSavedCredentials) return;
@@ -908,6 +917,7 @@ const AdvancedConfigPage: React.FC = () => {
       setPlatform(importedPlatform);
       setChannel(importedChannel);
       resetUpdateState();
+      setCachePage(1);
       setCachedPackages((previous) => [imported, ...previous.filter((item) =>
         item.package_path !== imported.package_path
         && matchesLowerUpdateSelection(item.manifest, importedPlatform, importedChannel))]);
@@ -1551,7 +1561,7 @@ const AdvancedConfigPage: React.FC = () => {
                       </Tag>
                     ) : null}
                   </Space>
-                  {cachedPackages.map((cachedPackage) => {
+                  {visibleCachedPackages.map((cachedPackage) => {
                     const cachedFreshness = !cachedPackage.manifest.local_import && onlineLowerUpdateManifest
                       ? assessLowerUpdateCacheFreshness(onlineLowerUpdateManifest, cachedPackage)
                       : 'unknown';
@@ -1595,6 +1605,8 @@ const AdvancedConfigPage: React.FC = () => {
                       </div>
                     );
                   })}
+                  <Pagination size="small" current={currentCachePage} total={cachedPackages.length}
+                    pageSize={cachePageSize} hideOnSinglePage showSizeChanger={false} onChange={setCachePage} />
                 </Space>
               </div>
               <div className="advanced-config-action-row">

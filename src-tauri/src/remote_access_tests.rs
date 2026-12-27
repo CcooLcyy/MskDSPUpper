@@ -12,6 +12,7 @@ pub(crate) struct Platform {
     revoke: Arc<Notify>,
     devices: Vec<Device>,
     lists: Arc<AtomicUsize>,
+    queries: Arc<parking_lot::Mutex<Vec<ListDevicesRequest>>>,
     opens: Arc<parking_lot::Mutex<Vec<TunnelOpen>>>,
     relay: Option<String>,
 }
@@ -24,9 +25,10 @@ pub(crate) fn module_relay(address: String) -> RemoteAccessServiceServer<Platfor
 impl RemoteAccessService for Platform {
     async fn list_devices(
         &self,
-        _: Request<ListDevicesRequest>,
+        request: Request<ListDevicesRequest>,
     ) -> std::result::Result<Response<ListDevicesResponse>, Status> {
         let attempt = self.lists.fetch_add(1, Ordering::SeqCst);
+        self.queries.lock().push(request.into_inner());
         match self.mode.load(Ordering::SeqCst) {
             12 if attempt == 0 => return Err(Status::unknown("transport error")),
             13 => return Err(Status::permission_denied("无设备列表权限")),
@@ -35,6 +37,7 @@ impl RemoteAccessService for Platform {
         }
         Ok(Response::new(ListDevicesResponse {
             devices: self.devices.clone(),
+            ..Default::default()
         }))
     }
     type OpenTunnelStream = ReceiverStream<std::result::Result<TunnelFrame, Status>>;
@@ -232,6 +235,53 @@ async fn device_list_reconnects_once_for_transport_only() {
         assert_eq!(result.is_ok(), success);
         assert_eq!(platform.lists.load(Ordering::SeqCst), attempts);
     }
+}
+
+// 历史平台忽略请求字段时仍按完整授权目录筛选。精确校验不能取错设备。
+#[tokio::test]
+async fn legacy_directory_is_filtered_before_slicing_and_exact_lookup() {
+    let devices = ["a", "b", "c"].into_iter().map(|id| Device {
+        device_id: id.into(),
+        device_sn: format!("000-{id}"),
+        display_name: if id == "a" { "其他" } else { "同名" }.into(),
+        ..Default::default()
+    }).collect();
+    let (endpoint, server, _guard) = platform_with_devices(0, devices).await;
+    let auth = PlatformAuthManager::test_session(endpoint);
+    let page = device_page(&auth, 1, 1, " 同名 ").await.unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].device_id, "c");
+    assert_eq!(server.queries.lock()[0], ListDevicesRequest {
+        offset: 1, limit: 1, search: "同名".into(), ..Default::default()
+    });
+    let exact = devices_by_id(&auth, "b").await.unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].device_id, "b");
+    assert_eq!(server.queries.lock()[1].device_id, "b");
+    assert_eq!(server.queries.lock()[1].limit, 1);
+    assert!(devices_by_id(&auth, "B").await.unwrap().is_empty());
+    assert_eq!(device_page(&auth, 0, 4, "000-B").await.unwrap().total, 1);
+    assert!(device_page(&auth, 0, 0, "").await.is_err());
+    assert!(device_page(&auth, 0, 257, "").await.is_err());
+    assert_eq!(server.queries.lock().len(), 4);
+}
+
+// 新平台已经按 offset 取过页，不能再把本页当成全量做第二次切片。
+#[test]
+fn directory_respects_explicit_total_including_zero() {
+    let query = ListDevicesRequest { offset: 100, limit: 1, ..Default::default() };
+    let reply = ListDevicesResponse {
+        devices: vec![Device { device_id: "last".into(), ..Default::default() }],
+        total: Some(101),
+        revision: "v1".into(),
+    };
+    let page = directory_page(reply, &query).unwrap();
+    assert_eq!(page.total, 101);
+    assert_eq!(page.items[0].device_id, "last");
+    assert_eq!(page.revision, "v1");
+    let empty = ListDevicesResponse { total: Some(0), ..Default::default() };
+    assert_eq!(directory_page(empty, &query).unwrap().total, 0);
 }
 
 // 铭牌编号按字符串传到上位机，老设备缺省编号时仍保留用于连接的设备 ID。

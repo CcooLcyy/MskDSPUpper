@@ -217,8 +217,9 @@ test('IEC104 import page keeps point-table and route saves in one stopped operat
     pageSource,
     /runSelectedLinkStopped\(async \(\) => \{[\s\S]*saveImportedPointsWithRoutes\(\{[\s\S]*savePointTable: \(\) => api\.iec104UpsertPointTable\([\s\S]*deleteRoutes: \(routes\) => api\.dcDeleteRoutes\(routes\)[\s\S]*saveRoutes: \(routes\) => api\.dcUpsertRoutes\(routes, false\)/,
   );
+  assert.match(pageSource, /const replacePoints = useCallback\([\s\S]*?snapshotRequest.current\+\+[\s\S]*?setSimulationSnapshot\(null\)[\s\S]*?setPoints\(rows\)/);
   assert.match(
     pageSource,
-    /if \(routeSaveError\) \{[\s\S]*setPoints\(newPoints\)[\s\S]*点表已保存，路由创建失败/,
+    /if \(routeSaveError\) \{[\s\S]*replacePoints\(newPoints\)[\s\S]*点表已保存，路由创建失败/,
   );
 });

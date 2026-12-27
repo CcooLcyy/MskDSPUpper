@@ -49,10 +49,19 @@ impl<'a> AvcClient<'a> {
     }
 
     pub async fn get_group(&self, group_name: String) -> Result<GroupInfo> {
-        super::read::read_rpc!(
-            self.conn, "AVC", AvcServiceClient, get_group,
-            GetGroupRequest { group_name },
-        )
+        self.get_group_view(group_name, false).await
+    }
+
+    pub async fn get_group_view(&self, group_name: String, summary_only: bool) -> Result<GroupInfo> {
+        let request = GetGroupRequest { group_name, summary_only: summary_only.then_some(true) };
+        let read = super::read::ReadSession::open(self.conn, "AVC").await?;
+        read.unary("GetGroup", request, |channel, request| async move {
+            AvcServiceClient::new(channel)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .get_group(request)
+                .await
+        })
+        .await
     }
 
     pub async fn set_remote_operation(
@@ -68,7 +77,7 @@ impl<'a> AvcClient<'a> {
             remote_enabled,
             |channel, request| async move {
                 let mut client = AvcServiceClient::new(channel);
-                let request = request.map(|group_name| GetGroupRequest { group_name });
+                let request = request.map(|group_name| GetGroupRequest { group_name, summary_only: None });
                 let group = client.get_group(request).await?.into_inner();
                 let mode = group
                     .default_points
@@ -91,13 +100,25 @@ impl<'a> AvcClient<'a> {
         )
     }
 
+    pub async fn list_group_summaries(&self) -> Result<ListGroupsResponse> {
+        let read = super::read::ReadSession::open(self.conn, "AVC").await?;
+        read.unary("ListGroups", Empty {}, |channel, mut request| async move {
+            request.metadata_mut().insert("x-msk-group-summary", tonic::metadata::MetadataValue::from_static("1"));
+            AvcServiceClient::new(channel)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .list_groups(request)
+                .await
+        })
+        .await
+    }
+
     pub async fn get_local_voltage_policy(
         &self,
         group_name: String,
     ) -> Result<LocalVoltagePolicyInfo> {
         super::read::read_rpc!(
             self.conn, "AVC", AvcServiceClient, get_local_voltage_policy,
-            GetGroupRequest { group_name },
+            GetGroupRequest { group_name, summary_only: None },
         )
     }
 
