@@ -69,7 +69,7 @@ function useCredentialStatus(
     };
     void read();
     return () => { current = false; if (timer !== undefined) window.clearInterval(timer); };
-  }, [key, mode, deviceId, connectionRevision, role, sessionId, paused]);
+  }, [key, mode, deviceId, connectionRevision, role, sessionId, edition, paused]);
   return { status: snapshot?.key === key ? snapshot.value : null, refresh: () => setEdition(value => value + 1) };
 }
 
