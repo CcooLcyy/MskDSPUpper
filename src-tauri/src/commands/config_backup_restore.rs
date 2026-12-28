@@ -359,11 +359,18 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
     };
     context.require(&prepared.target)?;
     prepared.confirm(&request)?;
+    // 预演生成的请求 ID 已严格检查为 32 位十六进制，只记录前缀以关联下位机日志。
+    let prefix = &prepared.selection.request_id[..8];
+    tracing::info!(
+        request = %prefix,
+        remote = prepared.target.remote,
+        dispatch = request.include_dispatch,
+        vertical = request.include_vertical,
+        "上位机已收到恢复确认，开始核对目标和备份"
+    );
     let mut job = timeout(RPC_BUDGET, context.job())
         .await
         .map_err(|_| TIMEOUT)??;
-    // 预演生成的请求 ID 已严格检查为 32 位十六进制，只记录前缀以关联下位机日志。
-    let prefix = &prepared.selection.request_id[..8];
     let permit = timeout(TRANSFER_BUDGET, prepared.authorize(&mut job, &request))
         .await
         .unwrap_or(Err("恢复前备份或平台授权超时，未下发恢复，请重新预演"))
@@ -500,7 +507,15 @@ async fn finish_selected(
     }
     result.extension = Some(if result.state == "applied" {
         tracing::info!(request = %&result.request_id[..8], "下位机已回读确认，开始一次性应用所选扩展配置");
-        supplement::apply_once(state, target, plans, receipt, &result.request_id).await
+        // 在 DSP 确认落盘后才为专网和纵密写回分配任务，避免整段确认流程携带其异步状态。
+        Box::pin(supplement::apply_once(
+            state,
+            target,
+            plans,
+            receipt,
+            &result.request_id,
+        ))
+        .await
     } else {
         let report = supplement::Report::incomplete(
             "没有收到下位机应用成功的回执，未向纵密写入。请先查询原请求并核实现场。",

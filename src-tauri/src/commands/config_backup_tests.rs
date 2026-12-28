@@ -252,12 +252,21 @@ struct Fixture {
     missing_head: Arc<AtomicBool>,
     missing_result: Arc<AtomicBool>,
     large_restore: Arc<AtomicBool>,
+    same_device: Arc<AtomicBool>,
     dispatch_missing: Arc<AtomicBool>,
     supplements: Arc<AtomicUsize>,
     lookups: Arc<AtomicUsize>,
 }
 
 impl Fixture {
+    fn restore_source(&self) -> (&'static str, &'static str) {
+        if self.same_device.load(Ordering::SeqCst) {
+            ("field", "002")
+        } else {
+            ("retired", "001")
+        }
+    }
+
     fn enable_dispatch_missing(&self) {
         self.dispatch_missing.store(true, Ordering::SeqCst);
         let mut current = self.status.lock();
@@ -329,7 +338,8 @@ impl BackupService for Fixture {
         let request = request.into_inner();
         assert!(request.include_dispatch && !request.include_vertical);
         let selected = request.selection.as_ref().unwrap();
-        assert_eq!(selected.source_device_id, "retired");
+        let (source_id, _) = self.restore_source();
+        assert_eq!(selected.source_device_id, source_id);
         assert_eq!(selected.target_device_id, "field");
         assert_eq!(selected.snapshot_id, "snapshot-1");
         assert_eq!(selected.request_id, confirmation().request_id);
@@ -434,6 +444,7 @@ impl BackupService for Fixture {
         if self.dispatch_missing.load(Ordering::SeqCst) {
             source.address_state = "missing".into();
         }
+        let (_, source_sn) = self.restore_source();
         Ok(Response::new(stream(BackupHeader {
             purpose: "restore".into(),
             byte_count: if self.large_restore.load(Ordering::SeqCst) {
@@ -442,7 +453,7 @@ impl BackupService for Fixture {
                 status().byte_count
             },
             restore: Some(request.into_inner()),
-            source_sn: "001".into(),
+            source_sn: source_sn.into(),
             target_sn: "002".into(),
             ..source
         })))
@@ -454,7 +465,11 @@ impl BackupService for Fixture {
         bearer(&request);
         assert_eq!(self.latest.lock().as_ref().unwrap().sha256, status().sha256);
         let mut confirmation = request.into_inner();
-        assert!(confirmation.confirmed && confirmation.confirm_replacement);
+        assert!(confirmation.confirmed);
+        assert_eq!(
+            confirmation.confirm_replacement,
+            !self.same_device.load(Ordering::SeqCst)
+        );
         if self.dispatch_missing.load(Ordering::SeqCst) {
             assert!(confirmation.include_dispatch);
             assert!(!confirmation.include_vertical && !confirmation.include_network);
@@ -736,6 +751,23 @@ fn confirmation() -> Confirm {
     }
 }
 
+// Windows 版主线程预留 1 MiB 栈。Tauri 分发时会多次按值传递任务，入口限制在 4 KiB 内。
+// 仅测量返回类型，避免回归时在测试线程上构造超大任务。
+#[test]
+fn restore_confirmation_keeps_the_tauri_command_future_small() {
+    fn command_size<F: std::future::Future>(
+        _: impl FnOnce(State<'static, AppState>, Confirm) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    let bytes = command_size(apply_config_restore);
+    assert!(
+        bytes <= 4 * 1024,
+        "恢复确认入口的异步任务过大，实际 {bytes} 字节"
+    );
+}
+
 async fn preview(state: &AppState) {
     let target = inspect(state).await.unwrap();
     let preview = prepare(
@@ -756,16 +788,18 @@ async fn preview(state: &AppState) {
 
 // 只启动 fixture() 的回环 gRPC 服务。来源未配置地址时只恢复拨号，
 // 无需读取维护凭据、部署地址脚本或触发 SSH 重新采集。
-async fn preview_dispatch_missing(state: &AppState, service: &Fixture) -> TargetKey {
+async fn preview_dispatch_missing(state: &AppState, service: &Fixture, source: &str) -> TargetKey {
     service.enable_dispatch_missing();
     let initial = inspect(state).await.unwrap();
     assert!(!initial.has_backup && initial.last_request_id.is_none());
     let target = initial.key;
+    let same_device = source == target.device_id.as_str();
+    service.same_device.store(same_device, Ordering::SeqCst);
     let preview = prepare(
         state,
         Selection {
             target: target.clone(),
-            source_device_id: "retired".into(),
+            source_device_id: source.into(),
             snapshot_id: "snapshot-1".into(),
             include_dispatch: true,
             include_vertical: false,
@@ -774,6 +808,9 @@ async fn preview_dispatch_missing(state: &AppState, service: &Fixture) -> Target
     .await
     .unwrap();
     let view = serde_json::to_value(preview).unwrap();
+    assert_eq!(view["request_id"], confirmation().request_id);
+    assert_eq!(view["source_sn"], if same_device { "002" } else { "001" });
+    assert_eq!(view["target_sn"], "002");
     assert_eq!(view["include_dispatch"], true);
     assert_eq!(view["include_vertical"], false);
     assert_eq!(view["address_state"], "missing");
@@ -785,12 +822,64 @@ async fn preview_dispatch_missing(state: &AppState, service: &Fixture) -> Target
     target
 }
 
+// 通过真实命令包装器分发直连原机确认。异步接收回执，让回环服务可在同一测试线程继续运行。
+#[tokio::test]
+async fn direct_original_dispatch_confirmation_reaches_the_device_once_through_tauri() {
+    let (state, service, server, _temporary) = fixture().await;
+    *service.apply_reply.lock() = ApplyReply::Pending;
+    let target = preview_dispatch_missing(&state, &service, "field").await;
+    assert!(!target.remote);
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![super::apply_config_restore])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = confirmation().request_id;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window.on_message(
+        tauri::webview::InvokeRequest {
+            cmd: "apply_config_restore".into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                "confirmation": {
+                    "request_id": id, "confirmed": true, "confirm_replacement": false,
+                    "include_dispatch": true, "include_vertical": false, "include_network": false
+                }
+            })),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.into(),
+        },
+        Box::new(move |_, _, response, _, _| {
+            let _ = send.send(response);
+        }),
+    );
+    let response = timeout(Duration::from_secs(15), receive)
+        .await
+        .expect("直连确认应经 Tauri 返回恢复结果")
+        .expect("恢复确认未回传结果");
+    let tauri::ipc::InvokeResponse::Ok(body) = response else {
+        panic!("原机恢复确认失败：{response:?}");
+    };
+    let result = body.deserialize::<serde_json::Value>().unwrap();
+    assert_eq!(result["request_id"], id);
+    assert_eq!(result["state"], "applied");
+    assert_eq!(result["extension"]["state"], "completed");
+    assert_eq!(service.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(service.lookups.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
 #[tokio::test]
 async fn selected_dispatch_preserves_addresses_and_recalls_completed_scope_without_replay() {
     let (mut state, service, server, temporary) = fixture().await;
     state.backups = Arc::new(BackupTasks::new(temporary.path().join("first-restore")));
     *service.apply_reply.lock() = ApplyReply::Pending;
-    let target = preview_dispatch_missing(&state, &service).await;
+    let target = preview_dispatch_missing(&state, &service, "retired").await;
     let confirm = || Confirm {
         include_dispatch: true,
         ..confirmation()
@@ -829,7 +918,7 @@ async fn selected_dispatch_preserves_addresses_and_recalls_completed_scope_witho
 #[tokio::test]
 async fn dropping_dispatch_after_preview_requires_new_confirmation_before_any_write() {
     let (state, service, server, temporary) = fixture().await;
-    preview_dispatch_missing(&state, &service).await;
+    preview_dispatch_missing(&state, &service, "retired").await;
     assert!(apply(&state, confirmation()).await.is_err());
     assert!(apply(
         &state,

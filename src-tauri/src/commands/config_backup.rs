@@ -728,7 +728,8 @@ pub async fn apply_config_restore(
     state: State<'_, AppState>,
     confirmation: Confirm,
 ) -> Outcome<ResultDto> {
-    apply(&state, confirmation).await
+    // Tauri 在窗口线程上按值传递命令任务。将恢复流程的异步状态放到堆上，避免分发时耗尽主线程栈。
+    Box::pin(apply(&state, confirmation)).await
 }
 
 #[tauri::command]
