@@ -92,7 +92,8 @@ export default function WindowSelect<T, V extends Value>(props: Props<T, V>) {
     if (top < node.scrollTop) node.scrollTop = top;
     else if (top + rowHeight > node.scrollTop + node.clientHeight) node.scrollTop = top + rowHeight - node.clientHeight;
   };
-  const content = enabled && <div className="dsp-window-options">
+  // Popover 缺少标题和内容时不会触发展开回调。始终提供内容节点，分页请求仍由 enabled 控制。
+  const content = <div className="dsp-window-options">
     <Input id={inputId} prefix={<SearchOutlined />} allowClear autoFocus aria-label="搜索候选项"
       aria-controls={listId} aria-activedescendant={active >= 0 ? listId + '-' + active : undefined}
       placeholder={search || '搜索'} value={draft} onChange={event => { setDraft(event.target.value); setActive(-1); }}

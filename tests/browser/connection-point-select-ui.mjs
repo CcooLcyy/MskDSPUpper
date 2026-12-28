@@ -14,17 +14,27 @@ const entry = path.join(output, 'entry.tsx');
 await fs.writeFile(entry, `
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ConfigProvider, Button } from 'antd';
+import { ConfigProvider, Button, Modal } from 'antd';
 import { darkTheme } from ${JSON.stringify('/@fs/' + root + '/src/theme/dark.ts')};
+import { browserApi } from ${JSON.stringify('/@fs/' + root + '/src/adapters/browser.ts')};
 import ConnectionPointSelect from ${JSON.stringify('/@fs/' + root + '/src/components/control/ConnectionPointSelect.tsx')};
 const endpoint=(module_name,conn_name,tag)=>({module_name,conn_name,tag});
 const endpoints=[endpoint('ModbusRTU','逆变器甲','甲测量'),endpoint('ModbusRTU','逆变器甲','甲设定'),endpoint('ModbusRTU','逆变器乙','乙测量'),endpoint('ModbusRTU','逆变器乙','乙设定'),endpoint('IEC104','逆变器甲','远方测量')];
 const toOptions=values=>values.map(endpoint=>({value:JSON.stringify([endpoint.module_name,endpoint.conn_name,endpoint.tag]),label:[endpoint.module_name,endpoint.conn_name,endpoint.tag].join(' / '),endpoint}));
 const historical=[endpoint('ModbusRTU','逆变器甲','已移除测量'),endpoint('ModbusRTU','逆变器乙','乙测量')];
-window.__pointFixture={calls:[]};
+window.__pointFixture={calls:[],reads:[]};
+browserApi.dcListConnections=async()=>{
+ window.__pointFixture.reads.push('连接');
+ return [{conn_id:7,module_name:'ModbusRTU',conn_name:'逆变器甲',tag_count:2}];
+};
+browserApi.dcGetConnTags=async conn_id=>{
+ window.__pointFixture.reads.push(conn_id);
+ return {conn_id,tags:['甲测量','甲设定']};
+};
 function Fixture(){
  const [options,setOptions]=useState(toOptions(endpoints));
  const [measurement,setMeasurement]=useState([]),[setpoint,setSetpoint]=useState([]),[existing,setExisting]=useState(historical);
+ const [open,setOpen]=useState(false),[paged,setPaged]=useState([]);
  const changed=(field,setter)=>next=>{window.__pointFixture.calls.push({field,next});setter(next);};
  return <ConfigProvider theme={darkTheme}><main style={{maxWidth:760,padding:24}}>
  <h2>连接点位筛选验收</h2>
@@ -32,6 +42,11 @@ function Fixture(){
  <h3>有功设定点</h3><ConnectionPointSelect label="有功设定点" options={options} selected={setpoint} loading={false} disabled={false} onChange={changed('setpoint',setSetpoint)}/>
  <h3>历史多绑定</h3><ConnectionPointSelect label="历史多绑定" options={options} selected={existing} loading={false} disabled={false} onChange={changed('existing',setExisting)}/>
  <Button onClick={()=>setOptions(toOptions(endpoints))}>刷新点表</Button>
+ <Button onClick={()=>setOpen(true)}>添加成员</Button>
+ <Modal title="添加成员" open={open} footer={null} onCancel={()=>setOpen(false)}>
+   <ConnectionPointSelect group={{moduleName:'AGC',groupName:'控制组1'}} label="分页有功测量点" options={[]} selected={paged}
+     loading={false} disabled={false} onChange={changed('paged',setPaged)}/>
+ </Modal>
  <pre data-testid="bindings">{JSON.stringify({measurement,setpoint,existing})}</pre>
  </main></ConfigProvider>;
 }
@@ -138,6 +153,34 @@ try {
     assert.deepEqual(await calls(), changes);
     assert.deepEqual(runtimeErrors, []);
     await page.screenshot({ path: path.join(output, 'connection-point-filter.png'), fullPage: true });
+  });
+  // 使用真实 Popover 点击路径，不能直接调用 onOpenChange 跳过弹层的打开条件。
+  await scenario('成员弹窗分页选择器首次点击展开，按需读取连接和点位', async () => {
+    const reads = () => page.evaluate(() => window.__pointFixture.reads);
+    const connection = '分页有功测量点连接', point = '分页有功测量点';
+    const before = await calls();
+    await page.getByRole('button', { name: '添加成员' }).click();
+    await combo(connection).waitFor();
+    assert.equal(await combo(point).isDisabled(), true);
+    assert.deepEqual(await reads(), []);
+    await combo(connection).click();
+    await (await dropdown(connection)).getByRole('option', { name: 'ModbusRTU / 逆变器甲', exact: true }).click();
+    assert.deepEqual(await reads(), ['连接']);
+    assert.deepEqual(await calls(), before, '只选连接不写入成员绑定');
+    await combo(point).click();
+    await (await dropdown(point)).getByRole('option', { name: 'ModbusRTU / 逆变器甲 / 甲测量', exact: true }).click();
+    assert.deepEqual((await reads()).filter(Number.isInteger), [7], '只读取所选连接的点位');
+    const change = { field: 'paged', next: [{ module_name: 'ModbusRTU', conn_name: '逆变器甲', conn_id: 7, tag: '甲测量' }] };
+    assert.deepEqual(await calls(), [...before, change]);
+    await combo(point).click();
+    const panel = await dropdown(point);
+    await panel.getByRole('option', { selected: true }).waitFor();
+    await panel.getByRole('textbox', { name: '搜索候选项' }).press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    assert.equal(await combo(point).isVisible(), true, 'Escape 只收起下拉列表，保留成员弹窗');
+    assert.equal(await combo(point).getAttribute('aria-expanded'), 'false');
+    assert.deepEqual(await calls(), [...before, change]);
+    assert.deepEqual(runtimeErrors, []);
   });
 } finally {
   await fs.writeFile(path.join(output, 'results.json'), JSON.stringify({ results, runtimeErrors }, null, 2));
