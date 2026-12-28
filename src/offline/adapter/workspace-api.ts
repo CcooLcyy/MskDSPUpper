@@ -301,6 +301,7 @@ export const DELEGATED_API_METHODS = [
 const UNSUPPORTED_METHODS = [
   'listAlarms',
   'acknowledgeAlarm',
+  'iec104SetCommunicationMode',
   'agcSetRemoteOperation',
   'avcSetRemoteOperation',
   'executeAgvcSetpoint',

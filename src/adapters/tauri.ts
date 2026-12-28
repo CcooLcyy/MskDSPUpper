@@ -394,6 +394,8 @@ export const api = {
     invoke<Iec104LinkInfo>('iec104_rename_link', { oldConnName, newConnName }),
   iec104GetLink: (connName: string) =>
     invoke<Iec104LinkInfo>('iec104_get_link', { connName }),
+  iec104SetCommunicationMode: (connName: string, connId: number, mode: number, expectedConfiguredMode: number, runtimeGeneration: string) =>
+    invoke<Iec104LinkInfo>('iec104_set_communication_mode', { connName, connId, mode, expectedConfiguredMode, runtimeGeneration }),
   iec104ListLinks: () => invoke<Iec104LinkInfo[]>('iec104_list_links'),
   iec104ListLinkChanges: (cursor: string) =>
     invoke<LinkChanges<Iec104LinkInfo>>('iec104_list_link_changes', { cursor }),

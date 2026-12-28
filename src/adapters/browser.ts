@@ -48,6 +48,7 @@ import type {
   FullConfigExportSnapshot,
   Iec104LinkConfig,
   Iec104LinkInfo,
+  Iec104ModeStatus,
   Iec104Point,
   Iec104PointTable,
   Iec104SimulationSnapshot,
@@ -145,6 +146,15 @@ const IEC104_LINK_STATE = {
   RUNNING: 2,
   PENDING_DELETE: 3,
 } as const;
+
+function browserIec104Mode(active: number | null, previous?: Iec104ModeStatus | null): Iec104ModeStatus {
+  return {
+    active_mode: active, automatic: false,
+    last_auto_switch_unix_ms: previous?.last_auto_switch_unix_ms ?? 0,
+    last_auto_switch_reason: previous?.last_auto_switch_reason ?? '',
+    counts: previous?.counts ?? [],
+  };
+}
 
 // ModbusRTU / DLT645 现场通信健康状态值与对应 proto 保持一致。
 const COMMUNICATION_STATE = {
@@ -773,6 +783,8 @@ function seedDemoData() {
   };
   iec104Links.set(iecConfig.conn_name, {
     config: iecConfig,
+    runtime_generation: 'browser',
+    mode_status: browserIec104Mode(null),
     conn_id: nextId(),
     state: IEC104_LINK_STATE.STOPPED,
     connection_state: 1,
@@ -808,6 +820,8 @@ function seedDemoData() {
   const iecSecondaryId = nextId();
   iec104Links.set(iecSecondaryConfig.conn_name, {
     config: iecSecondaryConfig,
+    runtime_generation: 'browser',
+    mode_status: browserIec104Mode(0),
     conn_id: iecSecondaryId,
     state: IEC104_LINK_STATE.RUNNING,
     connection_state: 3,
@@ -1265,6 +1279,7 @@ export const browserApi: typeof tauriApi = {
         iec104Simulation.delete(connName);
         link.state = IEC104_LINK_STATE.STOPPED;
         link.connection_state = 1;
+        link.mode_status = browserIec104Mode(null);
       }
     }
   },
@@ -1424,6 +1439,8 @@ export const browserApi: typeof tauriApi = {
       }
       return {
         config: { ...clone(config), communication_mode: mode, soe_replay_enabled: config.soe_replay_enabled ?? false },
+        runtime_generation: 'browser',
+        mode_status: previous?.mode_status ?? browserIec104Mode(null),
         conn_id: connId,
         state: previous?.state ?? IEC104_LINK_STATE.STOPPED,
         connection_state: previous?.connection_state ?? 1,
@@ -1450,6 +1467,18 @@ export const browserApi: typeof tauriApi = {
     if (!value) throw new Error(`浏览器开发模式 mock 未找到: ${connName}`);
     return clone(value);
   },
+  iec104SetCommunicationMode: async (connName, connId, mode, expectedConfiguredMode, runtimeGeneration) => {
+    const link = iec104Links.get(connName);
+    if (!link?.config || link.conn_id !== connId || link.runtime_generation !== runtimeGeneration
+      || link.config.communication_mode !== expectedConfiguredMode || !link.mode_status
+      || (link.state !== IEC104_LINK_STATE.STOPPED && link.state !== IEC104_LINK_STATE.RUNNING)) {
+      throw new Error('模拟连接或配置已变化，未切换通信模式。');
+    }
+    const selected = resolveIec104Mode(mode);
+    link.config.communication_mode = selected;
+    link.mode_status = browserIec104Mode(link.mode_status.active_mode == null ? null : selected, link.mode_status);
+    return clone(link);
+  },
   listAlarms: async () => ({ alarms: [], next_before_id: null, target_revision: managerAddr, target_label: managerAddr }),
   acknowledgeAlarm: async () => {
     throw new Error('浏览器开发模式没有设备告警可确认');
@@ -1467,12 +1496,14 @@ export const browserApi: typeof tauriApi = {
     if (!value) throw new Error(`浏览器开发模式 mock 未找到 IEC104 连接: ${connName}`);
     value.state = IEC104_LINK_STATE.RUNNING;
     value.connection_state = 3;
+    value.mode_status = browserIec104Mode(resolveIec104Mode(value.config?.communication_mode), value.mode_status);
   },
   iec104StopLink: async (connName: string) => {
     const value = iec104Links.get(connName);
     if (!value) throw new Error(`浏览器开发模式 mock 未找到 IEC104 连接: ${connName}`);
     value.state = IEC104_LINK_STATE.STOPPED;
     value.connection_state = 1;
+    value.mode_status = browserIec104Mode(null, value.mode_status);
   },
   iec104UpsertPointTable: async (connName: string, points: Iec104Point[], replace: boolean) => {
     const previous = iec104Tables.get(connName)?.points ?? [];

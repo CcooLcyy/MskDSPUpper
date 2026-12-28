@@ -42,6 +42,7 @@ pub(super) const REMOTE_HOST_UNTRUSTED: &str =
 #[derive(Serialize)]
 pub struct ConnectionStatus {
     remote: bool,
+    runtime_generation: String,
     device_id: Option<String>,
     endpoint: Option<String>,
     active: bool,
@@ -79,13 +80,16 @@ pub async fn remote_list_devices(
 }
 #[tauri::command]
 pub fn remote_connection_status(state: State<'_, AppState>) -> ConnectionStatus {
-    let remote = state.conn_manager.remote_connection();
+    // 同一设备快照内取得身份与代次，便于在线写入前核对当前页面的读取对象。
+    let target = state.conn_manager.connection_target();
+    let remote = target.remote;
     ConnectionStatus {
         remote: remote.is_some(),
+        runtime_generation: target.generation.to_string(),
         device_id: remote.as_ref().map(|r| r.device.device_id.clone()),
         endpoint: remote.as_ref().map(|r| r.endpoint.clone()),
         active: remote.as_ref().is_some_and(|r| r.active()),
-        manager_addr: state.conn_manager.manager_addr(),
+        manager_addr: target.manager_addr,
         nss3000_forward: remote.as_ref().map(|r| r.nss3000_forward_status()),
     }
 }

@@ -164,6 +164,7 @@ pub fn run() {
                 commands::alarms::list_alarms,
                 commands::alarms::acknowledge_alarm,
                 commands::iec104::iec104_upsert_link,
+                commands::iec104::iec104_set_communication_mode,
                 commands::iec104::iec104_rename_link,
                 commands::iec104::iec104_get_link,
                 commands::iec104::iec104_list_links,

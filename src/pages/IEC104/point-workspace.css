@@ -119,11 +119,13 @@
 
 .iec104-connection-details {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   width: min(420px, calc(100vw - 40px));
   max-height: min(62dvh, 480px);
   overflow: auto;
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .iec104-connection-details summary {
@@ -132,6 +134,14 @@
 
 .iec104-connection-actions {
   justify-content: flex-end;
+}
+
+/* 弹窗标题固定，完整连接名与编号在可滚动的正文中换行展示。 */
+.iec104-mode-title {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .iec104-link-advanced {

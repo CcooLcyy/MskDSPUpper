@@ -4,8 +4,8 @@ use tauri::State;
 use crate::grpc::iec104::Iec104Client;
 use crate::grpc::read::{PointPageInfo, PointPageQuery};
 use crate::proto::iec104_proto::{
-    ApciParameters, Endpoint, LinkConfig, LinkInfo, Point, PointTable, PointType, QuerySoeRequest,
-    SimulationPoint, SoeAcknowledgedFilter,
+    ApciParameters, CommunicationModeStatus, Endpoint, LinkConfig, LinkInfo, Point, PointTable,
+    PointType, QuerySoeRequest, SimulationPoint, SoeAcknowledgedFilter,
 };
 use crate::state::AppState;
 
@@ -83,6 +83,40 @@ pub struct LinkInfoDto {
     pub state: i32,
     pub connection_state: i32,
     pub last_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_status: Option<CommunicationModeStatusDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_generation: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CommunicationModeStatusDto {
+    pub active_mode: Option<i32>,
+    pub automatic: bool,
+    pub last_auto_switch_unix_ms: i64,
+    pub last_auto_switch_reason: String,
+    pub counts: Vec<CompatibilityCountDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CompatibilityCountDto {
+    pub reason: String,
+    pub count: u64,
+}
+
+impl From<CommunicationModeStatus> for CommunicationModeStatusDto {
+    fn from(status: CommunicationModeStatus) -> Self {
+        Self {
+            active_mode: status.active_mode,
+            automatic: status.automatic,
+            last_auto_switch_unix_ms: status.last_auto_switch_unix_ms,
+            last_auto_switch_reason: status.last_auto_switch_reason,
+            counts: status.counts.into_iter().map(|item| CompatibilityCountDto {
+                reason: item.reason,
+                count: item.count,
+            }).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -175,6 +209,17 @@ impl From<LinkInfo> for LinkInfoDto {
             state: link.state,
             connection_state: link.connection_state,
             last_error: link.last_error,
+            mode_status: link.mode_status.map(Into::into),
+            runtime_generation: None,
+        }
+    }
+}
+
+impl LinkInfoDto {
+    fn from_live(link: LinkInfo, generation: u64) -> Self {
+        Self {
+            runtime_generation: Some(generation.to_string()),
+            ..Self::from(link)
         }
     }
 }
@@ -285,6 +330,7 @@ pub async fn iec104_upsert_link(
     config: LinkConfigDto,
     create_only: bool,
 ) -> Result<LinkInfoDto, String> {
+    let generation = state.conn_manager.runtime_generation();
     let conn_name = config.conn_name.clone();
     tracing::info!(protocol = "IEC104", conn_name = %conn_name, create_only,
         communication_mode = ?config.communication_mode, "开始保存协议连接配置");
@@ -298,7 +344,42 @@ pub async fn iec104_upsert_link(
             error.to_string()
         })?;
     tracing::info!(protocol = "IEC104", conn_name = %conn_name, "保存协议连接配置完成");
-    Ok(link.into())
+    Ok(LinkInfoDto::from_live(link, generation))
+}
+
+#[tauri::command]
+pub async fn iec104_set_communication_mode(
+    state: State<'_, AppState>,
+    conn_name: String,
+    conn_id: u32,
+    mode: i32,
+    expected_configured_mode: i32,
+    runtime_generation: String,
+) -> Result<LinkInfoDto, String> {
+    let generation = runtime_generation.parse::<u64>()
+        .map_err(|_| "无法确认目标设备，未发送切换请求，请刷新连接详情".to_string())?;
+    // 设备连接与平台登录各有独立的会话。再次登录也不能沿用上次登录发起的操作。
+    let auth = &state.platform_auth;
+    let (_, _, auth_generation) = auth.remote_credentials()
+        .map_err(|_| "平台登录已失效，未发送切换请求，请重新登录".to_string())?;
+    tracing::info!(%conn_name, conn_id, mode, expected_configured_mode, generation, "开始在线切换 IEC104 通信模式");
+    let link = Iec104Client::new(&state.conn_manager)
+        .set_communication_mode(
+            conn_name.clone(), conn_id, mode, expected_configured_mode, generation,
+            || auth.remote_generation_valid(auth_generation),
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%conn_name, conn_id, mode, %error, "IEC104 通信模式切换未完成确认");
+            error.to_string()
+        })?;
+    tracing::info!(
+        %conn_name, conn_id, mode,
+        active_mode = ?link.mode_status.as_ref().and_then(|status| status.active_mode),
+        automatic = link.mode_status.as_ref().is_some_and(|status| status.automatic),
+        "已回读 IEC104 通信模式"
+    );
+    Ok(LinkInfoDto::from_live(link, generation))
 }
 
 #[tauri::command]
@@ -307,6 +388,7 @@ pub async fn iec104_rename_link(
     old_conn_name: String,
     new_conn_name: String,
 ) -> Result<LinkInfoDto, String> {
+    let generation = state.conn_manager.runtime_generation();
     tracing::info!(protocol = "IEC104", old_conn_name = %old_conn_name, new_conn_name = %new_conn_name, "开始重命名协议连接");
     let client = Iec104Client::new(&state.conn_manager);
     let link = client
@@ -317,7 +399,7 @@ pub async fn iec104_rename_link(
             error.to_string()
         })?;
     tracing::info!(protocol = "IEC104", old_conn_name = %old_conn_name, new_conn_name = %new_conn_name, "重命名协议连接完成");
-    Ok(link.into())
+    Ok(LinkInfoDto::from_live(link, generation))
 }
 
 #[tauri::command]
@@ -325,6 +407,7 @@ pub async fn iec104_get_link(
     state: State<'_, AppState>,
     conn_name: String,
 ) -> Result<LinkInfoDto, String> {
+    let generation = state.conn_manager.runtime_generation();
     let client = Iec104Client::new(&state.conn_manager);
     let link = client
         .get_link(conn_name.clone())
@@ -333,11 +416,12 @@ pub async fn iec104_get_link(
             tracing::error!(protocol = "IEC104", conn_name = %conn_name, error = %error, "获取协议连接失败");
             error.to_string()
         })?;
-    Ok(link.into())
+    Ok(LinkInfoDto::from_live(link, generation))
 }
 
 #[tauri::command]
 pub async fn iec104_list_links(state: State<'_, AppState>) -> Result<Vec<LinkInfoDto>, String> {
+    let generation = state.conn_manager.runtime_generation();
     let client = Iec104Client::new(&state.conn_manager);
     let links = client.list_links().await.map_err(|error| {
         tracing::error!(protocol = "IEC104", error = %error, "获取协议连接列表失败");
@@ -348,7 +432,7 @@ pub async fn iec104_list_links(state: State<'_, AppState>) -> Result<Vec<LinkInf
         link_count = links.len(),
         "获取协议连接列表完成"
     );
-    Ok(links.into_iter().map(|link| link.into()).collect())
+    Ok(links.into_iter().map(|link| LinkInfoDto::from_live(link, generation)).collect())
 }
 
 #[tauri::command]
@@ -356,11 +440,16 @@ pub async fn iec104_list_link_changes(
     state: State<'_, AppState>,
     cursor: String,
 ) -> Result<crate::grpc::read::LinkChanges<LinkInfoDto>, String> {
-    Iec104Client::new(&state.conn_manager)
+    let generation = state.conn_manager.runtime_generation();
+    let mut changes = Iec104Client::new(&state.conn_manager)
         .list_link_changes(cursor)
         .await
-        .map(|changes| changes.into_dto())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?
+        .into_dto::<LinkInfoDto>();
+    for link in &mut changes.links {
+        link.runtime_generation = Some(generation.to_string());
+    }
+    Ok(changes)
 }
 
 #[tauri::command]
@@ -799,7 +888,45 @@ pub async fn iec104_query_soe(
 
 #[cfg(test)]
 mod link_config_tests {
-    use super::{LinkConfig, LinkConfigDto};
+    use super::{LinkConfig, LinkConfigDto, LinkInfo, LinkInfoDto};
+    use crate::proto::iec104_proto::{CommunicationModeStatus, CompatibilityCount};
+
+    // 运行模式与人工配置分开传递，增量省略配置时也保留最近事件和当前目标。
+    #[test]
+    fn live_status_survives_deltas_but_never_overwrites_the_saved_mode() {
+        let mut link = LinkInfo {
+            config: Some(LinkConfig { communication_mode: Some(0), ..Default::default() }),
+            mode_status: Some(CommunicationModeStatus {
+                active_mode: Some(1),
+                automatic: true,
+                last_auto_switch_unix_ms: 1_789_000_000_123,
+                last_auto_switch_reason: "S 帧确认号越界".into(),
+                counts: vec![CompatibilityCount { reason: "S 帧确认号越界".into(), count: 3 }],
+            }),
+            ..Default::default()
+        };
+        let whole = serde_json::to_value(LinkInfoDto::from_live(link.clone(), u64::MAX)).unwrap();
+        assert_eq!(whole["runtime_generation"], u64::MAX.to_string());
+        assert_eq!(whole["config"]["communication_mode"], 0);
+        assert!(whole["config"].get("mode_status").is_none());
+        assert_eq!(whole["mode_status"]["active_mode"], 1);
+        assert_eq!(whole["mode_status"]["automatic"], true);
+        link.config = None;
+        let status = link.mode_status.as_mut().unwrap();
+        status.active_mode = None;
+        status.automatic = false;
+        let delta = serde_json::to_value(LinkInfoDto::from_live(link, 0)).unwrap();
+        assert_eq!(delta["runtime_generation"], "0");
+        assert!(delta["config"].is_null());
+        assert!(delta["mode_status"]["active_mode"].is_null());
+        assert_eq!(delta["mode_status"]["automatic"], false);
+        assert_eq!(delta["mode_status"]["last_auto_switch_unix_ms"], 1_789_000_000_123_i64);
+        assert_eq!(delta["mode_status"]["last_auto_switch_reason"], "S 帧确认号越界");
+        assert_eq!(delta["mode_status"]["counts"][0]["count"], 3);
+        assert_eq!(delta["mode_status"]["counts"][0]["reason"], "S 帧确认号越界");
+        let old = serde_json::to_value(LinkInfoDto::from_live(LinkInfo::default(), 0)).unwrap();
+        assert!(old.get("mode_status").is_none());
+    }
 
     // 旧备份不包含通信模式，不能在编辑或恢复时把“未指定”改成显式标准。
     #[test]

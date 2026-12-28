@@ -6,12 +6,15 @@ use crate::grpc::connection::ConnectionManager;
 use crate::grpc::read::ReadSession;
 use crate::proto::iec104_proto::{
     iec104_service_client::Iec104ServiceClient, CommunicationMode, DeleteLinkRequest, Empty, GetLinkRequest,
-    GetPointTableRequest, LinkConfig, LinkInfo, Point, PointTable, RenameLinkRequest,
+    GetPointTableRequest, LinkConfig, LinkInfo, ListLinksResponse, Point, PointTable, RenameLinkRequest,
     SendTimeSyncRequest, SetSimulationValuesRequest, SimulationPeriodicReportRequest,
     SimulationPeriodicStatus, SimulationPoint, SimulationRequest, SimulationSelection, SimulationSnapshot, StartLinkRequest, StopLinkRequest, UpsertLinkRequest,
     UpsertPointTableRequest, QuerySoeRequest, QuerySoeResponse,
 };
 use crate::proto::iec104_proto::{FrameEvent, SubscribeAllFramesRequest, SubscribeFramesRequest};
+
+#[path = "iec104_mode.rs"]
+mod online_mode;
 
 pub struct Iec104Client<'a> {
     conn: &'a ConnectionManager,
@@ -67,6 +70,16 @@ impl<'a> Iec104Client<'a> {
         Self { conn }
     }
 
+    // 静态配置与在线切换共享同一设备快照读取，各自核对独立能力标志。
+    async fn mode_snapshot(read: &ReadSession<'_>) -> Result<ListLinksResponse> {
+        read.unary("ListLinks", Empty {}, |channel, request| async move {
+            Iec104ServiceClient::new(channel)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .list_links(request)
+                .await
+        }).await
+    }
+
     pub async fn upsert_link(&self, config: LinkConfig, create_only: bool) -> Result<LinkInfo> {
         let mode = config.communication_mode
             .map(CommunicationMode::try_from)
@@ -78,13 +91,7 @@ impl<'a> Iec104Client<'a> {
             let read = ReadSession::open(self.conn, "IEC104").await?;
             if mode == Some(CommunicationMode::Compatible) {
                 // 旧设备可能原样透传不认识的配置字段，必须先确认独立能力标志。
-                let response = read
-                    .unary("ListLinks", Empty {}, |channel, request| async move {
-                        Iec104ServiceClient::new(channel)
-                            .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-                            .list_links(request)
-                            .await
-                    })
+                let response = Self::mode_snapshot(&read)
                     .await
                     .context("无法确认下位机是否支持 IEC104 兼容模式，未写入配置")?;
                 ensure!(
@@ -318,6 +325,8 @@ mod communication_mode_tests {
     enum Call {
         List,
         Save(Option<i32>, bool),
+        Switch(String, u32, Option<i32>, Option<i32>),
+        Read(String),
     }
 
     type Calls = Vec<(Option<SocketAddr>, Call)>;
@@ -325,7 +334,45 @@ mod communication_mode_tests {
     struct Device {
         supported: Option<bool>,
         returned: Result<Option<i32>, tonic::Code>,
+        online: Option<SwitchCase>,
         calls: Arc<Mutex<Calls>>,
+    }
+
+    struct SwitchCase {
+        supported: bool,
+        current: wire::LinkInfo,
+        receipt: Result<wire::LinkInfo, tonic::Code>,
+        readback: Result<wire::LinkInfo, tonic::Code>,
+    }
+
+    fn live_link(configured: i32, active: i32) -> wire::LinkInfo {
+        wire::LinkInfo {
+            config: Some(wire::LinkConfig {
+                conn_name: "电站".into(),
+                communication_mode: Some(configured),
+                ..Default::default()
+            }),
+            conn_id: 1,
+            state: wire::LinkState::Running as i32,
+            connection_state: wire::ConnectionState::Connected as i32,
+            mode_status: Some(wire::CommunicationModeStatus {
+                active_mode: Some(active),
+                automatic: active != configured,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    impl SwitchCase {
+        fn new(target: i32) -> Self {
+            Self {
+                supported: true,
+                current: live_link(0, 1),
+                receipt: Ok(live_link(target, target)),
+                readback: Ok(live_link(target, target)),
+            }
+        }
     }
 
     #[tonic::async_trait]
@@ -337,10 +384,36 @@ mod communication_mode_tests {
             self.calls.lock().push((request.remote_addr(), Call::List));
             let supported = self.supported.ok_or_else(|| Status::unavailable("设备暂时不可用"))?;
             Ok(Response::new(wire::ListLinksResponse {
-                links: Vec::new(),
+                links: self.online.iter().map(|case| case.current.clone()).collect(),
                 supports_communication_mode: supported,
+                supports_online_mode_switch: self.online.as_ref().is_some_and(|case| case.supported),
                 total_links: None,
             }))
+        }
+
+        async fn set_communication_mode(
+            &self,
+            request: Request<wire::SetCommunicationModeRequest>,
+        ) -> Result<Response<wire::LinkInfo>, Status> {
+            let peer = request.remote_addr();
+            let input = request.into_inner();
+            self.calls.lock().push((peer, Call::Switch(
+                input.conn_name, input.conn_id, input.mode, input.expected_configured_mode,
+            )));
+            self.online.as_ref().unwrap().receipt.clone()
+                .map(Response::new)
+                .map_err(|code| Status::new(code, "远端错误正文"))
+        }
+
+        async fn get_link(
+            &self,
+            request: Request<wire::GetLinkRequest>,
+        ) -> Result<Response<wire::LinkInfo>, Status> {
+            let peer = request.remote_addr();
+            self.calls.lock().push((peer, Call::Read(request.into_inner().conn_name)));
+            self.online.as_ref().unwrap().readback.clone()
+                .map(Response::new)
+                .map_err(|code| Status::new(code, "远端错误正文"))
         }
 
         async fn upsert_link(
@@ -361,21 +434,30 @@ mod communication_mode_tests {
     }
 
     // 复用报文订阅测试的随机环回端口和 tonic 默认桩，记录真实读取与写入顺序。
+    async fn serve(
+        supported: Option<bool>,
+        returned: Result<Option<i32>, tonic::Code>,
+        online: Option<SwitchCase>,
+    ) -> (ConnectionManager, Arc<Mutex<Calls>>, tokio::task::AbortHandle) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let manager = ConnectionManager::new(address.clone());
+        manager.update_module_addr("IEC104", &address);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let device = Device { supported, returned, online, calls: calls.clone() };
+        let server = tokio::spawn(tonic::transport::Server::builder()
+            .add_service(wire::iec104_service_server::Iec104ServiceServer::new(device))
+            .serve_with_incoming(TcpListenerStream::new(listener)));
+        (manager, calls, server.abort_handle())
+    }
+
     async fn save(
         mode: Option<i32>,
         create_only: bool,
         supported: Option<bool>,
         returned: Result<Option<i32>, tonic::Code>,
     ) -> (Result<LinkInfo>, Calls) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let manager = ConnectionManager::new(address.clone());
-        manager.update_module_addr("IEC104", &address);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let device = Device { supported, returned, calls: calls.clone() };
-        let server = tokio::spawn(tonic::transport::Server::builder()
-            .add_service(wire::iec104_service_server::Iec104ServiceServer::new(device))
-            .serve_with_incoming(TcpListenerStream::new(listener)));
+        let (manager, calls, server) = serve(supported, returned, None).await;
         let config = LinkConfig {
             conn_name: "电站".into(),
             communication_mode: mode,
@@ -385,6 +467,157 @@ mod communication_mode_tests {
         server.abort();
         let calls = std::mem::take(&mut *calls.lock());
         (result, calls)
+    }
+
+    async fn switch(case: SwitchCase, target: i32, generation: u64) -> (Result<LinkInfo>, Calls) {
+        let (manager, calls, server) = serve(Some(true), Ok(None), Some(case)).await;
+        let result = Iec104Client::new(&manager)
+            .set_communication_mode("电站".into(), 1, target, 0, generation, || true)
+            .await;
+        server.abort();
+        let calls = std::mem::take(&mut *calls.lock());
+        (result, calls)
+    }
+
+    // 配置标准、运行兼容时，两种选择都必须实际下发，完整回读后显示当前真实模式。
+    #[tokio::test]
+    async fn switches_even_when_configured_or_active_value_already_matches() {
+        for (target, auto_again) in [(0, false), (1, false), (0, true)] {
+            let mut case = SwitchCase::new(target);
+            if auto_again {
+                case.readback = Ok(live_link(0, 1));
+            }
+            let (result, calls) = switch(case, target, 0).await;
+            let peer = calls[0].0;
+            assert!(peer.is_some());
+            assert_eq!(calls, [
+                (peer, Call::List),
+                (peer, Call::Switch("电站".into(), 1, Some(target), Some(0))),
+                (peer, Call::Read("电站".into())),
+            ]);
+            let link = result.unwrap();
+            assert_eq!(link.config.unwrap().communication_mode, Some(target));
+            let status = link.mode_status.unwrap();
+            assert_eq!(status.active_mode, Some(if auto_again { 1 } else { target }));
+            assert_eq!(status.automatic, auto_again);
+        }
+    }
+
+    // 尚未建立 TCP 时也能更新下一次连接的初始模式，不把无会话误判为切换失败。
+    #[tokio::test]
+    async fn manual_mode_change_without_tcp_keeps_the_link_state() {
+        for (state, connection) in [
+            (wire::LinkState::Stopped, wire::ConnectionState::Disconnected),
+            (wire::LinkState::Running, wire::ConnectionState::Disconnected),
+            (wire::LinkState::Running, wire::ConnectionState::Connecting),
+        ] {
+            let idle = |mode| {
+                let mut link = live_link(mode, mode);
+                link.state = state as i32;
+                link.connection_state = connection as i32;
+                link.mode_status.as_mut().unwrap().active_mode = None;
+                link
+            };
+            let case = SwitchCase {
+                current: idle(1),
+                receipt: Ok(idle(0)),
+                readback: Ok(idle(0)),
+                supported: true,
+            };
+            let (manager, calls, server) = serve(Some(true), Ok(None), Some(case)).await;
+            let link = Iec104Client::new(&manager)
+                .set_communication_mode("电站".into(), 1, 0, 1, manager.runtime_generation(), || true)
+                .await.unwrap();
+            server.abort();
+            assert_eq!(calls.lock()[1].1, Call::Switch("电站".into(), 1, Some(0), Some(1)));
+            assert_eq!(link.state, state as i32);
+            assert_eq!(link.connection_state, connection as i32);
+            assert_eq!(link.mode_status.unwrap().active_mode, None);
+        }
+    }
+
+    // 仅支持停链修改、连接被替换、编辑依据过期或设备已重选时不发写请求。
+    #[tokio::test]
+    async fn online_switch_never_writes_to_legacy_or_stale_targets() {
+        let mut old = SwitchCase::new(1);
+        old.supported = false;
+        let mut replaced = SwitchCase::new(1);
+        replaced.current.conn_id = 2;
+        let mut changed = SwitchCase::new(1);
+        changed.current = live_link(1, 1);
+        let mut unknown = SwitchCase::new(1);
+        unknown.current.mode_status = None;
+        let mut inconsistent = SwitchCase::new(1);
+        inconsistent.current.mode_status.as_mut().unwrap().active_mode = None;
+        let mut deleting = SwitchCase::new(1);
+        deleting.current.state = wire::LinkState::PendingDelete as i32;
+        for case in [old, replaced, changed, unknown, inconsistent, deleting] {
+            let (result, calls) = switch(case, 1, 0).await;
+            assert!(result.unwrap_err().to_string().contains("未发送"));
+            assert_eq!(calls, [(calls[0].0, Call::List)]);
+        }
+        for (target, generation) in [(7, 0), (0, 1)] {
+            let (result, calls) = switch(SwitchCase::new(0), target, generation).await;
+            assert!(result.unwrap_err().to_string().contains("未发送"));
+            assert!(calls.is_empty());
+        }
+    }
+
+    // 设备连接不变时，预检中退出登录也必须阻止写入。下发后登录失效则不能确认成功。
+    #[tokio::test]
+    async fn revoked_login_stops_the_switch_after_each_rpc() {
+        for revoked_after in 1..=3 {
+            let (manager, calls, server) = serve(Some(true), Ok(None), Some(SwitchCase::new(1))).await;
+            let generation = manager.runtime_generation();
+            let result = Iec104Client::new(&manager)
+                .set_communication_mode("电站".into(), 1, 1, 0, generation, || {
+                    calls.lock().len() < revoked_after
+                })
+                .await;
+            server.abort();
+            assert_eq!(manager.runtime_generation(), generation);
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("登录"));
+            assert!(message.contains(if revoked_after == 1 { "未发送" } else { "结果未确认" }));
+            let calls = calls.lock();
+            let peer = calls[0].0;
+            let expected = [
+                (peer, Call::List),
+                (peer, Call::Switch("电站".into(), 1, Some(1), Some(0))),
+                (peer, Call::Read("电站".into())),
+            ];
+            assert_eq!(calls.as_slice(), &expected[..revoked_after]);
+        }
+    }
+
+    // 回执丢失时即使回读结果碰巧与目标一致也不能当成操作成功。绝不重试写入。
+    #[tokio::test]
+    async fn ambiguous_switch_reads_once_and_never_replays_the_write() {
+        let mut missing = SwitchCase::new(0);
+        missing.receipt = Err(tonic::Code::DeadlineExceeded);
+        let mut malformed = SwitchCase::new(0);
+        malformed.receipt.as_mut().unwrap().mode_status = None;
+        let mut stale = SwitchCase::new(0);
+        stale.readback.as_mut().unwrap().conn_id = 2;
+        let mut unknown = SwitchCase::new(0);
+        unknown.readback.as_mut().unwrap().mode_status = None;
+        let mut unreadable = SwitchCase::new(0);
+        unreadable.readback = Err(tonic::Code::Unavailable);
+        let mut wrong_mode = SwitchCase::new(0);
+        wrong_mode.readback = Ok(live_link(1, 1));
+        for case in [missing, malformed, stale, unknown, unreadable, wrong_mode] {
+            let (result, calls) = switch(case, 0, 0).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("结果未确认"));
+            assert!(!error.contains("远端错误正文"));
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[2].1, Call::Read("电站".into()));
+        }
+        let mut rejected = SwitchCase::new(0);
+        rejected.receipt = Err(tonic::Code::FailedPrecondition);
+        let (result, calls) = switch(rejected, 0, 0).await;
+        assert!(result.unwrap_err().to_string().contains("拒绝"));
+        assert_eq!(calls.len(), 2);
     }
 
     // 空列表也应能声明能力。旧设备即使可能原样回显模式，也不能收到兼容写入。

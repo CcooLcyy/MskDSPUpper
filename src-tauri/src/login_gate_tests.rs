@@ -51,6 +51,7 @@ fn native_ipc_rejects_configuration_before_login_and_after_revocation() {
         "load_app_settings",
         "save_workspace",
         "iec104_upsert_link",
+        "iec104_set_communication_mode",
         "agc_start_group",
         "execute_agvc_setpoint",
         "modbus_rtu_write_point",

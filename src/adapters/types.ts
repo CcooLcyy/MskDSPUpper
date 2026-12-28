@@ -646,6 +646,15 @@ export interface LinkChanges<T> {
   restore_progress?: LinkRestoreProgress | null;
 }
 
+/** 仅由下位机返回，运行状态和诊断记录不进入链路配置。 */
+export interface Iec104ModeStatus {
+  active_mode?: number | null;
+  automatic: boolean;
+  last_auto_switch_unix_ms: number;
+  last_auto_switch_reason: string;
+  counts: { reason: string; count: number }[];
+}
+
 export interface Iec104LinkInfo {
   config: Iec104LinkConfig | null;
   conn_id: number;
@@ -653,6 +662,10 @@ export interface Iec104LinkInfo {
   /** IEC104 TCP 会话状态：1=断开，2=连接中，3=已连接。 */
   connection_state: number;
   last_error: string;
+  /** 缺少状态表示无法确认在线切换能力。存在状态但缺少 active_mode 表示无会话。 */
+  mode_status?: Iec104ModeStatus | null;
+  /** 上位机读取连接时的设备会话标识，写入时原样回传。 */
+  runtime_generation?: string;
 }
 
 export interface Iec104Point {

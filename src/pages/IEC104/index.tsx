@@ -88,6 +88,7 @@ import {
   isNotFoundError,
 } from '../../utils/connection-copy';
 import { isValidIpv4Address } from '../../utils/network';
+import { getModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import {
   RuntimeRestartError,
   formatErrorText,
@@ -132,12 +133,18 @@ import {
   type BatchPointDraft,
 } from './batch-point';
 import {
+  activeModeLabel,
+  communicationModeActions,
   CommunicationModeReadbackError,
   IEC104_COMMUNICATION_MODES,
   communicationModeLabel,
   communicationModeLockReason,
+  lastAutomaticSwitchLabel,
+  modeCountsLabel,
+  onlineModeLockReason,
   saveIec104LinkWithMode,
 } from './communication-mode';
+import CommunicationModeDialog, { type ModeRequest } from './CommunicationModeDialog';
 import {
   POINT_TYPE_FLOAT, POINT_TYPE_LABELS, POINT_TYPE_SINGLE, canUseIec104Soe,
   planIec104BatchEdit, resolveIec104SoeEdit, type Iec104BatchEdit,
@@ -645,6 +652,9 @@ const IEC104: React.FC = () => {
   const [selectedConn, setSelectedConn] = useState<string | null>(null);
   const [connectionPickerOpen, setConnectionPickerOpen] = useState(false);
   const [connectionDetailsOpen, setConnectionDetailsOpen] = useState(false);
+  const connectionDetailsRef = useRef<HTMLButtonElement>(null);
+  const modeActionsRef = useRef<HTMLDivElement>(null);
+  const modeFocusRef = useRef<0 | 1 | null>(null);
   const [simulationLoading, setSimulationLoading] = useState(false);
   const [manualSimulationConn, setManualSimulationConn] = useState<string | null>(null);
   const [simulationMode, setSimulationMode] = useState<Iec104SimulationGenerateOptions['mode']>('random');
@@ -740,7 +750,7 @@ const IEC104: React.FC = () => {
   const [linkSubmitting, setLinkSubmitting] = useState(false);
   const [pointSubmitting, setPointSubmitting] = useState(false);
   const [importSubmitting, setImportSubmitting] = useState(false);
-  const [runtimeAction, setRuntimeAction] = useState<'start' | 'stop' | null>(null);
+  const [runtimeAction, setRuntimeAction] = useState<'start' | 'stop' | 'mode' | null>(null);
   const [linkMutation, setLinkMutation] = useState<'copy' | 'delete' | null>(null);
   const writing = linkSubmitting || pointSubmitting || importSubmitting || runtimeAction !== null || linkMutation !== null;
   const { links, loading, linksReady, refreshLinks, refreshError, lastRefreshAt, linkGeneration, markPointTableFailure } = useProtocolLinks(
@@ -789,11 +799,13 @@ const IEC104: React.FC = () => {
   ) ?? null;
   const editingTargetChanged = editingLinkInfo !== null && (
     selectedLink?.conn_id !== editingLinkInfo.conn_id || selectedConn !== editingLink?.conn_name
+    || (online && selectedLink?.runtime_generation !== editingLinkInfo.runtime_generation)
   );
   const modeLockReason = editingLink && communicationModeLockReason(
     linksReady && !editingTargetChanged ? selectedLink : null, online,
   );
   const pointTableOwner = usePointTableOwner(selectedConn, selectedLink?.conn_id, linkGeneration, pointLoadRequestRef);
+  const [modeRequest, setModeRequest] = usePointTableState<ModeRequest | null>(pointTableOwner, null);
   // 轮询可能自动选择其他连接，旧连接上的删除确认不能随新点表重新打开。
   const [pointDeleteConfirmMode, setPointDeleteConfirmMode] = usePointTableState<PointDeleteMode | null>(pointTableOwner, null);
   const [pointModalOpen, setPointModalOpen] = usePointTableState(pointTableOwner, false);
@@ -3451,6 +3463,8 @@ const IEC104: React.FC = () => {
   // ── Render ──
 
   const stateInfo = STATE_MAP[selectedLink?.state ?? 0] ?? STATE_MAP[0];
+  const modeStatus = online && linksReady ? selectedLink?.mode_status : null;
+  const modeDisabledReason = online && linksReady && selectedLink ? onlineModeLockReason(selectedLink) : null;
   const retryPointRead = selectedConn && linksReady && !writing ? () => void loadPoints(selectedConn) : undefined;
   const retrySimulationRead = selectedConn && !pointWriteBlocked && !simulationLoading && !writing
     ? () => void readSimulation(selectedConn, simulationModalOpen ? undefined : simulationTags) : undefined;
@@ -3466,6 +3480,21 @@ const IEC104: React.FC = () => {
   return (
     <div className="protocol-page iec104-page">
       {contextHolder}
+      {modeRequest && selectedLink && online && <CommunicationModeDialog
+        request={modeRequest}
+        current={selectedLink}
+        ready={linksReady}
+        onWriting={busy => setRuntimeAction(previous => busy ? 'mode' : previous === 'mode' ? null : previous)}
+        onRefresh={() => refreshLinks({ silent: true })}
+        onClose={() => {
+          setModeRequest(null);
+          if (selectedLink.runtime_generation === modeRequest.link.runtime_generation
+            && getModuleOpsConnectionChange().revision === modeRequest.revision) {
+            modeFocusRef.current = modeRequest.action.mode;
+            setConnectionDetailsOpen(true);
+          } else connectionDetailsRef.current?.focus();
+        }}
+      />}
 
       <ProtocolReadBoundary
         label="IEC104 连接列表" loading={loading} error={refreshError} hasData={links.length > 0}
@@ -3502,17 +3531,44 @@ const IEC104: React.FC = () => {
                 placement="bottomLeft"
                 open={connectionDetailsOpen}
                 onOpenChange={setConnectionDetailsOpen}
+                afterOpenChange={shown => {
+                  const mode = modeFocusRef.current;
+                  if (!shown || mode == null) return;
+                  modeFocusRef.current = null;
+                  // 切换成功后原按钮可能已消失，避免把焦点转给反向操作。
+                  const original = modeActionsRef.current?.querySelector<HTMLButtonElement>(`button[data-mode="${mode}"]:not(:disabled)`);
+                  (original ?? connectionDetailsRef.current)?.focus();
+                }}
                 content={
                   <div className="iec104-connection-details">
                     <Descriptions size="small" column={1} colon={false}>
                       <Descriptions.Item label="链路状态"><Tag color={stateInfo.color}>{stateInfo.label}</Tag></Descriptions.Item>
                       <Descriptions.Item label="TCP 会话"><Iec104ConnectionStatusDot color={getConnectionStateColor(selectedLink)} label={getConnectionStateLabel(selectedLink)} /></Descriptions.Item>
                       <Descriptions.Item label="站点角色">{getRoleLabel(selectedLink)}</Descriptions.Item>
-                      <Descriptions.Item label="通信模式">{communicationModeLabel(selectedLink.config.communication_mode)}</Descriptions.Item>
+                      <Descriptions.Item label="配置模式">{communicationModeLabel(selectedLink.config.communication_mode)}</Descriptions.Item>
+                      {online && <Descriptions.Item label="当前运行模式">{linksReady ? activeModeLabel(modeStatus) : '未知，读取失败'}</Descriptions.Item>}
+                      {modeStatus && <Descriptions.Item label="最近自动切换">{lastAutomaticSwitchLabel(modeStatus)}</Descriptions.Item>}
+                      {modeStatus && <Descriptions.Item label="兼容处理次数">{modeCountsLabel(modeStatus)}</Descriptions.Item>}
                       <Descriptions.Item label="公共地址 (CA)">{selectedLink.config.ca}</Descriptions.Item>
                       {selectedLink.config.role !== ROLE_CLIENT ? <Descriptions.Item label="本地端点">{formatEndpoint(selectedLink.config.local)}</Descriptions.Item> : null}
                       {selectedLink.config.role !== ROLE_SERVER ? <Descriptions.Item label="远程端点">{formatEndpoint(selectedLink.config.remote)}</Descriptions.Item> : null}
                     </Descriptions>
+                    {modeStatus && <Text type="secondary">记录范围为本次 IEC104 模块运行期间，时间为北京时间。</Text>}
+                    <CapabilityGate need="runtime.control">
+                      {modeDisabledReason ? <Text type="secondary">{modeDisabledReason}</Text> : modeStatus && (
+                        <div ref={modeActionsRef} className="iec104-connection-actions" role="group" aria-label="切换通信模式">
+                          {communicationModeActions(selectedLink).map(action => (
+                            <Button key={action.mode} data-mode={action.mode} size="small" disabled={switching || connectionActionsDisabled}
+                              onClick={() => {
+                                const device = getModuleOpsConnectionChange();
+                                if (device.pending || !pointTableOwner?.isCurrent()) return;
+                                setConnectionDetailsOpen(false);
+                                setModeRequest({ link: selectedLink, action, revision: device.revision });
+                              }}>{action.label}</Button>
+                          ))}
+                        </div>
+                      )}
+                    </CapabilityGate>
                     <details>
                       <summary>更多连接参数</summary>
                       <Descriptions size="small" column={1} colon={false}>
@@ -3548,7 +3604,7 @@ const IEC104: React.FC = () => {
                   </div>
                 }
               >
-                <Button size="small" type="text" aria-expanded={connectionDetailsOpen}>连接详情</Button>
+                <Button ref={connectionDetailsRef} size="small" type="text" aria-expanded={connectionDetailsOpen}>连接详情</Button>
               </Popover>
             ) : null}
           </div>
@@ -4060,7 +4116,7 @@ const IEC104: React.FC = () => {
                 <Form.Item
                   name="communication_mode"
                   label="通信模式"
-                  tooltip="兼容模式允许单次 S 帧确认号越界，等待有效确认。遥控、遥调和超时处理保持不变。"
+                  tooltip="配置模式决定新 TCP 会话的初始模式。支持自动兼容的下位机可在标准模式下处理符合条件的单次 S 帧确认号越界。"
                   extra={modeLockReason}
                 >
                   <Radio.Group
