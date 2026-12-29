@@ -1,16 +1,45 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { captureAdvice, captureIncomplete, captureSummary, defaultScope, previewMatches, scopeLimits } from '../../src/utils/config-restore-scope.ts';
+import {
+  availableScope, canPreview, captureAdvice, captureIncomplete, captureSummary, defaultScope,
+  previewMatches, scopeLimits, scopeMask, selectedSections,
+} from '../../src/utils/config-restore-scope.ts';
 
 const ready = { schema_version: 2, address_state: 'ready', device_state: 'ready' };
 const legacy = { schema_version: 1, address_state: '', device_state: '' };
 
-test('首次预演仅业务，旧版来源或目标都不能把原网络开关当成新范围', () => {
-  assert.deepEqual(defaultScope, { include_dispatch: false, include_vertical: false });
+const businessOnly = { include_business: true, include_dispatch: false, include_vertical: false };
+
+test('三项默认全不选，空选不能预演。旧版来源或目标只允许明确勾选业务', () => {
+  assert.deepEqual(defaultScope, { include_business: false, include_dispatch: false, include_vertical: false });
+  assert.equal(canPreview(defaultScope, ready, ready), false);
+  assert.equal(previewMatches({ ...ready, ...defaultScope }, ready, defaultScope), false);
   for (const [source, target] of [[legacy, ready], [ready, legacy]]) {
     assert.match(scopeLimits(source, target).dispatch, /旧版/);
     assert.match(scopeLimits(source, target).vertical, /旧版/);
+    assert.deepEqual(availableScope(source, target), businessOnly);
+    assert.equal(canPreview(businessOnly, source, target), true);
+    assert.equal(canPreview({ ...businessOnly, include_dispatch: true }, source, target), false);
+    assert.equal(canPreview({ ...businessOnly, include_vertical: true }, source, target), false);
   }
+});
+
+test('业务、专网和纵密允许七种非空组合，预演须与三项选择逐一相符', () => {
+  const all = availableScope(ready, ready);
+  assert.deepEqual(all, { include_business: true, include_dispatch: true, include_vertical: true });
+  for (let mask = 1; mask < 8; mask++) {
+    const scope = { include_business: Boolean(mask & 1), include_dispatch: Boolean(mask & 2), include_vertical: Boolean(mask & 4) };
+    assert.equal(canPreview(scope, ready, ready), true);
+    assert.equal(scopeMask(scope), mask);
+    assert.deepEqual(selectedSections(mask).map(section => section.key),
+      ['business', 'dispatch', 'vertical'].filter((_, i) => mask & (1 << i)));
+    assert.equal(previewMatches({ ...ready, ...scope }, ready, scope), true);
+    for (const field of Object.keys(scope)) {
+      assert.equal(previewMatches({ ...ready, ...scope, [field]: !scope[field] }, ready, scope), false);
+    }
+  }
+  assert.equal(previewMatches({ ...ready, include_dispatch: true, include_vertical: true }, ready, all), false);
+  for (const mask of [undefined, 0, -1, 8, 9, 1.5]) assert.deepEqual(selectedSections(mask), []);
 });
 
 test('任一侧六地址读取失败不影响纵密，确认未配置可以只恢复拨号', () => {
@@ -19,8 +48,11 @@ test('任一侧六地址读取失败不影响纵密，确认未配置可以只�
     pair[side] = { ...ready, address_state: 'error' };
     assert.match(scopeLimits(...pair).dispatch, /读取失败/);
     assert.equal(scopeLimits(...pair).vertical, '');
+    assert.deepEqual(availableScope(...pair), { ...businessOnly, include_vertical: true });
+    assert.equal(canPreview({ ...defaultScope, include_dispatch: true }, ...pair), false);
     pair[side] = { ...ready, address_state: 'missing' };
     assert.deepEqual(scopeLimits(...pair), { dispatch: '', vertical: '' });
+    assert.equal(canPreview({ ...defaultScope, include_dispatch: true }, ...pair), true);
   }
 });
 
@@ -33,11 +65,14 @@ test('任一侧纵密未采集、读取失败、忙或状态未知均不能覆�
     assert.match(scopeLimits(ready, partial).vertical, /目标/);
     assert.equal(scopeLimits(partial, ready).dispatch, '');
     assert.equal(scopeLimits(ready, partial).dispatch, '');
+    assert.deepEqual(availableScope(ready, partial), { ...businessOnly, include_dispatch: true });
+    assert.deepEqual(availableScope({ ...ready, address_state: 'error' }, partial), businessOnly);
+    assert.equal(canPreview({ ...defaultScope, include_vertical: true }, partial, ready), false);
   }
 });
 
 test('预演回执必须对应选中范围和原版本，读取状态变化不可继续确认', () => {
-  const both = { include_dispatch: true, include_vertical: true };
+  const both = { ...defaultScope, include_dispatch: true, include_vertical: true };
   const response = { ...ready, ...both };
   assert.equal(previewMatches(response, ready, both), true);
   assert.equal(previewMatches(response, ready, defaultScope), false);
@@ -107,7 +142,7 @@ test('仅认证暂停原因变化只更新目标提示，历史摘要、恢复�
   assert.equal(captureIncomplete(before), captureIncomplete(after));
   assert.deepEqual(scopeLimits(ready, before), scopeLimits(ready, after));
   assert.deepEqual(scopeLimits(before, ready), scopeLimits(after, ready));
-  assert.equal(previewMatches({ ...before, ...defaultScope }, after, defaultScope), true);
+  assert.equal(previewMatches({ ...before, ...businessOnly }, after, businessOnly), true);
 });
 
 test('区分维护避让和装置不可达，不要求打断现有维护会话', () => {

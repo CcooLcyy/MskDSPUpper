@@ -23,9 +23,7 @@ interface HistoryProps {
   hasBackup?: boolean;
   disabled: boolean;
   waiting: boolean;
-  previewing: boolean;
-  previewLabel: string;
-  onPreview: (row: BackupVersion) => void;
+  onSelect: (row: BackupVersion, trigger: HTMLElement) => void;
 }
 
 interface DeviceList { devices: BackupDevice[]; has_more: boolean }
@@ -47,7 +45,7 @@ function DeviceLabel({ device }: { device: BackupDevice | BackupVersion }) {
 }
 
 export default function BackupHistory({
-  page, onPage, targetId, hasBackup, disabled, waiting, previewing, previewLabel, onPreview,
+  page, onPage, targetId, hasBackup, disabled, waiting, onSelect,
 }: HistoryProps) {
   const [result, setResult] = useState<{ page: BackupPage; data?: DeviceList | VersionList; error?: string }>();
   const region = useRef<HTMLDivElement>(null);
@@ -115,7 +113,7 @@ export default function BackupHistory({
           { title: '操作', width: 104, render: (_, row) => <Button size="small" disabled={disabled}
             onClick={() => onPage(backupVersions(row.device_id, page))}>查看备份</Button> },
         ]} /> : <Table<BackupVersion>
-        size="small" pagination={false} loading={!data || previewing} rowKey="snapshot_id" tableLayout="fixed"
+        size="small" pagination={false} loading={!data} rowKey="snapshot_id" tableLayout="fixed"
         dataSource={records} locale={{ emptyText: '暂无备份版本' }}
         columns={[
           { title: '备份时间', render: (_, row, index) => <Space wrap>
@@ -126,13 +124,13 @@ export default function BackupHistory({
           { title: '上传方式', hidden: compact, width: 130, render: (_, row) => viaLabel(row.via) },
           { title: '备份内容', hidden: compact, width: 176, align: 'right', render: (_, row) => backupContents(row) },
           { title: '恢复', width: 104, render: (_, row) => <Button size="small" disabled={!targetId || disabled || waiting}
-            onClick={() => onPreview(row)}>{previewLabel}</Button> },
+            onClick={event => onSelect(row, event.currentTarget)}>选择范围</Button> },
         ]} />}
     <Space>
       <Button disabled={!offset || disabled} onClick={() => onPage(turnBackupPage(page, -1))}>上一页</Button>
       <span>第 {offset / backupPageSize + 1} 页</span>
       <Button disabled={!data?.has_more || disabled} onClick={() => onPage(turnBackupPage(page, 1))}>下一页</Button>
     </Space>
-    <Typography.Text type="secondary">预演只比较配置，不会写入设备。备份不要求铭牌编号，恢复前请在平台补齐来源和目标的编号。</Typography.Text>
+    <Typography.Text type="secondary">备份保存在平台。选择范围后再预演，预演不会向设备写入来源配置。备份无需铭牌编号，恢复前请在平台补齐来源和目标的编号。</Typography.Text>
   </Space>;
 }

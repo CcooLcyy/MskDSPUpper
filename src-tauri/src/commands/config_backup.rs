@@ -33,6 +33,9 @@ use error::{busy_before_write, Step};
 #[path = "config_backup_stream.rs"]
 mod stream;
 use stream::{forward, valid_content, valid_hex, valid_states, Transfer};
+#[path = "config_backup_progress.rs"]
+mod progress;
+pub use progress::Sections;
 #[path = "config_backup_restore.rs"]
 mod restore;
 #[path = "config_backup_supplement.rs"]
@@ -399,7 +402,8 @@ pub(crate) struct BackupTasks {
     monitor: watch::Sender<Monitor>,
     transfer: tokio::sync::Mutex<()>,
     prepared: Mutex<Option<Prepared>>,
-    // 仅保存查询句柄，按平台、账号和设备隔离，允许下位机重启后更换连接。
+    progress: Mutex<Option<progress::Snapshot>>,
+    // 只存查询句柄和分项完成分类，按平台、账号和设备隔离。
     receipts: PathBuf,
 }
 
@@ -409,6 +413,7 @@ impl BackupTasks {
             monitor: watch::Sender::new(Monitor::default()),
             transfer: Default::default(),
             prepared: Default::default(),
+            progress: Default::default(),
             receipts,
         }
     }
@@ -718,7 +723,7 @@ pub async fn preview_config_restore(
     state: State<'_, AppState>,
     selection: Selection,
 ) -> Result<PreviewDto, String> {
-    timeout(TRANSFER_BUDGET, prepare(&state, selection))
+    timeout(TRANSFER_BUDGET, Box::pin(prepare(&state, selection)))
         .await
         .map_err(|_| TIMEOUT)?
 }
@@ -730,6 +735,23 @@ pub async fn apply_config_restore(
 ) -> Outcome<ResultDto> {
     // Tauri 在窗口线程上按值传递命令任务。将恢复流程的异步状态放到堆上，避免分发时耗尽主线程栈。
     Box::pin(apply(&state, confirmation)).await
+}
+
+#[tauri::command]
+pub async fn get_config_restore_progress(
+    state: State<'_, AppState>,
+    target: TargetKey,
+    request_id: String,
+) -> Outcome<Option<Sections>> {
+    if !valid_hex(&request_id, 32) {
+        return Err(INVALID);
+    }
+    let context = Context::capture(&state.conn_manager, &state.platform_auth)?;
+    // DSP 重启可使通道代次变化，仍须匹配最初预演的目标、会话和选择修订号。
+    let mut current = target.clone();
+    current.generation = context.target.generation.to_string();
+    context.require(&current)?;
+    Ok(state.backups.progress_for(&target, &request_id))
 }
 
 #[tauri::command]

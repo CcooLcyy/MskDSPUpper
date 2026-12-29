@@ -27,9 +27,8 @@ pub struct Selection {
     pub(super) target: TargetKey,
     pub(super) source_device_id: String,
     pub(super) snapshot_id: String,
-    #[serde(default)]
+    pub(super) include_business: bool,
     pub(super) include_dispatch: bool,
-    #[serde(default)]
     pub(super) include_vertical: bool,
 }
 
@@ -38,12 +37,16 @@ pub struct PreviewDto {
     schema_version: u32,
     address_state: String,
     device_state: String,
+    include_business: bool,
     include_dispatch: bool,
     include_vertical: bool,
     request_id: String,
     source_sn: String,
     pub(super) target_sn: String,
     changes: Vec<String>,
+    dispatch_changes: Vec<String>,
+    vertical_changes: Vec<String>,
+    warnings: Vec<String>,
     network_changed: bool,
 }
 
@@ -55,9 +58,8 @@ pub struct Confirm {
     pub(super) confirm_replacement: bool,
     #[serde(default)]
     pub(super) include_network: bool,
-    #[serde(default)]
+    pub(super) include_business: bool,
     pub(super) include_dispatch: bool,
-    #[serde(default)]
     pub(super) include_vertical: bool,
 }
 
@@ -65,6 +67,10 @@ pub struct Confirm {
 pub struct ResultDto {
     request_id: String,
     pub(super) state: String,
+    scope_mask: u32,
+    pending_seen: bool,
+    sections: Option<Sections>,
+    notes: Vec<String>,
     extension: Option<supplement::Report>,
 }
 
@@ -156,6 +162,11 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
     }
     let _lock = state.backups.foreground(&context).await?;
     state.backups.prepared.lock().take();
+    let mask = progress::mask(
+        request.include_business,
+        request.include_dispatch,
+        request.include_vertical,
+    )?;
     let mut job = context.job().await?;
     let started = Instant::now();
     let status = job.probe(&request.target.device_id, true).await?;
@@ -176,6 +187,7 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
         target_device_id: status.device_id.clone(),
         current_sha256: status.sha256.clone(),
         request_id: status.request_id.clone(),
+        scope_mask: Some(mask),
     };
     let frames = job
         .platform
@@ -198,13 +210,20 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
     )
     .await?;
     context.require(&request.target)?;
+    if preview.accepted_scope_mask != mask {
+        return Err("下位机未确认所选恢复范围，请核对设备版本并重新预演".into());
+    }
     if preview.selection.as_ref() != Some(&selection)
         || preview.source_sn != header.source_sn
         || preview.target_sn != header.target_sn
         || preview.address_state != header.address_state
         || preview.device_state != header.device_state
-        || preview.changes.len() > 256
-        || preview.changes.iter().any(|item| !text(item, 1024))
+        || (!request.include_business && !preview.changes.is_empty())
+        || (!request.include_dispatch && preview.network_changed)
+        || preview.network_changed == preview.dispatch_changes.is_empty()
+        || [&preview.changes, &preview.dispatch_changes]
+            .iter()
+            .any(|list| list.len() > 256 || list.iter().any(|item| !text(item, 1024)))
     {
         return Err(INVALID.into());
     }
@@ -228,13 +247,21 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
         )
         .await?;
         context.require(&request.target)?;
-        extra.describe(&mut preview.changes);
     }
+    let mut vertical_changes = Vec::new();
+    if let Some(plan) = &extra.dispatch {
+        preview.dispatch_changes.extend(plan.changes.iter().cloned());
+    }
+    if let Some(plan) = &extra.vertical {
+        vertical_changes.clone_from(&plan.changes);
+    }
+    let warnings = std::mem::take(&mut extra.warnings);
     tracing::info!(
         request = %&status.request_id[..8],
         remote = request.target.remote,
         bytes = header.byte_count,
-        changes = preview.changes.len(),
+        scope = mask,
+        changes = preview.changes.len() + preview.dispatch_changes.len() + vertical_changes.len(),
         "下位机已完成恢复预演，等待人工确认"
     );
     *state.backups.prepared.lock() = Some(Prepared {
@@ -249,13 +276,17 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
         schema_version: header.schema_version,
         address_state: header.address_state,
         device_state: header.device_state,
+        include_business: request.include_business,
         include_dispatch: request.include_dispatch,
         include_vertical: request.include_vertical,
         request_id: status.request_id,
         source_sn: preview.source_sn,
         target_sn: preview.target_sn,
         changes: preview.changes,
-        network_changed: preview.network_changed,
+        network_changed: !preview.dispatch_changes.is_empty(),
+        dispatch_changes: preview.dispatch_changes,
+        vertical_changes,
+        warnings,
     })
 }
 
@@ -272,7 +303,13 @@ impl Prepared {
         if !request.confirmed || (replacement && !request.confirm_replacement) {
             return Err("请先核对来源和目标，并明确确认恢复或换机");
         }
-        if request.include_network
+        let mask = progress::mask(
+            request.include_business,
+            request.include_dispatch,
+            request.include_vertical,
+        )?;
+        if self.selection.scope_mask != Some(mask)
+            || request.include_network
             || request.include_dispatch != self.extra.dispatch.is_some()
             || request.include_vertical != self.extra.vertical.is_some()
         {
@@ -327,21 +364,88 @@ impl Prepared {
     }
 }
 
-fn checked_result(result: RestoreResult, key: &TargetKey, request_id: &str) -> Outcome<ResultDto> {
+impl ResultDto {
+    pub(super) fn new(request_id: String, state: String, scope_mask: u32, pending_seen: bool) -> Self {
+        let sections = (scope_mask != 0)
+            .then(|| progress::Record::new(scope_mask).sections(&state, false));
+        Self {
+            request_id,
+            state,
+            scope_mask,
+            pending_seen,
+            sections,
+            notes: Vec::new(),
+            extension: None,
+        }
+    }
+
+    // 短暂查不到记录或出现异范围回执时保留原范围与受理证据，不能把已提交请求报成未下发。
+    pub(super) fn accept_poll(&mut self, mut next: Self, record: progress::Record) -> bool {
+        if next.state == "not_found" {
+            next.scope_mask = record.mask;
+        }
+        if next.request_id != self.request_id || next.scope_mask != record.mask {
+            *self = Self::new(
+                self.request_id.clone(),
+                "uncertain".into(),
+                record.mask,
+                record.pending_seen,
+            );
+            return false;
+        }
+        next.pending_seen |= record.pending_seen;
+        *self = next;
+        true
+    }
+
+    // 原请求的 DSP 回执决定业务、拨号结果。本机记录只能补充同范围的脚本和装置结果。
+    fn attach(&mut self, mut report: Option<supplement::Report>) -> Outcome<()> {
+        if let Some(record) = report.as_mut().and_then(|r| r.scope.take()) {
+            if self.state == "not_found" {
+                self.scope_mask = record.mask;
+            }
+            if self.scope_mask != record.mask {
+                return Err("恢复回执与本机记录的范围不符，请核对原请求和设备版本");
+            }
+            self.pending_seen |= record.pending_seen;
+            self.sections = Some(record.sections(&self.state, false));
+        }
+        if self.scope_mask != progress::BUSINESS {
+            if let Some(info) = &mut report {
+                self.notes = std::mem::take(&mut info.notes);
+            }
+            self.extension = report;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn checked_result(
+    result: RestoreResult,
+    key: &TargetKey,
+    request_id: &str,
+) -> Outcome<ResultDto> {
+    let valid_state = match result.state.as_str() {
+        "authorized" => result.scope_mask == progress::VERTICAL,
+        "pending" | "applied" | "rolled_back" | "rollback_failed" => {
+            result.scope_mask != progress::VERTICAL
+        }
+        "failed" => true,
+        _ => false,
+    };
     if result.device_id != key.device_id
         || result.request_id != request_id
-        || !matches!(
-            result.state.as_str(),
-            "pending" | "applied" | "rolled_back" | "failed" | "rollback_failed"
-        )
+        || result.scope_mask > 7
+        || !valid_state
     {
         return Err(INVALID);
     }
-    Ok(ResultDto {
-        request_id: result.request_id,
-        state: result.state,
-        extension: None,
-    })
+    Ok(ResultDto::new(
+        result.request_id,
+        result.state,
+        result.scope_mask,
+        true,
+    ))
 }
 
 pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultDto> {
@@ -359,11 +463,19 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
     };
     context.require(&prepared.target)?;
     prepared.confirm(&request)?;
+    let mask = prepared.selection.scope_mask.ok_or(INVALID)?;
+    let mut live = progress::Live::start(
+        &state.backups,
+        &prepared.target,
+        &request.request_id,
+        mask,
+    );
     // 预演生成的请求 ID 已严格检查为 32 位十六进制，只记录前缀以关联下位机日志。
     let prefix = &prepared.selection.request_id[..8];
     tracing::info!(
         request = %prefix,
         remote = prepared.target.remote,
+        business = request.include_business,
         dispatch = request.include_dispatch,
         vertical = request.include_vertical,
         "上位机已收到恢复确认，开始核对目标和备份"
@@ -384,19 +496,16 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
         &prepared.target.device_id,
     );
     let previous = recall(&receipt);
-    let selected = prepared.extra.selected();
-    if selected {
-        // 即使进程退出，也不能仅凭下位机 applied 就推断装置已写回。
-        if supplement::Report::read(&receipt, &request.request_id).is_some() {
-            return Err("该请求已有扩展恢复记录，请查询原请求或重新预演");
-        }
-        supplement::Report::incomplete("扩展恢复没有完成回执，请核实现场配置。查询不会再次写入。")
-            .save(&receipt, &request.request_id)?;
+    // 即使确认回包丢失且上位机退出，仍能区分旧版历史和仅选业务的新请求。
+    if supplement::Report::read(&receipt, &request.request_id).is_some() {
+        return Err("原请求已有记录或无法核实，未下发恢复，请查询原请求并检查上位机运行目录");
     }
+    supplement::Report::incomplete("尚无完成回执，请核实现场配置。查询不会再次写入。")
+        .with_scope(live.record)
+        .save(&receipt, &request.request_id)
+        .map_err(|_| "无法保存原请求的恢复范围，未下发恢复，请检查上位机运行目录")?;
     let withdraw = || {
-        if selected {
-            supplement::Report::discard(&receipt, &request.request_id);
-        }
+        supplement::Report::discard(&receipt, &request.request_id);
         undo_receipt(&receipt, &request.request_id, previous.as_deref());
     };
     if let Err(reason) = remember(&receipt, &request.request_id) {
@@ -409,33 +518,38 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
     }
     // 从此处起 RPC 可能已生效。保留查询句柄，不能借普通读取的自动重连逻辑重发。
     tracing::info!(request = %prefix, "目标配置已备份且平台已授权，开始向下位机提交恢复");
+    live.publish("submitting");
     let reply = timeout(RPC_BUDGET, job.relay.apply_restore(permit)).await;
     if context.verify().is_ok() {
         match reply {
             Ok(Ok(response)) => {
-                if let Ok(result) =
+                if let Some(result) =
                     checked_result(response.into_inner(), &prepared.target, &request.request_id)
+                        .ok()
+                        .filter(|result| result.scope_mask == mask)
                 {
                     tracing::info!(request = %prefix, state = %result.state, "已收到下位机恢复回执");
-                    return Ok(finish_selected(
+                    return finish_selected(
                         state,
                         &prepared.target,
                         prepared.extra,
                         &receipt,
                         result,
+                        &mut live,
                     )
-                    .await);
+                    .await;
                 }
                 tracing::warn!(request = %prefix, "下位机恢复回执与原请求不符");
             }
             Ok(Err(status)) if busy_before_write(&status) => {
                 withdraw();
                 tracing::warn!(request = %prefix, "下位机忙，本次恢复未受理");
-                return Ok(ResultDto {
-                    request_id: request.request_id,
-                    state: "not_accepted".into(),
-                    extension: None,
-                });
+                return Ok(ResultDto::new(
+                    request.request_id,
+                    "not_accepted".into(),
+                    mask,
+                    false,
+                ));
             }
             // 这些拒绝只会发生在下位机持久化请求前。断线、超时、已有任务和存储错误仍须查询。
             Ok(Err(status))
@@ -461,12 +575,16 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
     } else {
         tracing::warn!(request = %prefix, "提交恢复后连接已变化，保留查询记录");
     }
-    let unknown = ResultDto {
-        request_id: request.request_id,
-        state: "uncertain".into(),
-        extension: None,
-    };
-    Ok(finish_selected(state, &prepared.target, prepared.extra, &receipt, unknown).await)
+    let unknown = ResultDto::new(request.request_id, "uncertain".into(), mask, false);
+    finish_selected(
+        state,
+        &prepared.target,
+        prepared.extra,
+        &receipt,
+        unknown,
+        &mut live,
+    )
+    .await
 }
 
 // 只有本次读取中途重建了相同目标的通道，才允许重试只读查询。设备 ID 仍由每次 probe 实读。
@@ -479,16 +597,33 @@ pub(super) fn reconnected(state: &AppState, target: &TargetKey, previous: u64) -
     context.target.generation != previous && context.require(&expected).is_ok()
 }
 
-// 仅首次确认持有计划。占用同一把前台传输锁，写回前按原请求只读等待确切的 DSP 落盘回执。
+// 只记录受理事实。后续暂时查不到原 ID 时，仍不能据此当成未受理。
+fn note_acceptance(live: &mut progress::Live<'_>, receipt: &Path, result: &ResultDto) {
+    live.publish(&result.state);
+    if !result.pending_seen || live.record.pending_seen {
+        return;
+    }
+    live.record.pending_seen = true;
+    let saved = supplement::Report::incomplete("DSP 已受理，请按原请求核对执行结果")
+        .with_scope(live.record)
+        .save(receipt, &result.request_id);
+    if saved.is_err() {
+        tracing::warn!("无法保存 DSP 已受理记录，请按原请求核对结果");
+    }
+}
+
+// 仅首次确认持有计划。占用同一把前台传输锁，按原请求等待确切的 DSP 落盘或授权回执。
 async fn finish_selected(
     state: &AppState,
     target: &TargetKey,
     plans: supplement::Plans,
     receipt: &Path,
     mut result: ResultDto,
-) -> ResultDto {
+    live: &mut progress::Live<'_>,
+) -> Outcome<ResultDto> {
+    note_acceptance(live, receipt, &result);
     if !plans.selected() {
-        return result;
+        return Ok(result);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     while matches!(result.state.as_str(), "pending" | "uncertain" | "not_found") {
@@ -499,31 +634,40 @@ async fn finish_selected(
         let generation = state.conn_manager.runtime_generation();
         let read = read_result(state, target.clone(), result.request_id.clone());
         match tokio::time::timeout_at(deadline, read).await {
-            Ok(Ok(next)) => result = next,
+            Ok(Ok(next)) => {
+                if !result.accept_poll(next, live.record) {
+                    tracing::warn!("查询回执与确认范围不符，停止脚本和装置操作");
+                    break;
+                }
+                note_acceptance(live, receipt, &result);
+            }
             Ok(Err(CHANGED)) if reconnected(state, target, generation) => continue,
             Ok(Err(CHANGED)) | Err(_) => break,
             Ok(Err(_)) => continue,
         }
     }
-    result.extension = Some(if result.state == "applied" {
-        tracing::info!(request = %&result.request_id[..8], "下位机已回读确认，开始一次性应用所选扩展配置");
-        // 在 DSP 确认落盘后才为专网和纵密写回分配任务，避免整段确认流程携带其异步状态。
+    let report = if matches!(result.state.as_str(), "applied" | "authorized") {
+        tracing::info!(request = %&result.request_id[..8], "下位机已确认原请求，开始一次性应用所选配置");
         Box::pin(supplement::apply_once(
             state,
             target,
             plans,
             receipt,
             &result.request_id,
+            live,
         ))
         .await
     } else {
+        live.record.interrupt();
         let report = supplement::Report::incomplete(
-            "没有收到下位机应用成功的回执，未向纵密写入。请先查询原请求并核实现场。",
-        );
+            "未收到所需的 DSP 成功回执，未执行后续写入。请先查询原请求并核实现场。",
+        )
+        .with_scope(live.record);
         let _ = report.save(receipt, &result.request_id);
         report
-    });
-    result
+    };
+    result.attach(Some(report))?;
+    Ok(result)
 }
 
 pub(super) async fn lookup(
@@ -539,7 +683,24 @@ pub(super) async fn lookup(
         &target.device_id,
     );
     let mut result = read_result(state, target, request_id).await?;
-    result.extension = supplement::Report::read(&receipt, &result.request_id);
+    let mut report = supplement::Report::read(&receipt, &result.request_id);
+    // 首次确认的回包丢失后，原请求的受理证据也可能首次出现在查询中。
+    // 只更新本机原记录，不覆盖已有执行阶段、旧版回执或其他请求的查询句柄。
+    if result.pending_seen && result.scope_mask != 0 {
+        if let Some(saved) = &mut report {
+            if let Some(scope) = saved
+                .scope
+                .as_mut()
+                .filter(|s| s.mask == result.scope_mask && !s.pending_seen)
+            {
+                scope.pending_seen = true;
+                if saved.save(&receipt, &result.request_id).is_err() {
+                    tracing::warn!("本机未能留存原恢复请求的受理记录");
+                }
+            }
+        }
+    }
+    result.attach(report)?;
     Ok(result)
 }
 
@@ -571,11 +732,9 @@ async fn read_result(
     let result = match result {
         Ok(response) => checked_result(response.into_inner(), &target, &request_id)?,
         // 仅目标下位机对这次查询返回的 NOT_FOUND 表示暂无记录，不据此推断写入失败。
-        Err(status) if status.code() == Code::NotFound => ResultDto {
-            request_id,
-            state: "not_found".into(),
-            extension: None,
-        },
+        Err(status) if status.code() == Code::NotFound => {
+            ResultDto::new(request_id, "not_found".into(), 0, false)
+        }
         Err(status) => return Err(Step::Lookup.error(status)),
     };
     tracing::info!(request = %&result.request_id[..8], state = %result.state, "已查询下位机恢复结果");

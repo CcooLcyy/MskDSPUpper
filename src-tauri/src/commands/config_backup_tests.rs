@@ -76,6 +76,8 @@ fn rpc_errors_identify_the_failing_peer_without_exposing_the_response() {
     assert!(!busy_before_write(&wrong_code));
     let restart = Step::Probe.error(Status::already_exists("hidden-credentials"));
     assert!(restart.contains("重启"));
+    let unsupported = Step::Preview.error(Status::data_loss("hidden-credentials"));
+    assert!(unsupported.contains("分项恢复") && !unsupported.contains("hidden-credentials"));
 }
 
 #[test]
@@ -117,6 +119,7 @@ fn supplement_authentication_covers_user_session_selection_and_flags() {
     let mut request = RestoreSupplementRequest {
         selection: Some(RestoreSelection {
             request_id: "a".repeat(32),
+            scope_mask: Some(3),
             ..Default::default()
         }),
         include_dispatch: true,
@@ -129,6 +132,9 @@ fn supplement_authentication_covers_user_session_selection_and_flags() {
     };
     assert_eq!(open(&request, "test-session").unwrap(), b"fixture");
     assert!(open(&request, "other").is_err());
+    request.selection.as_mut().unwrap().scope_mask = Some(2);
+    assert!(open(&request, "test-session").is_err());
+    request.selection.as_mut().unwrap().scope_mask = Some(3);
     request.include_vertical = true;
     assert!(open(&request, "test-session").is_err());
 }
@@ -254,6 +260,9 @@ struct Fixture {
     large_restore: Arc<AtomicBool>,
     same_device: Arc<AtomicBool>,
     dispatch_missing: Arc<AtomicBool>,
+    accepted_scope: Arc<Mutex<Option<u32>>>,
+    result_scope: Arc<Mutex<u32>>,
+    lookup_state: Arc<Mutex<Option<&'static str>>>,
     supplements: Arc<AtomicUsize>,
     lookups: Arc<AtomicUsize>,
 }
@@ -338,6 +347,7 @@ impl BackupService for Fixture {
         let request = request.into_inner();
         assert!(request.include_dispatch && !request.include_vertical);
         let selected = request.selection.as_ref().unwrap();
+        assert_eq!(selected.scope_mask, Some(*self.result_scope.lock()));
         let (source_id, _) = self.restore_source();
         assert_eq!(selected.source_device_id, source_id);
         assert_eq!(selected.target_device_id, "field");
@@ -347,6 +357,7 @@ impl BackupService for Fixture {
         assert_eq!(self.uploads.load(Ordering::SeqCst), 1, "先完成目标安全副本");
         assert_eq!(self.supplements.fetch_add(1, Ordering::SeqCst), 0);
         let pair = serde_json::json!({
+            "alignment":"unknown",
             "source": {
                 "version":1, "address_state":"missing", "addresses":[],
                 "device_state":"unavailable", "tables":{}, "certificates":[]
@@ -445,8 +456,11 @@ impl BackupService for Fixture {
             source.address_state = "missing".into();
         }
         let (_, source_sn) = self.restore_source();
+        let mask = request.get_ref().scope_mask.unwrap();
+        assert!((1..=7).contains(&mask));
+        *self.result_scope.lock() = mask;
         Ok(Response::new(stream(BackupHeader {
-            purpose: "restore".into(),
+            purpose: "restore-scoped".into(),
             byte_count: if self.large_restore.load(Ordering::SeqCst) {
                 4_053_875
             } else {
@@ -466,6 +480,10 @@ impl BackupService for Fixture {
         assert_eq!(self.latest.lock().as_ref().unwrap().sha256, status().sha256);
         let mut confirmation = request.into_inner();
         assert!(confirmation.confirmed);
+        let mask = confirmation.selection.as_ref().unwrap().scope_mask.unwrap();
+        assert_eq!(mask, *self.result_scope.lock());
+        assert_eq!(confirmation.include_dispatch, mask & 2 != 0);
+        assert_eq!(confirmation.include_vertical, mask & 4 != 0);
         assert_eq!(
             confirmation.confirm_replacement,
             !self.same_device.load(Ordering::SeqCst)
@@ -532,12 +550,15 @@ impl BackupRelayService for Fixture {
             assert_eq!(input.message().await?, Some(frame));
         }
         assert_eq!(input.message().await?, None);
+        let mask = restore.restore.as_ref().unwrap().scope_mask.unwrap();
         Ok(Response::new(RestorePreview {
             selection: restore.restore,
             source_sn: restore.source_sn,
             target_sn: restore.target_sn,
-            changes: vec!["控制组".into()],
-            network_changed: true,
+            accepted_scope_mask: self.accepted_scope.lock().unwrap_or(mask),
+            changes: if mask & 1 != 0 { vec!["控制组".into()] } else { vec![] },
+            network_changed: mask & 2 != 0,
+            dispatch_changes: if mask & 2 != 0 { vec!["调度拨号".into()] } else { vec![] },
             address_state: restore.address_state,
             device_state: restore.device_state,
         }))
@@ -568,6 +589,7 @@ impl BackupRelayService for Fixture {
                     device_id: selection.target_device_id,
                     request_id: selection.request_id,
                     state: "pending".into(),
+                    scope_mask: selection.scope_mask.unwrap(),
                     message: "hidden-credentials".into(),
                 }))
             }
@@ -586,7 +608,8 @@ impl BackupRelayService for Fixture {
         Ok(Response::new(RestoreResult {
             device_id: request.device_id,
             request_id: request.request_id,
-            state: "applied".into(),
+            state: self.lookup_state.lock().unwrap_or("applied").into(),
+            scope_mask: *self.result_scope.lock(),
             message: "hidden-credentials".into(),
         }))
     }
@@ -746,6 +769,7 @@ fn confirmation() -> Confirm {
         confirmed: true,
         confirm_replacement: true,
         include_network: false,
+        include_business: true,
         include_dispatch: false,
         include_vertical: false,
     }
@@ -776,6 +800,7 @@ async fn preview(state: &AppState) {
             source_device_id: "retired".into(),
             snapshot_id: "snapshot-1".into(),
             target: target.key,
+            include_business: true,
             include_dispatch: false,
             include_vertical: false,
         },
@@ -788,7 +813,12 @@ async fn preview(state: &AppState) {
 
 // 只启动 fixture() 的回环 gRPC 服务。来源未配置地址时只恢复拨号，
 // 无需读取维护凭据、部署地址脚本或触发 SSH 重新采集。
-async fn preview_dispatch_missing(state: &AppState, service: &Fixture, source: &str) -> TargetKey {
+async fn preview_dispatch_missing(
+    state: &AppState,
+    service: &Fixture,
+    source: &str,
+    include_business: bool,
+) -> TargetKey {
     service.enable_dispatch_missing();
     let initial = inspect(state).await.unwrap();
     assert!(!initial.has_backup && initial.last_request_id.is_none());
@@ -801,6 +831,7 @@ async fn preview_dispatch_missing(state: &AppState, service: &Fixture, source: &
             target: target.clone(),
             source_device_id: source.into(),
             snapshot_id: "snapshot-1".into(),
+            include_business,
             include_dispatch: true,
             include_vertical: false,
         },
@@ -811,10 +842,18 @@ async fn preview_dispatch_missing(state: &AppState, service: &Fixture, source: &
     assert_eq!(view["request_id"], confirmation().request_id);
     assert_eq!(view["source_sn"], if same_device { "002" } else { "001" });
     assert_eq!(view["target_sn"], "002");
+    assert_eq!(view["include_business"], include_business);
     assert_eq!(view["include_dispatch"], true);
     assert_eq!(view["include_vertical"], false);
     assert_eq!(view["address_state"], "missing");
-    assert_eq!(view["changes"], serde_json::json!(["控制组"]));
+    if include_business {
+        assert_eq!(view["changes"], serde_json::json!(["控制组"]));
+    } else {
+        assert_eq!(view["changes"], serde_json::json!([]));
+    }
+    assert_eq!(view["dispatch_changes"], serde_json::json!(["调度拨号"]));
+    assert_eq!(view["vertical_changes"], serde_json::json!([]));
+    assert_eq!(view["warnings"].as_array().unwrap().len(), 1);
     assert!(!view.to_string().contains("10.1.1.1"));
     assert_eq!(service.supplements.load(Ordering::SeqCst), 1);
     assert_eq!(service.uploads.load(Ordering::SeqCst), 1);
@@ -822,12 +861,233 @@ async fn preview_dispatch_missing(state: &AppState, service: &Fixture, source: &
     target
 }
 
+#[test]
+fn dispatch_alignment_notices_require_a_known_classification() {
+    use supplement::alignment_warnings;
+    assert!(alignment_warnings("match").unwrap().is_empty());
+    assert!(alignment_warnings("mismatch").unwrap()[0].contains("不一致"));
+    assert!(alignment_warnings("unknown").unwrap()[0].contains("人工确认"));
+    assert!(alignment_warnings("unrecognized").is_err());
+}
+
+#[test]
+fn restore_masks_require_explicit_selection_and_scoped_transfer() {
+    for mask in 0..=7u32 {
+        let choice = progress::mask(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        if mask == 0 {
+            assert!(choice.is_err());
+            continue;
+        }
+        assert_eq!(choice, Ok(mask));
+        let selection = RestoreSelection {
+            target_device_id: "field".into(),
+            scope_mask: Some(mask),
+            ..Default::default()
+        };
+        for purpose in ["restore", "restore-scoped"] {
+            let mut source = BackupHeader {
+                purpose: purpose.into(),
+                restore: Some(selection.clone()),
+                source_sn: "001".into(),
+                target_sn: "002".into(),
+                schema_version: 2,
+                address_state: "ready".into(),
+                device_state: "ready".into(),
+                ..header()
+            };
+            let read = |h| read_header(&frames(h)[0], &Transfer::Restore(&selection));
+            assert_eq!(read(source.clone()).is_ok(), purpose == "restore-scoped");
+            source.restore.as_mut().unwrap().scope_mask = None;
+            assert!(read(source).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_selection_and_unacknowledged_scope_never_authorize() {
+    let (state, service, server, _temporary) = fixture().await;
+    let target = inspect(&state).await.unwrap().key;
+    let select = |include_business| Selection {
+        target: target.clone(),
+        source_device_id: "retired".into(),
+        snapshot_id: "snapshot-1".into(),
+        include_business,
+        include_dispatch: false,
+        include_vertical: false,
+    };
+    assert!(prepare(&state, select(false)).await.is_err());
+    assert_eq!(*service.result_scope.lock(), 0);
+    for invalid in [0, 2, 7, 8] {
+        *service.accepted_scope.lock() = Some(invalid);
+        assert!(prepare(&state, select(true)).await.is_err());
+        assert!(apply(&state, confirmation()).await.is_err());
+    }
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn dispatch_alone_preserves_business_and_rejects_adding_it_at_confirmation() {
+    for add_business in [false, true] {
+        let (state, service, server, _temporary) = fixture().await;
+        *service.apply_reply.lock() = ApplyReply::Pending;
+        let target = preview_dispatch_missing(&state, &service, "retired", false).await;
+        let request = Confirm {
+            include_dispatch: true,
+            include_business: add_business,
+            ..confirmation()
+        };
+        let result = apply(&state, request).await;
+        if add_business {
+            assert!(result.is_err());
+            assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+        } else {
+            let view = serde_json::to_value(result.unwrap()).unwrap();
+            assert_eq!(view["scope_mask"], 2);
+            assert_eq!(view["pending_seen"], true);
+            assert_eq!(view["sections"]["dispatch"]["state"], "completed");
+            assert!(view["sections"].get("business").is_none());
+            assert!(view["sections"].get("vertical").is_none());
+            let query = || lookup(&state, target.clone(), confirmation().request_id);
+            assert_eq!(serde_json::to_value(query().await.unwrap()).unwrap(), view);
+            *service.result_scope.lock() = 3;
+            assert!(query().await.is_err(), "不得把另一范围回执拼到本机结果上");
+            service.missing_result.store(true, Ordering::SeqCst);
+            let missing = serde_json::to_value(query().await.unwrap()).unwrap();
+            assert_eq!(missing["state"], "not_found");
+            assert_eq!(missing["pending_seen"], true);
+            assert_eq!(missing["scope_mask"], 2);
+            assert_eq!(service.writes.load(Ordering::SeqCst), 1);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn vertical_authorization_and_scoped_progress_do_not_imply_device_completion() {
+    use progress::{Live, Record, Stage};
+    let (state, _service, server, _temporary) = fixture().await;
+    let target = inspect(&state).await.unwrap().key;
+    let id = confirmation().request_id;
+    let checked = |scope_mask, name: &str| {
+        restore::checked_result(
+            RestoreResult {
+                device_id: target.device_id.clone(),
+                request_id: id.clone(),
+                state: name.into(),
+                scope_mask,
+                ..Default::default()
+            },
+            &target,
+            &id,
+        )
+    };
+    assert!(checked(4, "authorized").is_ok());
+    assert!(checked(4, "applied").is_err());
+    assert!(checked(4, "pending").is_err());
+    assert!(checked(5, "authorized").is_err());
+    assert!(checked(8, "applied").is_err());
+    assert!(checked(0, "applied").is_ok(), "仍能读取旧回执");
+    let mut record = Record::new(2);
+    record.pending_seen = true;
+    let mut current = checked(2, "pending").unwrap();
+    let missing = ResultDto::new(id.clone(), "not_found".into(), 0, false);
+    assert!(current.accept_poll(missing, record));
+    assert!(!current.accept_poll(checked(3, "applied").unwrap(), record));
+    let uncertain = serde_json::to_value(current).unwrap();
+    assert_eq!(uncertain["state"], "uncertain");
+    assert_eq!(uncertain["scope_mask"], 2);
+    assert_eq!(uncertain["pending_seen"], true);
+    assert!(uncertain["sections"].get("business").is_none());
+    let view = |record: Record, dsp| serde_json::to_value(record.sections(dsp, false)).unwrap();
+    let authorized = view(Record::new(4), "authorized");
+    assert_eq!(authorized["vertical"]["state"], "uncertain");
+    let dispatch = view(Record::new(2), "applied");
+    assert_eq!(dispatch["dispatch"]["state"], "uncertain");
+    assert!(authorized.get("business").is_none() && authorized.get("dispatch").is_none());
+    let rollback = view(Record::new(7), "rolled_back");
+    assert_eq!(rollback["business"]["state"], "rolled_back");
+    assert_eq!(rollback["dispatch"]["state"], "rolled_back");
+    assert_eq!(rollback["vertical"]["state"], "skipped");
+    let current = |key: &TargetKey, request: &str| {
+        serde_json::to_value(state.backups.progress_for(key, request)).unwrap()
+    };
+    let mut live = Live::start(&state.backups, &target, &id, 7);
+    live.step(2, Stage::Running);
+    assert_eq!(current(&target, &id)["dispatch"]["state"], "running");
+    assert!(current(&target, &"0".repeat(32)).is_null());
+    let mut other = target.clone();
+    other.session = "another-session".into();
+    assert!(current(&other, &id).is_null());
+    live.step(2, Stage::Changed);
+    live.step(4, Stage::Running);
+    let parts = current(&target, &id);
+    assert_eq!(parts["business"]["state"], "completed");
+    assert_eq!(parts["dispatch"]["state"], "completed");
+    assert_eq!(parts["vertical"]["state"], "running");
+    live.record.interrupt();
+    let partial = view(live.record, "applied");
+    assert_eq!(partial["dispatch"]["state"], "completed");
+    assert_eq!(partial["vertical"]["state"], "incomplete");
+    drop(live);
+    assert!(current(&target, &id).is_null());
+    server.abort();
+}
+
+// 模拟换电脑、分项执行被中断和旧版回执。历史查询没有执行计划，不能补写装置。
+#[tokio::test]
+async fn scoped_lookup_needs_local_evidence_and_keeps_completed_dispatch_after_interruption() {
+    use progress::{Live, Stage};
+    let (state, service, server, _temporary) = fixture().await;
+    let key = inspect(&state).await.unwrap().key;
+    let id = confirmation().request_id;
+    let query = || lookup(&state, key.clone(), id.clone());
+    *service.result_scope.lock() = 4;
+    *service.lookup_state.lock() = Some("authorized");
+    let external = serde_json::to_value(query().await.unwrap()).unwrap();
+    assert_eq!(external["sections"]["vertical"]["state"], "uncertain");
+    assert!(external["extension"].is_null());
+    *service.result_scope.lock() = 0;
+    *service.lookup_state.lock() = Some("applied");
+    let legacy = serde_json::to_value(query().await.unwrap()).unwrap();
+    assert!(legacy["sections"].is_null());
+    *service.result_scope.lock() = 6;
+    let session = Session::capture(&state.platform_auth).unwrap();
+    let receipt = state.backups.receipt(&session.endpoint, &session.account_id, "field");
+    let mut live = Live::start(&state.backups, &key, &id, 6);
+    live.record.pending_seen = true;
+    live.step(2, Stage::Changed);
+    live.step(4, Stage::Running);
+    live.record.interrupt();
+    let progress = supplement::Progress {
+        scope: Some(live.record),
+        vertical_started: true,
+        dispatch_write_pending: true,
+        done: vec!["专网脚本已部署"],
+    };
+    drop(live);
+    progress.finish(&receipt, &id, Some("内部错误详情".into()), async {
+        panic!("装置维护后不应触发即时刷新")
+    }).await;
+    let partial = serde_json::to_value(query().await.unwrap()).unwrap();
+    assert_eq!(partial["scope_mask"], 6);
+    assert!(partial["sections"].get("business").is_none());
+    assert_eq!(partial["sections"]["dispatch"]["state"], "completed");
+    assert_eq!(partial["sections"]["vertical"]["state"], "incomplete");
+    assert!(partial["notes"].to_string().contains("定时采集"));
+    assert!(!partial.to_string().contains("内部错误详情"));
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(service.supplements.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
 // 通过真实命令包装器分发直连原机确认。异步接收回执，让回环服务可在同一测试线程继续运行。
 #[tokio::test]
 async fn direct_original_dispatch_confirmation_reaches_the_device_once_through_tauri() {
     let (state, service, server, _temporary) = fixture().await;
     *service.apply_reply.lock() = ApplyReply::Pending;
-    let target = preview_dispatch_missing(&state, &service, "field").await;
+    let target = preview_dispatch_missing(&state, &service, "field", true).await;
     assert!(!target.remote);
     let app = tauri::test::mock_builder()
         .manage(state)
@@ -848,7 +1108,8 @@ async fn direct_original_dispatch_confirmation_reaches_the_device_once_through_t
             body: tauri::ipc::InvokeBody::Json(serde_json::json!({
                 "confirmation": {
                     "request_id": id, "confirmed": true, "confirm_replacement": false,
-                    "include_dispatch": true, "include_vertical": false, "include_network": false
+                    "include_business": true, "include_dispatch": true,
+                    "include_vertical": false, "include_network": false
                 }
             })),
             headers: Default::default(),
@@ -868,6 +1129,10 @@ async fn direct_original_dispatch_confirmation_reaches_the_device_once_through_t
     let result = body.deserialize::<serde_json::Value>().unwrap();
     assert_eq!(result["request_id"], id);
     assert_eq!(result["state"], "applied");
+    assert_eq!(result["scope_mask"], 3);
+    assert_eq!(result["sections"]["business"]["state"], "completed");
+    assert_eq!(result["sections"]["dispatch"]["state"], "completed");
+    assert!(result["sections"].get("vertical").is_none());
     assert_eq!(result["extension"]["state"], "completed");
     assert_eq!(service.writes.load(Ordering::SeqCst), 1);
     assert_eq!(service.lookups.load(Ordering::SeqCst), 1);
@@ -879,7 +1144,7 @@ async fn selected_dispatch_preserves_addresses_and_recalls_completed_scope_witho
     let (mut state, service, server, temporary) = fixture().await;
     state.backups = Arc::new(BackupTasks::new(temporary.path().join("first-restore")));
     *service.apply_reply.lock() = ApplyReply::Pending;
-    let target = preview_dispatch_missing(&state, &service, "retired").await;
+    let target = preview_dispatch_missing(&state, &service, "retired", true).await;
     let confirm = || Confirm {
         include_dispatch: true,
         ..confirmation()
@@ -918,7 +1183,7 @@ async fn selected_dispatch_preserves_addresses_and_recalls_completed_scope_witho
 #[tokio::test]
 async fn dropping_dispatch_after_preview_requires_new_confirmation_before_any_write() {
     let (state, service, server, temporary) = fixture().await;
-    preview_dispatch_missing(&state, &service, "retired").await;
+    preview_dispatch_missing(&state, &service, "retired", true).await;
     assert!(apply(&state, confirmation()).await.is_err());
     assert!(apply(
         &state,
@@ -1110,7 +1375,9 @@ async fn explicitly_busy_before_write_preserves_the_previous_receipt_and_never_r
     *service.apply_reply.lock() = ApplyReply::Busy;
     let result = apply(&state, confirmation()).await.unwrap();
     assert_eq!(result.state, "not_accepted");
+    assert_eq!(serde_json::to_value(result).unwrap()["sections"]["business"]["state"], "skipped");
     assert_eq!(restore::recall(&receipt), Some("a".repeat(32)));
+    assert!(supplement::Report::read(&receipt, &confirmation().request_id).is_none());
     assert!(apply(&state, confirmation()).await.is_err());
     assert_eq!(service.writes.load(Ordering::SeqCst), 1);
 
@@ -1140,17 +1407,25 @@ async fn lost_apply_ack_cannot_be_replayed_and_result_survives_reconnection() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(files.len(), 1);
+    let session = Session::capture(&state.platform_auth).unwrap();
+    let receipt = state.backups.receipt(&session.endpoint, &session.account_id, "field");
+    let scope_path = receipt.with_extension(format!("{}.scope", confirmation().request_id));
+    assert_eq!(files.len(), 2);
+    assert!(files.contains(&receipt) && files.contains(&scope_path));
     assert_eq!(
-        std::fs::read_to_string(&files[0]).unwrap(),
+        std::fs::read_to_string(&receipt).unwrap(),
         confirmation().request_id
     );
-    assert!(!files[0]
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .contains("field"));
-    // 新进程的新会话只能从本地恢复最近一次 ID，不能重建任何可下发的许可。
+    assert!(files.iter().all(|f| !f.file_name().unwrap().to_string_lossy().contains("field")));
+    let raw = std::fs::read_to_string(scope_path).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["scope"]["mask"], 1);
+    assert_eq!(saved["scope"]["pending_seen"], false);
+    for secret in ["hidden-credentials", "test-session", "snapshot-1", "permit", "sha256"] {
+        assert!(!raw.contains(secret));
+    }
+    drop(session);
+    // 新会话只能恢复查询句柄和分项状态，不能重建任何可下发的许可。
     state.backups = Arc::new(BackupTasks::new(temporary.path().to_path_buf()));
     state.platform_auth = Arc::new(PlatformAuthManager::test_session(format!(
         "http://{}",
@@ -1177,8 +1452,29 @@ async fn lost_apply_ack_cannot_be_replayed_and_result_survives_reconnection() {
         .await
         .unwrap();
     assert_eq!(missing.state, "not_found");
-    assert_eq!(restore::recall(&files[0]), Some(confirmation().request_id));
+    assert_eq!(restore::recall(&receipt), Some(confirmation().request_id));
+    assert_eq!(serde_json::to_value(missing).unwrap()["scope_mask"], 1);
     service.missing_result.store(false, Ordering::SeqCst);
+    *service.result_scope.lock() = 0;
+    assert!(lookup(&state, target.key.clone(), confirmation().request_id).await.is_err());
+    *service.result_scope.lock() = 1;
+    // 首次明确受理的证据可能来自只读查询。重建上位机后不能因短暂查不到就解除锁定。
+    *service.lookup_state.lock() = Some("pending");
+    let pending = lookup(&state, target.key.clone(), confirmation().request_id)
+        .await
+        .unwrap();
+    assert_eq!(pending.state, "pending");
+    state.backups = Arc::new(BackupTasks::new(temporary.path().to_path_buf()));
+    service.missing_result.store(true, Ordering::SeqCst);
+    let missing = lookup(&state, target.key.clone(), confirmation().request_id)
+        .await
+        .unwrap();
+    let missing = serde_json::to_value(missing).unwrap();
+    assert_eq!(missing["state"], "not_found");
+    assert_eq!(missing["scope_mask"], 1);
+    assert_eq!(missing["pending_seen"], true);
+    service.missing_result.store(false, Ordering::SeqCst);
+    *service.lookup_state.lock() = None;
     let result = lookup(&state, target.key, confirmation().request_id)
         .await
         .unwrap();
@@ -1520,6 +1816,7 @@ async fn vertical_operation_defers_recapture_in_both_result_and_saved_receipt() 
                 dispatch_write_pending: dispatch_changed,
                 vertical_started: true,
                 done,
+                scope: Some(progress::Record::new(if dispatch_changed { 6 } else { 4 })),
             };
             let report = progress
                 .finish(&path, &id, error.map(str::to_owned), async {
@@ -1538,10 +1835,13 @@ async fn vertical_operation_defers_recapture_in_both_result_and_saved_receipt() 
                 assert_eq!(message.contains("纵密已回读"), error.is_none());
                 assert!(message.contains("保护结束后") && message.contains("下一轮定时采集"));
                 assert!(message.contains("尚未确认") && message.contains("稍后刷新"));
+                assert!(value["notes"].to_string().contains("定时采集"));
             }
             if let Some(reason) = error {
                 assert!(immediate["message"].as_str().unwrap().contains(reason));
+                assert!(!immediate["notes"].to_string().contains(reason));
                 assert!(!stored["message"].as_str().unwrap().contains(reason));
+                assert!(!stored.to_string().contains(reason));
             } else {
                 assert_eq!(stored, immediate);
             }
@@ -1583,6 +1883,7 @@ async fn dispatch_only_recapture_requires_address_status_on_the_same_target() {
             dispatch_write_pending: true,
             vertical_started: false,
             done: vec!["专网脚本已部署"],
+            scope: Some(progress::Record::new(2)),
         };
         let id = format!("{index:032x}");
         let result = serde_json::to_value(progress.finish(&path, &id, None, refresh).await).unwrap();
@@ -1590,6 +1891,7 @@ async fn dispatch_only_recapture_requires_address_status_on_the_same_target() {
         assert_eq!(result["state"], "completed");
         let message = result["message"].as_str().unwrap();
         assert_eq!(message.contains("尚未确认"), after != "ready");
+        assert_eq!(result["notes"].to_string().contains("重新采集"), after != "ready");
         assert!(!message.contains("纵密"));
         let stored = serde_json::to_value(supplement::Report::read(&path, &id).unwrap()).unwrap();
         assert_eq!(stored, result);

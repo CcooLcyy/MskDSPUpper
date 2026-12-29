@@ -137,6 +137,7 @@ pub fn run() {
                 commands::config_backup::list_config_backup_devices,
                 commands::config_backup::preview_config_restore,
                 commands::config_backup::apply_config_restore,
+                commands::config_backup::get_config_restore_progress,
                 commands::config_backup::get_config_restore_result,
                 commands::remote::remote_list_devices,
                 commands::remote::remote_connection_status,

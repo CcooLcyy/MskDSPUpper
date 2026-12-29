@@ -66,6 +66,7 @@ fn native_ipc_rejects_configuration_before_login_and_after_revocation() {
         "get_config_backup_target",
         "preview_config_restore",
         "apply_config_restore",
+        "get_config_restore_progress",
         "get_config_restore_result",
     ] {
         assert!(invoke(command).is_err(), "匿名命令必须拒绝：{command}");

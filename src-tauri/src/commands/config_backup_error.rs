@@ -38,6 +38,9 @@ impl Step {
         match status.code() {
             Code::Unimplemented if lower => "当前下位机不支持此备份操作，请升级下位机",
             Code::Unimplemented => "当前平台不支持此备份操作，请升级平台",
+            Code::DataLoss if matches!(self, Self::Preview) => {
+                "下位机无法校验恢复包，请核对备份完整性和下位机版本是否支持分项恢复"
+            }
             Code::Unauthenticated if lower => "下位机未能验证设备接入凭据，请核对平台接入",
             Code::Unauthenticated => "平台登录已失效，请重新登录",
             Code::PermissionDenied => "没有备份或恢复权限，请核对来源和目标设备的授权",

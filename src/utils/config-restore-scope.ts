@@ -10,12 +10,39 @@ export interface TargetCaptureStatus extends CaptureStatus {
   device_reason?: string | null;
 }
 
+export interface RestoreTargetKey {
+  session: string;
+  generation: string;
+  revision: string;
+  remote: boolean;
+  device_id: string;
+}
+
 export interface RestoreScope {
+  include_business: boolean;
   include_dispatch: boolean;
   include_vertical: boolean;
 }
 
-export const defaultScope: RestoreScope = { include_dispatch: false, include_vertical: false };
+export const defaultScope: RestoreScope = { include_business: false, include_dispatch: false, include_vertical: false };
+
+/** 界面只用这三项解释恢复范围。旧回执没有范围，不根据名称或当前选择推测。 */
+export const restoreSections = [
+  { key: 'business', field: 'include_business', bit: 1, label: 'DSP 业务配置' },
+  { key: 'dispatch', field: 'include_dispatch', bit: 2, label: '调度专网' },
+  { key: 'vertical', field: 'include_vertical', bit: 4, label: '纵密装置配置' },
+] as const;
+
+export type SectionKey = typeof restoreSections[number]['key'];
+
+export function scopeMask(scope: RestoreScope) {
+  return restoreSections.reduce<number>((mask, item) => scope[item.field] ? mask | item.bit : mask, 0);
+}
+
+export function selectedSections(mask = 0) {
+  if (!Number.isInteger(mask) || mask < 1 || mask > 7) return [];
+  return restoreSections.filter(section => (mask & section.bit) !== 0);
+}
 
 function addressText(state: string) {
   switch (state) {
@@ -94,7 +121,7 @@ export function captureAdvice(status: TargetCaptureStatus) {
   return advice.join('');
 }
 
-/** 两个范围相互独立。读取失败、状态未知或过期都不能被视为目标为空。 */
+/** 专网与纵密互不依赖。读取失败、状态未知或过期都不能被视为目标为空。 */
 export function scopeLimits(source: CaptureStatus, target: CaptureStatus) {
   if (source.schema_version !== 2 || target.schema_version !== 2) {
     const message = source.schema_version !== 2 ? '来源为旧版，仅支持业务恢复。' : '目标为旧版，仅支持业务恢复。';
@@ -113,8 +140,18 @@ export function scopeLimits(source: CaptureStatus, target: CaptureStatus) {
   return { dispatch, vertical };
 }
 
+export function availableScope(source: CaptureStatus, target: CaptureStatus): RestoreScope {
+  const limits = scopeLimits(source, target);
+  return { include_business: true, include_dispatch: !limits.dispatch, include_vertical: !limits.vertical };
+}
+
+export function canPreview(scope: RestoreScope, source: CaptureStatus, target: CaptureStatus) {
+  const available = availableScope(source, target);
+  return scopeMask(scope) !== 0 && restoreSections.every(({ field }) => !scope[field] || available[field]);
+}
+
 export function previewMatches(preview: CaptureStatus & RestoreScope, source: CaptureStatus, scope: RestoreScope) {
-  return preview.schema_version === source.schema_version && preview.address_state === source.address_state
-    && preview.device_state === source.device_state && preview.include_dispatch === scope.include_dispatch
-    && preview.include_vertical === scope.include_vertical;
+  return scopeMask(scope) !== 0 && preview.schema_version === source.schema_version
+    && preview.address_state === source.address_state && preview.device_state === source.device_state
+    && restoreSections.every(({ field }) => preview[field] === scope[field]);
 }

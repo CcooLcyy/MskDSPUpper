@@ -1,5 +1,8 @@
-import { Card, Checkbox, Space, Typography } from 'antd';
-import { scopeLimits, type CaptureStatus, type RestoreScope } from '../../utils/config-restore-scope';
+import { Button, Checkbox, Space, Typography } from 'antd';
+import {
+  availableScope, defaultScope, restoreSections, scopeLimits, scopeMask,
+  type CaptureStatus, type RestoreScope, type SectionKey,
+} from '../../utils/config-restore-scope';
 
 interface Props {
   source: CaptureStatus;
@@ -11,40 +14,35 @@ interface Props {
 
 export default function RestoreChoices({ source, target, scope, disabled, onChange }: Props) {
   const limits = scopeLimits(source, target);
-  const onlyDialer = source.address_state === 'missing';
-  return <section aria-label="恢复范围">
-    <Typography.Text strong>恢复范围</Typography.Text>
-    <Typography.Paragraph style={{ marginBottom: 10 }}>
-      DSP 业务配置始终恢复。保留目标机的铭牌编号、平台身份和凭据、普通外网及 SSH 设置。
-    </Typography.Paragraph>
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))', gap: 12 }}>
-      <Card size="small">
-        <Space orientation="vertical" size={4}>
-          <Checkbox checked={scope.include_dispatch} disabled={disabled || !!limits.dispatch}
-            onChange={event => onChange({ ...scope, include_dispatch: event.target.checked })}>
-            <strong>恢复调度专网</strong>
-          </Checkbox>
-          <Typography.Text type={limits.dispatch ? 'warning' : 'secondary'}>
-            {limits.dispatch || (onlyDialer
-              ? '来源未配置六个地址。仅恢复专网拨号，目标地址保持不变。'
-              : '写入 PPP 拨号参数和 DSP 的六个纵密业务地址。重拨时调度通信可能中断。')}
-          </Typography.Text>
-        </Space>
-      </Card>
-      <Card size="small">
-        <Space orientation="vertical" size={4}>
-          <Checkbox checked={scope.include_vertical} disabled={disabled || !!limits.vertical}
-            onChange={event => onChange({ ...scope, include_vertical: event.target.checked })}>
-            <strong>覆盖纵密装置配置</strong>
-          </Checkbox>
-          <Typography.Text type={limits.vertical ? 'warning' : 'secondary'}>
-            {limits.vertical || '核对并写回网络、路由、隧道、策略及对端加密网关证书。保留管理口和装置自身的 SM2 密钥。'}
-          </Typography.Text>
-        </Space>
-      </Card>
+  const available = availableScope(source, target);
+  const count = restoreSections.filter(({ field }) => scope[field]).length;
+  const descriptions: Record<SectionKey, string> = {
+    business: '恢复 IEC104、Modbus 点表和连接，以及控制组和数据路由等业务配置。',
+    dispatch: limits.dispatch || (source.address_state === 'missing'
+      ? '来源未配置六个地址。恢复专网拨号和自启，保留目标地址。'
+      : '恢复专网拨号、自启和 DSP 上的六个纵密业务地址。'),
+    vertical: limits.vertical || '覆盖网络、路由、隧道、策略四张表，核对并补充对端加密网关证书。保留管理口和装置自身的 SM2 密钥。',
+  };
+  return <section className="restore-choices" aria-label="恢复范围">
+    <div className="restore-choices-heading">
+      <Typography.Text strong>恢复范围 · 已选 {count} 项</Typography.Text>
+      <Space wrap>
+        <Button disabled={disabled || scopeMask(scope) === scopeMask(available)}
+          onClick={() => onChange(available)}>全选可用项</Button>
+        <Button disabled={disabled || !count} onClick={() => onChange(defaultScope)}>取消全选</Button>
+      </Space>
     </div>
-    {scope.include_vertical && <Typography.Paragraph style={{ marginTop: 8, marginBottom: 0 }}>
-      请先检查纵密维护通路，确认系统管理员可登录，再退出纵密工作台。表配置变更后需在维护窗口人工重启纵密装置。
-    </Typography.Paragraph>}
+    <div className="restore-choices-items">
+      {restoreSections.map(({ key, field, label }) => <div className="restore-choice" key={key}>
+        <Checkbox checked={scope[field]} disabled={disabled || !available[field]} aria-describedby={'restore-' + key}
+          onChange={event => onChange({ ...scope, [field]: event.target.checked })}>
+          <strong>{label}</strong>
+        </Checkbox>
+        <Typography.Text id={'restore-' + key} type={available[field] ? 'secondary' : 'warning'}>
+          {descriptions[key]}
+        </Typography.Text>
+      </div>)}
+    </div>
+    <Typography.Text>{!count && '请至少选择一项。'}未选部分保持不变。保留目标铭牌、平台身份和凭据、普通外网及 SSH 设置。</Typography.Text>
   </section>;
 }

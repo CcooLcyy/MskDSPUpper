@@ -71,7 +71,11 @@ pub(super) fn read_header(frame: &BackupFrame, transfer: &Transfer<'_>) -> Outco
                 && header.target_sn.is_empty()
         }
         Transfer::Restore(selection) => {
-            header.purpose == "restore"
+            if header.purpose != "restore-scoped" {
+                return Err("平台未确认独立恢复范围，请升级平台后重新预演");
+            }
+            matches!(selection.scope_mask, Some(1..=7))
+                && (header.schema_version == 2 || selection.scope_mask == Some(progress::BUSINESS))
                 && header.device_id == selection.target_device_id
                 && header.base_id.is_empty()
                 && header.restore.as_ref() == Some(*selection)

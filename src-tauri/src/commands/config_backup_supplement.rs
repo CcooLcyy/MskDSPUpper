@@ -1,4 +1,5 @@
 //! 仅在已授权预演中取回所选范围。明文留在 Rust 后端，确认后按一次性计划执行。
+use super::progress::{Live, Record, Stage, DISPATCH, VERTICAL};
 use super::*;
 use crate::commands::{
     lower_update::dispatch_backup as dispatch, security_login::backup as vertical,
@@ -16,20 +17,12 @@ const LIMIT: usize = 2 * 32 * 1024 * 1024 + 1024 + 16;
 pub(super) struct Plans {
     pub dispatch: Option<dispatch::Plan>,
     pub vertical: Option<vertical::Plan>,
+    pub warnings: Vec<String>,
 }
 
 impl Plans {
     pub fn selected(&self) -> bool {
         self.dispatch.is_some() || self.vertical.is_some()
-    }
-
-    pub fn describe(&self, changes: &mut Vec<String>) {
-        if let Some(plan) = &self.dispatch {
-            changes.extend(plan.changes.iter().cloned());
-        }
-        if let Some(plan) = &self.vertical {
-            changes.extend(plan.changes.iter().cloned());
-        }
     }
 }
 
@@ -40,6 +33,20 @@ struct Pair<'a> {
     source: &'a RawValue,
     #[serde(borrow)]
     target: &'a RawValue,
+    alignment: &'a str,
+}
+
+pub(super) fn alignment_warnings(alignment: &str) -> Outcome<Vec<String>> {
+    match alignment {
+        "match" => Ok(Vec::new()),
+        "mismatch" => Ok(vec![
+            "按本次选择恢复后，调度专网地址与纵密配置可能不一致，通信可能中断。请确认两侧配置。".into(),
+        ]),
+        "unknown" => Ok(vec![
+            "无法完整核对恢复后的调度专网与纵密配置，请人工确认地址、隧道和策略是否匹配。".into(),
+        ]),
+        _ => Err(INVALID),
+    }
 }
 
 pub(super) fn require_ready(
@@ -146,7 +153,10 @@ pub(super) async fn preview(
     let source = pair.source.get().as_bytes();
     let before = pair.target.get().as_bytes();
     let remote = target.remote.then_some(target.device_id.as_str());
-    let mut plans = Plans::default();
+    let mut plans = Plans {
+        warnings: alignment_warnings(pair.alignment)?,
+        ..Default::default()
+    };
     if include_dispatch {
         plans.dispatch = Some(dispatch::preview(state, remote, source, before).await?);
         job.context.require(target)?;
@@ -165,6 +175,10 @@ pub(super) async fn preview(
 pub(super) struct Report {
     state: String,
     message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scope: Option<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) notes: Vec<String>,
 }
 
 impl Report {
@@ -172,7 +186,14 @@ impl Report {
         Self {
             state: "incomplete".into(),
             message: reason.into(),
+            scope: None,
+            notes: Vec::new(),
         }
+    }
+
+    pub fn with_scope(mut self, scope: Record) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     // 仅在已确认尚未写入时清掉这一次新建的占位，不接触其他 ID 的结果。
@@ -217,7 +238,10 @@ impl Report {
         let report = serde_json::from_reader::<_, Self>(file.take(4096)).ok();
         Some(
             report
-                .filter(|r| matches!(r.state.as_str(), "incomplete" | "completed"))
+                .filter(|r| {
+                    matches!(r.state.as_str(), "incomplete" | "completed")
+                        && r.scope.is_none_or(|s| (1..=7).contains(&s.mask))
+                })
                 .unwrap_or_else(|| Self::incomplete("本地扩展恢复记录不完整，请核实装置状态")),
         )
     }
@@ -244,6 +268,7 @@ pub(super) struct Progress {
     pub(super) done: Vec<&'static str>,
     pub(super) dispatch_write_pending: bool,
     pub(super) vertical_started: bool,
+    pub(super) scope: Option<Record>,
 }
 
 async fn execute(
@@ -251,10 +276,14 @@ async fn execute(
     target: &TargetKey,
     plans: Plans,
     progress: &mut Progress,
+    live: &mut Live<'_>,
+    receipt: &Path,
+    id: &str,
 ) -> Result<(), String> {
     let remote = target.remote.then_some(target.device_id.as_str());
     if let Some(plan) = plans.dispatch {
         let context = current(state, target).await?;
+        live.step(DISPATCH, Stage::Running);
         // 部署中断时也可能已写入，保持原来的即时刷新策略。
         progress.dispatch_write_pending = !plan.changes.is_empty();
         let deployed = dispatch::apply(state, remote, plan)
@@ -268,11 +297,22 @@ async fn execute(
         } else {
             "调度拨号已核对，未改写地址脚本"
         });
+        live.step(
+            DISPATCH,
+            if deployed { Stage::Changed } else { Stage::Unchanged },
+        );
+        // 后续装置写入可能中断，先保存已完成的专网结果。
+        if plans.vertical.is_some() {
+            Report::incomplete("专网已核对，纵密尚无完成回执，请核实装置状态")
+                .with_scope(live.record)
+                .save(receipt, id)?;
+        }
     }
     if let Some(plan) = plans.vertical {
         let context = current(state, target).await?;
         // 在进入装置操作前设置。即使写入失败、计时到期或先部署了专网，也要等保护结束。
         progress.vertical_started = true;
+        live.step(VERTICAL, Stage::Running);
         let changed = vertical::apply(state, remote, plan)
             .await
             .map_err(|reason| format!("纵密恢复未完成，{reason}"))?;
@@ -284,6 +324,10 @@ async fn execute(
         } else {
             "纵密配置和证书已核对"
         });
+        live.step(
+            VERTICAL,
+            if changed { Stage::Changed } else { Stage::Unchanged },
+        );
     }
     Ok(())
 }
@@ -311,11 +355,12 @@ pub(super) async fn apply_once(
     plans: Plans,
     receipt: &Path,
     id: &str,
+    live: &mut Live<'_>,
 ) -> Report {
     let mut progress = Progress::default();
     let outcome = timeout(
         Duration::from_secs(420),
-        execute(state, target, plans, &mut progress),
+        execute(state, target, plans, &mut progress, live, receipt, id),
     )
     .await;
     let error = match outcome {
@@ -323,6 +368,11 @@ pub(super) async fn apply_once(
         Ok(Err(reason)) => Some(reason),
         Err(_) => Some("扩展恢复超时".into()),
     };
+    if error.is_some() {
+        live.record.interrupt();
+        live.publish_applied();
+    }
+    progress.scope = Some(live.record);
     let remote = target.remote.then_some(target.device_id.as_str());
     let refresh = refresh_dispatch(state, target, dispatch::refresh(state, remote));
     progress.finish(receipt, id, error, refresh).await
@@ -337,6 +387,7 @@ impl Progress {
         refresh: impl Future<Output = Result<(), String>>,
     ) -> Report {
         let mut done = self.done;
+        let first_note = done.len();
         if error.is_some() {
             done.push("扩展恢复未完成，部分设置可能已写入，请核对现场状态，勿重复提交");
         }
@@ -354,8 +405,12 @@ impl Progress {
             Report {
                 state: "completed".into(),
                 message: done.join("。"),
+                scope: None,
+                notes: Vec::new(),
             }
         };
+        report.scope = self.scope;
+        report.notes = done[first_note..].iter().map(|s| (*s).to_owned()).collect();
         // 只持久化已完成的阶段和固定提示，不在回执中落盘远端错误。
         let saved = report.save(receipt, id);
         if let Some(reason) = error {
@@ -363,6 +418,7 @@ impl Progress {
         }
         if saved.is_err() {
             report.message.push_str("。本机未能保存最新扩展回执");
+            report.notes.push("本机未能保存最新分项回执".into());
         }
         report
     }
