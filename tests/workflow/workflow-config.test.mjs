@@ -93,6 +93,16 @@ test('main 推送和显式试点预编译正式 EXE，并把同次尝试的产�
   assert.match(packageJob, /^        run: \.\/scripts\/workflow\/build-platform-package\.ps1 -BundlePrebuilt:\(\$env:BUNDLE_PREBUILT -eq 'true'\)$/m);
 });
 
+test('预编译签名独立安装锁定的 CLI，未预编译时仍完整安装前端依赖', () => {
+  const packageJob = job('package');
+  assert.match(packageJob, /^        if: needs\.prebuild\.result != 'success'\n        run: npm ci$/m);
+  assert.match(packageJob, /^        if: needs\.prebuild\.result == 'success'\n        run: \|\n          node scripts\/workflow\/prepare-signing-cli\.mjs$/m);
+  assertOrder(packageJob, 'node scripts/workflow/prepare-signing-cli.mjs', 'npm ci --prefix "$env:RUNNER_TEMP/upper-signing-cli" --ignore-scripts');
+  assertOrder(packageJob, 'npm ci --prefix', 'actions/download-artifact@');
+  assert.match(packager, /if \(\$BundlePrebuilt\) \{\s*\$tauriCli = Join-Path \$env:RUNNER_TEMP 'upper-signing-cli\/node_modules\/@tauri-apps\/cli\/tauri\.js'/);
+  assert.match(packager, /@\('-e', \$tauriBuild, \$tauriCli\) \+ \$tauriArguments/);
+});
+
 test('两个并行验证作业覆盖原有测试、前端类型和完整 Rust 目标', () => {
   const verify = job('verify');
   const checks = job('checks');

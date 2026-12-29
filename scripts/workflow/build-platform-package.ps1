@@ -191,9 +191,7 @@ try {
     # 在子进程显式传入空密码，避免无密码的签名密钥触发交互提示。
     $tauriBuild = @'
 const { spawnSync } = require('node:child_process');
-const result = spawnSync(process.execPath, [
-    'node_modules/@tauri-apps/cli/tauri.js', ...process.argv.slice(1),
-], {
+const result = spawnSync(process.execPath, process.argv.slice(1), {
     stdio: 'inherit',
     env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? '' },
 });
@@ -201,8 +199,10 @@ if (result.error) throw result.error;
 process.exit(result.status ?? 1);
 '@
     $buildLog = 'package/logs/tauri-release-build.log'
+    $tauriCli = 'node_modules/@tauri-apps/cli/tauri.js'
     $tauriArguments = @('build', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config, '--', '--timings')
     if ($BundlePrebuilt) {
+        $tauriCli = Join-Path $env:RUNNER_TEMP 'upper-signing-cli/node_modules/@tauri-apps/cli/tauri.js'
         $buildLog = 'package/logs/tauri-release-bundle.log'
         $tauriArguments = @('bundle', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config)
     }
@@ -215,7 +215,7 @@ process.exit(result.status ?? 1);
         $tauriConfig.bundle.resources ??= @{}
         $tauriConfig.bundle.resources[$relativeSshDefault.Replace('\', '/')] = $sshDefaultResource
         $tauriConfig | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $release.config -Encoding utf8NoBOM
-        Invoke-Checked 'node' (@('-e', $tauriBuild) + $tauriArguments) 2>&1 |
+        Invoke-Checked 'node' (@('-e', $tauriBuild, $tauriCli) + $tauriArguments) 2>&1 |
             Tee-Object -FilePath $buildLog
     } finally {
         Remove-Item -LiteralPath $temporarySshDefault -ErrorAction SilentlyContinue
