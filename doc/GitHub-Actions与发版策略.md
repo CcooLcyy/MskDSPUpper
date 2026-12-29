@@ -10,6 +10,12 @@ GitHub Actions 使用 `ci.yml` 验证和签名打包，再将冻结产物发布�
 - `release/X.Y` 只保留 Actions 产物。正式标签从已迁移工作流的 main 或匹配版本维护分支创建。手动重跑可使用 `gh workflow run ci.yml --ref <分支或标签>`。重跑历史正式标签会发布该版本，仅在需要回退时使用。
 - 旧的 R2 发布和回填工作流已退役。上位机通过平台 gRPC 查询和下载更新。
 
+## 对比 Rust 测试与 EXE 编译耗时
+
+在同一条 `main` 提交上手动运行 `ci.yml`，选择 `rust_test_mode=normal` 并勾选 `parallel_package`。每次只改变 `parallel_rust_profile`，选择 `default` 作基准，另两组为 `opt-level-1` 和 `opt-level-0`。三组均保留完整测试、签名打包和独立验签，产物仅保存在 Actions。未勾选 `parallel_package` 的常规主干手动运行可能发布到平台。
+
+对照组只在完整 Rust 测试和 EXE 预编译时覆盖 `mskdsp-upper` 自身的 Release 优化等级，依赖保持原配置。对比两个作业分别上传的 Cargo 计时报告、缓存命中、测试结果、EXE 和安装包字节数。两项编译并行执行，比较总耗时应取运行开始到独立验签完成的时间。原有 `rust_test_mode=baseline` 和 `opt-level-1` 仍只用于验证。
+
 ## GitHub 仓库配置
 
 1. 为 `main`、`release/*` 和正式 `v*` 标签配置规则集，限制受信任的写入者。维护分支与标签需要受保护引用。

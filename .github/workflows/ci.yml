@@ -22,6 +22,14 @@ on:
         description: 并行编译正式 EXE 并生成签名安装包（仅 main，不发布）
         type: boolean
         default: false
+      parallel_rust_profile:
+        description: 对照测试和 EXE 的 Rust 编译耗时（非默认值仅限 main，需勾选并行打包并选择 normal，不发布）
+        type: choice
+        default: default
+        options:
+          - default
+          - opt-level-1
+          - opt-level-0
 
 permissions:
   contents: read
@@ -39,7 +47,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     concurrency:
-      group: upper-verify-${{ github.ref }}-${{ inputs.rust_test_mode || 'normal' }}${{ inputs.parallel_package && '-parallel-package' || '' }}
+      group: upper-verify-${{ github.ref }}-${{ inputs.rust_test_mode || 'normal' }}${{ inputs.parallel_package && '-parallel-package' || '' }}${{ inputs.parallel_rust_profile && inputs.parallel_rust_profile != 'default' && format('-{0}', inputs.parallel_rust_profile) || '' }}
       cancel-in-progress: true
     defaults:
       run:
@@ -88,6 +96,7 @@ jobs:
           workspaces: src-tauri -> target
           cache-targets: 'true'
           cache-bin: 'false'
+          save-if: ${{ !inputs.parallel_rust_profile || inputs.parallel_rust_profile == 'default' }}
 
       - name: 记录 Rust 缓存命中
         run: Write-Host "Rust 缓存命中=${{ steps.rust-cache.outputs.cache-hit }}"
@@ -98,12 +107,15 @@ jobs:
       - name: 运行完整 Rust 测试
         env:
           RUST_TEST_MODE: ${{ inputs.rust_test_mode }}
+          PARALLEL_PACKAGE: ${{ inputs.parallel_package }}
+          PARALLEL_RUST_PROFILE: ${{ inputs.parallel_rust_profile || 'default' }}
         run: |
-          $profileArgs = @()
+          $profileArgs = @(./scripts/workflow/parallel-rust-args.ps1)
           if ($env:RUST_TEST_MODE -eq 'opt-level-1') {
             $profileArgs = @('--config', 'profile.release.package.mskdsp-upper.opt-level=1')
           }
           Write-Host "Rust 测试模式：$($env:RUST_TEST_MODE)"
+          Write-Host "Rust 编译对照：$env:PARALLEL_RUST_PROFILE"
           cargo test --release --locked --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET --timings @profileArgs
 
       - name: 保存 Rust 验证编译计时
@@ -120,7 +132,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     concurrency:
-      group: upper-checks-${{ github.ref }}-${{ inputs.rust_test_mode || 'normal' }}${{ inputs.parallel_package && '-parallel-package' || '' }}
+      group: upper-checks-${{ github.ref }}-${{ inputs.rust_test_mode || 'normal' }}${{ inputs.parallel_package && '-parallel-package' || '' }}${{ inputs.parallel_rust_profile && inputs.parallel_rust_profile != 'default' && format('-{0}', inputs.parallel_rust_profile) || '' }}
       cancel-in-progress: true
     defaults:
       run:
@@ -169,7 +181,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     concurrency:
-      group: upper-prebuild-${{ github.ref }}${{ inputs.parallel_package && '-parallel-package' || '' }}
+      group: upper-prebuild-${{ github.ref }}${{ inputs.parallel_package && '-parallel-package' || '' }}${{ inputs.parallel_rust_profile && inputs.parallel_rust_profile != 'default' && format('-{0}', inputs.parallel_rust_profile) || '' }}
       cancel-in-progress: true
     defaults:
       run:
@@ -219,6 +231,10 @@ jobs:
         run: npm ci
 
       - name: 编译并冻结正式 EXE
+        env:
+          RUST_TEST_MODE: ${{ inputs.rust_test_mode }}
+          PARALLEL_PACKAGE: ${{ inputs.parallel_package }}
+          PARALLEL_RUST_PROFILE: ${{ inputs.parallel_rust_profile || 'default' }}
         run: ./scripts/workflow/build-platform-package.ps1 -Prebuild
 
       - name: 保存本次正式 EXE
@@ -253,7 +269,7 @@ jobs:
     timeout-minutes: 90
     environment: upper-signing
     concurrency:
-      group: upper-package-${{ github.ref }}${{ inputs.parallel_package && '-parallel-package' || '' }}
+      group: upper-package-${{ github.ref }}${{ inputs.parallel_package && '-parallel-package' || '' }}${{ inputs.parallel_rust_profile && inputs.parallel_rust_profile != 'default' && format('-{0}', inputs.parallel_rust_profile) || '' }}
       cancel-in-progress: true
     outputs:
       artifact_name: ${{ steps.build.outputs.artifact_base_name }}-${{ github.run_attempt }}
@@ -422,6 +438,7 @@ jobs:
               sig.write_bytes(base64.b64decode(signature, validate=True))
               subprocess.run(["minisign", "-Vm", str(installer), "-p", str(key), "-x", str(sig)], check=True)
           print(f"安装包版本：{metadata['version']}")
+          print(f"安装包大小：{installer.stat().st_size} 字节")
           PY
 
   publish:
@@ -432,6 +449,7 @@ jobs:
         && (needs.package.outputs.prebuilt == 'true' && needs.verify_parallel_package.result == 'success'
           || needs.package.outputs.prebuilt == 'false' && needs.verify_parallel_package.result == 'skipped')
         && github.event_name != 'pull_request' && !inputs.parallel_package
+        && (github.event_name != 'workflow_dispatch' || inputs.parallel_rust_profile == 'default')
         && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
     runs-on: ${{ fromJSON(vars.UPPER_PUBLISH_RUNNER || '["ubuntu-latest"]') }}
     timeout-minutes: 40

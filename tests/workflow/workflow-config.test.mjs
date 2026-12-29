@@ -17,8 +17,12 @@ function job(name) {
   return lines.slice(start, end === -1 ? undefined : end).join('\n');
 }
 
+function steps(jobText) {
+  return jobText.split(/(?=^      - name: )/m).slice(1);
+}
+
 function stepUsing(jobText, action, withPath) {
-  const block = jobText.split(/(?=^      - name: )/m)
+  const block = steps(jobText)
     .find((step) => step.includes('uses: ' + action + '@') &&
       (withPath === undefined || step.includes('path: ' + withPath)));
   assert.ok(block, '缺少步骤 ' + action);
@@ -42,9 +46,18 @@ test('主干、维护分支、正式标签和 PR 使用统一验证入口', () =
   assert.match(triggers, /^  pull_request:$/m);
   assert.match(triggers, /^  push:\n    branches:\n      - main\n      - 'release\/\*'\n    tags:\n      - 'v\*'$/m);
   assert.match(triggers, /^  workflow_dispatch:$/m);
-  const rustTestMode = triggers.split(/^      rust_test_mode:\n/m)[1];
-  assert.ok(rustTestMode, '缺少手动触发的 Rust 测试模式');
-  assert.match(rustTestMode, /^        type: choice\n        default: normal\n        options:\n          - normal\n          - baseline\n          - opt-level-1$/m);
+  const inputs = triggers.split(/(?=^      \w+:\n)/m);
+  for (const [name, options] of [
+    ['rust_test_mode', ['normal', 'baseline', 'opt-level-1']],
+    ['parallel_rust_profile', ['default', 'opt-level-1', 'opt-level-0']],
+  ]) {
+    const input = inputs.find((block) => block.startsWith('      ' + name + ':\n'));
+    assert.ok(input, '缺少手动选项 ' + name);
+    assert.match(input, /^        type: choice$/m);
+    assert.equal(input.match(/^        default: (\S+)$/m)?.[1], options[0]);
+    assert.match(input, /^        options:$/m);
+    assert.deepEqual([...input.matchAll(/^          - (\S+)$/gm)].map((match) => match[1]), options);
+  }
   assert.match(triggers, /^      parallel_package:\n        description: .+\n        type: boolean\n        default: false$/m);
   assert.doesNotMatch(triggers, /beta/);
 });
@@ -121,10 +134,39 @@ test('两个并行验证作业覆盖原有测试、前端类型和完整 Rust �
   assert.match(checks, /python -B -m unittest discover -s tests\/gitlab\b/);
 });
 
-test('Rust 对照实验只在 opt-level-1 模式覆盖应用包的 Release 优化等级', () => {
+test('完整 Rust 测试和正式 EXE 预编译使用相同的手动对照参数，签名和发布不接收编译参数', () => {
+  const verify = steps(job('verify')).find((step) => step.includes('cargo test --release'));
+  const prebuild = steps(job('prebuild')).find((step) => step.includes('build-platform-package.ps1 -Prebuild'));
+  for (const step of [verify, prebuild]) {
+    assert.ok(step, '缺少 Rust 测试或预编译步骤');
+    const envBlock = step.match(/^        env:\n((?:          .+\n)+)/m)?.[1];
+    assert.ok(envBlock, '对照参数必须传入实际编译步骤');
+    const env = envBlock.split('\n').map((line) => line.trim());
+    for (const binding of [
+      'RUST_TEST_MODE: ${{ inputs.rust_test_mode }}',
+      'PARALLEL_PACKAGE: ${{ inputs.parallel_package }}',
+      "PARALLEL_RUST_PROFILE: ${{ inputs.parallel_rust_profile || 'default' }}",
+    ]) {
+      assert.ok(env.includes(binding), '缺少输入映射 ' + binding);
+    }
+  }
+  const loadArgs = '$profileArgs = @(./scripts/workflow/parallel-rust-args.ps1)';
+  assertOrder(verify, loadArgs, 'cargo test --release');
+  const prebuildBlock = packager.match(/^    if \(\$Prebuild\) \{([\s\S]*?)^    \}/m)?.[1];
+  assert.ok(prebuildBlock, '缺少独立预编译分支');
+  assertOrder(prebuildBlock, loadArgs, "Invoke-Checked 'node' ($prebuildArgs + $profileArgs)");
+  assert.match(prebuildBlock, /\$prebuildArgs = @\(.*'--no-bundle'.*'--', '--timings'\)/);
+  assert.doesNotMatch(packager.replace(prebuildBlock, ''), /parallel-rust-args\.ps1|\$profileArgs\b/);
+  for (const name of ['checks', 'package', 'verify_parallel_package', 'publish']) {
+    assert.doesNotMatch(job(name), /^\s+(?:RUST_TEST_MODE|PARALLEL_PACKAGE|PARALLEL_RUST_PROFILE):|parallel-rust-args\.ps1/m);
+  }
+});
+
+test('原有单独验证模式仍只在 opt-level-1 时调整应用包的 Release 优化等级', () => {
   const verify = job('verify');
-  assert.match(verify, /^          RUST_TEST_MODE: \$\{\{ inputs\.rust_test_mode \}\}$/m);
-  assert.match(verify, /^          \$profileArgs = @\(\)\n          if \(\$env:RUST_TEST_MODE -eq 'opt-level-1'\) \{\n            \$profileArgs = @\('--config', 'profile\.release\.package\.mskdsp-upper\.opt-level=1'\)\n          \}$/m);
+  assertOrder(verify, 'parallel-rust-args.ps1', "if ($env:RUST_TEST_MODE -eq 'opt-level-1')");
+  assert.match(verify, /if \(\$env:RUST_TEST_MODE -eq 'opt-level-1'\) \{\s*\$profileArgs = @\('--config', 'profile\.release\.package\.mskdsp-upper\.opt-level=1'\)\s*\}/);
+  assertOrder(verify, 'profile.release.package.mskdsp-upper.opt-level=1', 'cargo test --release');
 });
 
 test('验证与打包都检出设备协议，发布作业无需协议子模块', () => {
@@ -166,6 +208,7 @@ test('发布仅接受常规主干或标签运行，并行打包产物须先验�
     "&& (needs.package.outputs.prebuilt == 'true' && needs.verify_parallel_package.result == 'success'",
     "|| needs.package.outputs.prebuilt == 'false' && needs.verify_parallel_package.result == 'skipped')",
     "&& github.event_name != 'pull_request' && !inputs.parallel_package",
+    "&& (github.event_name != 'workflow_dispatch' || inputs.parallel_rust_profile == 'default')",
     "&& (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}",
   );
 
@@ -208,10 +251,12 @@ test('平台发布按通道串行，新提交不能取消正在发布的作业',
   assert.match(publish, /^      cancel-in-progress: false$/m);
   assert.match(publish, /^      queue: max$/m);
   const pilotSuffix = "${{ inputs.parallel_package && '-parallel-package' || '' }}";
+  const profileSuffix = "${{ inputs.parallel_rust_profile && inputs.parallel_rust_profile != 'default' && format('-{0}', inputs.parallel_rust_profile) || '' }}";
   for (const name of ['verify', 'checks', 'prebuild', 'package']) {
     const validation = job(name);
     const mode = ['verify', 'checks'].includes(name) ? "-${{ inputs.rust_test_mode || 'normal' }}" : '';
-    assert.ok(validation.split('\n').includes('      group: upper-' + name + '-${{ github.ref }}' + mode + pilotSuffix));
+    const group = validation.match(/^      group: (.+)$/m)?.[1];
+    assert.equal(group, 'upper-' + name + '-${{ github.ref }}' + mode + pilotSuffix + profileSuffix);
     assert.match(validation, /^      cancel-in-progress: true$/m);
   }
 });
@@ -232,6 +277,8 @@ test('验证和打包报告 Rust 缓存命中并允许在线解析', () => {
     assert.match(cache, /cache-targets: 'true'/);
     assert.ok(block.includes('steps.' + id + '.outputs.cache-hit'), '需要报告 Rust 缓存命中状态');
   }
+  const verifyCache = stepUsing(job('verify'), 'Swatinem/rust-cache');
+  assert.ok(verifyCache.includes("save-if: ${{ !inputs.parallel_rust_profile || inputs.parallel_rust_profile == 'default' }}"));
   const prebuildCache = stepUsing(job('prebuild'), 'Swatinem/rust-cache');
   assert.ok(prebuildCache.includes('shared-key: upper-${{ env.RUST_TARGET }}-package'));
   assert.match(prebuildCache, /^          save-if: \$\{\{ github\.event_name == 'push' \}\}$/m);

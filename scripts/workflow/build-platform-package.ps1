@@ -158,9 +158,13 @@ try {
             Remove-Item -LiteralPath $appExe
         }
         $buildLog = 'package/logs/tauri-release-prebuild.log'
-        Invoke-Checked 'node' @('node_modules/@tauri-apps/cli/tauri.js', 'build', '--no-bundle', '--target', $target, '--ci', '--config', $release.config, '--', '--timings') 2>&1 |
+        $profileArgs = @(./scripts/workflow/parallel-rust-args.ps1)
+        Write-Host "EXE 编译对照：$env:PARALLEL_RUST_PROFILE"
+        $prebuildArgs = @('node_modules/@tauri-apps/cli/tauri.js', 'build', '--no-bundle', '--target', $target, '--ci', '--config', $release.config, '--', '--timings')
+        Invoke-Checked 'node' ($prebuildArgs + $profileArgs) 2>&1 |
             Tee-Object -FilePath $buildLog
 
+        Write-Host "预编译 EXE 大小：$((Get-PrebuiltFile $appExe).Length) 字节"
         New-Item -ItemType Directory -Path $prebuiltDir | Out-Null
         Copy-Item -LiteralPath $appExe -Destination $prebuiltExe
         Copy-Item -LiteralPath 'dist' -Destination $prebuiltDist -Recurse
