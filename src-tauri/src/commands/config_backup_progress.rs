@@ -4,13 +4,50 @@ use super::*;
 pub(super) const BUSINESS: u32 = 1;
 pub(super) const DISPATCH: u32 = 2;
 pub(super) const VERTICAL: u32 = 4;
+const TOP_LEVEL: u32 = BUSINESS | DISPATCH | VERTICAL;
+// 与 backup.proto 的 scope_mask 一致。位 3 到 10 为协议、控制组、计算和控制编排。
+const MODULES: u32 = 0x07f8;
+const ROUTES: u32 = 1 << 11;
+const STARTUP: u32 = 1 << 12;
+const RELATED_ROUTES: u32 = 1 << 13;
+const DETAILS: u32 = MODULES | ROUTES | STARTUP | RELATED_ROUTES;
 
-pub(super) fn mask(business: bool, dispatch: bool, vertical: bool) -> Outcome<u32> {
+// 新请求中的业务必须明确选择明细。旧业务位单独发送会连带恢复自启，禁止降级。
+pub(super) fn valid_selection(value: u32) -> bool {
+    if value == 0 || value & !(TOP_LEVEL | DETAILS) != 0 {
+        return false;
+    }
+    if value & BUSINESS == 0 {
+        return value & DETAILS == 0;
+    }
+    value & (MODULES | ROUTES) != 0
+        && (value & RELATED_ROUTES == 0 || (value & ROUTES != 0 && value & MODULES != 0))
+}
+
+// 历史回执的 1..7 仍可查询，不能用来确认新的业务明细请求。
+pub(super) fn valid_receipt_mask(value: u32) -> bool {
+    (1..=TOP_LEVEL).contains(&value) || valid_selection(value)
+}
+
+pub(super) fn business_only(value: u32) -> bool {
+    value & TOP_LEVEL == BUSINESS
+}
+
+pub(super) fn mask(
+    business: bool,
+    dispatch: bool,
+    vertical: bool,
+    business_mask: u32,
+) -> Outcome<u32> {
     let value = (u32::from(business) * BUSINESS)
         | (u32::from(dispatch) * DISPATCH)
-        | (u32::from(vertical) * VERTICAL);
+        | (u32::from(vertical) * VERTICAL)
+        | business_mask;
     if value == 0 {
         return Err("请至少选择一项恢复内容");
+    }
+    if business_mask & !DETAILS != 0 || !valid_selection(value) {
+        return Err("业务恢复范围无效，请重新选择业务模块和数据路由");
     }
     Ok(value)
 }
@@ -87,7 +124,7 @@ impl Record {
             _ => part("uncertain", "尚未确认 DSP 回执，请查询原请求"),
         };
         let business = (self.mask & BUSINESS != 0).then(|| match dsp {
-            "applied" => part("completed", "DSP 业务配置已应用并回读一致"),
+            "applied" => part("completed", "所选 DSP 业务配置已应用并回读一致"),
             _ => local,
         });
         let dispatch = (self.mask & DISPATCH != 0).then(|| {

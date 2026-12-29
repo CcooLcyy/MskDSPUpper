@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  availableScope, canPreview, captureAdvice, captureIncomplete, captureSummary, defaultScope,
-  previewMatches, scopeLimits, scopeMask, selectedSections,
+  availableScope, businessItems, canPreview, captureAdvice, captureIncomplete, captureSummary,
+  defaultScope, previewMatches, scopeLimits, scopeMask, selectedSections, setAllBusiness, setBusinessItem,
 } from '../../src/utils/config-restore-scope.ts';
 
 const ready = { schema_version: 2, address_state: 'ready', device_state: 'ready' };
 const legacy = { schema_version: 1, address_state: '', device_state: '' };
 
-const businessOnly = { include_business: true, include_dispatch: false, include_vertical: false };
+const businessOnly = { include_business: true, include_dispatch: false, include_vertical: false, business_mask: 4088 };
 
 test('三项默认全不选，空选不能预演。旧版来源或目标只允许明确勾选业务', () => {
-  assert.deepEqual(defaultScope, { include_business: false, include_dispatch: false, include_vertical: false });
+  assert.deepEqual(defaultScope, { include_business: false, include_dispatch: false, include_vertical: false, business_mask: 0 });
   assert.equal(canPreview(defaultScope, ready, ready), false);
   assert.equal(previewMatches({ ...ready, ...defaultScope }, ready, defaultScope), false);
   for (const [source, target] of [[legacy, ready], [ready, legacy]]) {
@@ -26,20 +26,98 @@ test('三项默认全不选，空选不能预演。旧版来源或目标只允�
 
 test('业务、专网和纵密允许七种非空组合，预演须与三项选择逐一相符', () => {
   const all = availableScope(ready, ready);
-  assert.deepEqual(all, { include_business: true, include_dispatch: true, include_vertical: true });
+  assert.deepEqual(all, { ...businessOnly, include_dispatch: true, include_vertical: true });
   for (let mask = 1; mask < 8; mask++) {
-    const scope = { include_business: Boolean(mask & 1), include_dispatch: Boolean(mask & 2), include_vertical: Boolean(mask & 4) };
+    const scope = { include_business: Boolean(mask & 1), include_dispatch: Boolean(mask & 2),
+      include_vertical: Boolean(mask & 4), business_mask: mask & 1 ? 4088 : 0 };
     assert.equal(canPreview(scope, ready, ready), true);
-    assert.equal(scopeMask(scope), mask);
-    assert.deepEqual(selectedSections(mask).map(section => section.key),
-      ['business', 'dispatch', 'vertical'].filter((_, i) => mask & (1 << i)));
+    assert.equal(scopeMask(scope), mask | scope.business_mask);
+    for (const wireMask of [mask, mask | scope.business_mask]) {
+      assert.deepEqual(selectedSections(wireMask).map(section => section.key),
+        ['business', 'dispatch', 'vertical'].filter((_, i) => mask & (1 << i)));
+    }
     assert.equal(previewMatches({ ...ready, ...scope }, ready, scope), true);
     for (const field of Object.keys(scope)) {
       assert.equal(previewMatches({ ...ready, ...scope, [field]: !scope[field] }, ready, scope), false);
     }
   }
   assert.equal(previewMatches({ ...ready, include_dispatch: true, include_vertical: true }, ready, all), false);
-  for (const mask of [undefined, 0, -1, 8, 9, 1.5]) assert.deepEqual(selectedSections(mask), []);
+  for (const mask of [undefined, 0, -1, 8, 1.5, 4097, 8193, 8193 | 16, 8193 | 2048, 16385, 2 ** 32 + 9]) {
+    assert.deepEqual(selectedSections(mask), []);
+  }
+});
+
+test('勾选业务父项默认选中九项，重新勾选不沿用上次的自启选择', () => {
+  assert.deepEqual(setAllBusiness(defaultScope, true), businessOnly);
+  const enabled = setBusinessItem(businessOnly, 4096, true);
+  const cleared = setAllBusiness(enabled, false);
+  assert.deepEqual(cleared, defaultScope);
+  assert.deepEqual(setAllBusiness(cleared, true), businessOnly);
+  assert.equal(scopeMask(setAllBusiness({ ...defaultScope, include_dispatch: true }, true)), 4091);
+});
+
+test('九项业务可独立选择，勾选与取消只改变指定项，不带入专网、纵密或模块自启', () => {
+  const expected = [
+    [8, 'IEC104'], [16, 'Modbus RTU'], [32, 'Modbus TCP'], [64, 'DLT645'],
+    [128, 'AGC'], [256, 'AVC'], [512, '数值计算'], [1024, '控制编排'], [2048, '数据路由'],
+  ];
+  assert.deepEqual(businessItems.map(({ bit, label }) => [bit, label]), expected);
+  for (const [bit, label] of expected) {
+    const single = setBusinessItem(defaultScope, bit, true);
+    assert.deepEqual(single, { ...businessOnly, business_mask: bit });
+    assert.equal(scopeMask(single), bit | 1);
+    assert.equal(canPreview(single, ready, ready), true);
+    assert.ok(selectedSections(bit | 1)[0].summary.includes(label));
+    assert.deepEqual(setBusinessItem(single, bit, false), defaultScope);
+  }
+  const rtu = setBusinessItem(defaultScope, 16, true);
+  assert.equal(setBusinessItem(rtu, 32, true).business_mask, 48);
+  assert.equal(setBusinessItem(rtu, 128, true).business_mask, 144);
+});
+
+test('单选路由默认全部，部分业务默认仅相关，改回全选或仅路由时恢复全部路由', () => {
+  const routes = setBusinessItem(defaultScope, 2048, true);
+  assert.match(selectedSections(scopeMask(routes))[0].summary, /全部路由/);
+  const partial = setBusinessItem(routes, 16, true);
+  assert.equal(partial.business_mask, 2048 | 16 | 8192);
+  const combined = setBusinessItem(partial, 128, true);
+  assert.deepEqual(combined, setBusinessItem({ ...businessOnly, business_mask: 16 | 128 }, 2048, true));
+  assert.match(selectedSections(scopeMask(combined))[0].summary, /Modbus RTU、AGC、数据路由.*仅相关路由/);
+  const allRoutes = setBusinessItem(combined, 8192, false);
+  assert.equal(allRoutes.business_mask, 2048 | 16 | 128);
+  assert.match(selectedSections(scopeMask(allRoutes))[0].summary, /全部路由/);
+  assert.deepEqual(setBusinessItem(combined, 2048, false), { ...businessOnly, business_mask: 16 | 128 });
+  assert.deepEqual(setBusinessItem(partial, 16, false), routes);
+  const without104 = setBusinessItem(businessOnly, 8, false);
+  assert.equal(without104.business_mask, (4088 ^ 8) | 8192);
+  assert.deepEqual(setBusinessItem(without104, 8, true), businessOnly);
+  assert.equal(setBusinessItem(businessOnly, 8192, true).business_mask, 4088 | 8192);
+});
+
+test('高级自启只随所选业务提交，最后一项取消后清除，保留其他独立范围', () => {
+  const dispatch = { ...defaultScope, include_dispatch: true };
+  for (const bit of [16, 2048]) {
+    const single = setBusinessItem(dispatch, bit, true);
+    const enabled = setBusinessItem(single, 4096, true);
+    assert.equal(scopeMask(enabled), bit | 4096 | 3);
+    assert.match(selectedSections(scopeMask(enabled))[0].summary, /同步所选模块自启/);
+    assert.deepEqual(setBusinessItem(enabled, 4096, false), single);
+    assert.deepEqual(setBusinessItem(enabled, bit, false), dispatch);
+  }
+});
+
+test('业务无明细、选项冲突及未知位不能预演，预演不得丢失子项或降级为整组恢复', () => {
+  for (const business_mask of [undefined, null, 0, 1, 9, 4096, 8192, 8192 | 16, 8192 | 2048, 16384, 2 ** 32 + 8, -8, 16.5]) {
+    const invalid = { ...businessOnly, business_mask, include_dispatch: true };
+    assert.equal(canPreview(invalid, ready, ready), false);
+    assert.equal(previewMatches({ ...ready, ...invalid }, ready, invalid), false);
+  }
+  assert.equal(canPreview({ ...defaultScope, include_dispatch: true, business_mask: 16 }, ready, ready), false);
+  const chosen = { ...businessOnly, business_mask: 16 | 128 | 2048 | 4096 | 8192 };
+  assert.equal(previewMatches({ ...ready, ...chosen }, ready, chosen), true);
+  for (const business_mask of [undefined, 0, 4088, chosen.business_mask ^ 128, chosen.business_mask ^ 4096, chosen.business_mask ^ 8192]) {
+    assert.equal(previewMatches({ ...ready, ...chosen, business_mask }, ready, chosen), false);
+  }
 });
 
 test('任一侧六地址读取失败不影响纵密，确认未配置可以只恢复拨号', () => {

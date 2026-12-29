@@ -1,4 +1,4 @@
-//! 根据调用方向和状态码给出固定提示。服务端正文、凭据和传输层调试信息均不进入日志或界面。
+//! 按调用方向和状态码提示。仅预演允许额外显示专用冲突摘要，服务端错误正文不进入日志或界面。
 use super::{Code, Status};
 
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +24,23 @@ pub(super) fn busy_before_write(status: &Status) -> bool {
             .is_some_and(|value| value == "busy")
 }
 
+pub(super) fn preview_conflict(status: &Status) -> Option<String> {
+    if status.code() != Code::FailedPrecondition {
+        return None;
+    }
+    let values = status.metadata().get_all_bin("x-mskdsp-restore-conflict-bin");
+    let mut entries = values.iter();
+    let bytes = entries.next()?.to_bytes().ok()?;
+    let detail = std::str::from_utf8(&bytes).ok()?;
+    if entries.next().is_some()
+        || !super::text(detail, 1024)
+        || detail.strip_prefix("恢复冲突：")?.trim().is_empty()
+    {
+        return None;
+    }
+    Some(detail.to_owned())
+}
+
 impl Step {
     pub(super) fn error(self, status: Status) -> &'static str {
         let lower = matches!(
@@ -38,8 +55,14 @@ impl Step {
         match status.code() {
             Code::Unimplemented if lower => "当前下位机不支持此备份操作，请升级下位机",
             Code::Unimplemented => "当前平台不支持此备份操作，请升级平台",
+            Code::InvalidArgument if matches!(self, Self::Prepare) => {
+                "平台未接受恢复范围，请核对所选版本并确认平台已升级后重新预演"
+            }
+            Code::InvalidArgument if matches!(self, Self::Preview) => {
+                "下位机未接受恢复范围或配置，请核对备份并确认下位机已升级后重新预演"
+            }
             Code::DataLoss if matches!(self, Self::Preview) => {
-                "下位机无法校验恢复包，请核对备份完整性和下位机版本是否支持分项恢复"
+                "下位机无法校验恢复包，请核对备份完整性并确认下位机已升级到支持分项恢复的版本"
             }
             Code::Unauthenticated if lower => "下位机未能验证设备接入凭据，请核对平台接入",
             Code::Unauthenticated => "平台登录已失效，请重新登录",

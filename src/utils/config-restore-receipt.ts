@@ -67,8 +67,8 @@ function missingSection(key: SectionKey, state?: RestoreState): RestoreSection {
 }
 
 export function resultSections(receipt: RestoreReceipt) {
-  return selectedSections(receipt.scopeMask).map(({ key, label }) => ({
-    key, label, ...(receipt.sections?.[key] ?? missingSection(key, receipt.state)),
+  return selectedSections(receipt.scopeMask).map(({ key, label, summary }) => ({
+    key, label, summary, ...(receipt.sections?.[key] ?? missingSection(key, receipt.state)),
   }));
 }
 
@@ -101,7 +101,9 @@ export function restoreBlocked(receipt?: RestoreReceipt) {
 }
 
 export function backupError(error: unknown) {
-  return typeof error === 'string' && error.length > 0 && error.length < 256
+  // 桌面后端已筛选并限长的冲突说明可能包含多个连接及点名。
+  return typeof error === 'string' && error.length > 0
+    && (error.length < 256 || (error.startsWith('恢复冲突：') && error.length <= 1024))
     ? error : '操作未完成，请重新核实设备连接、登录权限及版本。';
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
-import { restoreBlocked, restoreComplete, resultSections, watchRestoreReceipt } from '../../src/utils/config-restore-receipt.ts';
+import { backupError, restoreBlocked, restoreComplete, resultSections, watchRestoreReceipt } from '../../src/utils/config-restore-receipt.ts';
 
 const requestId = 'e'.repeat(32);
 const reply = state => ({ request_id: requestId, state });
@@ -292,4 +292,36 @@ test('回执范围与本次选择冲突时忽略分项及完成状态，旧范�
   assert.equal(restoreBlocked(result), true);
   assert.deepEqual(resultSections(result).map(section => section.key), ['dispatch']);
   assert.equal(restoreComplete(result), false);
+});
+
+test('业务明细从回执还原。未选 IEC104 时不列出，旧回执不能猜测子项', () => {
+  const receipt = { requestId, state: 'applied', scopeMask: 1 | 16 | 128 | 2048 | 8192, polling: false };
+  const rows = resultSections(receipt);
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].summary, /Modbus RTU、AGC、数据路由.*仅相关路由/);
+  assert.doesNotMatch(rows[0].summary, /IEC104|Modbus TCP/);
+  assert.equal(restoreComplete(receipt), true);
+  assert.match(resultSections({ ...receipt, scopeMask: 1 })[0].summary, /旧版.*未记录业务明细/);
+});
+
+for (const mismatch of [1, 17, 4089, 1 | 16 | 2048 | 4096, 1 | 16 | 2048 | 8192]) {
+  test('业务分项回执不接受缺失子项、路由或自启选择的范围 ' + mismatch, async t => {
+    const scopeMask = 1 | 16 | 2048 | 4096 | 8192;
+    const poll = observe(t, async () => ({ ...reply('applied'), scope_mask: mismatch, sections: { business: done } }),
+      { initial: 'pending', scopeMask });
+    await poll.tick();
+    const result = poll.results.at(-1);
+    assert.match(result.error, /范围/);
+    assert.equal(result.scopeMask, scopeMask);
+    assert.equal(result.state, 'pending');
+    assert.equal(restoreBlocked(result), true);
+    assert.equal(restoreComplete(result), false);
+  });
+}
+
+test('预演可显示后端限长的恢复冲突，其他超长错误仍隐藏', () => {
+  const conflict = '恢复冲突：' + '点'.repeat(270);
+  assert.equal(backupError(conflict), conflict);
+  assert.doesNotMatch(backupError('恢复冲突：' + '点'.repeat(1024)), /恢复冲突/);
+  assert.doesNotMatch(backupError('普通错误' + '点'.repeat(270)), /普通错误/);
 });

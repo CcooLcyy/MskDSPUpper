@@ -10,15 +10,16 @@ const statuses: Record<RestoreSection['state'], string> = {
   skipped: '未执行', failed: '失败', rolled_back: '已回滚', uncertain: '待核实',
 };
 
-type Row = RestoreSection & { key: string; label: string };
+type Row = RestoreSection & { key: string; label: string; summary?: string };
 
 export default function RestoreSectionList({ rows }: { rows: Row[] }) {
   return <ul className="restore-section-list">
-    {rows.map(({ key, label, state, message }) => <li key={key}>
+    {rows.map(({ key, label, state, message, summary }) => <li key={key}>
       <Typography.Text strong type={state === 'failed' ? 'danger'
         : state === 'uncertain' || state === 'incomplete' ? 'warning' : undefined}>
         {label} · {statuses[state]}
       </Typography.Text>
+      {summary && <div>{summary}</div>}
       {message && <div>{message}</div>}
     </li>)}
   </ul>;
@@ -53,8 +54,8 @@ export function RestoreProgress({ target, requestId, mask }: {
     return () => { current = false; stop?.(); };
   }, [target, requestId]);
 
-  const rows: Row[] = selectedSections(mask).map(({ key, label }) => ({
-    key, label, ...(progress?.[key] ?? { state: 'waiting' as const, message: '等待核对恢复许可和目标配置。' }),
+  const rows: Row[] = selectedSections(mask).map(({ key, label, summary }) => ({
+    key, label, summary, ...(progress?.[key] ?? { state: 'waiting' as const, message: '等待核对恢复许可和目标配置。' }),
   }));
   return <section role="status" aria-label="恢复进度">
     <Typography.Text strong>恢复进度</Typography.Text>

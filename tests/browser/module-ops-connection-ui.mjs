@@ -172,12 +172,14 @@ try {
         };
         if (command === 'preview_config_restore') {
           state.preview = args.selection;
-          const { include_business, include_dispatch, include_vertical } = args.selection;
+          const { include_business, include_dispatch, include_vertical, business_mask } = args.selection;
           if (!(include_business || include_dispatch || include_vertical)) throw '不能预演空范围';
+          if (state.previewError) throw state.previewError;
           return { ...state.coverage, include_business, include_dispatch, include_vertical,
+            business_mask: state.previewBusinessMask ?? business_mask,
             request_id: (include_dispatch || include_vertical ? 'f' : 'e').repeat(32),
             source_sn: args.selection.source_device_id === 'retired' ? '001' : '00042-X', target_sn: '00042-X',
-            changes: include_business ? ['控制组已变更'] : [],
+            changes: include_business ? [business_mask & 128 ? '控制组已变更' : '连接已变更'] : [],
             dispatch_changes: include_dispatch ? ['调度专网将更新本端地址'] : [],
             vertical_changes: include_vertical ? ['纵密路由表将整表替换'] : [],
             warnings: state.warnings ?? [], network_changed: include_dispatch };
@@ -185,8 +187,8 @@ try {
         if (command === 'apply_config_restore') {
           state.confirmation = args.confirmation;
           if (state.rejectBeforeWrite) throw '恢复请求已被拒绝，请重新预演';
-          const { include_business, include_dispatch, include_vertical } = state.confirmation;
-          const mask = (include_business ? 1 : 0) | (include_dispatch ? 2 : 0) | (include_vertical ? 4 : 0);
+          const { include_business, include_dispatch, include_vertical, business_mask } = state.confirmation;
+          const mask = (include_business ? 1 : 0) | (include_dispatch ? 2 : 0) | (include_vertical ? 4 : 0) | business_mask;
           const response = { request_id: state.confirmation.request_id, state: state.applyState ?? 'uncertain',
             extension: state.extension, scope_mask: state.scopeMask ?? mask, pending_seen: state.pendingSeen,
             sections: state.sections, notes: state.notes };
@@ -288,6 +290,13 @@ try {
   const chooseScope = drawer.getByRole('button', { name: '选择范围', exact: true });
   const preview = drawer.getByRole('button', { name: /^预\s*演$/ });
   const business = drawer.getByRole('checkbox', { name: 'DSP 业务配置', exact: true });
+  const businessOption = name => drawer.getByRole('checkbox', { name, exact: true });
+  const rtu = businessOption('Modbus RTU');
+  const agc = businessOption('AGC');
+  const routes = businessOption('数据路由');
+  const startup = businessOption('恢复模块自启动配置');
+  const relatedRoutes = drawer.getByRole('radio', { name: '仅相关路由', exact: true });
+  const allRoutes = drawer.getByRole('radio', { name: '全部路由', exact: true });
   const dispatch = drawer.getByRole('checkbox', { name: '调度专网', exact: true });
   const vertical = drawer.getByRole('checkbox', { name: '纵密装置配置', exact: true });
   const allAvailable = drawer.getByRole('button', { name: '全选可用项', exact: true });
@@ -530,6 +539,10 @@ try {
   assert.equal(await preview.isDisabled(), true);
   await allAvailable.click();
   for (const option of [business, dispatch, vertical]) assert.equal(await option.isChecked(), true);
+  for (const name of ['IEC104', 'Modbus RTU', 'Modbus TCP', 'DLT645', 'AGC', 'AVC', '数值计算', '控制编排', '数据路由']) {
+    assert.equal(await businessOption(name).isChecked(), true);
+  }
+  assert.equal(await allRoutes.isChecked(), true);
   await clearScope.click();
   assert.equal(await preview.isDisabled(), true);
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.includes('preview_config_restore')), false);
@@ -542,10 +555,21 @@ try {
   assert.equal(selection.snapshot_id, 'retired-20');
   assert.equal(selection.target.device_id, 'fixture-device');
   assert.equal(selection.include_business, true);
+  assert.equal(selection.business_mask, 4088);
   assert.equal(selection.include_dispatch, false);
   assert.equal(selection.include_vertical, false);
   assert.equal(await dispatch.isChecked(), false);
   assert.equal(await vertical.isChecked(), false);
+  await replace.check();
+  await rtu.uncheck();
+  assert.equal(await apply.count(), 0);
+  assert.equal(await replace.count(), 0);
+  assert.equal(await relatedRoutes.isChecked(), true);
+  await rtu.check();
+  assert.equal(await allRoutes.isChecked(), true);
+  await update.click();
+  await drawer.getByText('换机恢复预演', { exact: true }).waitFor();
+  assert.equal(await replace.isChecked(), false);
   await replace.check();
   await dispatch.check();
   await dispatch.uncheck();
@@ -598,12 +622,12 @@ try {
   assert.equal(await apply.isDisabled(), true);
   assert.equal(await drawer.getByRole('checkbox', { name: /恢复网络/ }).count(), 0);
   await drawer.getByRole('checkbox', { name: /确认换机/ }).check();
-  await page.evaluate(() => { window.__moduleOpsMock.lookupMask = 1; });
+  await page.evaluate(() => { window.__moduleOpsMock.lookupMask = 4089; });
   await apply.click();
   await page.waitForFunction(() => !!window.__moduleOpsMock.confirmation);
   assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
     request_id: 'e'.repeat(32), confirmed: true, confirm_replacement: true, include_network: false,
-    include_business: true, include_dispatch: false, include_vertical: false,
+    include_business: true, include_dispatch: false, include_vertical: false, business_mask: 4088,
   });
   await drawer.getByText(/回执未确认/).first().waitFor();
   await drawer.getByText(/本次恢复.*已应用/).waitFor();
@@ -684,12 +708,12 @@ try {
   await drawer.getByText(/本次恢复.*明确未受理/).waitFor();
   assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
     request_id: 'f'.repeat(32), confirmed: true, confirm_replacement: false, include_network: false,
-    include_business: false, include_dispatch: true, include_vertical: false,
+    include_business: false, include_dispatch: true, include_vertical: false, business_mask: 0,
   });
   assert.equal(await chooseScope.isEnabled(), true);
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.lookups.length), 1);
   await page.evaluate(() => {
-    Object.assign(window.__moduleOpsMock, { applyState: 'pending', replies: ['rolled_back'], lookupMask: 1 });
+    Object.assign(window.__moduleOpsMock, { applyState: 'pending', replies: ['rolled_back'], lookupMask: 4089 });
   });
   await openBusiness();
   assert.equal(await dispatch.isChecked(), false);
@@ -747,7 +771,7 @@ try {
     const mock = window.__moduleOpsMock;
     Object.assign(mock, {
       backedUp: true, applyState: 'applied', targetCoverage: { ...mock.coverage, address_state: 'error' },
-      scopeMask: 5, extension: { state: 'completed', message: '旧版合并提示' },
+      scopeMask: 4093, extension: { state: 'completed', message: '旧版合并提示' },
       sections: { business: { state: 'completed', message: '业务已回读' },
         vertical: { state: 'incomplete', message: '纵密装置未完成回读核对' } },
     });
@@ -775,7 +799,7 @@ try {
   assert.equal(await incomplete.evaluate(alert => alert.classList.contains('ant-alert-success')), false);
   assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
     request_id: 'f'.repeat(32), confirmed: true, confirm_replacement: false, include_network: false,
-    include_business: true, include_dispatch: false, include_vertical: true,
+    include_business: true, include_dispatch: false, include_vertical: true, business_mask: 4088,
   });
   await page.keyboard.press('Escape');
   await drawer.waitFor({ state: 'hidden' });
@@ -845,6 +869,91 @@ try {
 
   await open();
   await page.evaluate(() => {
+    Object.assign(window.__moduleOpsMock, { backedUp: true, applyState: 'applied', waitApply: true });
+  });
+  await page.getByRole('button', { name: '配置备份', exact: true }).click();
+  await chooseScope.click();
+  await drawer.locator('summary').filter({ hasText: '高级选项' }).press('Enter');
+  assert.equal(await startup.isDisabled(), true);
+  await rtu.press('Space');
+  assert.equal(await rtu.isChecked(), true);
+  assert.equal(await business.evaluate(input => input.indeterminate), true);
+  assert.equal(await startup.isChecked(), false);
+  assert.equal(await businessOption('Modbus TCP').isChecked(), false);
+  await page.evaluate(() => { window.__moduleOpsMock.previewBusinessMask = 0; });
+  await preview.click();
+  await drawer.getByText(/预演结果与所选范围/).waitFor();
+  assert.equal(await apply.count(), 0, '旧端丢失分项不能确认');
+  await page.evaluate(() => {
+    Object.assign(window.__moduleOpsMock, { previewBusinessMask: undefined,
+      previewError: '恢复冲突：Modbus RTU 连接 01 缺少 AGC 使用的反馈点' });
+  });
+  await preview.click();
+  await drawer.getByText(/恢复冲突：Modbus RTU 连接 01/).waitFor();
+  assert.equal(await apply.count(), 0);
+  assert.equal(await rtu.isChecked(), true);
+  await page.evaluate(() => { window.__moduleOpsMock.previewError = undefined; });
+  await preview.click();
+  const changes = drawer.getByRole('region', { name: '预演差异' });
+  await changes.getByText('连接已变更', { exact: true }).waitFor();
+  assert.match(await changes.innerText(), /Modbus RTU/);
+  assert.doesNotMatch(await changes.innerText(), /IEC104|Modbus TCP|AGC|数据路由/);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.preview.business_mask), 16);
+  await startup.check();
+  assert.equal(await apply.count(), 0);
+  await rtu.uncheck();
+  assert.equal(await startup.isDisabled(), true);
+  assert.equal(await startup.isChecked(), false);
+  assert.equal(await update.isDisabled(), true);
+  await routes.check();
+  assert.equal(await allRoutes.isChecked(), true);
+  assert.equal(await relatedRoutes.isDisabled(), true);
+  await agc.check();
+  await rtu.check();
+  assert.equal(await relatedRoutes.isChecked(), true);
+  await update.click();
+  await changes.getByText('控制组已变更', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.preview.business_mask), 16 | 128 | 2048 | 8192);
+  await relatedRoutes.press('ArrowRight');
+  assert.equal(await allRoutes.isChecked(), true);
+  assert.equal(await apply.count(), 0);
+  await relatedRoutes.check();
+  assert.equal(await apply.count(), 0);
+  await startup.check();
+  const businessGroup = drawer.getByRole('group', { name: 'DSP 业务子项' });
+  for (const [width, columns] of [[820, 3], [500, 2], [350, 1], [820, 3]]) {
+    await page.setViewportSize({ width, height: 560 });
+    for (const option of [rtu, agc, routes, relatedRoutes, startup]) assert.equal(await option.isChecked(), true);
+    assert.equal(await businessGroup.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), columns);
+    assert.equal(await drawer.locator('.ant-drawer-body').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  }
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.filter(c => c === 'preview_config_restore').length), 4);
+  await update.click();
+  await changes.getByText('控制组已变更', { exact: true }).waitFor();
+  const selectedBusiness = 16 | 128 | 2048 | 4096 | 8192;
+  assert.match(await changes.innerText(), /Modbus RTU、AGC、数据路由.*仅相关路由.*同步所选模块自启/);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.preview.business_mask), selectedBusiness);
+  await apply.click();
+  const progress = drawer.getByRole('status').filter({ hasText: '恢复进度' });
+  await progress.waitFor();
+  assert.match(await progress.innerText(), /Modbus RTU、AGC、数据路由.*仅相关路由.*同步所选模块自启/);
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
+    request_id: 'e'.repeat(32), confirmed: true, confirm_replacement: false, include_network: false,
+    include_business: true, include_dispatch: false, include_vertical: false, business_mask: selectedBusiness,
+  });
+  await page.evaluate(() => window.__moduleOpsMock.finishApply());
+  const partialResult = drawer.getByRole('alert').filter({ hasText: /本次恢复.*已应用/ });
+  await partialResult.waitFor();
+  assert.match(await partialResult.innerText(), /Modbus RTU、AGC、数据路由.*仅相关路由.*同步所选模块自启/);
+  assert.doesNotMatch(await partialResult.innerText(), /Modbus TCP|IEC104|调度专网|纵密装置/);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.filter(c => c === 'apply_config_restore').length), 1);
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  results.push('单选 RTU 不扩大范围，旧端和引用冲突不能确认，路由与模块自启贯穿预演、进度和结果，窄窗保留选择');
+
+  await open();
+  await page.evaluate(() => {
     const mock = window.__moduleOpsMock;
     mock.devices[0].via_relay = true;
     Object.assign(mock, {
@@ -880,7 +989,7 @@ try {
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.lookups.length), 0);
   assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.confirmation), {
     request_id: 'f'.repeat(32), confirmed: true, confirm_replacement: false, include_network: false,
-    include_business: false, include_dispatch: false, include_vertical: true,
+    include_business: false, include_dispatch: false, include_vertical: true, business_mask: 0,
   });
   const progressQuery = await page.evaluate(() => window.__moduleOpsMock.progressQueries[0]);
   assert.equal(progressQuery.requestId, 'f'.repeat(32));

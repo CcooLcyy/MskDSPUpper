@@ -210,7 +210,7 @@ impl Report {
 
     // 回执仅保存完成分类，不包含登录信息、配置、错误详情或可执行计划。
     pub fn save(&self, receipt: &Path, id: &str) -> Outcome<()> {
-        if !valid_hex(id, 32) {
+        if !valid_hex(id, 32) || self.scope.is_some_and(|s| !progress::valid_receipt_mask(s.mask)) {
             return Err(INVALID);
         }
         let path = receipt.with_extension(format!("{id}.scope"));
@@ -240,7 +240,7 @@ impl Report {
             report
                 .filter(|r| {
                     matches!(r.state.as_str(), "incomplete" | "completed")
-                        && r.scope.is_none_or(|s| (1..=7).contains(&s.mask))
+                        && r.scope.is_none_or(|s| progress::valid_receipt_mask(s.mask))
                 })
                 .unwrap_or_else(|| Self::incomplete("本地扩展恢复记录不完整，请核实装置状态")),
         )

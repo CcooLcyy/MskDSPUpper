@@ -28,6 +28,7 @@ pub struct Selection {
     pub(super) source_device_id: String,
     pub(super) snapshot_id: String,
     pub(super) include_business: bool,
+    pub(super) business_mask: u32,
     pub(super) include_dispatch: bool,
     pub(super) include_vertical: bool,
 }
@@ -38,6 +39,7 @@ pub struct PreviewDto {
     address_state: String,
     device_state: String,
     include_business: bool,
+    business_mask: u32,
     include_dispatch: bool,
     include_vertical: bool,
     request_id: String,
@@ -59,6 +61,7 @@ pub struct Confirm {
     #[serde(default)]
     pub(super) include_network: bool,
     pub(super) include_business: bool,
+    pub(super) business_mask: u32,
     pub(super) include_dispatch: bool,
     pub(super) include_vertical: bool,
 }
@@ -166,6 +169,7 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
         request.include_business,
         request.include_dispatch,
         request.include_vertical,
+        request.business_mask,
     )?;
     let mut job = context.job().await?;
     let started = Instant::now();
@@ -195,23 +199,26 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
         .await
         .map_err(|err| Step::Prepare.error(err))?
         .into_inner();
-    let (header, mut preview) = forward(
+    let (header, preview) = forward(
         &context,
         frames,
         Transfer::Restore(&selection),
         |stream| async move {
-            Ok(job
-                .relay
-                .preview_restore(stream)
-                .await
-                .map_err(|err| Step::Preview.error(err))?
-                .into_inner())
+            match job.relay.preview_restore(stream).await {
+                Ok(response) => Ok(Ok(response.into_inner())),
+                // 仅在完整传输且原目标仍有效时返回冲突详情，不记录配置原文。
+                Err(status) => match error::preview_conflict(&status) {
+                    Some(detail) => Ok(Err(detail)),
+                    None => Err(Step::Preview.error(status)),
+                },
+            }
         },
     )
     .await?;
     context.require(&request.target)?;
+    let mut preview = preview?;
     if preview.accepted_scope_mask != mask {
-        return Err("下位机未确认所选恢复范围，请核对设备版本并重新预演".into());
+        return Err("下位机未确认所选恢复范围，请升级下位机后重新预演".into());
     }
     if preview.selection.as_ref() != Some(&selection)
         || preview.source_sn != header.source_sn
@@ -277,6 +284,7 @@ pub(super) async fn prepare(state: &AppState, request: Selection) -> Result<Prev
         address_state: header.address_state,
         device_state: header.device_state,
         include_business: request.include_business,
+        business_mask: request.business_mask,
         include_dispatch: request.include_dispatch,
         include_vertical: request.include_vertical,
         request_id: status.request_id,
@@ -307,6 +315,7 @@ impl Prepared {
             request.include_business,
             request.include_dispatch,
             request.include_vertical,
+            request.business_mask,
         )?;
         if self.selection.scope_mask != Some(mask)
             || request.include_network
@@ -400,6 +409,10 @@ impl ResultDto {
 
     // 原请求的 DSP 回执决定业务、拨号结果。本机记录只能补充同范围的脚本和装置结果。
     fn attach(&mut self, mut report: Option<supplement::Report>) -> Outcome<()> {
+        // 换电脑可能没有本机记录。已有记录却缺失或无法识别范围时，不能把它当作匹配的旧回执。
+        if self.scope_mask != 0 && report.as_ref().is_some_and(|r| r.scope.is_none()) {
+            return Err("无法核对本机保存的恢复范围，请核实原请求和设备结果，勿重复提交");
+        }
         if let Some(record) = report.as_mut().and_then(|r| r.scope.take()) {
             if self.state == "not_found" {
                 self.scope_mask = record.mask;
@@ -410,7 +423,7 @@ impl ResultDto {
             self.pending_seen |= record.pending_seen;
             self.sections = Some(record.sections(&self.state, false));
         }
-        if self.scope_mask != progress::BUSINESS {
+        if !progress::business_only(self.scope_mask) {
             if let Some(info) = &mut report {
                 self.notes = std::mem::take(&mut info.notes);
             }
@@ -435,7 +448,7 @@ pub(super) fn checked_result(
     };
     if result.device_id != key.device_id
         || result.request_id != request_id
-        || result.scope_mask > 7
+        || (result.scope_mask != 0 && !progress::valid_receipt_mask(result.scope_mask))
         || !valid_state
     {
         return Err(INVALID);
@@ -476,6 +489,7 @@ pub(super) async fn apply(state: &AppState, request: Confirm) -> Outcome<ResultD
         request = %prefix,
         remote = prepared.target.remote,
         business = request.include_business,
+        scope = mask,
         dispatch = request.include_dispatch,
         vertical = request.include_vertical,
         "上位机已收到恢复确认，开始核对目标和备份"
@@ -737,6 +751,11 @@ async fn read_result(
         }
         Err(status) => return Err(Step::Lookup.error(status)),
     };
-    tracing::info!(request = %&result.request_id[..8], state = %result.state, "已查询下位机恢复结果");
+    tracing::info!(
+        request = %&result.request_id[..8],
+        state = %result.state,
+        scope = result.scope_mask,
+        "已查询下位机恢复结果"
+    );
     Ok(result)
 }

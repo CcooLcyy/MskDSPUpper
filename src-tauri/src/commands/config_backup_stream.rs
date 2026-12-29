@@ -74,8 +74,13 @@ pub(super) fn read_header(frame: &BackupFrame, transfer: &Transfer<'_>) -> Outco
             if header.purpose != "restore-scoped" {
                 return Err("平台未确认独立恢复范围，请升级平台后重新预演");
             }
-            matches!(selection.scope_mask, Some(1..=7))
-                && (header.schema_version == 2 || selection.scope_mask == Some(progress::BUSINESS))
+            let mask = selection.scope_mask.ok_or(INVALID)?;
+            if !progress::valid_selection(mask)
+                || header.restore.as_ref().and_then(|r| r.scope_mask) != Some(mask)
+            {
+                return Err("平台未确认所选恢复范围，请升级平台后重新预演");
+            }
+            (header.schema_version == 2 || progress::business_only(mask))
                 && header.device_id == selection.target_device_id
                 && header.base_id.is_empty()
                 && header.restore.as_ref() == Some(*selection)

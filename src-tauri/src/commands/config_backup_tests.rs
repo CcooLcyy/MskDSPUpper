@@ -9,6 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, Streaming};
 
+// 固定协议取值，避免与实现共用位运算导致错误相互抵消。
+const ALL_BUSINESS: u32 = 4088;
+const RTU: u32 = 16;
+const AGC: u32 = 128;
+const ROUTES: u32 = 2048;
+const STARTUP: u32 = 4096;
+const RELATED: u32 = 8192;
+
 fn status() -> BackupStatus {
     BackupStatus {
         device_id: "field".into(),
@@ -78,6 +86,44 @@ fn rpc_errors_identify_the_failing_peer_without_exposing_the_response() {
     assert!(restart.contains("重启"));
     let unsupported = Step::Preview.error(Status::data_loss("hidden-credentials"));
     assert!(unsupported.contains("分项恢复") && !unsupported.contains("hidden-credentials"));
+    for step in [Step::Prepare, Step::Preview] {
+        let reason = step.error(Status::invalid_argument("hidden-credentials"));
+        assert!(reason.contains("升级") && !reason.contains("hidden-credentials"));
+    }
+}
+
+fn conflict_status(code: Code, detail: &[u8]) -> Status {
+    let mut status = Status::new(code, "hidden-credentials");
+    status.metadata_mut().insert_bin(
+        "x-mskdsp-restore-conflict-bin",
+        tonic::metadata::BinaryMetadataValue::from_bytes(detail),
+    );
+    status
+}
+
+#[test]
+fn only_a_single_bounded_preview_conflict_can_reach_the_ui() {
+    let detail = "恢复冲突：Modbus RTU 连接 01 缺少有功反馈点";
+    let mut status = conflict_status(Code::FailedPrecondition, detail.as_bytes());
+    assert_eq!(error::preview_conflict(&status).as_deref(), Some(detail));
+    assert!(!Step::Lookup.error(status.clone()).contains(detail));
+    status.metadata_mut().append_bin(
+        "x-mskdsp-restore-conflict-bin",
+        tonic::metadata::BinaryMetadataValue::from_bytes(detail.as_bytes()),
+    );
+    assert!(error::preview_conflict(&status).is_none());
+    assert!(error::preview_conflict(&conflict_status(Code::Aborted, detail.as_bytes())).is_none());
+    let oversized = detail.repeat(30);
+    for invalid in [
+        "内部异常".as_bytes(),
+        "恢复冲突：".as_bytes(),
+        "恢复冲突：断行\n".as_bytes(),
+        b"\xff",
+        oversized.as_bytes(),
+    ] {
+        let status = conflict_status(Code::FailedPrecondition, invalid);
+        assert!(error::preview_conflict(&status).is_none());
+    }
 }
 
 #[test]
@@ -119,7 +165,7 @@ fn supplement_authentication_covers_user_session_selection_and_flags() {
     let mut request = RestoreSupplementRequest {
         selection: Some(RestoreSelection {
             request_id: "a".repeat(32),
-            scope_mask: Some(3),
+            scope_mask: Some(3 | RTU),
             ..Default::default()
         }),
         include_dispatch: true,
@@ -134,7 +180,9 @@ fn supplement_authentication_covers_user_session_selection_and_flags() {
     assert!(open(&request, "other").is_err());
     request.selection.as_mut().unwrap().scope_mask = Some(2);
     assert!(open(&request, "test-session").is_err());
-    request.selection.as_mut().unwrap().scope_mask = Some(3);
+    request.selection.as_mut().unwrap().scope_mask = Some(3 | RTU | STARTUP);
+    assert!(open(&request, "test-session").is_err());
+    request.selection.as_mut().unwrap().scope_mask = Some(3 | RTU);
     request.include_vertical = true;
     assert!(open(&request, "test-session").is_err());
 }
@@ -261,6 +309,7 @@ struct Fixture {
     same_device: Arc<AtomicBool>,
     dispatch_missing: Arc<AtomicBool>,
     accepted_scope: Arc<Mutex<Option<u32>>>,
+    conflict: Arc<AtomicBool>,
     result_scope: Arc<Mutex<u32>>,
     lookup_state: Arc<Mutex<Option<&'static str>>>,
     supplements: Arc<AtomicUsize>,
@@ -457,7 +506,7 @@ impl BackupService for Fixture {
         }
         let (_, source_sn) = self.restore_source();
         let mask = request.get_ref().scope_mask.unwrap();
-        assert!((1..=7).contains(&mask));
+        assert!(progress::valid_selection(mask));
         *self.result_scope.lock() = mask;
         Ok(Response::new(stream(BackupHeader {
             purpose: "restore-scoped".into(),
@@ -551,6 +600,12 @@ impl BackupRelayService for Fixture {
         }
         assert_eq!(input.message().await?, None);
         let mask = restore.restore.as_ref().unwrap().scope_mask.unwrap();
+        if self.conflict.load(Ordering::SeqCst) {
+            return Err(conflict_status(
+                Code::FailedPrecondition,
+                "恢复冲突：逆变器 01 缺少有功反馈点".as_bytes(),
+            ));
+        }
         Ok(Response::new(RestorePreview {
             selection: restore.restore,
             source_sn: restore.source_sn,
@@ -770,6 +825,7 @@ fn confirmation() -> Confirm {
         confirm_replacement: true,
         include_network: false,
         include_business: true,
+        business_mask: ALL_BUSINESS,
         include_dispatch: false,
         include_vertical: false,
     }
@@ -793,6 +849,10 @@ fn restore_confirmation_keeps_the_tauri_command_future_small() {
 }
 
 async fn preview(state: &AppState) {
+    preview_business(state, ALL_BUSINESS).await;
+}
+
+async fn preview_business(state: &AppState, business_mask: u32) {
     let target = inspect(state).await.unwrap();
     let preview = prepare(
         state,
@@ -801,6 +861,7 @@ async fn preview(state: &AppState) {
             snapshot_id: "snapshot-1".into(),
             target: target.key,
             include_business: true,
+            business_mask,
             include_dispatch: false,
             include_vertical: false,
         },
@@ -808,6 +869,8 @@ async fn preview(state: &AppState) {
     .await
     .unwrap();
     assert_eq!(preview.target_sn, "002");
+    let view = serde_json::to_value(&preview).unwrap();
+    assert_eq!(view["business_mask"], business_mask);
     assert!(!serde_json::to_string(&preview).unwrap().contains("sha256"));
 }
 
@@ -824,6 +887,7 @@ async fn preview_dispatch_missing(
     assert!(!initial.has_backup && initial.last_request_id.is_none());
     let target = initial.key;
     let same_device = source == target.device_id.as_str();
+    let business_mask = if include_business { ALL_BUSINESS } else { 0 };
     service.same_device.store(same_device, Ordering::SeqCst);
     let preview = prepare(
         state,
@@ -832,6 +896,7 @@ async fn preview_dispatch_missing(
             source_device_id: source.into(),
             snapshot_id: "snapshot-1".into(),
             include_business,
+            business_mask,
             include_dispatch: true,
             include_vertical: false,
         },
@@ -843,6 +908,7 @@ async fn preview_dispatch_missing(
     assert_eq!(view["source_sn"], if same_device { "002" } else { "001" });
     assert_eq!(view["target_sn"], "002");
     assert_eq!(view["include_business"], include_business);
+    assert_eq!(view["business_mask"], business_mask);
     assert_eq!(view["include_dispatch"], true);
     assert_eq!(view["include_vertical"], false);
     assert_eq!(view["address_state"], "missing");
@@ -872,12 +938,14 @@ fn dispatch_alignment_notices_require_a_known_classification() {
 
 #[test]
 fn restore_masks_require_explicit_selection_and_scoped_transfer() {
-    for mask in 0..=7u32 {
-        let choice = progress::mask(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
-        if mask == 0 {
+    for low in 0..=7u32 {
+        let detail = if low & 1 != 0 { ALL_BUSINESS } else { 0 };
+        let choice = progress::mask(low & 1 != 0, low & 2 != 0, low & 4 != 0, detail);
+        if low == 0 {
             assert!(choice.is_err());
             continue;
         }
+        let mask = low | detail;
         assert_eq!(choice, Ok(mask));
         let selection = RestoreSelection {
             target_device_id: "field".into(),
@@ -897,10 +965,71 @@ fn restore_masks_require_explicit_selection_and_scoped_transfer() {
             };
             let read = |h| read_header(&frames(h)[0], &Transfer::Restore(&selection));
             assert_eq!(read(source.clone()).is_ok(), purpose == "restore-scoped");
+            let legacy_source = BackupHeader {
+                schema_version: 1,
+                address_state: String::new(),
+                device_state: String::new(),
+                ..source.clone()
+            };
+            assert_eq!(
+                read(legacy_source).is_ok(),
+                purpose == "restore-scoped" && low == 1,
+                "旧快照仅能用于业务恢复"
+            );
+            if detail != 0 {
+                source.restore.as_mut().unwrap().scope_mask = Some(low);
+                assert!(read(source.clone()).is_err(), "不能退回整组业务恢复");
+            }
             source.restore.as_mut().unwrap().scope_mask = None;
             assert!(read(source).is_err());
         }
     }
+}
+
+#[test]
+fn granular_scope_rejects_missing_modules_mixed_flags_and_unknown_bits() {
+    for detail in [
+        0,
+        STARTUP,
+        RELATED,
+        ROUTES | RELATED,
+        AGC | RELATED,
+        RTU | 1,
+        RTU | 2,
+        RTU | 4,
+        RTU | 16384,
+        u32::MAX,
+    ] {
+        assert!(progress::mask(true, false, false, detail).is_err());
+    }
+    assert!(progress::mask(false, true, false, RTU).is_err());
+    assert!(progress::mask(false, false, true, STARTUP).is_err());
+    for detail in [
+        RTU,
+        ROUTES | STARTUP,
+        RTU | AGC | ROUTES | RELATED,
+        ALL_BUSINESS,
+        ALL_BUSINESS | STARTUP | RELATED,
+    ] {
+        assert_eq!(progress::mask(true, true, true, detail), Ok(detail | 7));
+        assert!(progress::valid_receipt_mask(detail | 7));
+    }
+    for old in 1..=7 {
+        assert!(progress::valid_receipt_mask(old));
+        assert_eq!(progress::valid_selection(old), old & 1 == 0);
+    }
+    // 旧前端即使提供了业务总开关，也不能隐式继承整组恢复。
+    let mut body = serde_json::json!({
+        "request_id": confirmation().request_id,
+        "confirmed": true,
+        "confirm_replacement": false,
+        "include_business": true,
+        "include_dispatch": false,
+        "include_vertical": false
+    });
+    assert!(serde_json::from_value::<Confirm>(body.clone()).is_err());
+    body["business_mask"] = serde_json::json!(RTU);
+    assert!(serde_json::from_value::<Confirm>(body).is_ok());
 }
 
 #[tokio::test]
@@ -912,18 +1041,77 @@ async fn empty_selection_and_unacknowledged_scope_never_authorize() {
         source_device_id: "retired".into(),
         snapshot_id: "snapshot-1".into(),
         include_business,
+        business_mask: if include_business { ALL_BUSINESS } else { 0 },
         include_dispatch: false,
         include_vertical: false,
     };
     assert!(prepare(&state, select(false)).await.is_err());
+    let mut empty = select(true);
+    empty.business_mask = 0;
+    assert!(prepare(&state, empty).await.is_err());
     assert_eq!(*service.result_scope.lock(), 0);
-    for invalid in [0, 2, 7, 8] {
+    for invalid in [0, 1, 2, 7, 8, 1 | RTU, 1 | ALL_BUSINESS | STARTUP] {
         *service.accepted_scope.lock() = Some(invalid);
         assert!(prepare(&state, select(true)).await.is_err());
         assert!(apply(&state, confirmation()).await.is_err());
     }
+    service.conflict.store(true, Ordering::SeqCst);
+    let detail = prepare(&state, select(true)).await.err().unwrap();
+    assert_eq!(detail, "恢复冲突：逆变器 01 缺少有功反馈点");
+    assert!(apply(&state, confirmation()).await.is_err());
     assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
     assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+// 第一版历史快照也允许按业务恢复。改变任意业务、路由策略或自启位均须重新预演。
+#[tokio::test]
+async fn business_selection_binds_confirmation_and_saved_receipt_without_extensions() {
+    let (state, service, server, _temporary) = fixture().await;
+    let target = inspect(&state).await.unwrap().key;
+    let detail = RTU | AGC | ROUTES | RELATED;
+    for business_mask in [RTU, detail ^ RELATED, detail | STARTUP, 0] {
+        preview_business(&state, detail).await;
+        let changed = Confirm {
+            business_mask,
+            ..confirmation()
+        };
+        assert!(apply(&state, changed).await.is_err());
+    }
+    assert_eq!(service.uploads.load(Ordering::SeqCst), 0);
+    assert_eq!(service.writes.load(Ordering::SeqCst), 0);
+    preview_business(&state, RTU).await;
+    assert_eq!(*service.result_scope.lock(), 1 | RTU);
+    *service.apply_reply.lock() = ApplyReply::Pending;
+    let request = Confirm {
+        business_mask: RTU,
+        ..confirmation()
+    };
+    let pending = serde_json::to_value(apply(&state, request).await.unwrap()).unwrap();
+    assert_eq!(pending["scope_mask"], 1 | RTU);
+    assert_eq!(pending["sections"]["business"]["state"], "running");
+    let query = || lookup(&state, target.clone(), confirmation().request_id);
+    *service.result_scope.lock() = 1;
+    assert!(query().await.is_err(), "旧范围回执不能确认细分恢复");
+    *service.result_scope.lock() = 1 | RTU | STARTUP;
+    assert!(query().await.is_err(), "自启范围不同不能确认");
+    *service.result_scope.lock() = 1 | RTU;
+    let applied = serde_json::to_value(query().await.unwrap()).unwrap();
+    assert_eq!(applied["scope_mask"], 1 | RTU);
+    assert_eq!(applied["sections"]["business"]["state"], "completed");
+    assert!(applied["extension"].is_null());
+    let session = Session::capture(&state.platform_auth).unwrap();
+    let receipt = state
+        .backups
+        .receipt(&session.endpoint, &session.account_id, "field");
+    let path = receipt.with_extension(format!("{}.scope", confirmation().request_id));
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["scope"]["mask"] = serde_json::json!(16384 | RTU | 1);
+    std::fs::write(path, saved.to_string()).unwrap();
+    assert!(query().await.is_err(), "本机范围损坏时不能按旧回执确认");
+    assert_eq!(service.supplements.load(Ordering::SeqCst), 0);
+    assert_eq!(service.writes.load(Ordering::SeqCst), 1);
     server.abort();
 }
 
@@ -936,6 +1124,7 @@ async fn dispatch_alone_preserves_business_and_rejects_adding_it_at_confirmation
         let request = Confirm {
             include_dispatch: true,
             include_business: add_business,
+            business_mask: if add_business { ALL_BUSINESS } else { 0 },
             ..confirmation()
         };
         let result = apply(&state, request).await;
@@ -988,6 +1177,9 @@ async fn vertical_authorization_and_scoped_progress_do_not_imply_device_completi
     assert!(checked(4, "pending").is_err());
     assert!(checked(5, "authorized").is_err());
     assert!(checked(8, "applied").is_err());
+    assert!(checked(STARTUP | 1, "applied").is_err());
+    assert!(checked(1 | ROUTES | RELATED, "applied").is_err());
+    assert!(checked(1 | ALL_BUSINESS | STARTUP, "applied").is_ok());
     assert!(checked(0, "applied").is_ok(), "仍能读取旧回执");
     let mut record = Record::new(2);
     record.pending_seen = true;
@@ -1109,6 +1301,7 @@ async fn direct_original_dispatch_confirmation_reaches_the_device_once_through_t
                 "confirmation": {
                     "request_id": id, "confirmed": true, "confirm_replacement": false,
                     "include_business": true, "include_dispatch": true,
+                    "business_mask": ALL_BUSINESS,
                     "include_vertical": false, "include_network": false
                 }
             })),
@@ -1129,7 +1322,7 @@ async fn direct_original_dispatch_confirmation_reaches_the_device_once_through_t
     let result = body.deserialize::<serde_json::Value>().unwrap();
     assert_eq!(result["request_id"], id);
     assert_eq!(result["state"], "applied");
-    assert_eq!(result["scope_mask"], 3);
+    assert_eq!(result["scope_mask"], 3 | ALL_BUSINESS);
     assert_eq!(result["sections"]["business"]["state"], "completed");
     assert_eq!(result["sections"]["dispatch"]["state"], "completed");
     assert!(result["sections"].get("vertical").is_none());
@@ -1419,7 +1612,7 @@ async fn lost_apply_ack_cannot_be_replayed_and_result_survives_reconnection() {
     assert!(files.iter().all(|f| !f.file_name().unwrap().to_string_lossy().contains("field")));
     let raw = std::fs::read_to_string(scope_path).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(saved["scope"]["mask"], 1);
+    assert_eq!(saved["scope"]["mask"], 1 | ALL_BUSINESS);
     assert_eq!(saved["scope"]["pending_seen"], false);
     for secret in ["hidden-credentials", "test-session", "snapshot-1", "permit", "sha256"] {
         assert!(!raw.contains(secret));
@@ -1453,11 +1646,14 @@ async fn lost_apply_ack_cannot_be_replayed_and_result_survives_reconnection() {
         .unwrap();
     assert_eq!(missing.state, "not_found");
     assert_eq!(restore::recall(&receipt), Some(confirmation().request_id));
-    assert_eq!(serde_json::to_value(missing).unwrap()["scope_mask"], 1);
+    assert_eq!(
+        serde_json::to_value(missing).unwrap()["scope_mask"],
+        1 | ALL_BUSINESS
+    );
     service.missing_result.store(false, Ordering::SeqCst);
     *service.result_scope.lock() = 0;
     assert!(lookup(&state, target.key.clone(), confirmation().request_id).await.is_err());
-    *service.result_scope.lock() = 1;
+    *service.result_scope.lock() = 1 | ALL_BUSINESS;
     // 首次明确受理的证据可能来自只读查询。重建上位机后不能因短暂查不到就解除锁定。
     *service.lookup_state.lock() = Some("pending");
     let pending = lookup(&state, target.key.clone(), confirmation().request_id)
@@ -1471,7 +1667,7 @@ async fn lost_apply_ack_cannot_be_replayed_and_result_survives_reconnection() {
         .unwrap();
     let missing = serde_json::to_value(missing).unwrap();
     assert_eq!(missing["state"], "not_found");
-    assert_eq!(missing["scope_mask"], 1);
+    assert_eq!(missing["scope_mask"], 1 | ALL_BUSINESS);
     assert_eq!(missing["pending_seen"], true);
     service.missing_result.store(false, Ordering::SeqCst);
     *service.lookup_state.lock() = None;
@@ -1739,6 +1935,9 @@ fn first_scope_receipt_creates_its_directory_and_cannot_replay_a_plan() {
     assert!(Report::read(&path, &id).is_none());
     let pending = Report::incomplete("等待 DSP 结果");
     assert!(pending.save(&path, "../invalid").is_err());
+    let invalid = Report::incomplete("无效范围").with_scope(progress::Record::new(1 | STARTUP));
+    assert!(invalid.save(&path, &id).is_err());
+    assert!(Report::read(&path, &id).is_none());
     pending.save(&path, &id).unwrap();
     assert_eq!(restore::recall(&path), None);
     let report = serde_json::to_value(Report::read(&path, &id).unwrap()).unwrap();

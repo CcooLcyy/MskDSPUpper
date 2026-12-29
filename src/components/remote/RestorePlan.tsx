@@ -47,8 +47,9 @@ function Differences({ detail }: { detail: Preview }) {
     vertical: detail.vertical_changes,
   };
   return <section aria-label="预演差异" className="restore-differences">
-    {selectedSections(scopeMask(detail)).map(({ key, label }) => <div key={key}>
+    {selectedSections(scopeMask(detail)).map(({ key, label, summary }) => <div key={key}>
       <Typography.Text strong>{label} · 预演差异</Typography.Text>
+      {summary && <div>{summary}</div>}
       {changes[key].length > 0
         ? <ul>{changes[key].map((change, index) => <li key={index}>{change}</li>)}</ul>
         : <div>未发现配置差异。</div>}
@@ -83,7 +84,8 @@ export default function RestorePlan({
     </div>
     {!applying && <RestoreChoices source={row} target={target} disabled={disabled} scope={scope} onChange={onScope} />}
     <div tabIndex={-1} ref={summary} className="restore-summary">
-      {error && <Alert showIcon type="error" title={error} />}
+      {error && <Alert showIcon type="error" title={error} description={error.startsWith('恢复冲突：')
+        ? '请核对所选业务和保留配置的引用关系，调整范围或更换备份版本后重新预演。' : undefined} />}
       {applying && detail ? <RestoreProgress key={detail.request_id} target={target.key}
         requestId={detail.request_id} mask={mask} /> : <>
         {detail && <Differences detail={detail} />}
@@ -91,7 +93,10 @@ export default function RestorePlan({
           {scope.include_business || scope.include_dispatch
             ? <div>确认后将重启 DSP 应用，采集、调节和远程连接将短时中断。请先确认现场允许停运。</div>
             : <div>仅恢复纵密装置配置，不会重启 DSP 应用。</div>}
-          {scope.include_business && <div>恢复后部分链路和控制组可能自动运行，请核对业务配置和现场执行条件。</div>}
+          {scope.include_business && <>
+            <div>将按备份覆盖所选业务。所选范围内，备份中没有的配置会从目标机删除。</div>
+            <div>未选模块的通信也会受重启影响。恢复后部分链路和控制组可能自动运行，请核对现场执行条件。</div>
+          </>}
           {scope.include_dispatch && <div>专网重拨可能中断调度通信。目标重新获取 PPP 地址后，请核实路由和通信。</div>}
           {scope.include_vertical && <div>请先确认纵密维护通路和两个角色可用，并退出纵密工作台。装置可能部分写入，表变更后需在维护窗口人工重启纵密装置。</div>}
           {!detail && (scope.include_dispatch || scope.include_vertical) && <div>预演时将核对维护权限，并按需同步目标当前备份。</div>}

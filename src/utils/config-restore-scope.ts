@@ -22,11 +22,61 @@ export interface RestoreScope {
   include_business: boolean;
   include_dispatch: boolean;
   include_vertical: boolean;
+  /** 业务子项和选项沿用传输位，低三位始终为零。 */
+  business_mask: number;
 }
 
-export const defaultScope: RestoreScope = { include_business: false, include_dispatch: false, include_vertical: false };
+export const defaultScope: RestoreScope = {
+  include_business: false, include_dispatch: false, include_vertical: false, business_mask: 0,
+};
 
-/** 界面只用这三项解释恢复范围。旧回执没有范围，不根据名称或当前选择推测。 */
+export const routesBit = 2048;
+export const startupBit = 4096;
+export const relatedRoutesBit = 8192;
+export const businessItems = [
+  { bit: 8, label: 'IEC104' },
+  { bit: 16, label: 'Modbus RTU' },
+  { bit: 32, label: 'Modbus TCP' },
+  { bit: 64, label: 'DLT645' },
+  { bit: 128, label: 'AGC' },
+  { bit: 256, label: 'AVC' },
+  { bit: 512, label: '数值计算' },
+  { bit: 1024, label: '控制编排' },
+  { bit: routesBit, label: '数据路由' },
+] as const;
+type BusinessBit = typeof businessItems[number]['bit'] | typeof startupBit | typeof relatedRoutesBit;
+const allBusiness = businessItems.reduce<number>((mask, item) => mask | item.bit, 0);
+const businessBits = allBusiness | startupBit | relatedRoutesBit;
+const sectionBits = 7;
+
+export function canFilterRoutes(mask: number) {
+  return Boolean(mask & routesBit) && Boolean(mask & (allBusiness ^ routesBit));
+}
+
+function validBusiness(mask: number) {
+  return Number.isInteger(mask) && mask > 0 && mask <= businessBits && (mask & ~businessBits) === 0
+    && Boolean(mask & allBusiness) && (!(mask & relatedRoutesBit) || canFilterRoutes(mask));
+}
+
+export function setAllBusiness(scope: RestoreScope, checked: boolean): RestoreScope {
+  return { ...scope, include_business: checked, business_mask: checked ? allBusiness : 0 };
+}
+
+/** 切换单选路由、部分业务和全部业务时采用各自默认范围，同为部分选择时保留手工指定的范围。 */
+export function setBusinessItem(scope: RestoreScope, bit: BusinessBit, checked: boolean): RestoreScope {
+  const before = scope.business_mask;
+  let mask = checked ? before | bit : before & ~bit;
+  if (!(mask & allBusiness)) return setAllBusiness(scope, false);
+  if (!canFilterRoutes(mask)) {
+    mask &= ~relatedRoutesBit;
+  } else if (bit & allBusiness) {
+    if ((mask & allBusiness) === allBusiness) mask &= ~relatedRoutesBit;
+    else if (!canFilterRoutes(before) || (before & allBusiness) === allBusiness) mask |= relatedRoutesBit;
+  }
+  return { ...scope, include_business: true, business_mask: mask };
+}
+
+/** 三类结果独立回读，业务分项共用同一份 DSP 回执。 */
 export const restoreSections = [
   { key: 'business', field: 'include_business', bit: 1, label: 'DSP 业务配置' },
   { key: 'dispatch', field: 'include_dispatch', bit: 2, label: '调度专网' },
@@ -36,12 +86,25 @@ export const restoreSections = [
 export type SectionKey = typeof restoreSections[number]['key'];
 
 export function scopeMask(scope: RestoreScope) {
-  return restoreSections.reduce<number>((mask, item) => scope[item.field] ? mask | item.bit : mask, 0);
+  if (scope.include_business ? !validBusiness(scope.business_mask) : scope.business_mask !== 0) return 0;
+  return restoreSections.reduce<number>((mask, item) => scope[item.field] ? mask | item.bit : mask, scope.business_mask);
+}
+
+function businessSummary(mask: number) {
+  if (!(mask & allBusiness)) return '旧版回执未记录业务明细。';
+  const names = businessItems.filter(item => mask & item.bit).map(item => item.label).join('、');
+  const routes = mask & routesBit ? (mask & relatedRoutesBit ? '（仅相关路由）' : '（全部路由）') : '';
+  return names + routes + (mask & startupBit ? ' · 同步所选模块自启配置' : ' · 保留目标模块自启配置');
 }
 
 export function selectedSections(mask = 0) {
-  if (!Number.isInteger(mask) || mask < 1 || mask > 7) return [];
-  return restoreSections.filter(section => (mask & section.bit) !== 0);
+  if (!Number.isInteger(mask) || mask < 1 || mask > (businessBits | sectionBits)) return [];
+  // 仅查询历史结果时接受旧的三位范围。新预演必须与当前选择完全一致。
+  if (mask > sectionBits && (!(mask & 1) || !validBusiness(mask & ~sectionBits))) return [];
+  return restoreSections.filter(section => (mask & section.bit) !== 0).map(section => ({
+    ...section,
+    summary: section.key === 'business' ? businessSummary(mask) : undefined,
+  }));
 }
 
 function addressText(state: string) {
@@ -142,7 +205,7 @@ export function scopeLimits(source: CaptureStatus, target: CaptureStatus) {
 
 export function availableScope(source: CaptureStatus, target: CaptureStatus): RestoreScope {
   const limits = scopeLimits(source, target);
-  return { include_business: true, include_dispatch: !limits.dispatch, include_vertical: !limits.vertical };
+  return { ...setAllBusiness(defaultScope, true), include_dispatch: !limits.dispatch, include_vertical: !limits.vertical };
 }
 
 export function canPreview(scope: RestoreScope, source: CaptureStatus, target: CaptureStatus) {
@@ -153,5 +216,6 @@ export function canPreview(scope: RestoreScope, source: CaptureStatus, target: C
 export function previewMatches(preview: CaptureStatus & RestoreScope, source: CaptureStatus, scope: RestoreScope) {
   return scopeMask(scope) !== 0 && preview.schema_version === source.schema_version
     && preview.address_state === source.address_state && preview.device_state === source.device_state
+    && preview.business_mask === scope.business_mask
     && restoreSections.every(({ field }) => preview[field] === scope[field]);
 }
