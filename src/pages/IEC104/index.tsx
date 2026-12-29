@@ -3105,7 +3105,7 @@ const IEC104: React.FC = () => {
           const routes = routesFor(point);
           if (routeDraft && routes && isRoutablePoint(point) && (!routes.length || routeDraft.previous)) {
             return <div className="iec104-route-cell">
-              {routeDraft.previous && <Text type="secondary">原来源　{routeDraft.previous.src.module_name} / {routeDraft.previous.src.conn_name} / {routeDraft.previous.src.tag}</Text>}
+              {routeDraft.previous && <Text type="secondary">原来源 {routeDraft.previous.src.module_name} / {routeDraft.previous.src.conn_name} / {routeDraft.previous.src.tag}</Text>}
               <RouteSourcePicker key={point.tag} label={point.tag + '，IOA ' + point.ioa + '，'}
                 target={routeOwner} value={routeDraft.sources.get(point.tag)} disabled={!routeWritable}
                 realtime={realtimeEnabled && !routeSubmitting} unassigned={unassignedRoutes}

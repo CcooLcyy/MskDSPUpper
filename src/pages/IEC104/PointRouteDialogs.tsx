@@ -96,15 +96,15 @@ export function RouteReview({ target, generation, changes, protectedCount, hidde
     {router && busy && <RouteWriteGuard />}
     <div className="iec104-route-detail">
       {!same || error ? <Alert type="error" showIcon title={error || '目标设备已变化，请返回重新核对'} />
-        : <Text strong>{deviceName || '正在核对设备…'}　/　{target.connName}（ID {target.connId}）</Text>}
+        : <Text strong>{deviceName || '正在核对设备…'} / {target.connName}（ID {target.connId}）</Text>}
       <Text>已选 {changes.length + protectedCount} 个点位，其中 {hiddenCount} 个在原筛选外。保留 {protectedCount} 个点位的原配置。</Text>
       {replace && <Alert type="warning" showIcon title="先添加新来源，核对成功后再移除原来源"
         description="两步之间可能同时收到两个来源的值。若删除失败，请在数据总线核对两条路由。" />}
       {changes.slice((page - 1) * pageSize, page * pageSize).map(({ point, source, previous }) =>
         <div className="iec104-route-item" key={point.tag}>
-          <Text strong>IOA {point.ioa}　{point.tag}</Text>
-          {previous && <Text type="secondary">原来源　{sourceLabel(previous.src)}</Text>}
-          <Text>{previous ? '新来源' : '来源'}　{sourceLabel(source)}</Text>
+          <Text strong>IOA {point.ioa} {point.tag}</Text>
+          {previous && <Text type="secondary">原来源 {sourceLabel(previous.src)}</Text>}
+          <Text>{previous ? '新来源' : '来源'} {sourceLabel(source)}</Text>
         </div>)}
       <Pagination current={page} pageSize={pageSize} total={changes.length} onChange={setPage}
         size="small" hideOnSinglePage showSizeChanger={false} />
