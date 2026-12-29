@@ -47,6 +47,83 @@
   color: var(--dsp-text);
 }
 
+.iec104-route-hint {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  font: var(--dsp-caption);
+}
+
+.iec104-route-link.ant-btn {
+  display: inline-flex;
+  max-width: 100%;
+  padding-inline: 0;
+  justify-content: flex-start;
+  vertical-align: middle;
+}
+
+.iec104-route-link > span {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.iec104-route-cell,
+.iec104-route-detail,
+.iec104-route-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.iec104-route-detail {
+  gap: 12px;
+  padding: 4px 6px 4px 0;
+}
+
+.iec104-route-item {
+  padding-top: 8px;
+  border-top: 1px solid var(--dsp-divider);
+}
+
+.iec104-route-value {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.iec104-route-comparison,
+.iec104-route-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.iec104-route-meta {
+  justify-content: flex-end;
+}
+
+.iec104-route-meta,
+.iec104-route-value > .ant-typography-secondary,
+.iec104-route-cell > .ant-typography-secondary {
+  font: var(--dsp-caption);
+}
+
+.iec104-route-meta .ant-tag {
+  margin-inline-end: 0;
+}
+
+.iec104-route-detail .ant-pagination {
+  flex-wrap: wrap;
+}
+
 .iec104-current-connection-name,
 .iec104-point-heading,
 .iec104-point-search,

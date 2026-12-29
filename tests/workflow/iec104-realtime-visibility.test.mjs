@@ -7,15 +7,22 @@ import vm from 'node:vm';
 const page = readFileSync(new URL('../../src/pages/IEC104/index.tsx', import.meta.url), 'utf8');
 const realtime = readFileSync(new URL('../../src/components/protocol/protocol-realtime.tsx', import.meta.url), 'utf8');
 
-// 验证配置、SOE、日志视图不会把连接交给实时轮询，运行视图仍保留原查询方向。
-test('IEC104 仅运行视图启用可见点实时查询', () => {
+// 从站在配置点表时也可核对上送预览。主站、SOE、日志和离线仍保持原边界。
+test('IEC104 可见窗口只在运行视图或从站配置预览时查询实时值', () => {
   const selection = page.match(/const realtimeConnId = ([\s\S]*?);/);
   assert.ok(selection, '页面必须按可见视图选择实时连接');
   for (const currentView of ['config', 'soe', 'logs']) {
     for (const pointTableView of ['config', 'runtime']) {
       for (const selectedLink of [{ conn_id: 7 }, null]) {
-        const connId = vm.runInNewContext(selection[1], { currentView, pointTableView, selectedLink });
-        assert.equal(connId, currentView === 'config' && pointTableView === 'runtime' && selectedLink ? 7 : null);
+        for (const selectedSlaveStation of [true, false]) {
+          for (const realtimeEnabled of [true, false]) {
+            const connId = vm.runInNewContext(selection[1], {
+              currentView, pointTableView, selectedLink, selectedSlaveStation, realtimeEnabled,
+            });
+            assert.equal(connId, currentView === 'config' && realtimeEnabled && selectedLink
+              && (pointTableView === 'runtime' || selectedSlaveStation) ? 7 : null);
+          }
+        }
       }
     }
   }
@@ -24,17 +31,22 @@ test('IEC104 仅运行视图启用可见点实时查询', () => {
 
 // 整行使用模拟快照时无需真实值；固定上报点的时间和品质仍取真实数据。
 test('模拟点不查询被覆盖的实时值，固定上报和普通点继续查询', () => {
-  const condition = page.match(/render: \(value: string, record: Iec104Point\) => (pointTableView === 'runtime'[^?]+)\?/);
+  const condition = page.match(/render: \(value: string, record: Iec104Point\) => (realtimeConnId !== null[^?]+)\?/);
   assert.ok(condition);
   const observe = (simulated, slave, fixed, view = 'runtime') => vm.runInNewContext(condition[1], {
-    value: '点', record: { fixed_value_enabled: fixed }, selectedSlaveStation: slave, pointTableView: view,
+    value: '点', record: { fixed_value_enabled: fixed }, selectedSlaveStation: slave,
+    realtimeConnId: view === 'runtime' || slave ? 7 : null,
     simulationUpdatesByTag: new Map(simulated ? [['点', {}]] : []),
   });
   assert.equal(observe(true, false, false), false);
   assert.equal(observe(true, true, false), false);
   assert.equal(observe(true, true, true), true);
   assert.equal(observe(false, false, false), true);
-  assert.equal(observe(false, true, true, 'config'), false);
+  assert.equal(observe(false, false, false, 'config'), false);
+  assert.equal(observe(false, true, true, 'config'), true);
+  assert.equal(observe(true, true, false, 'config'), false);
+  assert.equal(observe(true, true, true, 'config'), true);
+  assert.equal(observe(false, true, false, 'config'), true);
 });
 
 // 验证关闭实时查询时反复渲染返回相同的空映射，防止无关输入使列缓存失效。

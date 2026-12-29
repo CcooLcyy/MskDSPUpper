@@ -1,0 +1,47 @@
+.iec104-source-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+}
+
+.iec104-source-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  gap: 8px;
+}
+
+.iec104-source-fields > div {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.iec104-source-fields .dsp-window-select > .ant-btn:first-child {
+  min-height: 32px;
+  height: auto;
+  text-align: start;
+}
+
+.iec104-source-fields .dsp-window-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.iec104-source-reading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.iec104-source-reading .ant-typography-secondary,
+.iec104-source-fields .ant-typography-secondary {
+  font: var(--dsp-caption);
+}
