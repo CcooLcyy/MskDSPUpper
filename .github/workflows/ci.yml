@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       parallel_rust_profile:
-        description: 对照测试和 EXE 的 Rust 编译耗时（非默认值仅限 main，需勾选并行打包并选择 normal，不发布）
+        description: 仅用于 main 并行打包试跑（normal 模式，default 对照原生 Release，不发布）
         type: choice
         default: default
         options:
@@ -65,10 +65,14 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: 校验发布来源
+        id: source
         if: github.event_name != 'pull_request'
         run: |
-          python -B scripts/gitlab/release_policy.py
+          $releaseJson = python -B scripts/gitlab/release_policy.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $channel = ($releaseJson | ConvertFrom-Json).channel
+          if ($channel -notin @('ci', 'stable')) { throw '未知的发布通道' }
+          "channel=$channel" >> $env:GITHUB_OUTPUT
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             python -B scripts/gitlab/verify_stable_source.py --repository origin --tag $env:GITHUB_REF_NAME --sha $env:GITHUB_SHA
           }
@@ -96,7 +100,7 @@ jobs:
           workspaces: src-tauri -> target
           cache-targets: 'true'
           cache-bin: 'false'
-          save-if: ${{ !inputs.parallel_rust_profile || inputs.parallel_rust_profile == 'default' }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.parallel_package && inputs.rust_test_mode == 'normal' && inputs.parallel_rust_profile == 'default') }}
 
       - name: 记录 Rust 缓存命中
         run: Write-Host "Rust 缓存命中=${{ steps.rust-cache.outputs.cache-hit }}"
@@ -106,16 +110,13 @@ jobs:
 
       - name: 运行完整 Rust 测试
         env:
+          RUST_BUILD_CHANNEL: ${{ github.event_name == 'pull_request' && 'ci' || steps.source.outputs.channel }}
           RUST_TEST_MODE: ${{ inputs.rust_test_mode }}
           PARALLEL_PACKAGE: ${{ inputs.parallel_package }}
           PARALLEL_RUST_PROFILE: ${{ inputs.parallel_rust_profile || 'default' }}
         run: |
-          $profileArgs = @(./scripts/workflow/parallel-rust-args.ps1)
-          if ($env:RUST_TEST_MODE -eq 'opt-level-1') {
-            $profileArgs = @('--config', 'profile.release.package.mskdsp-upper.opt-level=1')
-          }
-          Write-Host "Rust 测试模式：$($env:RUST_TEST_MODE)"
-          Write-Host "Rust 编译对照：$env:PARALLEL_RUST_PROFILE"
+          $profileArgs = @(./scripts/workflow/rust-profile-args.ps1 -Channel $env:RUST_BUILD_CHANNEL)
+          Write-Host "Rust 测试编译：$($env:RUST_BUILD_CHANNEL)，$($profileArgs[1] ?? '原生 Release')"
           cargo test --release --locked --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET --timings @profileArgs
 
       - name: 保存 Rust 验证编译计时

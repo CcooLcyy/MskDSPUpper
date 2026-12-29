@@ -32,6 +32,10 @@ if (-not $Prebuild) {
 
 $releaseJson = Invoke-Checked 'python' @('-B', 'scripts/gitlab/release_policy.py')
 $release = $releaseJson | ConvertFrom-Json
+if (-not $BundlePrebuilt) {
+    $profileArgs = @(./scripts/workflow/rust-profile-args.ps1 -Channel $release.channel)
+    Write-Host "EXE 编译：$($release.channel)，$($profileArgs[1] ?? '原生 Release')"
+}
 $target = 'x86_64-pc-windows-msvc'
 $backupDir = 'package/.manifest-backup'
 $prebuiltDir = 'package/prebuilt'
@@ -158,8 +162,6 @@ try {
             Remove-Item -LiteralPath $appExe
         }
         $buildLog = 'package/logs/tauri-release-prebuild.log'
-        $profileArgs = @(./scripts/workflow/parallel-rust-args.ps1)
-        Write-Host "EXE 编译对照：$env:PARALLEL_RUST_PROFILE"
         $prebuildArgs = @('node_modules/@tauri-apps/cli/tauri.js', 'build', '--no-bundle', '--target', $target, '--ci', '--config', $release.config, '--', '--timings')
         Invoke-Checked 'node' ($prebuildArgs + $profileArgs) 2>&1 |
             Tee-Object -FilePath $buildLog
@@ -204,11 +206,12 @@ process.exit(result.status ?? 1);
 '@
     $buildLog = 'package/logs/tauri-release-build.log'
     $tauriCli = 'node_modules/@tauri-apps/cli/tauri.js'
-    $tauriArguments = @('build', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config, '--', '--timings')
     if ($BundlePrebuilt) {
         $tauriCli = Join-Path $env:RUNNER_TEMP 'upper-signing-cli/node_modules/@tauri-apps/cli/tauri.js'
         $buildLog = 'package/logs/tauri-release-bundle.log'
         $tauriArguments = @('bundle', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config)
+    } else {
+        $tauriArguments = @('build', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config, '--', '--timings') + $profileArgs
     }
     $sshDefaultResource = 'dsp-ssh-default'
     $temporarySshDefault = Join-Path (Resolve-Path -LiteralPath 'package').Path ('.ssh-default-' + [guid]::NewGuid())

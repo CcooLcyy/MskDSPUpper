@@ -10,11 +10,21 @@ GitHub Actions 使用 `ci.yml` 验证和签名打包，再将冻结产物发布�
 - `release/X.Y` 只保留 Actions 产物。正式标签从已迁移工作流的 main 或匹配版本维护分支创建。手动重跑可使用 `gh workflow run ci.yml --ref <分支或标签>`。重跑历史正式标签会发布该版本，仅在需要回退时使用。
 - 旧的 R2 发布和回填工作流已退役。上位机通过平台 gRPC 查询和下载更新。
 
-## 对比 Rust 测试与 EXE 编译耗时
+## Rust 编译策略
+
+| 来源 | Rust 测试和 EXE 的编译参数 |
+| --- | --- |
+| PR | 仅验证，应用包使用 `opt-level=0` |
+| `main` 推送、常规手动运行、受保护的 `release/X.Y` | 测试和 EXE 均使用 `opt-level=0`，包括主干预编译和串行打包 |
+| 正式标签的推送或手动运行 | 测试和 EXE 均沿用原生 Release 优化，拒绝降低优化等级的试跑参数 |
+
+工作流从发布来源校验结果取得通道。仅对 `mskdsp-upper` 传入本次 Cargo 命令的包级配置，不改动依赖或源码清单。CI 版适合功能验证，评估运行性能请用原生 Release 对照包。签名作业直接封装本次预编译产物时不再运行 Rust 编译。
+
+### 手动对照
 
 在同一条 `main` 提交上手动运行 `ci.yml`，选择 `rust_test_mode=normal` 并勾选 `parallel_package`。每次只改变 `parallel_rust_profile`，选择 `default` 作基准，另两组为 `opt-level-1` 和 `opt-level-0`。三组均保留完整测试、签名打包和独立验签，产物仅保存在 Actions。未勾选 `parallel_package` 的常规主干手动运行可能发布到平台。
 
-对照组只在完整 Rust 测试和 EXE 预编译时覆盖 `mskdsp-upper` 自身的 Release 优化等级，依赖保持原配置。对比两个作业分别上传的 Cargo 计时报告、缓存命中、测试结果、EXE 和安装包字节数。两项编译并行执行，比较总耗时应取运行开始到独立验签完成的时间。原有 `rust_test_mode=baseline` 和 `opt-level-1` 仍只用于验证。
+勾选并行打包时，`default` 保留原生 Release 优化，`opt-level-0` 对应日常 CI 参数。对比两个作业分别上传的 Cargo 计时报告、缓存命中、测试结果、EXE 和安装包字节数。两项编译并行执行，比较总耗时应取运行开始到独立验签完成的时间。原有 `rust_test_mode=baseline` 和 `opt-level-1` 仍只用于验证。
 
 ## GitHub 仓库配置
 

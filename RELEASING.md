@@ -9,6 +9,8 @@ GitHub Actions 负责验证、签名打包和发布，MskDSPPlatform 提供 CI�
 | 受保护的 `release/X.Y` | 完整验证、NSIS 签名打包、保留 Actions 产物 |
 | 受保护的 `vX.Y.Z` | 对该标签提交完整验证并签名打包，发布平台 `stable` |
 
+日常 CI 和 PR 使用 Release 配置，仅对上位机自身的 Rust 代码设置 `opt-level=0`。Stable 的测试和 EXE 均使用原生 Release 优化。第三方依赖的优化等级保持不变。评估实际运行性能时使用原生 Release 构建。
+
 ## 来源与冻结
 
 - `release/X.Y` 必须与源码基础版本的主、次版本匹配；不接受 `release/X.Y.Z` 或前导零。

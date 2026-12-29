@@ -134,7 +134,7 @@ test('两个并行验证作业覆盖原有测试、前端类型和完整 Rust �
   assert.match(checks, /python -B -m unittest discover -s tests\/gitlab\b/);
 });
 
-test('完整 Rust 测试和正式 EXE 预编译使用相同的手动对照参数，签名和发布不接收编译参数', () => {
+test('完整 Rust 测试和 EXE 预编译接收相同对照输入，签名和发布不接受手动覆盖', () => {
   const verify = steps(job('verify')).find((step) => step.includes('cargo test --release'));
   const prebuild = steps(job('prebuild')).find((step) => step.includes('build-platform-package.ps1 -Prebuild'));
   for (const step of [verify, prebuild]) {
@@ -150,23 +150,41 @@ test('完整 Rust 测试和正式 EXE 预编译使用相同的手动对照参数
       assert.ok(env.includes(binding), '缺少输入映射 ' + binding);
     }
   }
-  const loadArgs = '$profileArgs = @(./scripts/workflow/parallel-rust-args.ps1)';
-  assertOrder(verify, loadArgs, 'cargo test --release');
-  const prebuildBlock = packager.match(/^    if \(\$Prebuild\) \{([\s\S]*?)^    \}/m)?.[1];
-  assert.ok(prebuildBlock, '缺少独立预编译分支');
-  assertOrder(prebuildBlock, loadArgs, "Invoke-Checked 'node' ($prebuildArgs + $profileArgs)");
-  assert.match(prebuildBlock, /\$prebuildArgs = @\(.*'--no-bundle'.*'--', '--timings'\)/);
-  assert.doesNotMatch(packager.replace(prebuildBlock, ''), /parallel-rust-args\.ps1|\$profileArgs\b/);
   for (const name of ['checks', 'package', 'verify_parallel_package', 'publish']) {
-    assert.doesNotMatch(job(name), /^\s+(?:RUST_TEST_MODE|PARALLEL_PACKAGE|PARALLEL_RUST_PROFILE):|parallel-rust-args\.ps1/m);
+    assert.doesNotMatch(job(name), /^\s+(?:RUST_BUILD_CHANNEL|RUST_TEST_MODE|PARALLEL_PACKAGE|PARALLEL_RUST_PROFILE):|rust-profile-args\.ps1/m);
   }
 });
 
-test('原有单独验证模式仍只在 opt-level-1 时调整应用包的 Release 优化等级', () => {
-  const verify = job('verify');
-  assertOrder(verify, 'parallel-rust-args.ps1', "if ($env:RUST_TEST_MODE -eq 'opt-level-1')");
-  assert.match(verify, /if \(\$env:RUST_TEST_MODE -eq 'opt-level-1'\) \{\s*\$profileArgs = @\('--config', 'profile\.release\.package\.mskdsp-upper\.opt-level=1'\)\s*\}/);
-  assertOrder(verify, 'profile.release.package.mskdsp-upper.opt-level=1', 'cargo test --release');
+test('Rust 测试仅对 PR 直接使用 ci，分支和正式标签使用来源检查输出的渠道', () => {
+  const verify = steps(job('verify')).find((step) => step.includes('cargo test --release'));
+  assert.ok(verify, '缺少完整 Rust 测试步骤');
+  assert.ok(verify.includes("RUST_BUILD_CHANNEL: ${{ github.event_name == 'pull_request' && 'ci' || steps.source.outputs.channel }}"));
+  const loadArgs = '$profileArgs = @(./scripts/workflow/rust-profile-args.ps1 -Channel $env:RUST_BUILD_CHANNEL)';
+  assertOrder(verify, loadArgs, 'cargo test --release');
+  // 统一由参数脚本选择优化等级，防止工作流或打包脚本对正式版再施加全局覆盖。
+  for (const source of [workflow, packager]) {
+    assert.doesNotMatch(source, /CARGO_PROFILE_RELEASE_OPT_LEVEL|profile\.release\.(?:package\.mskdsp-upper\.)?opt-level/);
+  }
+});
+
+test('预编译和完整 Tauri 构建按发布渠道选择 Cargo 参数，已编译 EXE 只签名打包', () => {
+  const loadArgs = '$profileArgs = @(./scripts/workflow/rust-profile-args.ps1 -Channel $release.channel)';
+  const selection = packager.match(/^if \(-not \$BundlePrebuilt\) \{([\s\S]*?)^\}/m)?.[1];
+  assert.ok(selection?.includes(loadArgs), '仅在需要编译时按已验证渠道生成参数');
+  assert.doesNotMatch(packager.replace(selection, ''), /rust-profile-args\.ps1/);
+  assertOrder(packager, 'scripts/gitlab/release_policy.py', loadArgs);
+  assertOrder(packager, '$release = $releaseJson | ConvertFrom-Json', loadArgs);
+  const prebuild = packager.match(/^    if \(\$Prebuild\) \{([\s\S]*?)^    \}/m)?.[1];
+  assert.ok(prebuild, '缺少独立预编译分支');
+  assertOrder(packager, loadArgs, prebuild);
+  assert.match(prebuild, /\$prebuildArgs = @\(.*'--no-bundle'.*'--', '--timings'\)/);
+  assertOrder(prebuild, "'--timings'", "Invoke-Checked 'node' ($prebuildArgs + $profileArgs)");
+  const branches = packager.match(/^    if \(\$BundlePrebuilt\) \{\s*(\$tauriCli = [\s\S]*?)^    \} else \{([\s\S]*?)^    \}/m);
+  assert.ok(branches, '签名打包必须区分复用 EXE 和完整构建');
+  const [, bundle, build] = branches;
+  assert.match(bundle, /\$tauriArguments = @\('bundle', .*'--config', \$release\.config\)/);
+  assert.doesNotMatch(bundle, /\$profileArgs|--timings/);
+  assert.match(build, /\$tauriArguments = @\('build', .*'--', '--timings'\) \+ \$profileArgs/);
 });
 
 test('验证与打包都检出设备协议，发布作业无需协议子模块', () => {
@@ -261,10 +279,19 @@ test('平台发布按通道串行，新提交不能取消正在发布的作业',
   }
 });
 
-test('正式版在构建前检查远端标签及来源历史', () => {
+test('正式版在构建前检查远端标签和来源历史，验证作业输出已校验的渠道', () => {
   const verify = job('verify');
-  assertOrder(verify, 'release_policy.py', 'verify_stable_source.py');
-  assert.match(verify, /verify_stable_source\.py --repository origin --tag \$env:GITHUB_REF_NAME --sha \$env:GITHUB_SHA/);
+  const source = steps(verify).find((step) => /^        id: source$/m.test(step));
+  assert.ok(source, '缺少发布来源步骤');
+  assert.match(source, /^        if: github\.event_name != 'pull_request'$/m);
+  assertOrder(source, 'release_policy.py', 'verify_stable_source.py');
+  assert.match(source, /if \(\$env:GITHUB_REF_TYPE -eq 'tag'\) \{/);
+  assert.match(source, /verify_stable_source\.py --repository origin --tag \$env:GITHUB_REF_NAME --sha \$env:GITHUB_SHA/);
+  const channel = '$channel = ($releaseJson | ConvertFrom-Json).channel';
+  assertOrder(source, '$releaseJson = python -B scripts/gitlab/release_policy.py', channel);
+  assertOrder(source, channel, '"channel=$channel" >> $env:GITHUB_OUTPUT');
+  assert.match(source, /if \(\$channel -notin @\('ci', 'stable'\)\) \{ throw /);
+  assertOrder(verify, 'verify_stable_source.py', 'cargo test --release');
 });
 
 test('验证和打包报告 Rust 缓存命中并允许在线解析', () => {
@@ -278,11 +305,13 @@ test('验证和打包报告 Rust 缓存命中并允许在线解析', () => {
     assert.ok(block.includes('steps.' + id + '.outputs.cache-hit'), '需要报告 Rust 缓存命中状态');
   }
   const verifyCache = stepUsing(job('verify'), 'Swatinem/rust-cache');
-  assert.ok(verifyCache.includes("save-if: ${{ !inputs.parallel_rust_profile || inputs.parallel_rust_profile == 'default' }}"));
+  assert.ok(verifyCache.includes("save-if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.parallel_package && inputs.rust_test_mode == 'normal' && inputs.parallel_rust_profile == 'default') }}"));
   const prebuildCache = stepUsing(job('prebuild'), 'Swatinem/rust-cache');
   assert.ok(prebuildCache.includes('shared-key: upper-${{ env.RUST_TARGET }}-package'));
   assert.match(prebuildCache, /^          save-if: \$\{\{ github\.event_name == 'push' \}\}$/m);
-  assert.match(stepUsing(job('package'), 'Swatinem/rust-cache'), /^        if: needs\.prebuild\.result != 'success'$/m);
+  const packageCache = stepUsing(job('package'), 'Swatinem/rust-cache');
+  assert.match(packageCache, /^        if: needs\.prebuild\.result != 'success'$/m);
+  assert.match(packageCache, /^          save-if: 'false'$/m);
 });
 
 test('验证和打包分别上传 Cargo 编译计时，报告缺失时保留原作业结果', () => {
