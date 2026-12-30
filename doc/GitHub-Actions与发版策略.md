@@ -26,6 +26,14 @@ GitHub Actions 使用 `ci.yml` 验证和签名打包，再将冻结产物发布�
 
 勾选并行打包时，`default` 保留原生 Release 优化，`opt-level-0` 对应日常 CI 参数。对比两个作业分别上传的 Cargo 计时报告、缓存命中、测试结果、EXE 和安装包字节数。两项编译并行执行，比较总耗时应取运行开始到独立验签完成的时间。原有 `rust_test_mode=baseline` 和 `opt-level-1` 仍只用于验证。
 
+## NSIS 压缩对照
+
+手动运行 `main` 的 `ci.yml`，选择 `rust_test_mode=normal`、`parallel_rust_profile=opt-level-0`，同时勾选 `parallel_package` 和 `compare_nsis`。工作流保留所有检查，禁止发布。常规 CI 和正式版继续使用原有压缩配置。
+
+签名作业先构建常规包预热，再在同一台机器上依次使用 LZMA、ZLIB、ZLIB、LZMA。每次重新复制本次预编译的 EXE 并核对 SHA256。查看日志中的 `bundle_ms` 和 `bytes`，分别比较含签名的 Tauri 打包耗时和安装包大小。对照包独立保存一天，逐个核验大小、SHA256 和更新签名。
+
+四次打包都在一次实验内执行，实验总时长不能代表切换算法后的日常 CI 耗时。估算发布耗时时，还要考虑包体变化对上传和回读的影响。
+
 ## GitHub 仓库配置
 
 1. 为 `main`、`release/*` 和正式 `v*` 标签配置规则集，限制受信任的写入者。维护分支与标签需要受保护引用。

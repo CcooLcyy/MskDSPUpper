@@ -8,6 +8,7 @@ const read = (file) => fs.readFileSync(path.join(repoRoot, file), 'utf8').replac
 const exists = (file) => fs.existsSync(path.join(repoRoot, file));
 const workflow = read('.github/workflows/ci.yml');
 const packager = read('scripts/workflow/build-platform-package.ps1');
+const nsisSamples = ['01-lzma', '02-zlib', '03-zlib', '04-lzma'];
 
 function job(name) {
   const lines = workflow.split('\n');
@@ -59,7 +60,18 @@ test('主干、维护分支、正式标签和 PR 使用统一验证入口', () =
     assert.deepEqual([...input.matchAll(/^          - (\S+)$/gm)].map((match) => match[1]), options);
   }
   assert.match(triggers, /^      parallel_package:\n        description: .+\n        type: boolean\n        default: false$/m);
+  assert.match(triggers, /^      compare_nsis:\n        description: .+\n        type: boolean\n        default: false$/m);
   assert.doesNotMatch(triggers, /beta/);
+});
+
+test('NSIS 对照只允许手动运行 main 的 normal 并行打包和 opt-level-0', () => {
+  const [guard] = steps(job('verify'));
+  const condition = guard.match(/^        if: >-\n((?: {10,}[^\n]+\n)+)/m)?.[1];
+  assert.equal(condition?.trim().replaceAll(/\s+/g, ' '),
+    "inputs.compare_nsis && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' " +
+    "|| !inputs.parallel_package || inputs.rust_test_mode != 'normal' || inputs.parallel_rust_profile != 'opt-level-0')");
+  assert.match(guard, /^        run: throw /m);
+  assert.doesNotMatch(guard, /continue-on-error/);
 });
 
 test('签名打包依赖验证通过，并行路径还要求正式 EXE 编译成功', () => {
@@ -104,6 +116,52 @@ test('main 推送和显式试点预编译正式 EXE，并把同次尝试的产�
   assert.ok(packageJob.split('\n').includes('          BUNDLE_PREBUILT: ' + prebuilt));
   assertOrder(packageJob, 'actions/download-artifact@', 'run: ./scripts/workflow/build-platform-package.ps1 -BundlePrebuilt:');
   assert.match(packageJob, /^        run: \.\/scripts\/workflow\/build-platform-package\.ps1 -BundlePrebuilt:\(\$env:BUNDLE_PREBUILT -eq 'true'\)$/m);
+});
+
+test('NSIS 对照在常规打包后用独立进程交叉打包四次，任一次失败即停止', () => {
+  const packageJob = job('package');
+  const samples = steps(packageJob).filter((step) => step.includes('-NsisSample'));
+  assert.equal(samples.length, 1);
+  const [compare] = samples;
+  assertOrder(packageJob, 'run: ./scripts/workflow/build-platform-package.ps1 -BundlePrebuilt:', compare);
+  assert.match(compare, /^        if: inputs\.compare_nsis$/m);
+  assert.doesNotMatch(compare, /continue-on-error/);
+  const loop = [
+    "foreach ($sample in '" + nsisSamples.join("', '") + "') {",
+    'pwsh -NoProfile -NonInteractive -File ./scripts/workflow/build-platform-package.ps1 -BundlePrebuilt -NsisSample $sample',
+    'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+    '}',
+  ];
+  assert.ok(compare.replaceAll(/\s+/g, ' ').includes(loop.join(' ')), '对照顺序、打包命令或失败处理不一致');
+});
+
+test('仅在 NSIS 对照中校验复制后的 EXE，再覆盖已核验配置的压缩方式', () => {
+  assert.ok(packager.includes("[ValidateSet('" + nsisSamples.join("', '") + "')]\n    [string]$NsisSample"));
+  const guard = "if ($NsisSample -and (-not $BundlePrebuilt -or $release.channel -ne 'ci' -or " +
+    "$env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main')) { throw ";
+  assert.ok(packager.replaceAll(/\s+/g, ' ').includes(guard));
+  const copy = 'Copy-Item -LiteralPath $prebuiltExe -Destination $appExe';
+  assertOrder(packager, 'if ($configHash -cne $manifest.config_sha256)', copy);
+  const sample = packager.match(/^        if \(\$NsisSample\) \{\n([\s\S]*?)^        \}/m)?.[1];
+  assert.ok(sample, '缺少仅作用于压缩对照的配置');
+  assertOrder(packager, copy, sample);
+  const hash = '$exeHash = (Get-FileHash -LiteralPath $appExe -Algorithm SHA256).Hash';
+  const check = "if ($exeHash -cne $manifest.files['app.exe']) { throw ";
+  const compression = "$tauriConfig.bundle.windows.nsis.compression = $NsisSample.Split('-')[1]";
+  assertOrder(sample, hash, check);
+  assertOrder(sample, check, compression);
+  assert.doesNotMatch(packager.replace(sample, ''), /\.nsis\.compression\b/);
+});
+
+test('NSIS 对照只计时打包命令，分别保留日志和冻结包的大小', () => {
+  const bundle = "Invoke-Checked 'node' (@('-e', $tauriBuild, $tauriCli) + $tauriArguments)";
+  assertOrder(packager, 'if ($NsisSample) { $timer = [Diagnostics.Stopwatch]::StartNew() }', bundle);
+  assertOrder(packager, bundle, 'if ($NsisSample) { $timer.Stop() }');
+  assertOrder(packager, '$timer.Stop()', 'stage-release.mjs');
+  assert.ok(packager.includes('if ($NsisSample) { $buildLog = "package/logs/tauri-$NsisSample.log" }'));
+  assert.match(packager, /if \(\$NsisSample\) \{\s*\$sampleDir = "package\/nsis-comparison\/\$NsisSample"\s*\$freezeArgs \+= @\('--output', \$sampleDir\)\s*\}/);
+  assertOrder(packager, "Invoke-Checked 'python' $freezeArgs", '"$sampleDir/upload-metadata.json"');
+  assert.ok(packager.includes('bundle_ms=$($timer.ElapsedMilliseconds) bytes=$($frozen.size)'));
 });
 
 test('预编译签名独立安装锁定的 CLI，未预编译时仍完整安装前端依赖', () => {
@@ -225,7 +283,7 @@ test('发布仅接受常规主干或标签运行，并行打包产物须先验�
     "${{ !cancelled() && needs.package.result == 'success'",
     "&& (needs.package.outputs.prebuilt == 'true' && needs.verify_parallel_package.result == 'success'",
     "|| needs.package.outputs.prebuilt == 'false' && needs.verify_parallel_package.result == 'skipped')",
-    "&& github.event_name != 'pull_request' && !inputs.parallel_package",
+    "&& github.event_name != 'pull_request' && !inputs.parallel_package && !inputs.compare_nsis",
     "&& (github.event_name != 'workflow_dispatch' || inputs.parallel_rust_profile == 'default')",
     "&& (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}",
   );
@@ -254,11 +312,43 @@ test('并行打包独立验证安装包的 SHA256 和更新签名', () => {
   const download = stepUsing(validation, 'actions/download-artifact', 'package/platform/');
   assert.match(download, /^          name: \$\{\{ needs\.package\.outputs\.artifact_name \}\}$/m);
   assertOrder(validation, 'actions/download-artifact@', 'sudo apt-get install -y minisign');
-  assert.match(validation, /hashlib\.file_digest\(contents, "sha256"\)\.hexdigest\(\) != metadata\["sha256"\]/);
-  assert.match(validation, /signature != metadata\["signature"\]/);
-  assert.match(validation, /Path\("src-tauri\/tauri\.conf\.json"\)/);
-  assert.match(validation, /config\["plugins"\]\["updater"\]\["pubkey"\]/);
-  assert.match(validation, /subprocess\.run\(\["minisign", "-Vm", str\(installer\), "-p", str\(key\), "-x", str\(sig\)\], check=True\)/);
+  const verify = validation.match(/^          def verify\(package\):\n((?: {14,}[^\n]+\n)+)/m)?.[1];
+  assert.ok(verify, '常规包和对照包必须共用验签逻辑');
+  assert.ok(verify.includes('metadata["source_sha"] != os.environ["GITHUB_SHA"]'));
+  assert.ok(verify.includes('metadata["pipeline_id"] != os.environ["GITHUB_RUN_ID"]'));
+  assert.ok(verify.includes('installer.stat().st_size != metadata["size"]'));
+  assert.match(verify, /hashlib\.file_digest\(contents, "sha256"\)\.hexdigest\(\) != metadata\["sha256"\]/);
+  assert.match(verify, /signature != metadata\["signature"\]/);
+  assert.match(verify, /Path\("src-tauri\/tauri\.conf\.json"\)/);
+  assert.match(verify, /config\["plugins"\]\["updater"\]\["pubkey"\]/);
+  assert.match(verify, /subprocess\.run\(\["minisign", "-Vm", str\(installer\), "-p", str\(key\), "-x", str\(sig\)\], check=True\)/);
+  assert.ok(validation.includes('          COMPARE_NSIS: ${{ inputs.compare_nsis }}'));
+  const loop = '              for sample in ("' + nsisSamples.join('", "') + '"):';
+  assert.ok(validation.includes([
+    '          baseline = verify(Path("package/platform"))',
+    '          if os.environ.get("COMPARE_NSIS", "").lower() == "true":',
+    loop,
+  ].join('\n')));
+  const sampleCheck = '                  result = verify(Path("package/nsis-comparison") / sample)';
+  assertOrder(validation, loop, sampleCheck);
+  assertOrder(validation, sampleCheck, 'if any(result[k] != baseline[k] for k in ("version", "channel", "source_ref", "file_name")):');
+});
+
+test('NSIS 对照包独立传给本次运行的验签作业，不进入平台发布', () => {
+  const comparisonPath = 'package/nsis-comparison/';
+  const name = 'upper-nsis-comparison-${{ github.run_id }}-${{ github.run_attempt }}';
+  const upload = stepUsing(job('package'), 'actions/upload-artifact', comparisonPath);
+  const validation = job('verify_parallel_package');
+  const download = stepUsing(validation, 'actions/download-artifact', comparisonPath);
+  for (const transfer of [upload, download]) {
+    assert.match(transfer, /^        if: inputs\.compare_nsis$/m);
+  }
+  assert.ok(job('package').split('\n').includes('      comparison_artifact_name: ' + name));
+  assert.ok(upload.split('\n').includes('          name: ' + name));
+  assert.ok(download.includes('name: ${{ needs.package.outputs.comparison_artifact_name }}'));
+  assert.match(upload, /^          if-no-files-found: error$/m);
+  assertOrder(validation, download, 'sudo apt-get install -y minisign');
+  assert.doesNotMatch(job('publish'), /nsis-comparison/);
 });
 
 test('平台发布按通道串行，新提交不能取消正在发布的作业', () => {
@@ -270,11 +360,12 @@ test('平台发布按通道串行，新提交不能取消正在发布的作业',
   assert.match(publish, /^      queue: max$/m);
   const pilotSuffix = "${{ inputs.parallel_package && '-parallel-package' || '' }}";
   const profileSuffix = "${{ inputs.parallel_rust_profile && inputs.parallel_rust_profile != 'default' && format('-{0}', inputs.parallel_rust_profile) || '' }}";
+  const nsisSuffix = "${{ inputs.compare_nsis && '-nsis' || '' }}";
   for (const name of ['verify', 'checks', 'prebuild', 'package']) {
     const validation = job(name);
     const mode = ['verify', 'checks'].includes(name) ? "-${{ inputs.rust_test_mode || 'normal' }}" : '';
     const group = validation.match(/^      group: (.+)$/m)?.[1];
-    assert.equal(group, 'upper-' + name + '-${{ github.ref }}' + mode + pilotSuffix + profileSuffix);
+    assert.equal(group, 'upper-' + name + '-${{ github.ref }}' + mode + pilotSuffix + profileSuffix + nsisSuffix);
     assert.match(validation, /^      cancel-in-progress: true$/m);
   }
 });

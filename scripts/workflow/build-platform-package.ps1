@@ -1,6 +1,8 @@
 param(
     [switch]$Prebuild,
-    [switch]$BundlePrebuilt
+    [switch]$BundlePrebuilt,
+    [ValidateSet('01-lzma', '02-zlib', '03-zlib', '04-lzma')]
+    [string]$NsisSample
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +34,10 @@ if (-not $Prebuild) {
 
 $releaseJson = Invoke-Checked 'python' @('-B', 'scripts/gitlab/release_policy.py')
 $release = $releaseJson | ConvertFrom-Json
+if ($NsisSample -and (-not $BundlePrebuilt -or $release.channel -ne 'ci' -or
+    $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main')) {
+    throw 'NSIS 对照只允许手动打包 main 的 CI 预编译产物'
+}
 if (-not $BundlePrebuilt) {
     $profileArgs = @(./scripts/workflow/rust-profile-args.ps1 -Channel $release.channel)
     Write-Host "EXE 编译：$($release.channel)，$($profileArgs[1] ?? '原生 Release')"
@@ -184,6 +190,14 @@ try {
         }
         New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
         Copy-Item -LiteralPath $prebuiltExe -Destination $appExe
+        if ($NsisSample) {
+            $exeHash = (Get-FileHash -LiteralPath $appExe -Algorithm SHA256).Hash
+            if ($exeHash -cne $manifest.files['app.exe']) { throw 'NSIS 对照输入 EXE 校验失败' }
+            $tauriConfig.bundle.windows ??= @{}
+            $tauriConfig.bundle.windows.nsis ??= @{}
+            $tauriConfig.bundle.windows.nsis.compression = $NsisSample.Split('-')[1]
+            Write-Host "NSIS $NsisSample EXE SHA256=$exeHash"
+        }
     }
 
     # 已恢复的 Cargo 缓存可能包含其他版本的安装包，仅保留本次构建结果。
@@ -209,6 +223,7 @@ process.exit(result.status ?? 1);
     if ($BundlePrebuilt) {
         $tauriCli = Join-Path $env:RUNNER_TEMP 'upper-signing-cli/node_modules/@tauri-apps/cli/tauri.js'
         $buildLog = 'package/logs/tauri-release-bundle.log'
+        if ($NsisSample) { $buildLog = "package/logs/tauri-$NsisSample.log" }
         $tauriArguments = @('bundle', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config)
     } else {
         $tauriArguments = @('build', '--bundles', 'nsis', '--target', $target, '--ci', '--config', $release.config, '--', '--timings') + $profileArgs
@@ -222,8 +237,10 @@ process.exit(result.status ?? 1);
         $tauriConfig.bundle.resources ??= @{}
         $tauriConfig.bundle.resources[$relativeSshDefault.Replace('\', '/')] = $sshDefaultResource
         $tauriConfig | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $release.config -Encoding utf8NoBOM
+        if ($NsisSample) { $timer = [Diagnostics.Stopwatch]::StartNew() }
         Invoke-Checked 'node' (@('-e', $tauriBuild, $tauriCli) + $tauriArguments) 2>&1 |
             Tee-Object -FilePath $buildLog
+        if ($NsisSample) { $timer.Stop() }
     } finally {
         Remove-Item -LiteralPath $temporarySshDefault -ErrorAction SilentlyContinue
         $copiedSshDefault = Join-Path $releaseDir $sshDefaultResource
@@ -240,7 +257,16 @@ process.exit(result.status ?? 1);
         $stageArguments += @('--dist-dir', $prebuiltDist)
     }
     Invoke-Checked 'node' $stageArguments
-    Invoke-Checked 'python' @('-B', 'scripts/gitlab/freeze_metadata.py', '--metadata', $release.metadata)
+    $freezeArgs = @('-B', 'scripts/gitlab/freeze_metadata.py', '--metadata', $release.metadata)
+    if ($NsisSample) {
+        $sampleDir = "package/nsis-comparison/$NsisSample"
+        $freezeArgs += @('--output', $sampleDir)
+    }
+    Invoke-Checked 'python' $freezeArgs
+    if ($NsisSample) {
+        $frozen = Get-Content -LiteralPath "$sampleDir/upload-metadata.json" -Raw | ConvertFrom-Json
+        Write-Host "NSIS $NsisSample bundle_ms=$($timer.ElapsedMilliseconds) bytes=$($frozen.size)"
+    }
 } finally {
     Invoke-Checked 'node' @('scripts/workflow/restore-manifests.mjs', '--backup-dir', $backupDir)
 }
