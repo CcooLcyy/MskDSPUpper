@@ -47,6 +47,7 @@ function fixture(routes = [], destination = target) {
     read: tags => service.readPointRoutes(destination, current, tags),
     save: (changes = [{ point, source }]) => service.savePointRoutes(destination, changes, current),
     change: () => service.savePointRoutes(destination, [{ point, source, previous }], current),
+    edit: edits => service.saveRouteEdits(destination, edits, current),
   });
 }
 
@@ -283,4 +284,136 @@ test('未读回目标唯一新来源或删除回执丢失时不报告成功，�
   state.afterAdd = () => { state.routes = []; };
   await assert.rejects(state.save(), /重新读取|刷新/);
   assert.equal(state.writes.length, 1);
+});
+
+test('批量编辑只保存变化的点，空白、未选、仅调换来源顺序都不写入', async () => {
+  const state = fixture([route, previous]);
+  const empty = { point: signal, before: [], after: [] };
+  const unchanged = { point, before: [previous, route], after: [source, previous.src] };
+  state.api.iec104GetLink = async () => { throw new Error('没有变更时不应发请求'); };
+  assert.deepEqual(await state.edit([unchanged, empty]), new Map());
+  assert.deepEqual(state.writes, []);
+
+  const mixed = fixture([route, previous]);
+  const added = { src: { ...source, tag: '并网状态' }, dst: { ...owner, tag: signal.tag } };
+  await mixed.edit([unchanged, { ...empty, after: [added.src] }]);
+  assert.deepEqual(mixed.writes, [['追加', [added], false]]);
+  assert.deepEqual(mixed.routes, [route, previous, added]);
+});
+
+test('两点同时换源，只删除各自被换掉的来源，保留内部和其他来源，顺序不影响核对', async () => {
+  const oldSignal = { src: previous.src, dst: { ...owner, tag: signal.tag } };
+  const newSignal = { src: { ...source, tag: '并网状态' }, dst: oldSignal.dst };
+  const other = { src: { ...source, tag: '并网状态' }, dst: route.dst };
+  const state = fixture([previous, oldSignal, internal, other]);
+  state.afterAdd = () => state.routes.reverse();
+  const saved = await state.edit([
+    { point, before: [internal, other, previous], after: [other.src, source, internal.src] },
+    { point: signal, before: [oldSignal], after: [newSignal.src] },
+  ]);
+  assert.deepEqual(state.writes, [['追加', [route, newSignal], false], ['删除', [previous, oldSignal]]]);
+  assert.deepEqual(saved.get(point.tag), [route, other, internal]);
+  assert.deepEqual(saved.get(signal.tag), [newSignal]);
+});
+
+test('可在已有点追加另一来源或明确移除一个到全部来源，定向删除不影响其他目标', async () => {
+  const other = { src: source, dst: { ...owner, tag: signal.tag } };
+  const state = fixture([previous, other]);
+  await state.edit([{ point, before: [previous], after: [previous.src, source] }]);
+  const pair = state.routes.filter(r => r.dst.tag === point.tag);
+  await state.edit([{ point, before: pair, after: [source] }]);
+  const saved = await state.edit([{ point, before: [route], after: [] }]);
+  assert.equal(saved.has(point.tag), false);
+  assert.deepEqual(state.writes, [['追加', [route], false], ['删除', [previous]], ['删除', [route]]]);
+  assert.deepEqual(state.routes, [other]);
+});
+
+test('旧路由快照不完整、隐含重复、来源身份不明、内部或固定点被改动时不提交整批', async () => {
+  const specific = { point, before: [previous], after: [source] };
+  for (const [initial, edit] of [
+    [[previous, route], specific],
+    [[previous], { ...specific, before: [previous, previous] }],
+    [[previous], { ...specific, after: [source, source] }],
+    [[previous], { ...specific, after: [{ ...previous.src, conn_id: 10 }] }],
+    [[internal], { point, before: [internal], after: [] }],
+    [[previous], { ...specific, after: [{ ...internal.src, conn_id: 9 }] }],
+    [[previous], { ...specific, point: { ...point, fixed_value_enabled: true }, after: [] }],
+    [[previous], { ...specific, point: { ...point, business_type: 3 }, after: [] }],
+    [[previous], { ...specific, before: [{ src: previous.src, dst: { ...owner, tag: signal.tag } }] }],
+    [[previous, { src: route.dst, dst: source }], specific],
+  ]) {
+    const state = fixture(initial);
+    await assert.rejects(state.edit([edit, { point: signal, before: [], after: [source] }]));
+    assert.deepEqual(state.writes, []);
+  }
+});
+
+test('一个点提交新增，另一点仅移除。任何点发生并发变化或回读异常都不能继续删旧', async () => {
+  const oldSignal = { src: previous.src, dst: { ...owner, tag: signal.tag } };
+  for (const after of [
+    state => { state.routes.push(internal); },
+    state => { state.routes = [oldSignal]; },
+    state => { state.routes = [route]; },
+    state => { state.points = [point, { ...signal, fixed_value_enabled: true }]; },
+    state => { state.connections = [owner, source, { ...previous.src, conn_id: 99 }]; },
+    state => { state.sourceTags = []; },
+  ]) {
+    const state = fixture([oldSignal]);
+    state.afterAdd = () => after(state);
+    await assert.rejects(state.edit([
+      { point, before: [], after: [source] },
+      { point: signal, before: [oldSignal], after: [] },
+    ]), /未删除原路由.*重新读取/);
+    assert.deepEqual(state.writes, [['追加', [route], false]]);
+  }
+});
+
+test('旧来源没有运行编号时，确认后同名连接被重建也不能删旧或改写用户草稿', async () => {
+  const old = { src: { ...previous.src, conn_id: undefined }, dst: previous.dst };
+  const state = fixture([old]);
+  state.afterAdd = () => { state.connections = [owner, source, { ...previous.src, conn_id: 15 }]; };
+  await assert.rejects(state.edit([{ point, before: [old], after: [source] }]), /未删除原路由.*原来源连接/);
+  assert.equal(old.src.conn_id, undefined);
+  assert.deepEqual(state.writes, [['追加', [route], false]]);
+});
+
+test('删除回执丢失时列出已回执与待核实数量，不声称旧来源仍在也不重放', async () => {
+  const state = fixture([previous]);
+  state.afterDelete = () => { throw new Error('删除超时'); };
+  await assert.rejects(state.edit([{ point, before: [previous], after: [source] }]), error => {
+    assert.match(error.message, /删除 1 条路由结果未确认.*新增 1 条、删除 0 条，未发送 0 条.*重新读取/);
+    assert.doesNotMatch(error.message, /未删除原路由/);
+    return true;
+  });
+  assert.deepEqual(state.writes, [['追加', [route], false], ['删除', [previous]]]);
+});
+
+test('大量路由先预检全部点位。追加中途回执不明时保留全部旧来源，不再发送下一批', async () => {
+  const changes = Array.from({ length: 2200 }, (_, i) => {
+    const p = { ...point, tag: '目标 ' + i, ioa: point.ioa + i };
+    return { point: p, before: [{ ...previous, dst: { ...owner, tag: p.tag } }], after: [source] };
+  });
+  const olds = changes.flatMap(row => row.before);
+  const state = fixture(olds);
+  state.points = changes.map(row => row.point);
+  state.routes.pop();
+  await assert.rejects(state.edit(changes), /变化/);
+  assert.deepEqual(state.writes, []);
+  state.routes = [...olds];
+  state.afterAdd = () => {
+    if (state.writes.length === 2) throw new Error('写入超时');
+  };
+  await assert.rejects(state.edit(changes), /未确认.*未删除原路由.*重新读取/);
+  assert.deepEqual(state.writes.map(([kind]) => kind), ['追加', '追加']);
+  assert.deepEqual(state.routes.slice(0, olds.length), olds);
+
+  const complete = fixture(olds);
+  complete.points = state.points;
+  const saved = await complete.edit(changes);
+  assert.equal(saved.size, changes.length);
+  const split = complete.writes.findIndex(([kind]) => kind === '删除');
+  assert.ok(split >= 2);
+  assert.ok(complete.writes.slice(split).every(([kind]) => kind === '删除'));
+  assert.deepEqual(complete.routes.map(row => row.dst.tag), state.points.map(p => p.tag));
+  assert.ok(complete.routes.every(row => row.src.conn_id === source.conn_id));
 });

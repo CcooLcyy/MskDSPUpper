@@ -5,7 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import * as pointPage from '../../src/components/protocol/point-page.ts';
-import { isRoutablePoint } from '../../src/pages/IEC104/point-route-service.ts';
+import { isRoutablePoint, sameRoutePoint } from '../../src/pages/IEC104/point-route-service.ts';
 import * as workspace from '../../src/pages/IEC104/route-workspace.ts';
 import * as session from '../../src/utils/module-ops-connection.ts';
 import * as restart from '../../src/utils/runtime-restart.ts';
@@ -17,7 +17,7 @@ const previous = { src: source(1), dst: { module_name: 'IEC104', conn_name: '调
 
 // 沿用协议轮询和远程页面的内存夹具。手动推进渲染、完整点表到达和设备回执，使用真实草稿库、归属保护和配对计划。
 function fixture() {
-  const slots = [], writes = [], events = [];
+  const slots = [], writes = [], events = [], verifications = [];
   const context = { scope: 'DSP-01' };
   let cursor;
   const react = {
@@ -48,7 +48,9 @@ function fixture() {
     }),
     '../../drafts/config-drafts': drafts, '../../utils/module-ops-connection': session,
     '../../utils/runtime-restart': restart, './route-workspace': workspace,
-    './point-routes': { isRoutablePoint, savePointRoutes(target, changes, current) {
+    './point-routes': { isRoutablePoint, sameRoutePoint,
+      async verifyMatchSources(match, changes) { verifications.push({ match, changes }); },
+      saveRouteEdits(target, changes, current) {
       const pending = Promise.withResolvers();
       writes.push({ target, changes, current, ...pending });
       return pending.promise;
@@ -66,7 +68,7 @@ function fixture() {
   };
   connect(7);
   const render = () => { cursor = 0; return useRouteEditor(options); };
-  return { options, connect, render, writes, events };
+  return { options, connect, render, writes, events, verifications };
 }
 
 test('跨页勾选补齐后按原目标回填，收起再打开保留配对，核对前不写入，重复确认只提交一次', async () => {
@@ -82,14 +84,13 @@ test('跨页勾选补齐后按原目标回填，收起再打开保留配对，�
   complete();
   assert.deepEqual(render().draft.targets, [first, second]);
   render().choose(second.tag, source(2));
-  assert.equal(render().canSubmit, false);
+  assert.equal(render().canSubmit, true);
+  assert.equal(render().plan.unassigned, 1);
   render().close(false);
   options.selected = [first.tag];
-  render().begin(previous);
-  assert.match(events.shift(), /草稿/);
   assert.equal(render().draft, null);
   render().begin();
-  assert.deepEqual(render().draft.sources.get(second.tag), source(2));
+  assert.deepEqual(render().draft.rows.get(second.tag).after, [source(2)]);
   render().choose(first.tag, source(1));
   assert.equal(render().canSubmit, true);
   const beforeReview = render().submit();
@@ -103,7 +104,7 @@ test('跨页勾选补齐后按原目标回填，收起再打开保留配对，�
   assert.ok(render().retained);
   assert.equal(writes.length, 1);
   assert.equal(writes[0].target, options.owner);
-  assert.deepEqual(writes[0].changes, [{ point: first, source: source(1) }, { point: second, source: source(2) }]);
+  assert.deepEqual(writes[0].changes, [{ point: first, before: [], after: [source(1)] }, { point: second, before: [], after: [source(2)] }]);
   writes[0].resolve();
   await Promise.all([submitting, duplicate]);
   assert.deepEqual(events, [true, [2, false], false, '刷新']);
@@ -111,7 +112,7 @@ test('跨页勾选补齐后按原目标回填，收起再打开保留配对，�
   assert.equal(render().draft, null);
 });
 
-test('批量沿用连接只补空白行，保留已选来源和原路由，不复制标签也不能提前提交', () => {
+test('批量沿用连接只补空白行，保留已选来源和原路由，不复制标签，留空不影响其他点提交', () => {
   const { options, render } = fixture();
   const third = { ...first, tag: '三号有功', ioa: 16411 };
   const fourth = { ...first, tag: '四号有功', ioa: 16412 };
@@ -124,35 +125,36 @@ test('批量沿用连接只补空白行，保留已选来源和原路由，不�
   render().choose(third.tag, source(3));
   assert.equal(render().plan.unassigned, 1);
   render().choose(second.tag, source(2), true);
-  assert.equal(render().canSubmit, false);
+  assert.equal(render().canSubmit, true);
   assert.equal(render().plan.unassigned, 0);
-  assert.equal(render().plan.pending, 1);
+  assert.equal(render().plan.skipped, 1);
+  assert.equal(render().plan.changes.length, 2);
   render().close(false);
   render().begin();
-  assert.deepEqual([...render().draft.sources], [
+  assert.deepEqual([...render().draft.rows].map(([tag, row]) => [tag, row.after[0]]), [
     [second.tag, source(2)], [third.tag, source(3)],
     [fourth.tag, { module_name: 'ModbusRTU', conn_name: 'NB2', conn_id: 2 }],
   ]);
   render().choose(fourth.tag, { ...source(2), tag: '总有功' });
   assert.equal(render().canSubmit, true);
   assert.equal(render().plan.changes.length, 3);
-  assert.equal(render().plan.protectedCount, 2);
+  assert.equal(render().plan.protectedCount, 1);
+  assert.equal(render().plan.unchanged, 2);
 });
 
 test('单点换源回执失败只刷新核对，保留原路由与新来源，重新确认后才允许再次提交', async () => {
   const { options, render, writes, events } = fixture();
   options.index.set(first.tag, [previous]);
-  render().setDetail(first);
-  render().begin(previous);
-  render().choose(first.tag, source(2));
-  render().setReview(true);
+  render().openDetail(first, [previous]);
+  render().stageDetail(render().detail, [source(2)]);
+  assert.equal(render().review, true);
   const saving = render().submit();
   writes[0].reject(new Error('回执超时'));
   await saving;
   assert.match(render().failure, /回执超时/);
   assert.equal(render().review, false);
   assert.equal(render().retained, render().draft);
-  assert.deepEqual(render().plan.changes, [{ point: first, source: source(2), previous }]);
+  assert.deepEqual(render().plan.changes, [{ point: first, before: [previous], after: [source(2)] }]);
   const unconfirmed = render().submit();
   assert.equal(writes.length, 1);
   await unconfirmed;
@@ -169,9 +171,10 @@ test('补读完整点表时关闭路由详情，不再打开换源编辑器', ()
   const { options, render } = fixture();
   let complete;
   options.complete = action => { complete = action; };
-  render().setDetail(first);
-  render().begin(previous);
-  render().setDetail(null);
+  options.index.set(first.tag, [previous]);
+  render().openDetail(first, [previous]);
+  render().stageDetail(render().detail, [source(2)]);
+  render().closeDetail();
   render();
   complete();
   assert.equal(render().draft, null);
@@ -209,6 +212,95 @@ test('保存中切换设备或重连后，迟到回执不通知成功、不刷�
     writes[0].resolve();
     await saving;
     assert.deepEqual(events, [true, false]);
-    assert.deepEqual(render().retained.sources.get(first.tag), source(1));
+    assert.deepEqual(render().retained.rows.get(first.tag).after[0], source(1));
   }
+});
+
+test('全选后仅变更一个多来源点，其他点留空也可以确认，撤销及显式移除独立处理', async () => {
+  const { options, render, writes } = fixture();
+  const before = [previous, { ...previous, src: source(3) }];
+  options.index.set(first.tag, before);
+  render().begin();
+  render().openDetail(first, before);
+  render().stageDetail(render().detail, [source(2), source(3)]);
+  assert.equal(render().review, false);
+  assert.equal(render().canSubmit, true);
+  render().undo(first.tag);
+  assert.equal(render().canSubmit, false);
+  render().openDetail(first, before);
+  render().stageDetail(render().detail, []);
+  render().setReview(true);
+  const p = render().submit();
+  assert.deepEqual(writes[0].changes, [{ point: first, before, after: [] }]);
+  writes[0].resolve();
+  await p;
+});
+
+test('已配来源的替换如只选连接未选标签，不会误删原路由或悄悄提交一半', () => {
+  const { options, render } = fixture();
+  options.index.set(first.tag, [previous]);
+  render().begin();
+  render().choose(second.tag, source(3));
+  render().choose(first.tag, { module_name: 'ModbusRTU', conn_name: 'NB2', conn_id: 2 });
+  assert.equal(render().plan.pending, 1);
+  assert.equal(render().canSubmit, false);
+  render().undo(first.tag);
+  assert.equal(render().canSubmit, true);
+  assert.equal(render().plan.changes.length, 1);
+});
+
+test('重新匹配时保留逐点撤销，保留的组来源即使再追加其他来源也要复核原设备定义', async () => {
+  const { render, verifications, writes } = fixture();
+  const match = { devices: [] };
+  const proposals = [first, second].map((point, i) => ({ point, before: [], source: source(i + 1) }));
+  render().begin();
+  render().applyMatch(match, proposals);
+  render().undo(first.tag);
+  render().openDetail(second, []);
+  render().stageDetail(render().detail, [source(2), source(3)]);
+  render().applyMatch({ devices: [] }, proposals);
+  assert.equal(render().draft.excluded.has(first.tag), true);
+  assert.equal(render().plan.changes.length, 1);
+  render().setReview(true);
+  const pending = render().submit();
+  await Promise.resolve();
+  assert.equal(verifications[0].match, match);
+  assert.deepEqual(verifications[0].changes[0].after, [source(2)]);
+  assert.deepEqual(writes[0].changes[0].after, [source(2), source(3)]);
+  writes[0].resolve();
+  await pending;
+});
+
+test('回读已一致的项按最新来源继续编辑，未完成项仍以初次编辑为准，全部完成可结束核对', () => {
+  const { render, options } = fixture();
+  render().begin();
+  render().choose(first.tag, source(1));
+  render().choose(second.tag, source(2));
+  options.index = new Map([[first.tag, [previous]]]);
+  assert.equal(render().plan.confirmed, 1);
+  assert.equal(render().draft.rows.has(first.tag), false);
+  assert.equal(render().plan.changes.length, 1);
+  render().choose(first.tag, source(4));
+  assert.deepEqual(render().draft.rows.get(first.tag).before, [previous]);
+  render().undo(first.tag);
+  options.index = new Map([[first.tag, [previous]], [second.tag, [{ ...previous, src: source(2),
+    dst: { ...previous.dst, tag: second.tag } }]]]);
+  assert.equal(render().finished, true);
+  render().close(false);
+  assert.equal(render().retained, undefined);
+});
+
+test('连接重建或只读时点击来源，显示实际路由而不显示旧草稿', () => {
+  const { render, options, connect } = fixture();
+  render().begin();
+  render().choose(first.tag, source(2));
+  render().close(false);
+  options.writable = false;
+  render().openDetail(first, [previous]);
+  assert.equal(render().detail.initial, undefined);
+  options.writable = true;
+  connect(17);
+  render().openDetail(first, [previous]);
+  assert.equal(render().detail.initial, undefined);
+  assert.deepEqual(render().detail.before, [previous]);
 });

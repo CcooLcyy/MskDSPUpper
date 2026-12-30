@@ -1,0 +1,41 @@
+.iec104-match-stack,
+.iec104-match-cell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.iec104-match-cell {
+  gap: 4px;
+}
+
+.iec104-match-tools,
+.iec104-match-tools > label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.iec104-match-tools > *,
+.iec104-match-tools > label > * {
+  max-width: 100%;
+}
+
+.iec104-match-stack .ant-table-cell {
+  overflow-wrap: anywhere;
+}
+
+.iec104-match-overrides > summary {
+  cursor: pointer;
+  margin-block: 4px;
+}
+
+.iec104-match-overrides[open] {
+  border-bottom: 1px solid var(--dsp-divider);
+  padding-bottom: 8px;
+}

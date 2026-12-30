@@ -85,6 +85,17 @@
   padding: 4px 6px 4px 0;
 }
 
+.iec104-route-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.iec104-route-row-actions .ant-btn-link {
+  padding-inline: 0;
+}
+
 .iec104-route-item {
   padding-top: 8px;
   border-top: 1px solid var(--dsp-divider);
@@ -156,6 +167,19 @@
 
 .iec104-point-search {
   flex: 1 1 200px;
+}
+
+.iec104-point-search.iec104-draft-search {
+  flex-wrap: wrap;
+  flex-basis: 480px;
+}
+
+.iec104-draft-search .ant-input-affix-wrapper {
+  flex: 1 1 210px;
+}
+
+.iec104-draft-search .ant-typography {
+  font: var(--dsp-caption);
 }
 
 .iec104-point-search .ant-input-affix-wrapper {

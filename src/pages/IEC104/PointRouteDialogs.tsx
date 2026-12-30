@@ -1,5 +1,5 @@
-import { useContext, useEffect, useState, useSyncExternalStore } from 'react';
-import { Alert, App, Button, Modal, Pagination, Space, Typography } from 'antd';
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Alert, App, Button, Input, Modal, Select, Space, Table, Typography } from 'antd';
 import { UNSAFE_DataRouterContext, useBlocker } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import type { DcEndpoint, DcRoute, Iec104Point } from '../../adapters';
@@ -7,13 +7,12 @@ import { useAppMode } from '../../offline/app-mode-context';
 import { getModuleOpsConnectionChange, subscribeModuleOpsConnectionChange } from '../../utils/module-ops-connection';
 import { formatErrorText } from '../../utils/runtime-restart';
 import { modeDeviceLabel, type ModeDevice } from './communication-mode';
-import { canChangeSource, isRoutablePoint, type RouteChange, type RouteTarget } from './point-routes';
+import { canChangeSource, isRoutablePoint, type RouteEdit, type RouteTarget } from './point-routes';
 import { PointReportPreview, type PreviewContext } from './PointRouteCells';
-import { RouteSourcePreview } from './RouteSourcePicker';
+import { sameSources, sourceLabel, validateSources, type SourceChoice } from './route-workspace';
+import RouteSourcePicker, { RouteSourcePreview } from './RouteSourcePicker';
 
 const { Text } = Typography;
-const pageSize = 6;
-const sourceLabel = (source: DcEndpoint) => [source.module_name, source.conn_name, source.tag].join(' / ');
 
 function RouteWriteGuard() {
   const blocker = useBlocker(true);
@@ -27,41 +26,97 @@ function RouteWriteGuard() {
   return null;
 }
 
-export function RouteDetails({ target, point, routes, preview, editable, onChange, onClose }: {
-  target: RouteTarget; point: Iec104Point; routes: DcRoute[]; preview: PreviewContext;
-  editable: boolean; onChange: (previous: DcRoute) => void; onClose: () => void;
+type SourceLine = { id: number; value?: SourceChoice; locked: boolean };
+
+export function RouteDetails({ target, point, routes, initial, preview, editable, busy, joinDraft, onStage, onClose }: {
+  target: RouteTarget; point: Iec104Point; routes: DcRoute[]; initial?: SourceChoice[]; preview: PreviewContext;
+  editable: boolean; busy: boolean; joinDraft: boolean; onStage: (after: DcEndpoint[]) => void; onClose: () => void;
 }) {
-  const [page, setPage] = useState(1);
-  const changeable = routes.length === 1 && isRoutablePoint(point) && canChangeSource(routes[0]);
-  return <Modal open centered width={620} title="查看路由" onCancel={onClose}
+  const { modal } = App.useApp();
+  const original = routes.map(route => route.src);
+  const [lines, setLines] = useState<SourceLine[]>(() => {
+    const values = initial ?? original;
+    return values.length ? values.map((value, id) => ({
+      id, value, locked: 'tag' in value && routes.some(route => !canChangeSource(route) && sameSources([route.src], [value])),
+    })) : initial ? [] : [{ id: 0, locked: false }];
+  });
+  const nextId = useRef(lines.length);
+  const [dirty, setDirty] = useState(false);
+  const after = lines.flatMap(({ value }) => value && 'tag' in value ? [value] : []);
+  const writable = editable && isRoutablePoint(point);
+  const invalid = after.length !== lines.length ? '请选择完整的连接和标签，或移除未填完的来源。'
+    : validateSources(routes, after);
+  const cancel = () => {
+    if (busy) return;
+    if (!dirty) return onClose();
+    modal.confirm({
+      title: '放弃本次来源修改？', content: '之前加入的路由草稿不会改变。', mask: { closable: false },
+      okText: '放弃修改', cancelText: '继续编辑', autoFocusButton: 'cancel', onOk: onClose,
+    });
+  };
+  const change = (next: SourceLine[]) => { setDirty(true); setLines(next); };
+  const unchanged = !initial && sameSources(original, after);
+  return <Modal open centered width={740} title={writable ? '编辑路由' : '查看路由'} onCancel={cancel}
     style={{ maxWidth: 'calc(100vw - 16px)' }} styles={{ body: { maxHeight: '60dvh', overflowY: 'auto' } }}
+    mask={{ closable: false }} keyboard={!busy} closable={!busy}
     footer={<Space wrap>
-      {changeable && <Button disabled={!editable} onClick={() => onChange(routes[0])}>更换来源</Button>}
-      <Button onClick={onClose}>关闭</Button>
+      {writable && <Button type="primary" loading={busy} disabled={!!invalid || unchanged || !dirty}
+        onClick={() => onStage(after)}>{joinDraft ? '加入路由草稿' : '核对变更'}</Button>}
+      <Button disabled={busy} onClick={cancel}>{writable ? '取消' : '关闭'}</Button>
     </Space>}>
     <div className="iec104-route-detail">
       <Text strong>{target.connName} / {point.tag} · IOA {point.ioa}</Text>
+      {initial && <Text type="secondary">以下为本次草稿中的来源，尚未保存。</Text>}
       <div className="iec104-route-comparison"><Text type="secondary">上送值预览</Text>
         <PointReportPreview point={point} context={preview} />
       </div>
-      {routes.length > 1 && <Alert type="warning" showIcon title="有多个来源，后到的值会覆盖前值。请在数据总线核对后处理。" />}
-      {changeable && !editable && <Text type="secondary">请先处理路由草稿或核对连接状态，再更换来源。</Text>}
-      {routes.slice((page - 1) * pageSize, page * pageSize).map((route, i) =>
-        <div className="iec104-route-item" key={JSON.stringify([sourceLabel(route.src), i])}>
-          <Text>{sourceLabel(route.src)}</Text>
-          <RouteSourcePreview value={route.src} realtime={preview.available} />
+      {lines.length > 1 && <Alert type="warning" showIcon title="多个来源写入同一点，后到的值会覆盖前值。" />}
+      {lines.map((line, i) =>
+        <div className="iec104-route-item" key={line.id}>
+          <div className="iec104-route-comparison">
+            <Text strong>来源 {i + 1}{line.locked && ' · 受保护'}</Text>
+            {writable && !line.locked && <Button danger type="text" size="small" disabled={busy}
+              onClick={() => change(lines.filter(row => row !== line))}>移除此来源</Button>}
+          </div>
+          {writable && !line.locked ? <RouteSourcePicker target={target} unassigned={0} label={'来源 ' + (i + 1) + '，'}
+            disabled={busy} realtime={preview.available} value={line.value}
+            onChange={value => change(lines.map(row => row === line ? { ...row, value } : row))} />
+            : line.value && 'tag' in line.value && <>
+              <Text>{sourceLabel(line.value)}</Text>
+              <RouteSourcePreview value={line.value} realtime={preview.available} />
+            </>}
         </div>)}
-      <Pagination current={page} pageSize={pageSize} total={routes.length} onChange={setPage}
-        size="small" hideOnSinglePage showSizeChanger={false} />
-      <Text type="secondary">上送值取自目的端最新数据。更换来源后可能暂时保留旧值，请核对数据时间。预览不代表主站已接收。</Text>
+      {writable && <div>
+        <Button disabled={busy} onClick={() => change([...lines, { id: nextId.current++, locked: false }])}>添加来源</Button>
+      </div>}
+      {writable && !lines.length && original.length > 0 && <Text type="danger">保存后将移除此点的全部路由。</Text>}
+      {writable && dirty && invalid && <Text type="danger" role="alert">{invalid}</Text>}
+      <Text type="secondary">上送值取自目的端最新数据，换源后可能暂时保留旧值。请核对数据时间，主站接收情况需另行确认。</Text>
     </div>
   </Modal>;
 }
 
-export function RouteReview({ target, generation, changes, protectedCount, hiddenCount, busy, allowed, onClose, onSubmit }: {
-  target: RouteTarget; generation?: string; changes: RouteChange[]; protectedCount: number; hiddenCount: number;
-  busy: boolean; allowed: boolean; onClose: () => void; onSubmit: () => void;
+function editKind(change: RouteEdit) {
+  return !change.before.length ? '新增' : !change.after.length ? '移除' : '修改';
+}
+
+function Sources({ values, other, before }: { values: DcEndpoint[]; other: DcEndpoint[]; before?: boolean }) {
+  if (!values.length) return <Text type="secondary">未配置</Text>;
+  return <div className="iec104-route-cell">{values.map((value, i) => {
+    const kept = other.some(item => sameSources([value], [item]));
+    return <div key={i}>
+      <Text type={kept ? 'secondary' : before ? 'danger' : 'success'}>{kept ? '保留' : before ? '移除' : '新增'}</Text>
+      {' '}{sourceLabel(value)}
+    </div>;
+  })}</div>;
+}
+
+export function RouteReview({ target, generation, changes, total, hiddenCount, busy, reading, allowed, error: planError, onClose, onSubmit }: {
+  target: RouteTarget; generation?: string; changes: RouteEdit[]; total: number; hiddenCount: number;
+  busy: boolean; reading: boolean; allowed: boolean; error?: string; onClose: () => void; onSubmit: () => void;
 }) {
+  const [search, setSearch] = useState('');
+  const [kind, setKind] = useState('全部变更');
   const [page, setPage] = useState(1);
   const router = useContext(UNSAFE_DataRouterContext);
   const { can, workspace, desktopRuntime, switching } = useAppMode();
@@ -83,31 +138,54 @@ export function RouteReview({ target, generation, changes, protectedCount, hidde
   }, [same, local, desktopRuntime, generation]);
   const deviceName = local ? '离线工作区 · ' + (workspace?.workspace_name ?? '未命名工作区')
     : desktopRuntime ? label : '浏览器模拟 · 不向设备发送';
-  const replace = !!changes[0]?.previous;
-  const action = replace ? '确认更换来源' : '确认添加 ' + changes.length + ' 条路由';
-  return <Modal open centered width={760} title={replace ? '核对来源变更' : '核对新增路由'}
-    style={{ maxWidth: 'calc(100vw - 16px)' }} styles={{ body: { maxHeight: '60dvh', overflowY: 'auto' } }}
+  const keyword = search.trim().toLocaleLowerCase();
+  const kinds = ['移除', '修改', '新增'];
+  const matchesSource = (source: DcEndpoint) => sourceLabel(source).toLocaleLowerCase().includes(keyword);
+  const filtered = changes.filter(change => (kind === '全部变更' || kind === editKind(change))
+    && (!keyword || change.point.tag.toLocaleLowerCase().includes(keyword) || String(change.point.ioa).includes(keyword)
+      || change.before.some(route => matchesSource(route.src)) || change.after.some(matchesSource)));
+  const sorted = kinds.flatMap(k => filtered.filter(item => editKind(item) === k));
+  const removeCount = changes.reduce((n, row) => n + row.before.filter(old =>
+    !row.after.some(next => sameSources([old.src], [next]))).length, 0);
+  const additions = changes.reduce((n, row) => n + row.after.length - row.before.length, removeCount);
+
+  return <Modal open centered width={1020} title="核对路由变更"
+    style={{ maxWidth: 'calc(100vw - 16px)' }} styles={{ body: { maxHeight: '65dvh', overflowY: 'auto' } }}
     mask={{ closable: false }} closable={!busy} keyboard={!busy} onCancel={() => { if (!busy) onClose(); }}
     footer={<Space wrap>
-      <Button type="primary" loading={busy} disabled={!allowed || !same || !deviceName || !!error || !changes.length}
-        onClick={onSubmit}>{local ? '保存到工作区' : action}</Button>
+      <Button type="primary" loading={busy} disabled={!allowed || !same || !deviceName || !!error || !!planError || !changes.length}
+        onClick={onSubmit}>{local ? '保存到工作区' : '确认保存全部 ' + changes.length + ' 个点的路由'}</Button>
       <Button autoFocus disabled={busy} onClick={onClose}>返回编辑</Button>
     </Space>}>
     {router && busy && <RouteWriteGuard />}
     <div className="iec104-route-detail">
       {!same || error ? <Alert type="error" showIcon title={error || '目标设备已变化，请返回重新核对'} />
         : <Text strong>{deviceName || '正在核对设备…'} / {target.connName}（ID {target.connId}）</Text>}
-      <Text>已选 {changes.length + protectedCount} 个点位，其中 {hiddenCount} 个在原筛选外。保留 {protectedCount} 个点位的原配置。</Text>
-      {replace && <Alert type="warning" showIcon title="先添加新来源，核对成功后再移除原来源"
-        description="两步之间可能同时收到两个来源的值。若删除失败，请在数据总线核对两条路由。" />}
-      {changes.slice((page - 1) * pageSize, page * pageSize).map(({ point, source, previous }) =>
-        <div className="iec104-route-item" key={point.tag}>
-          <Text strong>IOA {point.ioa} {point.tag}</Text>
-          {previous && <Text type="secondary">原来源 {sourceLabel(previous.src)}</Text>}
-          <Text>{previous ? '新来源' : '来源'} {sourceLabel(source)}</Text>
-        </div>)}
-      <Pagination current={page} pageSize={pageSize} total={changes.length} onChange={setPage}
-        size="small" hideOnSinglePage showSizeChanger={false} />
+      {planError && <Alert type="error" showIcon title={planError} />}
+      {reading ? <Text role="status">正在核对当前连接的路由…</Text>
+        : <Text>已选 {total} 个点位，其中 {hiddenCount} 个在原筛选外。变更 {changes.length} 个，保持原样 {total - changes.length} 个。</Text>}
+      {!!removeCount && <Alert type="warning" showIcon title={'将移除 ' + removeCount + ' 条原路由'}
+        description={additions ? '先添加新来源并回读核对，再精确移除。期间可能同时收到多个来源的值。'
+          : '移除后这些来源将停止向对应点位转发，目的端可能暂时保留旧值。'} />}
+      <Space wrap>
+        <Input allowClear aria-label="搜索变更点和来源" placeholder="搜索 Tag、IOA 或来源" value={search}
+          onChange={event => { setSearch(event.target.value); setPage(1); }} />
+        <Select aria-label="筛选变更" value={kind} style={{ minWidth: 132 }}
+          options={['全部变更', ...kinds].map(value => ({ value, label: value + ' · '
+            + (value === '全部变更' ? changes.length : changes.filter(row => editKind(row) === value).length) }))}
+          onChange={v => { setKind(v); setPage(1); }} />
+        <Text type="secondary">显示 {sorted.length} / {changes.length}，筛选不改变保存范围</Text>
+      </Space>
+      <Table<RouteEdit> size="small" scroll={{ x: 720, y: '32dvh' }} rowKey={row => row.point.tag}
+        dataSource={sorted} pagination={{ current: page, onChange: setPage, pageSize: 30, showSizeChanger: false, hideOnSinglePage: true }}
+        loading={reading} locale={{ emptyText: reading ? '正在核对路由…' : '没有符合条件的变更' }}
+        columns={[
+          { title: '104 点位', width: 190, render: (_, row) => <div className="iec104-route-cell">
+            <Text strong>{row.point.tag}</Text><Text type="secondary">IOA {row.point.ioa}</Text></div> },
+          { title: '操作', width: 64, render: (_, row) => editKind(row) },
+          { title: '原来源', render: (_, row) => <Sources before values={row.before.map(r => r.src)} other={row.after} /> },
+          { title: '新来源', render: (_, row) => <Sources values={row.after} other={row.before.map(r => r.src)} /> },
+        ]} />
       <Text type="secondary">{local ? '仅更新本地工作区，未下发到设备。' : '仅更新数据总线路由，保留 104 点表和连接运行状态。'}</Text>
     </div>
   </Modal>;

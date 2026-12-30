@@ -10,10 +10,14 @@ import { canChooseRouteSource, isInternalSource } from './route-source-readings.
 
 export type RouteTarget = { connId: number; connName: string; runtimeGeneration?: string };
 export type RouteChange = { point: Iec104Point; source: DcEndpoint; previous?: DcRoute };
+/** 一个点的全部原始入向路由和最终来源。只有明确移除全部来源才从非空变为空。 */
+export type RouteEdit = { point: Iec104Point; before: DcRoute[]; after: DcEndpoint[] };
 type RouteApi = Pick<typeof api, 'iec104GetLink' | 'iec104GetPointTable' | 'dcUpsertRoutes' | 'dcDeleteRoutes'>;
 type Queries = Pick<ReturnType<typeof createDataCenterQueries>, 'queryConnectionPage' | 'queryPointPage' | 'queryRoutePage'>;
 type Current = () => boolean;
 type Incoming = Map<string, DcRoute[]>;
+type EditPlan = { point: Iec104Point; before: DcRoute[]; added: DcRoute[]; removed: DcRoute[]; after: DcRoute[] };
+type Phase = 'before' | 'interim' | 'after';
 
 // 与临时模拟使用同一套遥测、遥信及固定值判定。模拟快照不改变底层路由。
 export function isRoutablePoint(point: Iec104Point): boolean {
@@ -37,24 +41,83 @@ const sameEndpoint = (a: DcEndpoint, b: DcEndpoint) => endpointKey(a) === endpoi
   && (!a.conn_id || !b.conn_id || a.conn_id === b.conn_id);
 const sameRoute = (a: DcRoute, b: DcRoute) => sameEndpoint(a.src, b.src) && sameEndpoint(a.dst, b.dst);
 
-function planRoutes(target: RouteTarget, changes: RouteChange[]): DcRoute[] {
-  if (!changes.length) throw new Error('请至少选择一个 104 目标点');
-  if (changes.length !== 1 && changes.some(change => change.previous)) throw new Error('修改来源时只能选择一个点');
+function planEdits(target: RouteTarget, edits: RouteEdit[]): EditPlan[] {
+  const plans: EditPlan[] = [];
   const tags = new Set<string>();
-  return changes.map(({ point, source, previous }) => {
-    if (!isRoutablePoint(point) || tags.has(point.tag)) throw new Error(`目标点「${point.tag}」重复或不允许添加路由`);
-    tags.add(point.tag);
-    const { module_name, conn_name, conn_id, tag } = source;
-    if (!module_name || !conn_name || !tag.trim() || !conn_id || !canChooseRouteSource({ module_name, conn_name, conn_id }, target)) {
-      throw new Error(`请重新选择「${point.tag}」的来源`);
-    }
+  const addresses = new Set<number>();
+  for (const { point, before: original, after } of edits) {
+    // 保留点击确认时的基线。稍后回读可能返回与当前表格引用相同的对象。
+    const before = original.map(row => ({ src: { ...row.src }, dst: { ...row.dst } }));
     const dst = { module_name: 'IEC104', conn_name: target.connName, conn_id: target.connId, tag: point.tag };
-    if (previous && (!canChangeSource(previous) || !sameEndpoint(previous.dst, dst)
-      || endpointKey(previous.src) === endpointKey(source))) {
-      throw new Error(`「${point.tag}」原路由不可修改或新旧来源相同，请重新核对`);
+    const oldByKey = new Map(before.map(row => [endpointKey(row.src), row]));
+    const chosen = new Set(after.map(endpointKey));
+    if (oldByKey.size !== before.length || chosen.size !== after.length) {
+      throw new Error(`「${point.tag}」存在重复来源，请重新核对`);
     }
-    return { src: { module_name, conn_name, conn_id, tag }, dst };
-  });
+    if (tags.has(point.tag) || addresses.has(point.ioa) || before.some(row => !sameEndpoint(row.dst, dst))) {
+      throw new Error(`目标点「${point.tag}」重复或原路由归属不符，请重新核对`);
+    }
+    tags.add(point.tag);
+    addresses.add(point.ioa);
+    const removed = before.filter(row => !chosen.has(endpointKey(row.src)));
+    const added: DcRoute[] = [];
+    for (const source of after) {
+      const old = oldByKey.get(endpointKey(source));
+      if (old) {
+        if (!sameEndpoint(old.src, source)) throw new Error(`「${point.tag}」原来源连接编号已变化`);
+        continue;
+      }
+      const { module_name, conn_name, conn_id, tag } = source;
+      if (!module_name || !conn_name || !tag.trim() || !conn_id || !canChooseRouteSource({ module_name, conn_name, conn_id }, target)) {
+        throw new Error(`请重新选择「${point.tag}」的来源`);
+      }
+      added.push({ src: { module_name, conn_name, conn_id, tag }, dst });
+    }
+    if (!added.length && !removed.length) continue;
+    if (!isRoutablePoint(point) || removed.some(row => !canChangeSource(row))) {
+      throw new Error(`「${point.tag}」包含不允许修改的点位或来源`);
+    }
+    const kept = before.filter(row => chosen.has(endpointKey(row.src)));
+    plans.push({ point: { ...point }, before, added, removed, after: kept.concat(added) });
+  }
+  return plans;
+}
+
+// 同一点不能拆到两批。限制每次请求的路由数和长标签总量，普通站的同类操作尽量只落盘一次。
+function groupEdits(plans: EditPlan[]) {
+  const groups: EditPlan[][] = [];
+  let batch: EditPlan[] = [];
+  let rows = 0;
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  for (const plan of plans) {
+    const count = plan.added.length + plan.removed.length;
+    const size = encoder.encode(JSON.stringify([plan.added, plan.removed])).length;
+    if (batch.length && (rows + count > 2048 || bytes + size > 1024 * 1024)) {
+      groups.push(batch);
+      batch = [];
+      rows = 0;
+      bytes = 0;
+    }
+    batch.push(plan);
+    rows += count;
+    bytes += size;
+  }
+  if (batch.length) groups.push(batch);
+  return groups;
+}
+
+function verifyIncoming(plans: EditPlan[], incoming: Incoming, phase: Phase) {
+  for (const plan of plans) {
+    const { tag } = plan.point;
+    const actual = incoming.get(tag) ?? [];
+    const bySource = new Map(actual.map(row => [endpointKey(row.src), row]));
+    const expected = phase === 'interim' ? plan.before.concat(plan.added) : plan[phase];
+    if (bySource.size !== actual.length || expected.length !== actual.length || expected.some(row => {
+      const found = bySource.get(endpointKey(row.src));
+      return !found || !sameRoute(row, found);
+    })) throw new Error(`「${tag}」的来源集合已变化，请刷新后核对`);
+  }
 }
 
 const engineering = ['scale', 'offset', 'deadband'] as const;
@@ -76,7 +139,7 @@ function checkDirection(routes: DcRoute[], related: DcRoute[]) {
   }
 }
 
-async function verifyPoints(port: RouteApi, target: RouteTarget, changes: RouteChange[], current: Current) {
+async function verifyPoints(port: RouteApi, target: RouteTarget, changes: EditPlan[], current: Current) {
   const expected = new Map(changes.map(({ point }) => [point.tag, point]));
   const tags = [...expected.keys()];
   const checked = new Set<string>();
@@ -143,7 +206,8 @@ export function createPointRouteService(port: RouteApi, queries: Queries) {
   }
 
   async function verifyEndpoints(routes: DcRoute[], current: Current) {
-    // 只核对新配对。旧源可能已退役，允许从唯一、身份明确的旧路由改到有效来源。
+    // 只核对新配对。旧源标签可能已退役，精确移除时不要求它仍在标签表中。
+    if (!routes.length) return;
     const endpoints = routes.flatMap(row => [row.src, row.dst]);
     const connIds = [...new Set(endpoints.map(row => row.conn_id!))];
     const endpointTags = [...new Set(endpoints.map(row => row.tag))];
@@ -151,31 +215,55 @@ export function createPointRouteService(port: RouteApi, queries: Queries) {
       (offset, limit) => queries.queryPointPage({ connIds, endpointTags, offset, limit }), current,
     );
     const keys = new Set(points.map(p => JSON.stringify([p.connId, p.moduleName, p.connName, p.tag])));
+    if (keys.size !== points.length) throw new Error('来源或目标连接的标签重复，请刷新后核对');
     const missing = endpoints.find(p => !keys.has(JSON.stringify([p.conn_id, p.module_name, p.conn_name, p.tag])));
     if (missing) throw new Error(`连接或标签「${missing.conn_name} / ${missing.tag}」已变化，请刷新后核对`);
   }
 
-  async function verifyPreviousOwner(src: DcEndpoint, current: Current) {
-    // 定向删除只要求原连接仍能解析，不依赖原标签还在标签表内。
+  async function verifyPreviousOwners(routes: DcRoute[], current: Current) {
+    if (!routes.length) return;
+    const connNames = [...new Set(routes.map(row => row.src.conn_name))];
     const owners = await collectDataCenterPages((offset, limit) => queries.queryConnectionPage({
-      offset, limit, moduleName: src.module_name, connNames: [src.conn_name],
+      offset, limit, connNames,
     }), current);
-    const matching = owners.filter(row => row.module_name === src.module_name && row.conn_name === src.conn_name);
-    if (matching.length !== 1 || (src.conn_id && src.conn_id !== matching[0].conn_id)) {
-      throw new Error(`原来源连接「${src.conn_name}」已变化，请刷新后核对`);
+    const byName = new Map<string, number>();
+    for (const owner of owners) {
+      const key = JSON.stringify([owner.module_name, owner.conn_name]);
+      if (byName.has(key)) throw new Error(`原来源连接「${owner.conn_name}」重复，请刷新后核对`);
+      byName.set(key, owner.conn_id);
+    }
+    for (const { src } of routes) {
+      const id = byName.get(JSON.stringify([src.module_name, src.conn_name]));
+      if (!id || !Number.isSafeInteger(id) || id < 0 || (src.conn_id && src.conn_id !== id)) {
+        throw new Error(`原来源连接「${src.conn_name}」已变化，请刷新后核对`);
+      }
+      // 无编号的旧快照用首次查询到的连接编号约束后续删除，避免中途同名重建。
+      src.conn_id = id;
     }
   }
 
-  async function savePointRoutes(target: RouteTarget, changes: RouteChange[], current: Current): Promise<Incoming> {
+  async function saveRouteEdits(target: RouteTarget, edits: RouteEdit[], current: Current): Promise<Incoming> {
     requireCurrent(target, current);
-    const routes = planRoutes(target, changes);
-    const previous = changes[0].previous;
-    const tags = routes.map(row => row.dst.tag);
+    const plans = planEdits(target, edits);
+    if (!plans.length) return new Map();
+    const batches = groupEdits(plans).map(group => ({
+      group, tags: group.map(row => row.point.tag), added: group.flatMap(row => row.added),
+      removed: group.flatMap(row => row.removed), snapshot: new Map<string, DcRoute[]>(),
+    }));
+    type Batch = typeof batches[number];
     // 每次写前及最终回读都核对同一台设备。仅靠 104 连接名和编号不能区分重连后的会话。
-    const readForSave = async () => {
+    const checkBatch = async (batch: Batch, phase: Phase, recheckPoints = false) => {
       requireCurrent(target, current);
+      if (phase !== 'after') {
+        await Promise.all([
+          recheckPoints && verifyPoints(port, target, batch.group, current),
+          verifyEndpoints(batch.added, current),
+          verifyPreviousOwners(batch.removed, current),
+        ]);
+        requireCurrent(target, current);
+      }
       const [link, related] = await Promise.all([
-        port.iec104GetLink(target.connName), readRelated(target, current, tags),
+        port.iec104GetLink(target.connName), readRelated(target, current, batch.tags),
       ]);
       requireCurrent(target, current);
       if (target.runtimeGeneration !== undefined
@@ -188,53 +276,80 @@ export function createPointRouteService(port: RouteApi, queries: Queries) {
         throw new Error('104 从站连接或站点角色已变化，请重新读取');
       }
       if (link.state === 3) throw new Error('104 连接待删除，请刷新连接后核对');
-      checkDirection(routes, related.rows);
-      return related.incoming;
+      checkDirection(batch.added, related.rows);
+      verifyIncoming(batch.group, related.incoming, phase);
+      batch.snapshot = related.incoming;
     };
-    await Promise.all([
-      verifyPoints(port, target, changes, current),
-      verifyEndpoints(routes, current),
-      previous && verifyPreviousOwner(previous.src, current),
-    ]);
-    const before = await readForSave();
-    for (const { dst } of routes) {
-      const sources = before.get(dst.tag) ?? [];
-      if (previous ? sources.length !== 1 || !sameRoute(sources[0], previous) : sources.length !== 0) {
-        throw new Error(`「${dst.tag}」已有来源或路由已变化，请刷新后核对`);
-      }
-    }
+    // 全量预检成功后才能发首批。先跨批校验同一版点表，再逐批核对原路由和设备身份。
+    await verifyPoints(port, target, plans, current);
+    for (const batch of batches) await checkBatch(batch, 'before');
     requireCurrent(target, current);
-    console.info('IEC104 从站增量配置入向路由', { connId: target.connId, count: routes.length, changeSource: !!previous });
-    let phase = previous ? '新来源写入结果未确认，未删除原路由' : '新增路由结果未确认';
+    const additions = batches.filter(batch => batch.added.length);
+    const removals = batches.filter(batch => batch.removed.length);
+    const addCount = additions.reduce((n, batch) => n + batch.added.length, 0);
+    const removeCount = removals.reduce((n, batch) => n + batch.removed.length, 0);
+    console.info('IEC104 从站保存路由差异', {
+      connId: target.connId, points: plans.length, batches: batches.length, added: addCount, removed: removeCount,
+    });
+    let deleting = false;
+    let pending = 0;
+    let added = 0;
+    let removed = 0;
     try {
-      await port.dcUpsertRoutes(routes, false);
-      if (previous) {
-        // 无单条原子替换接口。只在回读恰好为用户确认的新旧两条时，精确删除原路由。
-        phase = '新来源已提交，未删除原路由，可能存在多个来源';
-        const interim = await readForSave();
-        const sources = interim.get(tags[0]) ?? [];
-        const old = sources.find(row => sameRoute(row, previous));
-        if (sources.length !== 2 || !old || !sources.some(row => sameRoute(row, routes[0]))) {
-          throw new Error('回读的来源与预期不一致');
-        }
+      for (const batch of additions) {
+        if (batches.length > 1) await checkBatch(batch, 'before', true);
         requireCurrent(target, current);
-        phase = '新来源已提交，原路由删除结果未确认，可能存在多个来源';
-        await port.dcDeleteRoutes([old]);
+        pending = batch.added.length;
+        await port.dcUpsertRoutes(batch.added, false);
+        added += pending;
+        pending = 0;
       }
-      phase = previous ? '修改来源已提交，结果未确认' : '新增路由已提交，结果未确认';
-      const saved = await readForSave();
+      if (added && removals.length) {
+        // 无原子替换接口。各点都读回完整的新旧来源并集后，才可开始任何删除。
+        for (const batch of batches) await checkBatch(batch, 'interim', true);
+      }
+      for (const batch of removals) {
+        if (batches.length > 1) await checkBatch(batch, 'interim', true);
+        const index = indexExistingRoutes(batch.removed);
+        const actual = new Map([...batch.snapshot.values()].flat().map(row => [index.rowKey(row), row]));
+        const rows = batch.removed.map(row => {
+          const match = actual.get(index.rowKey(row));
+          if (!match || !sameRoute(row, match)) throw new Error('原路由已变化，请重新核对');
+          return match;
+        });
+        requireCurrent(target, current);
+        deleting = true;
+        pending = rows.length;
+        await port.dcDeleteRoutes(rows);
+        removed += pending;
+        pending = 0;
+      }
+      const saved: Incoming = new Map();
+      for (const batch of batches) {
+        await checkBatch(batch, 'after');
+        for (const [tag, routes] of batch.snapshot) saved.set(tag, routes);
+      }
       requireCurrent(target, current);
-      for (const row of routes) {
-        const sources = saved.get(row.dst.tag) ?? [];
-        if (sources.length !== 1 || !sameRoute(sources[0], row)) {
-          throw new Error(`「${row.dst.tag}」未读回唯一的新来源`);
-        }
-      }
       return saved;
     } catch (error) {
-      throw new Error(`${phase}。请重新读取「${target.connName}」的路由后核对。${formatErrorText(error)}`);
+      if (!pending && !added && !removed) throw error;
+      const phase = pending ? `${deleting ? '删除' : '新增'} ${pending} 条路由结果未确认` : '路由已提交，回读结果未确认';
+      const kept = removeCount && !deleting ? '，未删除原路由' : '';
+      const unsent = addCount + removeCount - added - removed - pending;
+      const summary = `已收到回执的新增 ${added} 条、删除 ${removed} 条，未发送 ${unsent} 条`;
+      throw new Error(`${phase}${kept}。${summary}。请重新读取「${target.connName}」的路由后核对。${formatErrorText(error)}`);
     }
   }
 
-  return { readPointRoutes, savePointRoutes };
+  // 旧调用方没有每个目标的完整基线，只允许空点新增或明确的一对一换源。
+  async function savePointRoutes(target: RouteTarget, changes: RouteChange[], current: Current): Promise<Incoming> {
+    if (!changes.length) throw new Error('请至少选择一个 104 目标点');
+    if (changes.length !== 1 && changes.some(change => change.previous)) throw new Error('修改来源时只能选择一个点');
+    return saveRouteEdits(target, changes.map(({ point, source, previous }) => {
+      if (previous && endpointKey(previous.src) === endpointKey(source)) throw new Error('新旧来源相同，请重新核对');
+      return { point, before: previous ? [previous] : [], after: [source] };
+    }), current);
+  }
+
+  return { readPointRoutes, saveRouteEdits, savePointRoutes };
 }

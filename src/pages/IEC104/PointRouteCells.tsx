@@ -4,36 +4,74 @@ import RealtimeCell from '../../components/protocol/RealtimeCell';
 import {
   formatProtocolRealtimeTimestamp, formatProtocolRealtimeValue, renderProtocolRealtimeQuality, type RealtimeCells,
 } from '../../components/protocol/protocol-realtime';
-import { isRoutablePoint } from './point-routes';
-import type { SourceChoice } from './route-workspace';
+import { canChangeSource, isRoutablePoint, type RouteTarget } from './point-routes';
+import { sourceLabel, type RouteRowDraft, type SourceChoice } from './route-workspace';
+import RouteSourcePicker from './RouteSourcePicker';
 import { resolveIec104RuntimeDisplay, resolveIec104SlaveReportPreview } from './simulation-realtime';
 
 const { Text } = Typography;
 
-export function PointRouteState({ point, routes, pending, failed }: {
-  point: Iec104Point; routes?: DcRoute[]; pending?: SourceChoice; failed: boolean;
+export function PointRouteState({ point, routes, row, failed, conflict }: {
+  point: Iec104Point; routes?: DcRoute[]; row?: RouteRowDraft; failed: boolean; conflict?: string;
 }) {
   if (point.fixed_value_enabled) return <Tag color="magenta">固定上报</Tag>;
   if (!isRoutablePoint(point)) return <Text type="secondary">不适用</Text>;
   if (!routes) return <Text type="secondary">{failed ? '待核对' : '读取中…'}</Text>;
+  if (conflict) return <Text type="danger">{conflict}</Text>;
+  if (row) {
+    if (row.after.some(item => !('tag' in item))) return <Tag color={routes.length ? 'warning' : 'default'}>待选标签</Tag>;
+    if (!row.after.length) return <Tag color="error">待移除</Tag>;
+    return <Tag color="processing">{row.before.length ? '待修改' : '待新增'}</Tag>;
+  }
   if (routes.length > 1) return <Tag color="warning">{routes.length} 个来源</Tag>;
-  if (pending && !('tag' in pending)) return <Tag color="processing">待选标签</Tag>;
-  if (pending) return <Tag color="processing">{routes.length ? '待更换' : '待创建'}</Tag>;
   return routes.length ? <Text>已配置</Text> : <Text type="warning">未配置</Text>;
 }
 
-export function PointRouteSource({ point, routes, disabled, onView }: {
-  point: Iec104Point; routes?: DcRoute[]; disabled: boolean; onView: (point: Iec104Point) => void;
+export function PointRouteSource({ point, routes, disabled, onView, canEdit }: {
+  point: Iec104Point; routes?: DcRoute[]; disabled: boolean; canEdit: boolean;
+  onView: (point: Iec104Point, routes: DcRoute[]) => void;
 }) {
-  if (!routes?.length) return <Text type="secondary">—</Text>;
-  const first = routes[0].src;
-  const name = [first.module_name, first.conn_name, first.tag].join(' / ');
+  if (!routes || (!routes.length && (!canEdit || !isRoutablePoint(point)))) return <Text type="secondary">—</Text>;
+  const first = routes[0]?.src;
+  const edit = canEdit && isRoutablePoint(point);
+  const name = first ? sourceLabel(first) : '选择来源';
   return <Tooltip title={name} trigger={['hover', 'focus']}>
     <Button type="link" size="small" className="iec104-route-link" disabled={disabled}
-      aria-label={'查看「' + point.tag + '」的路由来源，' + name} onClick={() => onView(point)}>
-      <span>{routes.length > 1 ? '查看全部 ' + routes.length + ' 个来源' : first.conn_name + ' / ' + first.tag}</span>
+      aria-label={(edit ? '编辑' : '查看') + '「' + point.tag + '」的路由来源，' + name} onClick={() => onView(point, routes)}>
+      <span>{routes.length > 1 ? (edit ? '编辑 ' : '查看 ') + routes.length + ' 个来源'
+        : first ? first.conn_name + ' / ' + first.tag : '选择来源'}</span>
     </Button>
   </Tooltip>;
+}
+
+export function EditableRouteSource({ point, routes, row, target, disabled, realtime, unassigned, onView, onChange,
+  onUndo, excluded, onAllowMatch }: {
+  point: Iec104Point; routes: DcRoute[]; row?: RouteRowDraft; target: RouteTarget; disabled: boolean;
+  realtime: boolean; unassigned: number; onView: (point: Iec104Point, routes: DcRoute[]) => void;
+  onChange: (tag: string, source: SourceChoice | undefined, fillEmpty?: boolean) => void;
+  onUndo: (tag: string) => void;
+  excluded?: boolean; onAllowMatch: (tag: string) => void;
+}) {
+  const before = row?.before ?? routes;
+  const choices = row?.after ?? routes.map(route => route.src);
+  const inline = choices.length <= 1 && before.length <= 1 && (!before.length || canChangeSource(before[0]))
+    && (!row || choices.length > 0);
+  return <div className="iec104-route-cell">
+    {row && before.length > 0 && <Text type="secondary">原来源 {before.map(route => sourceLabel(route.src)).join('、')}</Text>}
+    {inline ? <RouteSourcePicker label={point.tag + '，IOA ' + point.ioa + '，'} target={target}
+      value={choices[0]} disabled={disabled} realtime={realtime} unassigned={unassigned}
+      onChange={(value, fill) => onChange(point.tag, value, fill)} />
+      : choices.length ? choices.map((v, i) => 'tag' in v && <Text key={i}>{sourceLabel(v)}</Text>)
+      : <Text type="danger">将移除全部来源</Text>}
+    <div className="iec104-route-row-actions">
+      <Button type="link" size="small" onClick={() => onView(point, routes)} disabled={disabled}>
+        {choices.length > 1 ? '编辑 ' + choices.length + ' 个来源' : '管理来源'}
+      </Button>
+      {row && <Button type="text" size="small" disabled={disabled} onClick={() => onUndo(point.tag)}>撤销此项</Button>}
+      {excluded && <Button type="text" size="small" disabled={disabled}
+        onClick={() => onAllowMatch(point.tag)}>允许下次匹配</Button>}
+    </div>
+  </div>;
 }
 
 export interface PreviewContext {
