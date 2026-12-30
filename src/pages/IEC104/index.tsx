@@ -190,6 +190,7 @@ import {
   normalizeIec104FixedValueFields,
 } from './fixed-value';
 import './point-workspace.css';
+import './point-column-resize.css';
 
 const { Text } = Typography;
 

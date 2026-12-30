@@ -17,6 +17,7 @@ function loadComponent() {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
   });
   const loaded = new Module(componentPath);
+  loaded.filename = componentPath;
   loaded.paths = require.resolve.paths('react');
   loaded._compile(compiled.outputText, componentPath);
   return loaded.exports.default;
@@ -70,6 +71,22 @@ test('IEC104 筛选和恢复点表后保留标签勾选状态', () => {
 test('IEC104 点表保留空状态和运行视图的选择模式', () => {
   assert.match(render([]), /No points/);
   assert.doesNotMatch(render(makePoints(10), { runtime: true, selectionEnabled: false }), /ant-checkbox/);
+});
+
+test('IEC104 的虚拟、分页和运行点表均保留列宽手柄与 IOA 排序入口', () => {
+  const resizeColumns = [
+    ...columns,
+    { title: 'IOA', key: 'ioa', dataIndex: 'ioa', width: 184, sorter: true, sortOrder: 'ascend' },
+    { title: '操作', key: 'action', width: 108, fixed: 'right' },
+  ];
+  for (const mode of [{}, { binding: { attach() {}, onRow: () => ({}) } }, { runtime: true, selectionEnabled: false }]) {
+    const html = render(makePoints(2), { columns: resizeColumns, ...mode });
+    assert.match(html, /aria-sort="ascending"/);
+    assert.match(html, /aria-label="调整 Tag 列宽"/);
+    assert.match(html, /aria-label="调整 IOA 列宽"/);
+    assert.match(html, /aria-valuenow="184"/);
+    assert.doesNotMatch(html, /调整 操作 列宽/);
+  }
 });
 
 test('IEC104 视口监听容器和表头尺寸并清理观察器', () => {
