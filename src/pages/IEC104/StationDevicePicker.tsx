@@ -101,7 +101,7 @@ export default function StationDevicePicker({ target, previous, onLoaded, onChan
       <Button type="primary" disabled={!order.items.length} loading={busy} onClick={() => void load()}>
         读取设备分组{order.items.length ? '（' + order.items.length + ' 台）' : ''}
       </Button>
-      <Typography.Text type="secondary">下一步可调整顺序、手动分组。只读取选中的设备点表。</Typography.Text>
+      <Typography.Text type="secondary">只读取所选设备。全部读取点配置相同的设备自动归组，写入点不参与分组。</Typography.Text>
     </div>
   </div>;
 }

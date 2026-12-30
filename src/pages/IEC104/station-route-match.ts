@@ -72,20 +72,27 @@ interface DeviceGroup {
 type DeviceSlot = { group?: DeviceGroup; sources: Map<string, SourceField> };
 
 function groupKey(device: RouteOriginDevice, name?: string) {
-  return name ? JSON.stringify(['manual', name]) : device.origin?.groupKey;
+  return name ? JSON.stringify(['manual', name]) : device.readTableKey;
+}
+
+function sourceKey(device: RouteOriginDevice, tag: string) {
+  return device.communicationTag === tag ? 'communication' : 'tag:' + tag;
 }
 
 export function stationCatalog({ devices, manual }: Pick<StationMatch, 'devices' | 'manual'>) {
   const groups = new Map<string, DeviceGroup>();
   const seen = new Map<string, Set<string>>();
-  const slots = devices.map(({ origin, connection, points, communicationTag }, pos): DeviceSlot => {
+  let automatic = 0;
+  const slots = devices.map((device, pos): DeviceSlot => {
+    const { connection, points, communicationTag } = device;
     const sources = new Map<string, SourceField>();
     const name = manual.get(connection.conn_id);
-    const key = groupKey(devices[pos], name);
+    const key = groupKey(device, name);
     if (!key) return { sources };
-    const title = name ? '手动 · ' + name
-      : (origin?.kind === 'template' ? '模板 · ' : '复制自 · ') + origin?.label;
-    const group = groups.get(key) ?? { key, title, positions: [] as number[], options: [] as DeviceGroup['options'] };
+    const group: DeviceGroup = groups.get(key) ?? {
+      key, positions: [], options: [],
+      title: name ? '手动 · ' + name : '第 ' + (++automatic) + ' 组 · ' + points.filter(p => p.readable).length + ' 个读取点',
+    };
     group.positions.push(pos);
     groups.set(key, group);
     const listed = seen.get(key) ?? new Set<string>();
@@ -97,20 +104,13 @@ export function stationCatalog({ devices, manual }: Pick<StationMatch, 'devices'
         listed.add(value);
       }
     }
-    for (const p of points) {
-      if (!p.readable) continue;
-      // 只有人工指定组才使用完整标签。自动组无稳定标识时绝不回退到同名点。
-      if (name) add('tag:' + p.tag, p);
-      else if (p.fieldKey) add('field:' + p.fieldKey, p);
-    }
+    // 自动组已核对过整份读取点表。手动组仍逐台检查指定的完整标签。
+    for (const p of points) if (p.readable) add('tag:' + p.tag, p);
     if (communicationTag) add('communication', { tag: communicationTag, signature: communicationTag }, '通信状态（系统）');
     return { group, sources };
   });
-  // 不同模板版本可能带有同名但不同 ID 的字段。同名机型也分别显示一个成员作为辨识依据。
-  const labels = new Map<string, number>();
-  for (const group of groups.values()) labels.set(group.title, (labels.get(group.title) ?? 0) + 1);
+  // 现场点可能与系统通信状态的显示名称相同。
   for (const group of groups.values()) {
-    if (labels.get(group.title)! > 1) group.title += ' · 第 ' + (group.positions[0] + 1) + ' 台所在组';
     const names = new Map<string, number>();
     for (const item of group.options) names.set(item.label, (names.get(item.label) ?? 0) + 1);
     for (const item of group.options) {
@@ -123,25 +123,31 @@ export function stationCatalog({ devices, manual }: Pick<StationMatch, 'devices'
   return { slots, groups: [...groups.values()] };
 }
 
-/** 重新读取不能用同名新定义静默替换已选字段。设备集合变化则从头确认分区。 */
-export function refreshStationMatch(match: StationMatch, devices: RouteOriginDevice[]): StationMatch {
+/** 重新读取或调整分组时不沿用已变更的定义。设备集合变化则从头确认分区。 */
+export function refreshStationMatch(match: StationMatch, devices: RouteOriginDevice[], manual = match.manual): StationMatch {
   const previous = new Map(match.devices.map(({ connection: c }, i) => [c.conn_id, { ...c, i }]));
   if (previous.size !== devices.length || devices.some(({ connection: c }) => {
     const old = previous.get(c.conn_id);
     return !old || old.module_name !== c.module_name || old.conn_name !== c.conn_name;
   })) return createStationMatch(devices);
   const old = stationCatalog(match);
-  const current = stationCatalog({ devices, manual: match.manual });
+  const current = stationCatalog({ devices, manual });
+  const priorPositions = devices.map(d => previous.get(d.connection.conn_id)!.i);
   const refresh = (section: MatchSection): MatchSection => {
     const fields = new Map<string, Map<number, string>>();
     const widths = new Map<string, number>();
     for (const group of current.groups) {
-      const width = section.widths.get(group.key);
-      if (width) widths.set(group.key, width);
+      // 拆组时沿用原有的地址占用数。合并前各台占用数不一致时不替用户选其中一个。
+      const oldWidths = group.positions.map(i => {
+        const key = old.slots[priorPositions[i]].group?.key;
+        return key ? section.widths.get(key) : undefined;
+      });
+      const width = oldWidths.find(n => n !== undefined);
+      if (width && oldWidths.every(n => (n ?? section.stride) === width)) widths.set(group.key, width);
       const kept = new Map<number, string>();
       for (const [offset, key] of section.fields.get(group.key) ?? []) {
         if (group.options.some(item => item.value === key) && group.positions.every(i => {
-          const wasAt = previous.get(devices[i].connection.conn_id)!.i;
+          const wasAt = priorPositions[i];
           if (match.devices[wasAt].linkSignature !== devices[i].linkSignature) return false;
           const slot = old.slots[wasAt];
           const was = slot.sources.get(key);
@@ -153,7 +159,19 @@ export function refreshStationMatch(match: StationMatch, devices: RouteOriginDev
     }
     return { ...section, fields, widths };
   };
-  return { ...match, devices, sections: { 1: refresh(match.sections[1]), 2: refresh(match.sections[2]) } };
+  const next = { devices, manual, sections: { 1: refresh(match.sections[1]), 2: refresh(match.sections[2]) } };
+  // 重新分组可能改变后续各台的默认起点，不能将旧选择直接套到其他 IOA。
+  for (const kind of sectionKinds) {
+    const before = stationRanges(match, kind);
+    if (!before.starts.length) continue;
+    const after = stationRanges(next, kind);
+    for (const group of current.groups) {
+      if (group.positions.some(i => before.starts[i] !== after.starts[i] || before.widths[i] !== after.widths[i])) {
+        next.sections[kind].fields.delete(group.key);
+      }
+    }
+  }
+  return next;
 }
 
 interface Ranges { starts: number[]; defaults: number[]; widths: number[]; error?: string }
@@ -174,7 +192,7 @@ export function stationRanges(match: StationMatch, kind: SectionKind): Ranges {
     const start = section.starts.get(i) ?? cursor;
     defaults.push(cursor);
     widths.push(width);
-    // 各机型占用数决定后续的默认起点。单台例外仅作用于本台。
+    // 各组占用数决定后续的默认起点。单台例外仅作用于本台。
     cursor += width;
     return start;
   });
@@ -224,8 +242,8 @@ export function referenceFields(
     const routes = index.get(point.tag);
     if (routes?.length !== 1 || !canChangeSource(routes[0])) continue;
     const src = routes[0].src;
-    const field = [...sources].find(([, p]) => p.tag === src.tag);
-    if (field && sameSources([src], [routeEndpoint(connection, src.tag)])) result.set(offset, field[0]);
+    const key = sourceKey(match.devices[position], src.tag);
+    if (sources.has(key) && sameSources([src], [routeEndpoint(connection, src.tag)])) result.set(offset, key);
   }
   return result;
 }
@@ -307,9 +325,10 @@ export function checkMatchedSources(match: StationMatch, changes: RouteEdit[], l
       || match.devices[was].linkSignature !== latest[now].linkSignature) throw stale();
     const prior = old.slots[was];
     const slot = next.slots[now];
-    const entry = [...prior.sources].find(([, field]) => source.tag === field.tag);
-    const field = entry && slot.sources.get(entry[0]);
-    if (!entry || !field || !slot.group || slot.group.key !== prior.group?.key || field.signature !== entry[1].signature
+    const key = sourceKey(match.devices[was], source.tag);
+    const entry = prior.sources.get(key);
+    const field = slot.sources.get(key);
+    if (!entry || !field || !slot.group || slot.group.key !== prior.group?.key || field.signature !== entry.signature
       || !sameSources([source], [routeEndpoint(latest[now].connection, field.tag)])) throw stale();
   }
 }

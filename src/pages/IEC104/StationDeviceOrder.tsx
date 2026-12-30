@@ -67,7 +67,7 @@ export default function StationDeviceOrder({ match, onChange, onPick }: Props) {
         aria-label="手动分组名" placeholder="输入或选择手动分组名"
         options={[...new Set(manual.values())].map(value => ({ value }))} />
       <Button size="small" disabled={!checked.length || !groupName.trim()} onClick={() => assign(groupName.trim())}>手动分组</Button>
-      <Button size="small" disabled={!checked.some(id => manual.has(Number(id)))} onClick={() => assign()}>恢复原分组</Button>
+      <Button size="small" disabled={!checked.some(id => manual.has(Number(id)))} onClick={() => assign()}>恢复自动分组</Button>
       <Button size="small" disabled={!checked.length} type="link" onClick={() => setChecked([])}>取消勾选</Button>
     </div>
     <Table size="small" rowKey={row => row.connection.conn_id} dataSource={rows}
@@ -84,8 +84,10 @@ export default function StationDeviceOrder({ match, onChange, onPick }: Props) {
               onChange={other => move(i, other)} />
             <Typography.Text type="secondary">{c.module_name} / {c.conn_name} · ID {c.conn_id}</Typography.Text>
           </div> },
-        { title: '分组依据', render: (_, row) => <div className="iec104-match-cell">
-          <Typography.Text type={!row.group ? 'warning' : undefined}>{row.group?.title ?? '未分组'}</Typography.Text>
+        { title: '按实际读取点分组', render: (_, row) => <div className="iec104-match-cell">
+          <Typography.Text type={!row.group ? 'warning' : undefined}>
+            {row.group ? row.group.title + '（' + row.group.positions.length + ' 台）' : '未分组'}
+          </Typography.Text>
           {row.warning && (!manual.has(row.connection.conn_id) || !row.points.length)
             && <Typography.Text type="secondary">{row.warning}</Typography.Text>}
         </div> },
@@ -93,7 +95,7 @@ export default function StationDeviceOrder({ match, onChange, onPick }: Props) {
         { title: '遥测 IOA', width: 144, render: (_, row) => range(row.i, 2) },
       ]} />
     <Typography.Text type="secondary">
-      遥信和遥测共用这一顺序。未分组的设备仍占原位置。手动组按你指定的完整来源标签取点，缺少该标签时跳过。
+      自动分组核对全部读取点的标签、地址、类型和倍率等配置。遥信和遥测共用设备顺序，未分组的设备仍占原位置。手动组缺少指定标签时跳过。
     </Typography.Text>
   </div>;
 }

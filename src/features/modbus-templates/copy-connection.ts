@@ -53,14 +53,14 @@ export async function copyModbusConnection(input: CopyInput, current: () => bool
     const revision = destination.table.revision;
     if (!revision || revision === '0') {
       if (table.template_bindings_json) throw Error('目标不支持保存来源记录');
-      // 旧下位机延续普通点表复制功能，缺少来源凭据时只允许手动分组。
+      // 旧下位机延续普通点表复制功能，路由分组直接读取实际点表。
       if (module === 'ModbusRTU') await api.modbusRtuUpsertPointTable(name, points, true);
       else {
         await api.modbusTcpUpsertPointTable(name, points, true);
         check();
         await api.modbusTcpStopLink(name);
       }
-      return '已复制连接和点表，当前下位机不支持保存复制来源，请在配置路由时手动分组';
+      return '已复制连接和点表，当前下位机不支持保存复制来源';
     }
     if (!positiveRevision(revision)) throw Error('复制目标点表版本无效');
     const options = { expected_revision: revision, template_bindings_json: bindings };

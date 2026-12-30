@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Alert, Button, Checkbox, InputNumber, Popconfirm, Select, Table, Typography, type TableColumnsType } from 'antd';
+import { Alert, Button, Checkbox, InputNumber, Pagination, Popconfirm, Select, Table, Typography, type TableColumnsType } from 'antd';
 import type { Iec104Point } from '../../adapters';
 import { MAX_IOA } from './ioa-category';
 import type { PointRouteIndex } from './route-workspace';
@@ -7,6 +7,8 @@ import {
   emptySection, pointKind, referenceFields, sectionOffsets, sectionTitle, stationCatalog, stationRanges,
   type MatchSection, type SectionKind, type StationMatch,
 } from './station-route-match';
+
+const groupsPerPage = 6;
 
 interface Props {
   kind: SectionKind;
@@ -24,6 +26,8 @@ export default function StationSectionEditor({ kind, match, points, targets, ind
   const { starts, defaults, widths, error } = stationRanges(match, kind);
   const [sample, setSample] = useState<number>();
   const [hint, setHint] = useState('');
+  const [groupPage, setGroupPage] = useState(1);
+  const visibleGroups = catalog.groups.slice((groupPage - 1) * groupsPerPage, groupPage * groupsPerPage);
   const name = sectionTitle(kind);
   const byIoa = useMemo(() => new Map(points.map(p => [p.ioa, p])), [points]);
   const selected = useMemo(() => new Set(targets.map(p => p.tag)), [targets]);
@@ -45,6 +49,7 @@ export default function StationSectionEditor({ kind, match, points, targets, ind
     if (sample === undefined) return;
     const group = catalog.slots[sample]?.group;
     if (!group) return;
+    setGroupPage(Math.floor(catalog.groups.indexOf(group) / groupsPerPage) + 1);
     const fields = new Map(section.fields.get(group.key));
     const before = fields.size;
     for (const [offset, value] of referenceFields(match, kind, sample, points, index)) {
@@ -61,11 +66,11 @@ export default function StationSectionEditor({ kind, match, points, targets, ind
   type Position = { offset: number };
   const columns: TableColumnsType<Position> = [
     { title: '组内位置', key: 'offset', width: 92, fixed: 'left', render: (_, { offset }) => '第 ' + (offset + 1) + ' 点' },
-    ...catalog.groups.map((group): TableColumnsType<Position>[number] => {
+    ...visibleGroups.map((group): TableColumnsType<Position>[number] => {
       const pos = group.positions[0];
       const label = group.title + '（' + group.positions.length + ' 台）';
       return {
-        key: group.key, width: 268,
+        key: devices[pos].connection.conn_id, width: 268,
         title: <div className="iec104-match-cell">
           <span>{label}</span>
           <Typography.Text type="secondary">样例 · 第 {pos + 1} 台 {devices[pos].connection.conn_name}</Typography.Text>
@@ -128,15 +133,15 @@ export default function StationSectionEditor({ kind, match, points, targets, ind
       </Popconfirm>
     </div>
     <Typography.Text type="secondary">
-      每行对应一台设备中的一个位置，每列只配一种机型。空地址、固定上报和未勾选的点都占原位置。多来源和逐点修改始终保留。
+      每列配置一组设备，每行对应一台设备中的一个位置。空地址、固定上报和未勾选的点都占原位置。多来源和逐点修改始终保留。
     </Typography.Text>
     {section.first && !byIoa.has(section.first) && <Typography.Text type="warning">
       起始 IOA {section.first} 在点表中为空，保留该位置。
     </Typography.Text>}
     {catalog.groups.length > 0 && <details className="iec104-match-overrides">
-      <summary>按机型调整每台 IOA 数（{section.widths.size} 组已调整）</summary>
+      <summary>按分组调整每台 IOA 数（{section.widths.size} 组已调整）</summary>
       <div className="iec104-match-tools">
-        {catalog.groups.map(group => <label key={group.key}>{group.title}
+        {catalog.groups.map(group => <label key={devices[group.positions[0]].connection.conn_id}>{group.title}
           <InputNumber<number> min={1} max={MAX_IOA} precision={0} size="small" style={{ width: 112 }}
             aria-label={group.title + ' 每台' + name + '占用 IOA 数'} value={section.widths.get(group.key) ?? null}
             placeholder={section.stride ? '默认 ' + section.stride : '沿用默认'}
@@ -186,8 +191,11 @@ export default function StationSectionEditor({ kind, match, points, targets, ind
         <Typography.Text type="secondary">仅补入该设备所在组的空白字段</Typography.Text>
       </div>
       {hint && <Typography.Text role="status">{hint}</Typography.Text>}
+      {catalog.groups.length > groupsPerPage && <Pagination size="small" showSizeChanger={false}
+        current={groupPage} pageSize={groupsPerPage} onChange={setGroupPage} total={catalog.groups.length}
+        showTotal={(total, [first, last]) => '显示分组 ' + first + '–' + last + ' / ' + total + '，预览包含所有分组'} />}
       <Table<Position> size="small" dataSource={offsets.map(offset => ({ offset }))} rowKey="offset" columns={columns}
-        pagination={{ defaultPageSize: 12, hideOnSinglePage: true }} scroll={{ x: 92 + catalog.groups.length * 268, y: '34dvh' }}
+        pagination={{ defaultPageSize: 12, hideOnSinglePage: true }} scroll={{ x: 92 + visibleGroups.length * 268, y: '34dvh' }}
         locale={{ emptyText: '当前范围没有对应点，请检查起始点和每台占用的 IOA 数' }} />
     </>}
   </div>;

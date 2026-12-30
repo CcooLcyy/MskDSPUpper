@@ -5,7 +5,7 @@ import type { RouteOriginDevice } from '../../features/modbus-templates/route-or
 import type { RouteTarget } from './point-route-service';
 import { sourceLabel, type PointRouteIndex, type RouteDraft } from './route-workspace';
 import {
-  createStationMatch, planStationMatch, pointKind, refreshStationMatch, sectionKinds, sectionTitle, stationCatalog,
+  createStationMatch, planStationMatch, pointKind, refreshStationMatch, sectionKinds, sectionTitle, stationCatalog, stationRanges,
   type MatchSection, type SectionKind, type StationMatch, type StationPreview, type StationProposal,
 } from './station-route-match';
 import StationDeviceOrder from './StationDeviceOrder';
@@ -92,23 +92,30 @@ export default function StationRouteMatcher({ target, draft, points, index, disa
       okText: '放弃修改', cancelText: '继续匹配', autoFocusButton: 'cancel', onOk: onClose,
     });
   };
-  const updateOrder = (next: StationMatch) => {
-    const keys = new Set(stationCatalog(next).groups.map(g => g.key));
-    const keep = (section: MatchSection) => ({
-      ...section, fields: new Map([...section.fields].filter(([key]) => keys.has(key))),
-      widths: new Map([...section.widths].filter(([key]) => keys.has(key))),
-    });
+  const updateOrder = (next: Pick<StationMatch, 'devices' | 'manual'>) => {
+    const updated = refreshStationMatch(match, next.devices, next.manual);
+    const prior = new Map(devices.map(d => [d.connection.conn_id, d.readTableKey]));
+    const regrouped = updated.devices.filter(({ connection: c, readTableKey }) => prior.has(c.conn_id)
+      && !updated.manual.has(c.conn_id) && prior.get(c.conn_id) !== readTableKey).length;
     const count = (item: StationMatch) => sectionKinds.reduce((n, kind) =>
       n + [...item.sections[kind].fields.values()].reduce((sum, fields) => sum + fields.size, 0), 0);
-    const updated = { ...next, sections: { 1: keep(next.sections[1]), 2: keep(next.sections[2]) } };
     const removed = count(match) - count(updated);
-    if (removed > 0) setNotice('设备、分组或点定义已变化，已清除 ' + removed + ' 个失效的来源选择，请重新核对两个分区。');
+    const shifted = sections.filter(kind => {
+      const before = stationRanges(match, kind);
+      const after = stationRanges(updated, kind);
+      return before.starts.some((start, i) => start !== after.starts[i] || before.widths[i] !== after.widths[i]);
+    });
+    const warnings: string[] = [];
+    if (regrouped) warnings.push(regrouped + ' 台设备的读取点配置已变化，请核对新分组和来源。');
+    if (shifted.length) warnings.push(shifted.map(sectionTitle).join('、') + '地址范围已变化，请核对每台 IOA 数和起点。');
+    if (removed > 0) warnings.push('已清除 ' + removed + ' 个失效的来源选择，请重新核对匹配。');
+    if (warnings.length) setNotice(warnings.join(''));
     setMatch(updated);
     setConfirmed(false);
     setDirty(true);
   };
   const loaded = (next: RouteOriginDevice[]) => {
-    updateOrder(refreshStationMatch(match, next));
+    updateOrder({ devices: next, manual });
     setPicking(false);
   };
   const updateSection = (kind: SectionKind, section: MatchSection) => {

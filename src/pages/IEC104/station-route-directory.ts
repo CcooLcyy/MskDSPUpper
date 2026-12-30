@@ -17,7 +17,7 @@ export async function readStationDirectory(target: RouteTarget, current: () => b
 }
 
 export async function verifyMatchSources(match: StationMatch, changes: RouteEdit[], current: () => boolean) {
-  // 首台的复制关系可能只记录在副本中，需要一并核对本次选中的同组设备。
+  // 以保存前的实际读取点表核对生成草稿时的分组和来源。
   const latest = await loadRouteOriginDevices(match.devices.map(device => device.connection), current);
   if (!current()) throw Error('当前设备已切换，请重新核对来源');
   checkMatchedSources(match, changes, latest);
