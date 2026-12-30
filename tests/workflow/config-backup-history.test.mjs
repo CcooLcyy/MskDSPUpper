@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { backupDevices, backupVersions, turnBackupPage } from '../../src/utils/config-backup-history.ts';
 
@@ -21,4 +22,18 @@ test('设备和版本分页相互独立，更换原机保留设备搜索和页�
   assert.deepEqual(backupVersions('old-b', next.back).query,
     { device_id: 'old-b', search: '', offset: 0 });
   assert.deepEqual(turnBackupPage(next, -1), first);
+});
+
+test('恢复目标和当前备份状态在滚动区外，恢复结果与历史共用下方可收缩区域', () => {
+  const view = readFileSync(new URL('../../src/components/remote/ConfigBackup.tsx', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../../src/pages/ModuleOps/index.css', import.meta.url), 'utf8');
+  const [header, panel] = view.split('className="restore-panel"');
+  assert.match(header, /className="restore-target"[\s\S]*当前备份状态/);
+  assert.match(panel, /<RestoreStatus[\s\S]*<BackupHistory/);
+  const body = css.match(/\.config-backup-drawer \.ant-drawer-body\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(body, /display:\s*grid;/);
+  assert.match(body, /grid-template-rows:\s*auto minmax\(0,\s*1fr\);/);
+  assert.match(body, /overflow:\s*hidden;/);
+  assert.match(css, /\.restore-panel\s*\{[^}]*overflow:\s*auto;/);
+  assert.doesNotMatch(css, /\.restore-target\s*(?:,[^{]*)?\{[^}]*position:\s*(?:sticky|fixed)/);
 });

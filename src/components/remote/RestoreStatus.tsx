@@ -1,9 +1,9 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useState, type Ref } from 'react';
 import { Alert, Button, Input, Space, Typography } from 'antd';
 import { restoreBlocked, restoreComplete, resultSections, type RestoreReceipt, type RestoreState } from '../../utils/config-restore-receipt';
 import RestoreSectionList from './RestoreSectionList';
 
-const labels = { current: '本次恢复', previous: '上次恢复', manual: '手动查询' };
+const labels = { current: '本次恢复执行结果', previous: '上次恢复执行结果', manual: '恢复执行结果（手动查询）' };
 const outcomes: Record<RestoreState, string> = {
   pending: '已受理，待应用',
   uncertain: '回执未确认',
@@ -84,24 +84,25 @@ function StatusNotice({ receipt, disabled, onLookup }: {
       onClick={() => onLookup(receipt.requestId)}>复查结果</Button>} />;
 }
 
-export default function RestoreStatus({ receipt, savedId, disabled, onLookup }: {
+export default function RestoreStatus({ resultRef, receipt, error, refreshError, savedId, disabled, onLookup }: {
+  resultRef: Ref<HTMLDivElement>;
   receipt?: RestoreReceipt;
+  error: string;
+  refreshError?: string;
   savedId?: string | null;
   disabled: boolean;
   onLookup: (id: string) => void;
 }) {
   const lastId = receipt?.requestId ?? savedId ?? '';
-  const result = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (receipt?.origin === 'current') result.current?.focus();
-  }, [receipt?.origin, lastId]);
   const [input, setInput] = useState(lastId);
   const requestId = input.trim();
   const busy = disabled || receipt?.polling;
   const locked = restoreBlocked(receipt);
   return <>
-    {receipt && <div ref={result} tabIndex={-1}>
-      <StatusNotice receipt={receipt} disabled={disabled} onLookup={onLookup} />
+    {(receipt || error || refreshError) && <div ref={resultRef} tabIndex={-1} className="restore-result">
+      {receipt && <StatusNotice receipt={receipt} disabled={disabled} onLookup={onLookup} />}
+      {error && <Alert showIcon type="error" title={error} />}
+      {refreshError && <Alert showIcon type="error" title="刷新当前备份状态失败" description={refreshError} />}
     </div>}
     <details>
       <summary style={{ cursor: 'pointer' }}>查询详情</summary>

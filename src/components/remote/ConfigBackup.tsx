@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Alert, Button, Drawer, Space, Tag, Typography } from 'antd';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Button, Drawer, Space, Tag, Typography } from 'antd';
 import { HistoryOutlined } from '@ant-design/icons';
 import { invoke } from '@tauri-apps/api/core';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
@@ -47,10 +47,23 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
   const [draft, setDraft] = useState<RestoreDraft>();
   const trigger = useRef<HTMLElement>(null);
   const [receipt, setReceipt] = useState<RestoreReceipt>();
+  const result = useRef<HTMLDivElement>(null);
   const stopLookup = useRef<() => void>(undefined);
   const [refreshAfterApply, setRefreshAfterApply] = useState(false);
   const mounted = useRef(false);
   const running = useRef(false);
+
+  // 只在本次回执或提交错误首次出现时移入焦点，取消后续预演时焦点仍返回原版本。
+  const currentRequestId = receipt?.origin === 'current' ? receipt.requestId : undefined;
+  const applyFailed = !draft && !receipt && Boolean(error);
+  useLayoutEffect(() => {
+    if (currentRequestId || applyFailed) result.current?.focus({ preventScroll: true });
+  }, [currentRequestId, applyFailed]);
+
+  // 同一请求的最终回执和随后的目标采集信息都可能改变结果位置。
+  useLayoutEffect(() => {
+    if (currentRequestId || applyFailed) result.current?.scrollIntoView({ block: 'start', inline: 'nearest' });
+  }, [currentRequestId, applyFailed, receipt?.polling, refreshAfterApply]);
 
   const observe = useCallback((key: TargetKey, requestId: string, origin: RestoreReceipt['origin'],
     previous?: Partial<RestoreReceipt>) => {
@@ -131,7 +144,10 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           setTargetError({ message: '设备已切换，请重新确认恢复目标。', retrying: false });
           setReceipt(undefined);
           setPage(backupDevices());
-        } else if (refreshAfterApply || next.synchronized !== target.synchronized || next.has_backup !== target.has_backup
+          return;
+        }
+        setTargetError(undefined);
+        if (refreshAfterApply || next.synchronized !== target.synchronized || next.has_backup !== target.has_backup
           || next.schema_version !== target.schema_version || next.address_state !== target.address_state
           || next.device_state !== target.device_state
           || next.last_backup_at_ms !== target.last_backup_at_ms || next.last_via !== target.last_via) {
@@ -145,7 +161,7 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
           setTarget({ ...target, device_reason: next.device_reason });
         }
       } catch (reason) {
-        if (current && refreshAfterApply) setError(backupError(reason));
+        if (current && refreshAfterApply) setTargetError({ message: backupError(reason), retrying: false });
       } finally {
         pending = false;
         if (current && refreshAfterApply) setRefreshAfterApply(false);
@@ -251,63 +267,73 @@ function HistoryPanel({ ready, onBusy }: { ready: boolean; onBusy: (busy: boolea
   };
 
   const disabled = Boolean(busy) || refreshAfterApply;
-  return <div className="restore-panel">
-    <Space wrap className="restore-target">
-      <Typography.Text strong>恢复目标</Typography.Text>
-      {!ready ? '请在模块运维连接目标设备。恢复后请重连同一台下位机，再打开配置备份自动查询结果。' : target ? <>
-        <Tag>{target.key.remote ? '平台远程' : '现场直连'}</Tag>
-        {identity && <Typography.Text strong>{platformDeviceLabel(identity)}</Typography.Text>}
-        <Typography.Text copyable>{target.key.device_id}</Typography.Text>
-        {!target.key.remote && identity?.online === false && <Tag color="processing">下位机未连平台 · 上位机自动代传</Tag>}
-        {identity?.online && identity.via_relay && <Tag>上位机中继</Tag>}
-        {!target.key.remote && identity?.online && !identity.via_relay && <Tag>下位机已连接平台</Tag>}
-        {!receipt?.polling && !draft && !refreshAfterApply && <Tag color={target.synchronized && !captureIncomplete(target) ? 'success' : 'warning'}>
-          {target.synchronized ? (captureIncomplete(target) ? 'DSP 业务已备份 · 采集不完整' : '当前配置已备份')
-            : target.has_backup ? '当前配置待同步' : '尚无首份备份'}
-        </Tag>}
-      </> : targetError ? <Typography.Text type="warning">
-        {targetError.message} {targetError.retrying ? '正在重试读取目标。' : '请重连同一台下位机后刷新。'}
-      </Typography.Text> : '正在核对设备身份与备份状态…'}
-      {!draft && <Button size="small" disabled={disabled || waiting} onClick={() => {
-        setRevision(value => value + 1);
-        setTarget(undefined);
-        setTargetError(undefined);
-        setPage(backupDevices());
-        clearReceipt();
-        setError('');
-      }}>刷新状态和历史</Button>}
-    </Space>
-    {target && <Typography.Text type={captureIncomplete(target) ? 'warning' : 'secondary'}>
-      目标采集情况 · {captureSummary(target)}
-    </Typography.Text>}
-    {target && captureIncomplete(target) && <Typography.Text>{captureAdvice(target)}</Typography.Text>}
-    {!draft && target?.last_backup_at_ms != null && <Typography.Text type="secondary">
-      最近备份 {new Date(target.last_backup_at_ms).toLocaleString()}{target.last_via ? ' · ' + viaLabel(target.last_via) : ''}
-    </Typography.Text>}
-    {!draft && error && <Alert showIcon type="error" title={error} />}
-    {draft && target && <RestorePlan
-      draft={draft} target={target} disabled={disabled || waiting} busy={busy} error={error}
-      onScope={scope => {
-        setDraft({ row: draft.row, scope, needsUpdate: Boolean(draft.detail || draft.needsUpdate) });
-        setError('');
-      }}
-      onReplace={replacementConfirmed => setDraft({ ...draft, replacementConfirmed })}
-      onPreview={prepare} onApply={apply} onCancel={cancel}
-    />}
-    {!draft && target && <RestoreStatus key={receipt?.requestId ?? target.last_request_id ?? ''}
-      receipt={receipt} savedId={target.last_request_id} disabled={disabled}
-      onLookup={id => {
-        if (running.current || refreshAfterApply || receipt?.polling || (waiting && id !== receipt?.requestId)) return;
-        setError('');
-        const previous = receipt?.requestId === id ? receipt : undefined;
-        observe(target.key, id, 'manual', previous);
-      }} />}
-    {!identifying && <div hidden={Boolean(draft)}>
-      <BackupHistory key={revision + page.kind} page={page} onPage={setPage}
-        targetId={target?.key.device_id} hasBackup={target?.has_backup}
-        disabled={disabled} waiting={waiting} onSelect={choose} />
-    </div>}
-  </div>;
+  const incomplete = target && captureIncomplete(target);
+  return <>
+    <div className="restore-target">
+      <Space wrap>
+        <Typography.Text strong>恢复目标</Typography.Text>
+        {!ready ? '请在模块运维连接目标设备。恢复后请重连同一台下位机，再打开配置备份自动查询结果。' : target ? <>
+          <Tag>{target.key.remote ? '平台远程' : '现场直连'}</Tag>
+          {identity && <Typography.Text strong>{platformDeviceLabel(identity)}</Typography.Text>}
+          <Typography.Text copyable>{target.key.device_id}</Typography.Text>
+          {!target.key.remote && identity?.online === false && <Tag color="processing">下位机未连平台 · 上位机自动代传</Tag>}
+          {identity?.online && identity.via_relay && <Tag>上位机中继</Tag>}
+          {!target.key.remote && identity?.online && !identity.via_relay && <Tag>下位机已连接平台</Tag>}
+        </> : targetError ? <Typography.Text type="warning">
+          {targetError.message} {targetError.retrying ? '正在重试读取目标。' : '请重连同一台下位机后刷新。'}
+        </Typography.Text> : '正在核对设备身份与备份状态…'}
+      </Space>
+      {!draft && <div className="restore-backup-status">
+        {target && !receipt?.polling && !refreshAfterApply && <>
+          <Typography.Text strong>当前备份状态</Typography.Text>
+          {targetError ? <Tag color="error">刷新失败</Tag> : <Tag color={target.synchronized && !incomplete ? 'success' : 'warning'}>
+            {target.synchronized ? (incomplete ? 'DSP 业务已备份 · 采集不完整' : '当前配置已备份')
+              : target.has_backup ? '当前配置待同步' : '尚无首份备份'}
+          </Tag>}
+        </>}
+        <Button size="small" disabled={disabled || waiting} onClick={() => {
+          setRevision(value => value + 1);
+          setTarget(undefined);
+          setTargetError(undefined);
+          setPage(backupDevices());
+          clearReceipt();
+          setError('');
+        }}>刷新状态和历史</Button>
+      </div>}
+    </div>
+    <div className="restore-panel">
+      {target && <Typography.Text type={incomplete ? 'warning' : 'secondary'}>
+        {targetError ? '上次读取的目标采集情况' : '目标采集情况'} · {captureSummary(target)}
+      </Typography.Text>}
+      {target && incomplete && <Typography.Text>{captureAdvice(target)}</Typography.Text>}
+      {!draft && target?.last_backup_at_ms != null && <Typography.Text type="secondary">
+        最近备份 {new Date(target.last_backup_at_ms).toLocaleString()}{target.last_via ? ' · ' + viaLabel(target.last_via) : ''}
+      </Typography.Text>}
+      {draft && target && <RestorePlan
+        draft={draft} target={target} disabled={disabled || waiting} busy={busy} error={error}
+        onScope={scope => {
+          setDraft({ row: draft.row, scope, needsUpdate: Boolean(draft.detail || draft.needsUpdate) });
+          setError('');
+        }}
+        onReplace={replacementConfirmed => setDraft({ ...draft, replacementConfirmed })}
+        onPreview={prepare} onApply={apply} onCancel={cancel}
+      />}
+      {!draft && target && <RestoreStatus key={receipt?.requestId ?? target.last_request_id ?? ''}
+        resultRef={result} receipt={receipt} error={error} refreshError={targetError?.message}
+        savedId={target.last_request_id} disabled={disabled}
+        onLookup={id => {
+          if (running.current || refreshAfterApply || receipt?.polling || (waiting && id !== receipt?.requestId)) return;
+          setError('');
+          const previous = receipt?.requestId === id ? receipt : undefined;
+          observe(target.key, id, 'manual', previous);
+        }} />}
+      {!identifying && <div hidden={Boolean(draft)}>
+        <BackupHistory key={revision + page.kind} page={page} onPage={setPage}
+          targetId={target?.key.device_id} hasBackup={target?.has_backup}
+          disabled={disabled} waiting={waiting} onSelect={choose} />
+      </div>}
+    </div>
+  </>;
 }
 
 export default function ConfigBackup({ ready, connectionKey }: { ready: boolean; connectionKey: number }) {

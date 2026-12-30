@@ -202,11 +202,12 @@ try {
         }
         if (command === 'get_config_restore_result') {
           state.lookups.push(args);
-          if (state.waitLookup) return new Promise(resolve => {
-            state.finishLookup = () => resolve({ request_id: args.requestId, state: 'rolled_back' });
-          });
-          return { request_id: args.requestId, state: state.replies.shift() ?? 'applied', extension: state.extension,
+          const result = { request_id: args.requestId, state: state.replies.shift() ?? 'applied', extension: state.extension,
             scope_mask: state.lookupMask, pending_seen: state.lookupAccepted, sections: state.lookupSections };
+          if (state.waitLookup) return new Promise(resolve => {
+            state.finishLookup = () => { state.finishLookup = undefined; resolve(result); };
+          });
+          return result;
         }
         if (command === 'remote_list_devices') {
           state.directoryQueries.push(args);
@@ -283,6 +284,8 @@ try {
   await page.screenshot({ path: path.join(output, 'timeout.png'), fullPage: true });
   results.push('超时结束等待，保留并标记旧数据，禁用模块启停，迟到失败无弹窗');
   const drawer = page.locator('.config-backup-drawer');
+  const restoreTarget = drawer.locator('.ant-drawer-body > .restore-target');
+  const restorePanel = drawer.locator('.ant-drawer-body > .restore-panel');
   const viewBackups = drawer.getByRole('button', { name: '查看备份', exact: true });
   const chooseSource = text => drawer.getByRole('row').filter({ hasText: text })
     .getByRole('button', { name: '查看备份', exact: true }).click();
@@ -713,16 +716,42 @@ try {
   assert.equal(await chooseScope.isEnabled(), true);
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.lookups.length), 1);
   await page.evaluate(() => {
-    Object.assign(window.__moduleOpsMock, { applyState: 'pending', replies: ['rolled_back'], lookupMask: 4089 });
+    Object.assign(window.__moduleOpsMock, { applyState: 'pending', replies: ['rolled_back'], lookupMask: 4089, waitLookup: true });
   });
+  await page.setViewportSize({ width: 820, height: 560 });
   await openBusiness();
   assert.equal(await dispatch.isChecked(), false);
   assert.equal(await vertical.isChecked(), false);
   await apply.click();
-  await drawer.getByText(/本次恢复.*已受理，待应用/).waitFor();
+  const pendingTitle = restorePanel.getByText(/本次恢复.*已受理，待应用/);
+  await pendingTitle.waitFor();
   assert.equal(await chooseScope.isDisabled(), true);
   await page.evaluate(() => { window.__moduleOpsMock.generation = '13'; });
-  await drawer.getByText(/本次恢复.*已回滚/).waitFor();
+  const targetBeforeScroll = await restoreTarget.boundingBox();
+  assert.ok(await pendingTitle.evaluate(title => {
+    const panel = title.closest('.restore-panel');
+    panel.scrollTop = panel.scrollHeight;
+    return panel.scrollTop > 0 && title.getBoundingClientRect().top < panel.getBoundingClientRect().top;
+  }), '等待回执时可以将正文滚到末尾，使结果标题离开视口');
+  assert.deepEqual(await restoreTarget.boundingBox(), targetBeforeScroll, '正文滚动时恢复目标保持固定');
+  // 先确认手动滚动的位置，再放行同一请求的终态，避免依赖查询延时。
+  await page.waitForFunction(() => Boolean(window.__moduleOpsMock.finishLookup));
+  await page.evaluate(() => {
+    window.__moduleOpsMock.waitLookup = false;
+    window.__moduleOpsMock.finishLookup();
+  });
+  const rollbackResult = restorePanel.getByRole('alert').filter({ hasText: '本次恢复执行结果' });
+  await rollbackResult.getByText(/本次恢复执行结果.*已回滚/).waitFor();
+  await restoreTarget.getByText('当前备份状态', { exact: true }).waitFor();
+  const targetBox = await restoreTarget.boundingBox();
+  const panelBox = await restorePanel.boundingBox();
+  const resultBox = await rollbackResult.boundingBox();
+  assert.ok(targetBox.y >= 0 && targetBox.y + targetBox.height <= panelBox.y && panelBox.y + panelBox.height <= page.viewportSize().height,
+    '正文视口位于固定目标栏下方，底部不超出窗口');
+  assert.ok(resultBox.y >= panelBox.y && resultBox.y + resultBox.height <= panelBox.y + panelBox.height,
+    '同一请求从待应用变为已回滚后，自动显示完整的恢复执行结果');
+  results.push('恢复目标保持固定，滚动浏览期间收到终态回执后完整展示恢复执行结果');
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await openBusiness();
   await drawer.getByText('原机恢复预演', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.preview.target.generation), '13');
@@ -732,7 +761,7 @@ try {
   await drawer.waitFor({ state: 'hidden' });
   results.push('离线直连显示自动代传，历史直传路径不变，缺失的旧记录和明确未受理允许重新预演');
 
-  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { waitLookup: true, lookupMask: 0 }); });
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { waitLookup: true, replies: ['rolled_back'], lookupMask: 0 }); });
   await page.getByRole('button', { name: '配置备份', exact: true }).click();
   await page.waitForFunction(() => Boolean(window.__moduleOpsMock.finishLookup));
   await page.evaluate(() => {
@@ -926,6 +955,7 @@ try {
     for (const option of [rtu, agc, routes, relatedRoutes, startup]) assert.equal(await option.isChecked(), true);
     assert.equal(await businessGroup.evaluate(node => getComputedStyle(node).gridTemplateColumns.split(' ').length), columns);
     assert.equal(await drawer.locator('.ant-drawer-body').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    assert.equal(await restorePanel.evaluate(node => node.scrollWidth <= node.clientWidth), true, '恢复正文不应横向溢出');
   }
   await page.setViewportSize({ width: 1440, height: 1000 });
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.filter(c => c === 'preview_config_restore').length), 4);
@@ -942,9 +972,16 @@ try {
     request_id: 'e'.repeat(32), confirmed: true, confirm_replacement: false, include_network: false,
     include_business: true, include_dispatch: false, include_vertical: false, business_mask: selectedBusiness,
   });
-  await page.evaluate(() => window.__moduleOpsMock.finishApply());
+  await page.evaluate(() => {
+    const mock = window.__moduleOpsMock;
+    mock.targetCoverage = { ...mock.coverage, device_state: 'unconfigured' };
+    mock.finishApply();
+  });
   const partialResult = drawer.getByRole('alert').filter({ hasText: /本次恢复.*已应用/ });
   await partialResult.waitFor();
+  await restoreTarget.getByText('DSP 业务已备份 · 采集不完整', { exact: true }).waitFor();
+  assert.equal(await partialResult.evaluate(alert => alert.classList.contains('ant-alert-success')), true,
+    '目标纵密采集不完整时，单独恢复的业务项仍按本次回执显示执行结果');
   assert.match(await partialResult.innerText(), /Modbus RTU、AGC、数据路由.*仅相关路由.*同步所选模块自启/);
   assert.doesNotMatch(await partialResult.innerText(), /Modbus TCP|IEC104|调度专网|纵密装置/);
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.calls.filter(c => c === 'apply_config_restore').length), 1);
@@ -996,9 +1033,16 @@ try {
   assert.deepEqual(progressQuery.target, await page.evaluate(() => window.__moduleOpsMock.preview.target));
   await page.evaluate(() => { window.__moduleOpsMock.delayProgress = true; });
   await page.waitForFunction(() => !!window.__moduleOpsMock.finishProgress);
-  await page.evaluate(() => window.__moduleOpsMock.finishApply());
+  await page.evaluate(() => {
+    window.__moduleOpsMock.restarting = true;
+    window.__moduleOpsMock.finishApply();
+  });
   const verticalResult = drawer.getByRole('alert').filter({ hasText: '纵密四表已回读' });
   await verticalResult.waitFor();
+  await restoreTarget.getByText('刷新失败', { exact: true }).waitFor();
+  assert.equal(await restoreTarget.getByText('当前配置已备份', { exact: true }).count(), 0);
+  await restorePanel.getByRole('alert').filter({ hasText: '刷新当前备份状态失败' })
+    .getByText('目标下位机暂未就绪', { exact: true }).waitFor();
   assert.match(await verticalResult.innerText(), /已授权/);
   assert.match(await verticalResult.innerText(), /维护保护结束后等待定时采集/);
   assert.doesNotMatch(await verticalResult.innerText(), /DSP 业务配置|调度专网/);
