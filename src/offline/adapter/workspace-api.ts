@@ -17,6 +17,7 @@
 
 import { api as tauriApi } from '../../adapters/tauri.ts';
 import { fullLinkSnapshot } from '../../adapters/display-snapshot.ts';
+import { buildCopyBindings } from '../../features/modbus-templates/route-origin-core.ts';
 import { calcUsesOperandList } from '../../utils/calc-operands.ts';
 import { resolveIec104Mode } from '../../utils/iec104-communication-mode.ts';
 import type {
@@ -1736,6 +1737,35 @@ function upsertIec104PointTable(connName: string, points: Iec104Point[], replace
   });
 }
 
+function draftModbusLinks(
+  workspace: OfflineWorkspace, moduleName: typeof MODULE_MODBUS_RTU | typeof MODULE_MODBUS_TCP,
+): (ModbusRtuLink | ModbusTcpLink)[] {
+  return moduleName === MODULE_MODBUS_RTU
+    ? asLinkInstances(workspace.config.modbus_rtu.links)
+    : asLinkInstances(workspace.config.modbus_tcp.links);
+}
+
+/** 离线复制在同一份草稿内创建连接、点表及来源，避免中途失败留下空白连接。 */
+export function copyWorkspaceModbusLink(source: DcConnectionInfo, name: string): void {
+  const module = source.module_name;
+  if (module !== MODULE_MODBUS_RTU && module !== MODULE_MODBUS_TCP) throw Error('仅支持复制 Modbus 连接');
+  mutateWorkspace(workspace => {
+    const links = draftModbusLinks(workspace, module);
+    const original = requireFind(links, module, source.conn_name);
+    if (findConnectionId(workspace.conn_ids, module, source.conn_name) !== source.conn_id) {
+      throw Error('来源连接已变化，请刷新后重新复制');
+    }
+    const bindings = buildCopyBindings({
+      connection: source, table: original.point_table, addressBase: original.link.config.address_base,
+    });
+    const next = upsertLink(workspace, module, links, name, true);
+    next.link.config = { ...clone(original.link.config), conn_name: name };
+    next.point_table = { ...clone(original.point_table), conn_name: name, template_bindings_json: bindings };
+    syncConnTags(workspace, module, name, { module, points: next.point_table.points });
+    return workspace;
+  });
+}
+
 function upsertModbusPointTable(
   moduleName: typeof MODULE_MODBUS_RTU | typeof MODULE_MODBUS_TCP,
   connName: string,
@@ -1743,9 +1773,7 @@ function upsertModbusPointTable(
   replace: boolean,
 ): void {
   mutateWorkspace((workspace) => {
-    const entry: ModbusRtuLink | ModbusTcpLink = moduleName === MODULE_MODBUS_RTU
-      ? requireModbusRtuLink(connName)
-      : requireModbusTcpLink(connName);
+    const entry = requireFind(draftModbusLinks(workspace, moduleName), moduleName, connName);
     const nextPoints = (replace ? points : mergeByTag(entry.point_table.points, points)).map(normalizeModbusPoint);
 
     entry.point_table = { ...entry.point_table, conn_name: connName, points: nextPoints, replace: true };

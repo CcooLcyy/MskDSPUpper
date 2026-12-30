@@ -11,7 +11,9 @@ import UnavailableLogPanel from '../../components/protocol/UnavailableLogPanel';
 import ResizableSplit from '../../components/layout/ResizableSplit';
 import { PARAMETER_HELP } from '../../components/help/parameter-help';
 import { normalizeProtocolView, PROTOCOL_VIEW_QUERY_KEY } from '../../components/protocol/protocol-view';
-import { buildDuplicateConnectionName, isNotFoundError } from '../../utils/connection-copy';
+import { buildDuplicateConnectionName } from '../../utils/connection-copy';
+import { copyModbusConnection } from '../../features/modbus-templates/copy-connection';
+import { captureModbusTarget } from '../../features/modbus-templates/route-origin';
 import {
   getDecimalTextError,
   toDecimalInputText,
@@ -30,7 +32,6 @@ import MqttConfigPanel from './components/MqttConfigPanel';
 import { useProtocolRealtime } from '../../components/protocol/protocol-realtime';
 import ProtocolReadBoundary from '../../components/protocol/ProtocolReadBoundary';
 import type { PointPageQuery } from '../../adapters/types';
-import { checkPointTable } from '../../components/protocol/point-page';
 import { usePointSource } from '../../components/protocol/use-point-source';
 import RemoteReadState from '../../components/RemoteReadState';
 import { usePointTableOwner, usePointTableRead, usePointTableState } from '../../components/protocol/point-table-owner';
@@ -540,8 +541,9 @@ const ModbusRTU: React.FC = () => {
     if (linkMutation !== null) {
       return;
     }
-    const sourceConfig = links.find((link) => link.config?.conn_name === sourceConnName)?.config;
-    if (!sourceConfig) {
+    const source = links.find((link) => link.config?.conn_name === sourceConnName);
+    const sourceConfig = source?.config;
+    if (!source || !sourceConfig) {
       messageApi.error(`未找到连接 ${sourceConnName} 的配置`);
       return;
     }
@@ -564,46 +566,21 @@ const ModbusRTU: React.FC = () => {
         : null,
     };
 
+    const current = captureModbusTarget();
     setLinkMutation('copy');
     try {
-      await api.modbusRtuUpsertLink(copiedConfig, true);
-
-      let pointCopyError: unknown = null;
-      try {
-        const sourceContext = await api.getModbusRtuTemplateContext(sourceConnName);
-        const pointTable = sourceContext.table;
-        checkPointTable(pointTable, sourceConnName, true);
-        if (pointTable.points.length > 0 || pointTable.template_bindings_json) {
-          if (pointTable.template_bindings_json) {
-            const destination = await api.getModbusRtuTemplateContext(nextConnName);
-            if (sourceContext.runtime_generation !== destination.runtime_generation || !destination.link.config || !destination.table.revision || destination.table.revision === '0') {
-              throw Error('复制目标已变化或不支持模板来源记录，未复制点表');
-            }
-            await api.applyModbusRtuTemplate(nextConnName, pointTable.points.map(normalizeModbusPointEngineeringFields), {
-              expected_revision: destination.table.revision,
-              template_bindings_json: pointTable.template_bindings_json,
-            }, destination.link.config, destination.runtime_generation);
-          } else {
-            await api.modbusRtuUpsertPointTable(nextConnName, pointTable.points.map(normalizeModbusPointEngineeringFields), true);
-          }
-        }
-      } catch (error) {
-        if (!isNotFoundError(error)) {
-          pointCopyError = error;
-        }
-      }
-
+      const warning = await copyModbusConnection({ module: 'ModbusRTU', source, config: copiedConfig }, current);
+      if (!current()) return;
       await refreshLinks();
+      if (!current()) return;
       setSelectedConn(nextConnName);
-
-      if (pointCopyError) {
-        messageApi.error(`连接已复制为 ${nextConnName}，但复制点表失败: ${pointCopyError}`);
-        return;
-      }
-
-      messageApi.success(`已复制连接为 ${nextConnName}`);
+      if (warning) messageApi.warning(warning);
+      else messageApi.success(`已复制连接为 ${nextConnName}`);
     } catch (error) {
-      messageApi.error(`复制连接失败: ${error}`);
+      if (current()) {
+        messageApi.error(`复制连接失败，${error}`);
+        void refreshLinks({ silent: true });
+      }
     } finally {
       setLinkMutation(null);
     }

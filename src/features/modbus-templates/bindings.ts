@@ -1,4 +1,4 @@
-import type { ModbusPoint, ModbusPointTable } from '../../adapters/types.ts';
+import type { ModbusLinkConfig, ModbusPoint, ModbusPointTable, ModbusTcpLinkConfig } from '../../adapters/types.ts';
 import { normalizeModbusPointEngineeringFields } from '../../pages/ModbusRTU/modbus-decimal.ts';
 import { getDecimalTextError } from '../../utils/decimal-input.ts';
 import { createTemplateFromPoints, isTemplateWritePoint, planTemplateApplication, validateModbusTemplate } from './model.ts';
@@ -42,6 +42,8 @@ export interface TemplateUpdateRow {
   blocked?: string;
 }
 const stable = (value: unknown): string => JSON.stringify(value, (_, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
+/** 连接列表和单条详情的 JSON 属性顺序可能不同。只在本次操作中核对实际采集配置。 */
+export const modbusLinkSignature = (config: ModbusLinkConfig | ModbusTcpLinkConfig | null) => stable(config);
 /** 对齐下位机Decimal20：精确20位小数，半数远离零，避免f64和表示形式造成假冲突。 */
 export function decimal20Units(value: string): string {
   const error = getDecimalTextError(value, '工程参数');
