@@ -7,7 +7,7 @@
  */
 
 import type { FullConfigExportSnapshot, StableDataBusConnTags } from '../../adapters/types.ts';
-import { AVC_DIRECTION_BLOCK_TAGS, deriveConnTags } from './derive-tags.ts';
+import { AVC_DIRECTION_BLOCK_TAGS, agcMemberCommandEchoTags, deriveConnTags } from './derive-tags.ts';
 import { connectionKey } from './registry.ts';
 
 export type SelfCheckLevel = 'error' | 'warning';
@@ -54,6 +54,7 @@ export function selfCheckSnapshot(
   const labels = new Map<string, string>();
   const declaredConnections = new Set<string>();
   const declaredTags = new Map<string, string[]>();
+  const optionalTags = new Map<string, ReadonlySet<string>>();
 
   for (const connection of connections) {
     const key = connectionKey(connection.module_name, connection.conn_name);
@@ -80,6 +81,7 @@ export function selfCheckSnapshot(
   }
 
   for (const entry of collectDerivedEntries(snapshot)) {
+    if (entry.legacyOptionalTags?.length) optionalTags.set(entry.key, new Set(entry.legacyOptionalTags));
     if (entry.pointChecks) {
       const duplicateTags = findDuplicates(entry.pointTags);
 
@@ -116,9 +118,9 @@ export function selfCheckSnapshot(
       continue;
     }
 
-    // 旧版现场快照可能未声明 AVC 新增的遥信。若实际路由引用其端点，下面仍会检查标签。
+    // 旧快照可缺少未使用的单机命令回显和 AVC 闭锁遥信，实际路由引用时仍要核对。
     const missing = entry.tags.filter((tag) => !declared.includes(tag)
-      && !entry.legacyOptionalTags?.includes(tag));
+      && !optionalTags.get(entry.key)?.has(tag));
 
     if (missing.length > 0) {
       issues.push({
@@ -154,8 +156,9 @@ export function selfCheckSnapshot(
       }
 
       const tags = declaredTags.get(key);
+      const usesEcho = endpoint.module_name === MODULE_AGC && optionalTags.get(key)?.has(endpoint.tag);
 
-      if (tags && !tags.includes(endpoint.tag)) {
+      if ((tags || usesEcho) && !tags?.includes(endpoint.tag)) {
         issues.push({
           level: 'error',
           code: 'route-tag-missing',
@@ -279,7 +282,10 @@ function collectDerivedEntries(snapshot: FullConfigExportSnapshot): DerivedEntry
   for (const task of config.agc?.groups ?? []) {
     const groupName = task.upsert?.config?.group_name ?? '';
 
-    entries.push(groupEntry(MODULE_AGC, groupName, () => safeDerive({ module: 'AGC', config: task.upsert.config })));
+    entries.push({
+      ...groupEntry(MODULE_AGC, groupName, () => safeDerive({ module: 'AGC', config: task.upsert.config })),
+      legacyOptionalTags: agcMemberCommandEchoTags(task.upsert?.config).filter(Boolean),
+    });
   }
 
   for (const task of config.avc?.groups ?? []) {

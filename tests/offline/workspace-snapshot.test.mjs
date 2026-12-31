@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { createWorkspaceApi } from '../../src/offline/adapter/workspace-api.ts';
+import { AGC_DEFAULT_POINT_TAGS } from '../../src/offline/workspace/derive-tags.ts';
 import { findConnectionId } from '../../src/offline/workspace/registry.ts';
+import { selfCheckSnapshot } from '../../src/offline/workspace/self-check.ts';
+import { parseWorkspace, serializeWorkspace } from '../../src/offline/workspace/serialize.ts';
+import { closeWorkspace, getWorkspace, openWorkspace } from '../../src/offline/workspace/store.ts';
 import {
   snapshotToWorkspace,
   workspaceToSnapshot,
@@ -93,6 +98,48 @@ test('workspaceToSnapshot keeps agc control profiles only for the agc section', 
   assert.equal(withAgc.agc_control_profiles.length, 1);
   assert.deepEqual(withoutAgc.agc_control_profiles, []);
 });
+
+for (const registered of [true, false]) {
+  test('旧工作区保留原控制路由，' + (registered ? '只补登记所选的 AGC 回显' : '无标签表时登记完整 AGC 点表'), async t => {
+    const base = createEmptyWorkspace('旧配置', NOW);
+    const agc = { module_name: 'AGC', conn_name: '组' };
+    const iec = { module_name: 'IEC104', conn_name: 'main' };
+    const inverter = { module_name: 'ModbusRTU', conn_name: '逆变器甲' };
+    const original = { src: { ...agc, tag: '设定甲 ' }, dst: { ...inverter, tag: '有功设定' } };
+    const legacyTags = [...AGC_DEFAULT_POINT_TAGS, '设定甲 ', '设定乙'];
+    if (registered) legacyTags.push('历史自定义点');
+    base.config.agc.groups.push({ upsert: { config: {
+      group_name: agc.conn_name,
+      members: ['设定甲 ', '设定乙'].map(tag => ({ member_name: tag, controllable: true, p_set: { signal: { tag } } })),
+    } } });
+    base.config.iec104.links.push(iec104Link('main', ['命令返回']));
+    base.config.data_bus.connections.push(agc, iec, inverter);
+    if (registered) base.config.data_bus.conn_tags.push({ ...agc, tags: legacyTags });
+    base.config.data_bus.conn_tags.push({ ...iec, tags: ['命令返回', '__time_sync__'] },
+      { ...inverter, tags: ['有功设定'] });
+    base.config.data_bus.routes.items.push(original);
+    const options = { sections: ['agc', 'iec104', 'data_bus'], exportedAtIso: NOW };
+    const snapshot = workspaceToSnapshot(base, options);
+    openWorkspace(snapshotToWorkspace(base, snapshot, { nowIso: NOW }), null);
+    t.after(() => closeWorkspace());
+    const port = createWorkspaceApi();
+    const group = await port.agcGetGroup(agc.conn_name);
+    const echo = 'AGC单机命令回显/设定甲 ';
+    const other = 'AGC单机命令回显/设定乙';
+    assert.deepEqual(group.default_points.map(p => p.tag), AGC_DEFAULT_POINT_TAGS);
+    assert.deepEqual((await port.dcGetConnTags(group.conn_id)).tags, [...legacyTags, echo, other].sort());
+    assert.deepEqual(workspaceToSnapshot(getWorkspace(), options), snapshot);
+    const route = { src: { ...agc, tag: echo }, dst: { ...iec, tag: '命令返回' } };
+    await port.dcUpsertRoutes([route, route], false);
+    const restored = parseWorkspace(serializeWorkspace(getWorkspace()));
+    const exported = workspaceToSnapshot(restored, options);
+    assert.deepEqual(exported.config.data_bus.routes.items, [original, route]);
+    const declared = exported.config.data_bus.conn_tags.find(entry => entry.module_name === 'AGC');
+    assert.deepEqual(declared.tags, (registered ? [...legacyTags, echo] : [...legacyTags, echo, other]).sort());
+    assert.deepEqual(selfCheckSnapshot(exported).filter(issue => issue.level === 'error'), []);
+    assert.deepEqual(restored.base.conn_tags, snapshot.config.data_bus.conn_tags);
+  });
+}
 
 // 载入 .mskcfg 打底时必须重建本地连接编号并记录打底来源。
 test('snapshotToWorkspace seeds a workspace from a device snapshot', () => {

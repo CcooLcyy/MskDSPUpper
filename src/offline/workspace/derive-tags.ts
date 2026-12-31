@@ -90,9 +90,10 @@ export type DeriveTagsInput =
   | { module: 'DeviceInfo' }
   | { module: 'BoardIO'; connName: string };
 
-/** 去重、去空并按字典序排序：与下位机导出 ConnTags 的排序一致。 */
-export function sortTags(tags: readonly string[]): string[] {
-  return Array.from(new Set(tags.map((tag) => tag.trim()).filter((tag) => tag.length > 0))).sort();
+/** 去重、去空并按字典序排列。AGC 用原始设定标签派生回显，必须保留首尾空格。 */
+export function sortTags(tags: readonly string[], moduleName?: string): string[] {
+  const values = moduleName === 'AGC' ? tags : tags.map((tag) => tag.trim());
+  return Array.from(new Set(values.filter((tag) => tag.length > 0))).sort();
 }
 
 /** 单个计算项派生的标签：列表生成 input_N，旧二元和 NOT 保留左右槽位。 */
@@ -141,8 +142,10 @@ export function deriveConnTags(input: DeriveTagsInput): string[] {
 
       return sortTags(tags);
     }
-    case 'AGC':
-      return sortTags(collectAgcTags(input.config));
+    case 'AGC': {
+      const { tags, echoes } = collectAgcTags(input.config);
+      return sortTags([...tags, ...echoes], input.module);
+    }
     case 'AVC':
       return sortTags(collectAvcTags(input.config));
     case 'Calc':
@@ -168,24 +171,45 @@ export function deriveConnTags(input: DeriveTagsInput): string[] {
   }
 }
 
-function collectAgcTags(config: AgcGroupConfig | null | undefined): string[] {
+/** 与成员下标一一对应。空字符串表示该成员不能单独派生回显。 */
+export function agcMemberCommandEchoTags(config: AgcGroupConfig): string[] {
+  return collectAgcTags(config).echoes;
+}
+
+function collectAgcTags(config: AgcGroupConfig | null | undefined) {
   const tags: string[] = [...AGC_DEFAULT_POINT_TAGS];
+  const members = config && Array.isArray(config.members) ? config.members : [];
+  const setpointCounts = new Map<string, number>();
 
   pushValueSpecTags(tags, config?.p_cmd);
   pushSignalTag(tags, config?.outputs?.p_total_meas);
   pushSignalTag(tags, config?.outputs?.p_total_target);
   pushSignalTag(tags, config?.outputs?.p_total_error);
 
-  for (const member of config?.members ?? []) {
+  for (const member of members) {
     pushSignalTag(tags, member?.p_meas);
     pushSignalTag(tags, member?.communication_state);
     pushSignalTag(tags, member?.increase_block_input);
     pushSignalTag(tags, member?.decrease_block_input);
     pushSignalTag(tags, member?.maintenance_status);
     pushValueSpecTags(tags, member?.p_set);
+    const tag = member?.p_set?.signal?.tag;
+    if (tag) setpointCounts.set(tag, (setpointCounts.get(tag) ?? 0) + 1);
   }
 
-  return tags;
+  // 保留所有已填写的基准名称，未启用的基准仍不注册为业务点。
+  const occupied = new Set(tags);
+  if (config?.p_cmd?.base_tag) occupied.add(config.p_cmd.base_tag);
+  for (const member of members) {
+    if (member?.p_set?.base_tag) occupied.add(member.p_set.base_tag);
+  }
+  const echoes = members.map(member => {
+    const tag = member?.p_set?.signal?.tag;
+    if (!member?.controllable || typeof tag !== 'string' || !tag || setpointCounts.get(tag) !== 1) return '';
+    const echo = 'AGC单机命令回显/' + tag;
+    return occupied.has(echo) ? '' : echo;
+  });
+  return { tags, echoes };
 }
 
 function collectAvcTags(config: AvcGroupConfig | null | undefined): string[] {

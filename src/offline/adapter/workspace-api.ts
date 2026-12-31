@@ -82,6 +82,7 @@ import {
   AGC_DEFAULT_POINT_TAGS,
   AVC_DEFAULT_POINT_TAGS,
   AVC_DIRECTION_BLOCK_TAGS,
+  agcMemberCommandEchoTags,
   deriveConnTags,
   sortTags,
   type DeriveTagsInput,
@@ -1136,7 +1137,7 @@ function getRegisteredTags(workspace: OfflineWorkspace, connId: number): string[
     return [];
   }
 
-  return sortTags([...registeredTagSet(workspace, connection)]);
+  return sortTags([...registeredTagSet(workspace, connection)], connection.module_name);
 }
 
 function registeredTagSet(workspace: OfflineWorkspace, connection: DcConnectionInfo): Set<string> {
@@ -1162,9 +1163,7 @@ function upsertConnTags(connId: number, tags: string[], replace: boolean): void 
     const connection = listConnections(workspace.conn_ids).find((item) => item.conn_id === connId);
     const moduleName = connection?.module_name ?? MODULE_DATA_CENTER;
     const connName = connection?.conn_name ?? `conn-${connId}`;
-    const nextTags = replace
-      ? sortTags(tags)
-      : sortTags([...readConnTags(workspace, moduleName, connName), ...tags]);
+    const nextTags = sortTags(replace ? tags : [...readConnTags(workspace, moduleName, connName), ...tags], moduleName);
     const entry = workspace.config.data_bus.conn_tags.find(
       (item) => item.module_name === moduleName && item.conn_name === connName,
     );
@@ -1355,6 +1354,7 @@ function deleteRoutes(routes: DcRoute[]): void {
 
 /** 路由端点也要登记，否则改名前它只是路由里的孤儿名字。 */
 function registerRouteConnections(workspace: OfflineWorkspace, routes: DcRoute[]): void {
+  const agcSources = new Map<string, Set<string>>();
   for (const route of routes) {
     for (const endpoint of [route.src, route.dst]) {
       if (!endpoint.module_name || !endpoint.conn_name) {
@@ -1366,6 +1366,12 @@ function registerRouteConnections(workspace: OfflineWorkspace, routes: DcRoute[]
     }
 
     const source = route.src;
+    if (source.module_name === MODULE_AGC) {
+      const selected = agcSources.get(source.conn_name) ?? new Set<string>();
+      selected.add(source.tag);
+      agcSources.set(source.conn_name, selected);
+      continue;
+    }
     if (source.module_name !== MODULE_AVC || !AVC_DIRECTION_BLOCK_TAGS.includes(source.tag)) {
       continue;
     }
@@ -1383,6 +1389,27 @@ function registerRouteConnections(workspace: OfflineWorkspace, routes: DcRoute[]
       entry.tags = sortTags([...entry.tags, source.tag]);
     } else {
       syncConnTags(workspace, MODULE_AVC, source.conn_name, { module: 'AVC', config: group.upsert.config });
+    }
+  }
+
+  // 批量匹配按控制组只派生一次。旧工作区只补登记本次用到的回显，保留其余业务标签。
+  if (!agcSources.size) return;
+  for (const group of workspace.config.agc.groups) {
+    const config = group.upsert?.config;
+    if (!config) continue;
+    const selected = agcSources.get(config.group_name);
+    if (!selected) continue;
+    const echoes = agcMemberCommandEchoTags(config).filter(tag => tag && selected.has(tag));
+    if (!echoes.length) continue;
+    const entry = workspace.config.data_bus.conn_tags.find(
+      item => item.module_name === MODULE_AGC && item.conn_name === config.group_name,
+    );
+    if (entry) {
+      const existing = new Set(entry.tags);
+      const missing = echoes.filter(tag => !existing.has(tag));
+      if (missing.length) entry.tags = [...entry.tags, ...missing].sort();
+    } else {
+      syncConnTags(workspace, MODULE_AGC, config.group_name, { module: 'AGC', config });
     }
   }
 }

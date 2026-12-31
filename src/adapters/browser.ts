@@ -1,5 +1,6 @@
 import type { ModbusPointTableSaveOptions } from './types';
 import { fullLinkSnapshot } from './display-snapshot.ts';
+import { agcMemberCommandEchoTags } from '../offline/workspace/derive-tags.ts';
 import { validateAvcLocalVoltagePolicy } from '../utils/avc-local-voltage-policy.ts';
 import { calcUsesOperandList } from '../utils/calc-operands.ts';
 import { resolveIec104Mode } from '../utils/iec104-communication-mode.ts';
@@ -536,6 +537,7 @@ function tagsForConnection(connId: number): string[] {
       collectSignalTag(member.maintenance_status, tags);
       collectValueSpec(member.p_set, tags);
     });
+    for (const tag of agcMemberCommandEchoTags(agc.config)) if (tag) tags.add(tag);
     return [...tags];
   }
 

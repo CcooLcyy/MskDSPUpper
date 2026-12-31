@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { selfCheckSnapshot } from '../../src/offline/workspace/self-check.ts';
-import { AVC_DEFAULT_POINT_TAGS, AVC_DIRECTION_BLOCK_TAGS } from '../../src/offline/workspace/derive-tags.ts';
+import { AGC_DEFAULT_POINT_TAGS, AVC_DEFAULT_POINT_TAGS, AVC_DIRECTION_BLOCK_TAGS } from '../../src/offline/workspace/derive-tags.ts';
 
 const NOW = '2026-05-20T10:00:00.000Z';
 
@@ -215,6 +215,32 @@ test('agc connections missing default points are errors', () => {
   const issues = selfCheckSnapshot(snapshot);
 
   assert.ok(issues.some((issue) => issue.level === 'error' && issue.code === 'tags-missing'));
+});
+
+test('旧 AGC 快照可缺未使用的单机回显，已引用回显和同名前缀的业务点必须登记', () => {
+  const agc = { module_name: 'AGC', conn_name: '控制组1' };
+  const echo = 'AGC单机命令回显/A';
+  const custom = 'AGC单机命令回显/B';
+  const config = { group_name: agc.conn_name, members: [
+    { controllable: true, p_set: { signal: { tag: 'A' } }, p_meas: { tag: custom } },
+    { controllable: true, p_set: { signal: { tag: 'B' } } },
+  ] };
+  const tags = [...AGC_DEFAULT_POINT_TAGS, 'A', 'B', custom];
+  const snapshot = makeSnapshot({
+    iec104Links: [iec104Link('main', [{ tag: 'A', ioa: 1 }])],
+    connections: [agc, MAIN_CONNECTION],
+    connTags: [{ ...agc, tags }, { ...MAIN_CONNECTION, tags: ['A', '__time_sync__'] }],
+    agcGroups: [{ upsert: { config } }],
+  });
+  assert.deepEqual(selfCheckSnapshot(snapshot), []);
+  snapshot.config.data_bus.routes.items.push({ src: { ...agc, tag: echo }, dst: { ...MAIN_CONNECTION, tag: 'A' } });
+  assert.ok(selfCheckSnapshot(snapshot).some(issue => issue.level === 'error' && issue.code === 'route-tag-missing'));
+  tags.push(echo);
+  assert.deepEqual(selfCheckSnapshot(snapshot), []);
+  tags.splice(tags.indexOf(custom), 1);
+  assert.ok(selfCheckSnapshot(snapshot).some(issue => issue.code === 'tags-missing' && issue.message.includes(custom)));
+  snapshot.config.data_bus.conn_tags.shift();
+  assert.ok(selfCheckSnapshot(snapshot).some(issue => issue.code === 'route-tag-missing' && issue.message.includes(echo)));
 });
 
 // 旧版 AVC 快照继续可导出，但实际新增闭锁转发时必须登记对应标签。

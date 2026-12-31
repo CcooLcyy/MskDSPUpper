@@ -9,10 +9,12 @@ import { confirmedMqttConfig } from './mqtt-initialization';
 import { api } from '../adapters';
 import { AgcUpperLimitPolicy } from '../adapters/types';
 import { agcRefreshWarning } from './agc-refresh';
+import { prepareAgcEchoImport } from './config-import-agc-echo';
 import { checkIec104ImportModes } from './iec104-communication-mode';
 import type {
   AgcControlProfile,
   AgcGroupConfig,
+  AgcGroupInfo,
   AvcGroupConfig,
   CalcGroupConfig,
   ConfigExportSectionId,
@@ -1345,6 +1347,7 @@ async function syncAgc(
   snapshot: FullConfigExportSnapshot,
   mode: ConfigImportMode,
   warnings: string[],
+  savedAgcGroups: Map<string, AgcGroupInfo>,
 ): Promise<void> {
   const targetNames = new Set(snapshot.config.agc.groups.map((task) => task.upsert.config.group_name));
   const currentGroups = await api.agcListGroups();
@@ -1380,6 +1383,7 @@ async function syncAgc(
         snapshot.config.agc.groups,
         async (config, createOnly) => {
           const saved = await api.agcUpsertGroup(config, createOnly);
+          savedAgcGroups.set(config.group_name, saved);
           const refreshWarning = agcRefreshWarning(config.setpoint_refresh_interval_seconds, saved);
           if (refreshWarning) warnings.push(`AGC 控制组 ${config.group_name}：${refreshWarning}`);
           if (config.upper_limit_policy === AgcUpperLimitPolicy.Clamp
@@ -1537,7 +1541,11 @@ export function toDcRoute(
   };
 }
 
-async function syncDataBus(snapshot: FullConfigExportSnapshot, mode: ConfigImportMode): Promise<void> {
+async function syncDataBus(
+  snapshot: FullConfigExportSnapshot,
+  mode: ConfigImportMode,
+  tables: StableDataBusConnTags[],
+): Promise<void> {
   const replace = mode === 'replace';
   const routeItems = snapshot.config.data_bus.routes.items;
 
@@ -1547,7 +1555,7 @@ async function syncDataBus(snapshot: FullConfigExportSnapshot, mode: ConfigImpor
     connectionMap.set(connectionKey(connection.module_name, connection.conn_name), resolved);
   }
 
-  for (const connTags of snapshot.config.data_bus.conn_tags ?? []) {
+  for (const connTags of tables) {
     const resolved = connectionMap.get(connectionKey(connTags.module_name, connTags.conn_name))
       ?? await api.dcGetOrCreateConnection(connTags.module_name, connTags.conn_name);
     connectionMap.set(connectionKey(connTags.module_name, connTags.conn_name), resolved);
@@ -1729,6 +1737,7 @@ export async function applyConfigImport(
   const desiredModules = collectDesiredModules(snapshot);
 
   const syncTasks: Promise<void>[] = [];
+  const savedAgcGroups = new Map<string, AgcGroupInfo>();
 
   if (desiredModules.has(MODULE_IEC104) && runningModules.has(MODULE_IEC104)) {
     const currentLinks = await api.iec104ListLinks();
@@ -1757,7 +1766,7 @@ export async function applyConfigImport(
   }
 
   if (desiredModules.has(MODULE_AGC) && runningModules.has(MODULE_AGC)) {
-    syncTasks.push(syncAgc(snapshot, mode, warnings));
+    syncTasks.push(syncAgc(snapshot, mode, warnings, savedAgcGroups));
   } else if (desiredModules.has(MODULE_AGC)) {
     warnings.push('AGC 未运行，已跳过其控制组导入');
   }
@@ -1776,10 +1785,19 @@ export async function applyConfigImport(
 
   await Promise.all(syncTasks);
 
-  if (desiredModules.has(MODULE_DATA_CENTER) && runningModules.has(MODULE_DATA_CENTER)) {
-    await syncDataBus(snapshot, mode);
-  } else if (desiredModules.has(MODULE_DATA_CENTER)) {
-    warnings.push('DataCenter 未运行，已跳过 DataBus 路由导入');
+  if (desiredModules.has(MODULE_DATA_CENTER)) {
+    const dataCenterReady = runningModules.has(MODULE_DATA_CENTER);
+    const tables = await prepareAgcEchoImport(
+      snapshot.config,
+      savedAgcGroups,
+      mode === 'replace',
+      dataCenterReady ? api.dcGetConnTags : undefined,
+    );
+    if (dataCenterReady) {
+      await syncDataBus(snapshot, mode, tables);
+    } else {
+      warnings.push('DataCenter 未运行，已跳过 DataBus 路由导入');
+    }
   }
 
   return {

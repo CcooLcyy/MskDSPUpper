@@ -5,6 +5,7 @@ import {
   AGC_DEFAULT_POINT_TAGS,
   AVC_DEFAULT_POINT_TAGS,
   IEC104_DEFAULT_TIME_SYNC_TAG,
+  agcMemberCommandEchoTags,
   deriveCalcItemTags,
   deriveConnTags,
 } from '../../src/offline/workspace/derive-tags.ts';
@@ -95,6 +96,55 @@ test('agc ignores base_tag when the value mode is absolute', () => {
   });
 
   assert.ok(!tags.includes('unexpected'));
+});
+
+const agcMember = (tag, controllable = true) => ({
+  member_name: '现场名称', controllable, p_set: { signal: { tag }, mode: 1, delta_base: 0, base_tag: '' },
+});
+
+test('AGC 单机命令回显按原始设定标签派生，按成员下标返回且不改变原有业务标签', () => {
+  const config = { members: [
+    agcMember(' A/设定 '), agcMember('测量成员', false), agcMember('A/设定'),
+    { controllable: true, p_set: null }, agcMember(''), agcMember('输出 B'),
+  ] };
+  const original = structuredClone(config);
+  const echoes = agcMemberCommandEchoTags(config);
+  assert.deepEqual(echoes, ['AGC单机命令回显/ A/设定 ', '', 'AGC单机命令回显/A/设定', '', '', 'AGC单机命令回显/输出 B']);
+  assert.deepEqual(deriveConnTags({ module: 'AGC', config }), [
+    ...AGC_DEFAULT_POINT_TAGS, ' A/设定 ', 'A/设定', '输出 B', '测量成员', ...echoes.filter(Boolean),
+  ].sort());
+  assert.deepEqual(config, original);
+});
+
+test('AGC 全组重复的设定标签不生成回显，其他成员继续独立派生', () => {
+  const config = { members: [agcMember('A'), agcMember('B', false), agcMember('A'), agcMember('B'), agcMember('C')] };
+  assert.deepEqual(agcMemberCommandEchoTags(config), ['', '', '', '', 'AGC单机命令回显/C']);
+  assert.deepEqual(deriveConnTags({ module: 'AGC', config }), [
+    ...AGC_DEFAULT_POINT_TAGS, 'A', 'B', 'C', 'AGC单机命令回显/C',
+  ].sort());
+});
+
+test('AGC 回显避免占用组和成员的业务标签，未启用的基准标签只参与冲突判断', () => {
+  const echo = 'AGC单机命令回显/A';
+  const signal = { tag: echo };
+  const groupConflicts = [{ p_cmd: { signal } }, { p_cmd: { signal: { tag: '总控' }, base_tag: echo } },
+    ...['p_total_meas', 'p_total_target', 'p_total_error'].map(field => ({ outputs: { [field]: signal } }))];
+  for (const conflict of groupConflicts) {
+    assert.deepEqual(agcMemberCommandEchoTags({ ...conflict, members: [agcMember('A')] }), ['']);
+  }
+  for (const field of ['p_meas', 'communication_state', 'increase_block_input', 'decrease_block_input', 'maintenance_status']) {
+    const config = { members: [agcMember('A'), { ...agcMember('B'), [field]: signal }] };
+    assert.deepEqual(agcMemberCommandEchoTags(config), ['', 'AGC单机命令回显/B'], field);
+    assert.equal(deriveConnTags({ module: 'AGC', config }).filter(tag => tag === echo).length, 1);
+  }
+  const member = agcMember('B');
+  member.p_set.base_tag = echo;
+  const config = { members: [agcMember('A'), member] };
+  assert.deepEqual(agcMemberCommandEchoTags(config), ['', 'AGC单机命令回显/B']);
+  assert.ok(!deriveConnTags({ module: 'AGC', config }).includes(echo));
+  assert.deepEqual(agcMemberCommandEchoTags({ members: [agcMember('A'), agcMember(echo)] }), [
+    '', 'AGC单机命令回显/' + echo,
+  ]);
 });
 
 // AVC 默认点须包含两路可选转发的闭锁输出。
