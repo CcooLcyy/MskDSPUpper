@@ -1,21 +1,27 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert, Button, Card, Segmented, Tag, Typography, message } from 'antd';
 import { invoke } from '@tauri-apps/api/core';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
 import { usePlatformAuth } from '../../auth/platform-auth-context';
 import { changeModuleOpsConnection } from '../../utils/module-ops-connection';
+import type { ModuleConnectionStatus, ModuleTarget } from '../../utils/module-ops-request';
 import { platformDeviceLabel, remoteAccessSource } from '../../utils/platform-device-identity';
 import RemoteReadState from '../RemoteReadState';
 import { useDeviceSession, usePlatformDevices } from './usePlatformDevices';
 import PlatformDevicePicker from './PlatformDevicePicker';
 
-interface ConnectionStatus { remote: boolean; device_id: string | null; endpoint: string | null; active: boolean }
+type PanelStatus = Pick<ModuleConnectionStatus, 'remote' | 'device_id' | 'endpoint' | 'active'> & { session: string };
 
-export default function RemoteAccessPanel({ directAddress, onModeChange, onConnected, onConnectionIntent, directControls, actions }: {
-  directAddress: string; onModeChange: (remote: boolean) => void; onConnected: () => Promise<void>;
+export default function RemoteAccessPanel({ directAddress, currentAddress, connectionKey, onStatusChange, onConnected, onConnectionIntent, directControls, actions }: {
+  directAddress: string;
+  currentAddress: string | null;
+  connectionKey: number;
+  onStatusChange: (status: ModuleConnectionStatus | null) => void;
+  onConnected: (target: ModuleTarget) => Promise<void>;
   onConnectionIntent?: () => void;
-  directControls?: ReactNode; actions?: ReactNode;
+  directControls?: ReactNode;
+  actions: (target: ModuleTarget | null) => ReactNode;
 }) {
   const { snapshot } = usePlatformAuth();
   const desktop = isPlatformDesktop();
@@ -23,11 +29,11 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
   const [connectionView, setConnectionView] = useState<'direct' | 'remote' | null>(null);
   const [statusError, setStatusError] = useState('');
   const [selection, setSelection] = useState<{ session: string; id: string }>();
-  const [status, setStatus] = useState<ConnectionStatus & { session: string }>({ remote: false, device_id: null, endpoint: null, active: false, session: '' });
+  const [status, setStatus] = useState<PanelStatus>({ remote: false, device_id: null, endpoint: null, active: false, session: '' });
   const [busy, setBusy] = useState(false);
+  const switching = useRef(false);
   const [messages, contextHolder] = message.useMessage();
   const statusGeneration = useRef(0);
-  const previousStatus = useRef<ConnectionStatus>(undefined);
   const mounted = useRef(false);
   const platformAuthenticated = snapshot.phase === 'authenticated';
   const showRemote = (connectionView ?? (status.remote ? 'remote' : 'direct')) === 'remote';
@@ -45,80 +51,99 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
   const remoteStatusValid = sameSession && (!connected.data || Boolean(connectedDevice?.online));
   const currentLabel = connectedDevice ? platformDeviceLabel(connectedDevice) : sameSession ? status.device_id : '平台远程';
   const listUncertain = Boolean(list.error || list.loading);
+  // 浏览候选设备不会切换实际会话。只允许刷新与当前面板、选择一致的目标。
+  let refreshTarget: ModuleTarget | null = null;
+  if (!busy && showRemote === status.remote) {
+    if (!showRemote) refreshTarget = { remote: false, address: directAddress };
+    else if (active && sameDevice && selected && status.endpoint && remoteStatusValid && !statusError && device?.allow_grpc !== false) {
+      refreshTarget = { remote: true, endpoint: status.endpoint, deviceId: selected };
+    }
+  }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
   const loadStatus = useCallback(async () => {
-    if (!desktop || !platformAuthenticated || currentSession.current !== session) return;
+    if (!desktop || currentSession.current !== session) return;
     const generation = ++statusGeneration.current;
     try {
-      const current = await invoke<ConnectionStatus>('remote_connection_status');
-      if (!mounted.current || generation !== statusGeneration.current) return;
-      const previous = previousStatus.current;
-      if (previous && (previous.device_id !== current.device_id || (previous.active && !current.active))) {
-        onConnectionIntent?.();
-      }
-      previousStatus.current = current;
+      const current = await invoke<ModuleConnectionStatus>('remote_connection_status');
+      if (!mounted.current || generation !== statusGeneration.current || currentSession.current !== session) return;
       setStatus({ ...current, session });
       setHasStatus(true);
       setStatusError('');
-      onModeChange(current.remote);
+      onStatusChange(current);
       const id = current.device_id;
       if (id && current.active) setSelection(value => value?.session === session ? value : { session, id });
+      return current;
     } catch (error) {
-      if (!mounted.current || generation !== statusGeneration.current) return;
+      if (!mounted.current || generation !== statusGeneration.current || currentSession.current !== session) return;
       setStatusError(String(error) || '无法确认当前连接');
+      onStatusChange(null);
       throw error;
     }
-  }, [desktop, onConnectionIntent, onModeChange, platformAuthenticated, session]);
+  }, [desktop, onStatusChange, session]);
 
-  useEffect(() => {
-    if (!desktop || !platformAuthenticated) return;
+  // 新列表已在前后两次核对中确认会话，旧轮询的迟到结果不得撤销这次确认。
+  useLayoutEffect(() => {
+    if (!desktop) return;
     let current = true;
     let timer: number | undefined;
     const refresh = async () => {
       if (!current) return;
-      if (!document.hidden) await loadStatus().catch(() => {});
+      if (!document.hidden && !switching.current) await loadStatus().catch(() => {});
       if (current) timer = window.setTimeout(refresh, 10000);
     };
     queueMicrotask(() => { void refresh(); });
     return () => { current = false; statusGeneration.current += 1; window.clearTimeout(timer); };
-  }, [desktop, platformAuthenticated, loadStatus]);
+  }, [desktop, loadStatus, connectionKey]);
 
   async function connectDevice() {
-    if (!selected || !device?.online || listUncertain || busy) return;
+    const endpoint = snapshot.settings?.grpc_endpoint;
+    if (!selected || !device?.online || !endpoint || listUncertain || switching.current) return;
+    switching.current = true;
+    statusGeneration.current += 1;
     onConnectionIntent?.();
     setBusy(true);
     try {
       await changeModuleOpsConnection(() => invoke('remote_select_device', { deviceId: selected }));
-      await loadStatus();
-      if (!mounted.current || currentSession.current !== session) return;
+      const current = await loadStatus();
+      if (!current || !mounted.current || currentSession.current !== session) return;
+      if (!current.remote || !current.active || current.device_id !== selected || current.endpoint !== endpoint) {
+        throw new Error('当前连接与所选设备不一致，请重新选择设备。');
+      }
       messages.success(`已选择远程设备：${platformDeviceLabel(device)}`);
     } catch (error) {
       if (mounted.current && currentSession.current === session) messages.error(`远程连接失败：${error}`);
       return;
     } finally {
+      switching.current = false;
       if (mounted.current) setBusy(false);
     }
-    if (mounted.current && device?.allow_grpc) await onConnected();
+    if (mounted.current && device.allow_grpc) await onConnected({ remote: true, endpoint, deviceId: selected });
   }
 
   async function returnToDirect() {
+    if (switching.current) return;
+    switching.current = true;
+    statusGeneration.current += 1;
     onConnectionIntent?.();
     setBusy(true);
     try {
       await changeModuleOpsConnection(() => invoke('remote_use_direct', { address: directAddress }));
-      await loadStatus();
+      const current = await loadStatus();
+      if (!current || !mounted.current || currentSession.current !== session) return;
+      if (current.remote) throw new Error('仍在使用平台远程连接，请重新切换。');
     } catch (error) {
       if (mounted.current && currentSession.current === session) messages.error(`切换直连失败：${error}`);
       return;
     } finally {
+      switching.current = false;
       if (mounted.current) setBusy(false);
     }
-    if (mounted.current && currentSession.current === session) await onConnected();
+    if (mounted.current && currentSession.current === session) await onConnected({ remote: false, address: directAddress });
   }
 
   return <Card size="small" className="module-ops-connection-card">
@@ -149,13 +174,13 @@ export default function RemoteAccessPanel({ directAddress, onModeChange, onConne
           {statusError ? '连接状态未知' : !hasStatus || (desktop && status.session !== session) ? '正在确认连接方式' : status.remote
             ? `当前：${currentLabel}${connected.error ? '（设备状态未知）' : !remoteStatusValid ? '（离线或连接失效）'
               : connectedDevice ? ' · ' + remoteAccessSource(connectedDevice) : ''}`
-            : '当前：直连'}
+            : currentAddress ? `当前直连地址 ${currentAddress}` : '直连地址待核对'}
         </Tag>
-        {actions}
+        {actions(refreshTarget)}
       </div>
     </div>
     {statusError && <RemoteReadState compact label="连接状态" loading={false} error={statusError}
-      onRetry={() => { void loadStatus().catch(() => {}); }} />}
+      onRetry={busy ? undefined : () => { void loadStatus().catch(() => {}); }} />}
     {showRemote && platformAuthenticated && (
       <RemoteReadState compact label="平台设备列表" loading={list.loading && (!list.data || Boolean(list.error))}
         error={list.error} stale={Boolean(list.data)} onRetry={list.retry} />

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{collections::HashMap, future::Future, time::Duration};
 
 use crate::grpc::connection::ConnectionManager;
@@ -118,18 +118,82 @@ impl<'a> ModuleManagerClient<'a> {
     }
 
     /// 启动模块
-    pub async fn start_module(&self, module_info: ModuleInfo) -> Result<()> {
-        let channel = self.conn.manager_channel().await?;
-        let mut client = ModuleManageClient::new(channel);
-        client.start_module(module_info).await?;
-        Ok(())
+    pub async fn start_module(
+        &self,
+        module_info: ModuleInfo,
+        expected_generation: Option<&str>,
+    ) -> Result<()> {
+        self.change_module_state(module_info, expected_generation, true)
+            .await
     }
 
     /// 停止模块
-    pub async fn stop_module(&self, module_info: ModuleInfo) -> Result<()> {
-        let channel = self.conn.manager_channel().await?;
+    pub async fn stop_module(
+        &self,
+        module_info: ModuleInfo,
+        expected_generation: Option<&str>,
+    ) -> Result<()> {
+        self.change_module_state(module_info, expected_generation, false)
+            .await
+    }
+
+    async fn change_module_state(
+        &self,
+        module_info: ModuleInfo,
+        expected_generation: Option<&str>,
+        start: bool,
+    ) -> Result<()> {
+        let (channel, target) = if let Some(expected) = expected_generation {
+            let snapshot = self.conn.runtime_refresh_snapshot();
+            let changed = "设备连接已变化或失效，未发送模块启停请求，请重新连接并刷新模块列表";
+            ensure!(
+                expected == snapshot.generation().to_string()
+                    && self.conn.runtime_refresh_is_current(&snapshot),
+                changed
+            );
+            // 只按列表所属的地址或远程代次获取通道，等待期间换机也不能重新选路。
+            let channel = if snapshot.connection.is_remote() {
+                self.conn
+                    .remote_service(snapshot.generation(), "ModuleManager")
+                    .await
+                    .map(|service| service.channel.clone())
+            } else {
+                self.conn
+                    .get_channel(&snapshot.connection.manager_addr())
+                    .await
+            };
+            ensure!(self.conn.runtime_refresh_is_current(&snapshot), changed);
+            let channel = channel.context("无法连接模块管理服务，未发送启停请求，请检查连接")?;
+            (channel, Some(snapshot))
+        } else {
+            // 配置导入等未携带列表代次的入口维持原调用方式。
+            (self.conn.manager_channel().await?, None)
+        };
+
         let mut client = ModuleManageClient::new(channel);
-        client.stop_module(module_info).await?;
+        let result = if start {
+            client.start_module(module_info).await
+        } else {
+            client.stop_module(module_info).await
+        };
+        if let Some(snapshot) = target {
+            if !self.conn.runtime_refresh_is_current(&snapshot) {
+                let receipt = if result.is_ok() {
+                    "原设备已应答"
+                } else {
+                    "原设备的执行结果未确认"
+                };
+                bail!("设备连接已变化或失效，{receipt}，请在原设备核对模块状态");
+            }
+            if let Err(status) = result {
+                bail!(
+                    "未收到模块启停的成功应答，请刷新核对模块状态：{}",
+                    status.message()
+                );
+            }
+        } else {
+            result?;
+        }
         Ok(())
     }
 }

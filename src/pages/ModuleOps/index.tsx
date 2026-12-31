@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Alert,
   Button,
   Card,
   Descriptions,
   Input,
   message,
-  Popconfirm,
+  Modal,
   Space,
   Table,
   Tag,
@@ -17,7 +18,10 @@ import { api } from '../../adapters';
 import type { ModuleInfo, ModuleRunningInfo } from '../../adapters';
 import { invoke } from '@tauri-apps/api/core';
 import { isPlatformDesktop } from '../../auth/platform-auth-api';
-import { createModuleOpsRequestScope } from '../../utils/module-ops-request';
+import {
+  createModuleActionScope, createModuleOpsRequestScope, moduleActionKey, moduleTargetKey,
+  moduleTargetMatches, verifyModuleSession, type ModuleConnectionStatus, type ModuleTarget,
+} from '../../utils/module-ops-request';
 import { subscribeManagerRuntimeRefreshed } from '../../utils/manager-runtime-events';
 import { validateManagerAddress } from '../../utils/network';
 import { getStoredManagerAddress, saveManagerAddress } from '../../utils/app-settings';
@@ -32,6 +36,7 @@ import { observeWidthBreakpoints } from '../../components/layout/observe-size';
 const { Text } = Typography;
 
 const DEFAULT_MANAGER_ADDR = '127.0.0.1:17000';
+const moduleActions = createModuleActionScope();
 
 const tableBreakpoints = { status: 368, version: 540, library: 700, details: 760, address: 920, dependencies: 1140 };
 
@@ -44,33 +49,51 @@ function renderDependencies(dependencies: ModuleInfo['dependencies']) {
 }
 
 type RefreshOptions = {
-  address?: string;
-  forceReconnect?: boolean;
+  target: ModuleTarget;
+  applyAddress?: boolean;
   connecting?: boolean;
-  direct?: boolean;
+  generation?: string;
 };
+
+type ModuleSnapshot = {
+  target: ModuleTarget;
+  generation?: string;
+  readAt: string;
+  modules: ModuleInfo[];
+  runningModules: ModuleRunningInfo[];
+};
+
+function targetLabel(target: ModuleTarget) {
+  return target.remote ? `远程设备 ${target.deviceId}` : `直连设备 ${target.address}`;
+}
+
+function readConnectionStatus() {
+  return invoke<ModuleConnectionStatus>('remote_connection_status');
+}
 
 const ModuleOps: React.FC = () => {
   const desktop = isPlatformDesktop();
   const [managerAddr, setManagerAddr] = useState(
     () => getStoredManagerAddress(DEFAULT_MANAGER_ADDR),
   );
-  const initialManagerAddrRef = useRef(managerAddr);
+  const inputAddress = useRef(managerAddr);
   const requestEpoch = useRef(0);
   const mounted = useRef(false);
-  const remoteModeRef = useRef(false);
-  const connectionInitialized = useRef(false);
   const [requests] = useState(createModuleOpsRequestScope);
-  const [modules, setModules] = useState<ModuleInfo[]>([]);
-  const [runningModules, setRunningModules] = useState<ModuleRunningInfo[]>([]);
+  const lastRead = useRef<{ target: ModuleTarget; done: Promise<void> } | null>(null);
+  const verified = useRef<ModuleSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<ModuleSnapshot | null>(null);
+  const [currentAddress, setCurrentAddress] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
-  const [connected, setConnected] = useState(false);
-  const [hasSnapshot, setHasSnapshot] = useState(false);
-  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ detail: string; retry?: RefreshOptions } | null>(null);
+  const [actionError, setActionError] = useState<{ moduleName: string; detail: string } | null>(null);
+  const [pending, setPending] = useState<ReadonlySet<string>>(moduleActions.snapshot);
+  const [stopCandidate, setStopCandidate] = useState<ModuleInfo | null>(null);
+  const cancelStop = useRef<React.ComponentRef<typeof Button>>(null);
+  const connected = Boolean(snapshot && !loading && !failure);
   const [remoteMode, setRemoteMode] = useState(false);
   const [platformConnectionKey, setPlatformConnectionKey] = useState(0);
-  const [platformConfigReady, setPlatformConfigReady] = useState(false);
   const [messageApi, contextHolder] = message.useMessage();
   const tableRegion = useRef<HTMLDivElement>(null);
   const [tableWidth, setTableWidth] = useState(0);
@@ -83,77 +106,98 @@ const ModuleOps: React.FC = () => {
   const managerAddrError = managerAddrValidation.ok ? null : managerAddrValidation.error;
 
   const isRunning = useCallback(
-    (moduleName: string) => runningModules.some((item) => item.module_name === moduleName),
-    [runningModules],
+    (moduleName: string) => snapshot?.runningModules.some((item) => item.module_name === moduleName),
+    [snapshot],
   );
 
   const getRunningInfo = useCallback(
-    (moduleName: string) => runningModules.find((item) => item.module_name === moduleName),
-    [runningModules],
+    (moduleName: string) => snapshot?.runningModules.find((item) => item.module_name === moduleName),
+    [snapshot],
   );
-
-  const normalizeManagerAddr = useCallback((addr: string) => {
-    const validation = validateManagerAddress(addr);
-
-    if (!validation.ok) {
-      throw new Error(validation.error);
-    }
-
-    return validation.normalized;
-  }, []);
 
   const abandonRequest = useCallback(() => {
     requestEpoch.current += 1;
     requests.cancel();
-    setModules([]);
-    setRunningModules([]);
-    setHasSnapshot(false);
+    lastRead.current = null;
+    verified.current = null;
+    setSnapshot(null);
+    setStopCandidate(null);
     setLoading(false);
     setConnecting(false);
-    setConnected(false);
-    setConnectionError(null);
-    setPlatformConfigReady(false);
-    console.info('[模块运维] 已结束旧连接的界面等待');
+    setFailure(null);
+    setActionError(null);
   }, [requests]);
 
-  const refresh = useCallback(async (options: RefreshOptions = {}) => {
+  const handleStatusChange = useCallback((status: ModuleConnectionStatus | null) => {
+    if (status) setRemoteMode(status.remote);
+    setCurrentAddress(status && !status.remote ? status.manager_addr : null);
+    const source = verified.current;
+    if (source && (!status || !moduleTargetMatches(source.target, status)
+      || status.runtime_generation !== source.generation)) {
+      verified.current = null;
+      setStopCandidate(null);
+      setFailure({
+        detail: `无法确认${targetLabel(source.target)}的原会话，请核对连接后重新读取。`,
+        retry: { target: source.target },
+      });
+    }
+  }, []);
+
+  const readModules = useCallback(async (options: RefreshOptions) => {
     if (!mounted.current) return;
     const epoch = ++requestEpoch.current;
-    const direct = options.direct ?? !remoteModeRef.current;
+    let target = options.target;
+    let needsConnection = Boolean(options.applyAddress);
+    verified.current = null;
+    setStopCandidate(null);
     setLoading(true);
     setConnecting(Boolean(options.connecting));
-    setConnected(false);
-    setConnectionError(null);
-    setPlatformConfigReady(false);
-    console.info('[模块运维] 开始连接并读取模块列表', { direct });
+    setFailure(null);
     try {
       const result = await requests.run(async signal => {
-        if (options.address !== undefined) {
-          const address = normalizeManagerAddr(options.address);
-          await saveManagerAddress(address);
-          signal.throwIfAborted();
-          await api.setManagerAddr(address, options.forceReconnect ?? false, signal);
-          signal.throwIfAborted();
+        if (!target.remote) {
+          const validation = validateManagerAddress(target.address);
+          if (!validation.ok) throw new Error(validation.error);
+          const address = validation.normalized;
+          target = { remote: false, address };
+          if (options.applyAddress) {
+            await saveManagerAddress(address);
+            signal.throwIfAborted();
+            setCurrentAddress(null);
+            await api.setManagerAddr(address, options.connecting, signal);
+            signal.throwIfAborted();
+            if (!desktop) setCurrentAddress(address);
+          }
         }
-        const runningInfo = await api.getRunningModuleInfo();
+        const checkSession = async (expected?: string) => {
+          if (!desktop) return undefined;
+          const status = await readConnectionStatus();
+          signal.throwIfAborted();
+          handleStatusChange(status);
+          return verifyModuleSession(target, status, expected);
+        };
+        const generation = await checkSession(options.generation);
         signal.throwIfAborted();
-        const moduleInfo = await api.getModuleInfo();
+        needsConnection = false;
+        const runningModules = await api.getRunningModuleInfo();
         signal.throwIfAborted();
-        return { runningInfo, moduleInfo };
-      }, direct ? 5000 : undefined);
+        const modules = await api.getModuleInfo();
+        signal.throwIfAborted();
+        await checkSession(generation);
+        return { target, generation, modules, runningModules, readAt: new Date().toLocaleString('zh-CN', { hour12: false }) };
+      }, target.remote ? undefined : 5000);
       if (!result.current || epoch !== requestEpoch.current) return;
-      setModules(result.value.moduleInfo);
-      setRunningModules(result.value.runningInfo);
-      setHasSnapshot(true);
-      setConnected(true);
-      setPlatformConfigReady(true);
+      verified.current = result.value;
+      setSnapshot(result.value);
       setPlatformConnectionKey(value => value + 1);
-      console.info('[模块运维] 连接与模块列表读取完成');
-      if (options.connecting) messageApi.success('ModuleManager 已连接');
+      if (options.connecting) messageApi.success(`已连接${targetLabel(target)}`);
     } catch (error) {
       if (epoch !== requestEpoch.current) return;
-      const detail = String(error) || '无法连接或读取模块列表';
-      setConnectionError(detail);
+      // 地址尚未应用时只能明确重新连接该地址。列表重读不写设置、不切换会话。
+      setFailure({
+        detail: `${targetLabel(target)} · ${String(error) || '无法连接或读取模块列表'}`,
+        retry: needsConnection ? { target, applyAddress: true, connecting: true } : { target },
+      });
       console.warn('[模块运维] 连接或读取失败', { error: String(error) });
     } finally {
       if (epoch === requestEpoch.current) {
@@ -161,92 +205,99 @@ const ModuleOps: React.FC = () => {
         setConnecting(false);
       }
     }
-  }, [messageApi, normalizeManagerAddr, requests]);
+  }, [desktop, handleStatusChange, messageApi, requests]);
+
+  const refresh = useCallback((options: RefreshOptions) => {
+    const done = readModules(options);
+    lastRead.current = { target: options.target, done };
+    return done;
+  }, [readModules]);
 
   const readInitialConnection = useCallback(async () => {
     const epoch = requestEpoch.current;
     try {
-      // 远程目标不依赖保存在本机的直连地址，也不能套用直连超时。
-      const remote = desktop
-        ? (await invoke<{ remote: boolean }>('remote_connection_status')).remote : false;
+      const status = desktop ? await readConnectionStatus() : null;
       if (!mounted.current || epoch !== requestEpoch.current) return;
-      connectionInitialized.current = true;
-      remoteModeRef.current = remote;
-      setRemoteMode(remote);
-      await refresh({ address: remote ? undefined : initialManagerAddrRef.current, direct: !remote });
+      if (status) handleStatusChange(status);
+      if (status?.remote) {
+        if (!status.device_id || !status.endpoint) throw new Error('请重新选择远程设备。');
+        await refresh({ target: { remote: true, endpoint: status.endpoint, deviceId: status.device_id } });
+      } else {
+        await refresh({ target: { remote: false, address: inputAddress.current }, applyAddress: true });
+      }
     } catch (error) {
       if (!mounted.current || epoch !== requestEpoch.current) return;
       setLoading(false);
-      setConnectionError(`读取连接状态失败：${error}`);
+      setFailure({ detail: String(error) || '请先确认连接方式和目标设备。' });
     }
-  }, [desktop, refresh]);
+  }, [desktop, handleStatusChange, refresh]);
 
   useEffect(() => {
     mounted.current = true;
     void readInitialConnection();
     return () => {
       mounted.current = false;
+      verified.current = null;
       requestEpoch.current += 1;
       requests.cancel();
     };
   }, [readInitialConnection, requests]);
 
   useEffect(() => subscribeManagerRuntimeRefreshed(() => {
-    void refresh();
+    // 升级会更换代次。仅重新读取已核对的同一设备，不应用尚未连接的候选地址。
+    if (verified.current) void refresh({ target: verified.current.target });
   }), [refresh]);
 
-  const handleModeChange = useCallback((remote: boolean) => {
-    if (connectionInitialized.current && remoteModeRef.current !== remote) abandonRequest();
-    remoteModeRef.current = remote;
-    setRemoteMode(remote);
-  }, [abandonRequest]);
+  useEffect(() => moduleActions.subscribe(async (keys, completedTarget) => {
+    setPending(keys);
+    const read = lastRead.current;
+    if (!completedTarget || !read) return;
+    const target = verified.current?.target ?? read.target;
+    if (moduleTargetKey(target) !== moduleTargetKey(completedTarget)) return;
+    // 手动刷新或切回页面的首次读取可能早于回执，不能用它解除操作锁。
+    await read.done;
+    const source = verified.current;
+    if (mounted.current && source && lastRead.current === read) {
+      await refresh({ target: source.target, generation: source.generation });
+    }
+  }), [refresh]);
 
-  const handleConnect = useCallback(async () => {
-    const validation = validateManagerAddress(managerAddr);
-    if (!validation.ok) return;
-    setManagerAddr(validation.normalized);
-    await refresh({ address: validation.normalized, forceReconnect: true, connecting: true, direct: true });
-  }, [managerAddr, refresh]);
+  const handleConnect = () => {
+    if (!managerAddrValidation.ok) return;
+    const address = managerAddrValidation.normalized;
+    inputAddress.current = address;
+    setManagerAddr(address);
+    setActionError(null);
+    void refresh({ target: { remote: false, address }, applyAddress: true, connecting: true });
+  };
 
-  const handleStart = useCallback(
-    async (moduleInfo: ModuleInfo) => {
-      if (!connected || loading) return;
-      const epoch = requestEpoch.current;
-      const isCurrent = () => mounted.current && epoch === requestEpoch.current;
+  const operateModule = (moduleInfo: ModuleInfo, action: '启动' | '停止') => {
+    if (!snapshot || verified.current !== snapshot || moduleInfo.manifest_error) return;
+    const { target, generation } = snapshot;
+    const name = moduleInfo.module_name;
+    setStopCandidate(null);
+    void moduleActions.run(target, name, async () => {
+      setActionError(previous => previous?.moduleName === name ? null : previous);
+      let dispatched = false;
       try {
-        await api.startModule(moduleInfo);
-        if (!isCurrent()) return;
-        messageApi.success(`模块 ${moduleInfo.module_name} 启动请求已发送`);
-
-        setTimeout(() => {
-          if (isCurrent()) void refresh();
-        }, 1000);
+        if (desktop) {
+          const status = await readConnectionStatus();
+          if (verified.current !== snapshot) return;
+          verifyModuleSession(target, status, generation);
+        }
+        dispatched = true;
+        if (action === '启动') await api.startModule(moduleInfo, generation);
+        else await api.stopModule(moduleInfo, generation);
+        if (verified.current === snapshot) messageApi.success(`模块 ${name} ${action}请求已发送`);
+        await new Promise(resolve => window.setTimeout(resolve, 1000));
       } catch (error) {
-        if (isCurrent()) messageApi.error(`启动失败: ${error}`);
+        if (verified.current === snapshot) {
+          const result = dispatched ? '未确认成功，请核对运行状态' : '未发送，请核对设备连接';
+          setActionError({ moduleName: name, detail: `${targetLabel(target)} · ${action}模块 ${name} ${result}。${error}` });
+        }
       }
-    },
-    [connected, loading, messageApi, refresh],
-  );
-
-  const handleStop = useCallback(
-    async (moduleInfo: ModuleInfo) => {
-      if (!connected || loading) return;
-      const epoch = requestEpoch.current;
-      const isCurrent = () => mounted.current && epoch === requestEpoch.current;
-      try {
-        await api.stopModule(moduleInfo);
-        if (!isCurrent()) return;
-        messageApi.success(`模块 ${moduleInfo.module_name} 停止请求已发送`);
-
-        setTimeout(() => {
-          if (isCurrent()) void refresh();
-        }, 1000);
-      } catch (error) {
-        if (isCurrent()) messageApi.error(`停止失败: ${error}`);
-      }
-    },
-    [connected, loading, messageApi, refresh],
-  );
+    });
+  };
 
   // 模块名、状态和启停始终保留，收起的字段可在同一行展开核对。
   const inlineStatus = tableWidth < tableBreakpoints.status;
@@ -321,7 +372,7 @@ const ModuleOps: React.FC = () => {
     {
       title: '操作',
       key: 'action',
-      width: 104,
+      width: 124,
       fixed: 'right',
       render: (_: unknown, record: ModuleInfo) => {
         if (record.manifest_error) {
@@ -329,83 +380,90 @@ const ModuleOps: React.FC = () => {
         }
 
         const running = isRunning(record.module_name);
-
+        const busy = Boolean(snapshot && pending.has(moduleActionKey(snapshot.target, record.module_name)));
         return (
-          <Space>
-            {!running && (
-              <Button
-                type="primary"
-                disabled={!connected || loading}
-                size="small"
-                icon={<PlayCircleOutlined />}
-                onClick={() => void handleStart(record)}
-              >
-                启动
-              </Button>
-            )}
-            {running && (
-              <Popconfirm
-                title="确认停止该模块？"
-                description="依赖该模块的上游模块也会被级联停止。"
-                onConfirm={() => handleStop(record)}
-              >
-                <Button danger size="small" disabled={!connected || loading} icon={<StopOutlined />}>
-                  停止
-                </Button>
-              </Popconfirm>
-            )}
-          </Space>
+          <Button size="small" danger={running} disabled={!connected || busy} loading={busy}
+            icon={running ? <StopOutlined /> : <PlayCircleOutlined />}
+            onClick={() => running ? setStopCandidate(record) : operateModule(record, '启动')}>
+            {running ? '停止模块' : '启动模块'}
+          </Button>
         );
       },
     },
   ];
 
+  const retry = failure?.retry;
   return (
     <div className="module-ops-page">
       {contextHolder}
-      <RemoteAccessPanel directAddress={managerAddr} onModeChange={handleModeChange}
-        onConnectionIntent={abandonRequest} onConnected={async () => { await refresh(); }} actions={<>
-        {desktop && <ModuleOpsMaintenance />}
-        {desktop && <ConfigBackup ready={connected && !loading} connectionKey={platformConnectionKey} />}
-        <Button icon={<ReloadOutlined />} disabled={!remoteMode && Boolean(managerAddrError)}
-          onClick={() => void refresh({ address: remoteMode ? undefined : managerAddr })} loading={loading}>刷新模块</Button>
-      </>} directControls={<>
-          <Text className="module-ops-address-label">ModuleManager</Text>
+      <RemoteAccessPanel directAddress={managerAddrValidation.ok ? managerAddrValidation.normalized : managerAddr}
+        currentAddress={currentAddress} connectionKey={platformConnectionKey} onStatusChange={handleStatusChange}
+        onConnectionIntent={abandonRequest} onConnected={target => refresh({ target })} actions={target => <>
+          {desktop && <ModuleOpsMaintenance />}
+          {desktop && <ConfigBackup ready={connected} connectionKey={platformConnectionKey} />}
+          <Button icon={<ReloadOutlined />} disabled={!target || target.remote !== remoteMode || (!target.remote && Boolean(managerAddrError))}
+            onClick={() => { if (target) void refresh({ target, applyAddress: !target.remote }); }} loading={loading}>刷新模块</Button>
+        </>} directControls={<>
+          <label className="module-ops-address-label" htmlFor="module-manager-address">{connected ? '直连地址' : '待连接地址'}</label>
           <div className="module-ops-address-input">
             <Input
+              id="module-manager-address"
               aria-label="ModuleManager 地址"
               value={managerAddr}
               disabled={remoteMode}
-              onChange={(event) => { abandonRequest(); setManagerAddr(event.target.value); }}
+              onChange={(event) => {
+                abandonRequest();
+                inputAddress.current = event.target.value;
+                setManagerAddr(event.target.value);
+              }}
               status={managerAddrError ? 'error' : undefined}
+              aria-invalid={Boolean(managerAddrError)}
+              aria-describedby={managerAddrError ? 'module-address-error' : undefined}
               placeholder="host:port"
             />
             {managerAddrError && (
-              <Text type="danger" style={{ display: 'block', marginTop: 4 }}>
+              <Text id="module-address-error" type="danger" style={{ display: 'block', marginTop: 4 }}>
                 {managerAddrError}
               </Text>
             )}
           </div>
-          <Button type="primary" loading={connecting} onClick={() => void handleConnect()} disabled={remoteMode || loading || Boolean(managerAddrError)}>
+          <Button type="primary" loading={connecting} onClick={handleConnect} disabled={remoteMode || loading || Boolean(managerAddrError)}>
             {connecting ? '正在连接…' : '连接'}
           </Button>
       </>} />
 
-      {!remoteMode && <DevicePlatformAccessCard connectionKey={platformConnectionKey} ready={platformConfigReady} />}
+      {!remoteMode && <DevicePlatformAccessCard connectionKey={platformConnectionKey} ready={connected} />}
 
-      <RemoteReadState label="模块列表" loading={loading} error={connectionError} stale={hasSnapshot}
-        onRetry={() => {
-          if (connectionInitialized.current) void refresh();
-          else { setLoading(true); void readInitialConnection(); }
-        }} />
-      <Card title={<Space wrap>模块列表{hasSnapshot && !connected && <Tag color="warning">上次读取，当前未连接</Tag>}</Space>} size="small" bordered className="module-ops-list-card">
+      {actionError && <Alert className="module-ops-message" type="warning" showIcon title={actionError.detail}
+        closable onClose={() => setActionError(null)} />}
+      {failure && !retry && <Alert className="module-ops-message" type="error" showIcon
+        title="无法确认连接方式" description={failure.detail}
+        action={<Button size="small" onClick={() => {
+          setFailure(null);
+          setLoading(true);
+          void readInitialConnection();
+        }}>重新确认连接</Button>} />}
+      {retry?.applyAddress && <Alert className="module-ops-message" type="error" showIcon
+        title="直连失败" description={failure?.detail}
+        action={<Button size="small" disabled={remoteMode || Boolean(managerAddrError)}
+          onClick={() => void refresh(retry)}>重新连接</Button>} />}
+      <RemoteReadState label="模块列表" loading={loading} stale={Boolean(snapshot)}
+        error={retry && !retry.applyAddress ? failure?.detail : undefined}
+        onRetry={retry && !retry.applyAddress ? () => void refresh(retry) : undefined} />
+      <Card title={<div className="module-ops-list-title">
+        模块列表
+        {snapshot && !connected && <Tag color="warning">上次读取，当前未连接</Tag>}
+        {snapshot && <Text type="secondary">
+          {connected ? '当前' : '上次读取自'}{targetLabel(snapshot.target)} · {snapshot.readAt}
+        </Text>}
+      </div>} size="small" bordered className="module-ops-list-card">
         <div className="module-ops-table-scroll" ref={tableRegion}>
-          {!hasSnapshot && !loading && !connectionError && <Text type="secondary">请选择设备并连接，或刷新当前连接的模块列表。</Text>}
-          {hasSnapshot && <Table
+          {!snapshot && !loading && !failure && <Text type="secondary">请选择设备并连接，或刷新当前连接的模块列表。</Text>}
+          {snapshot && <Table
             locale={{ emptyText: '当前设备暂无模块' }}
             rowKey="module_name"
             columns={columns}
-            dataSource={modules}
+            dataSource={snapshot.modules}
             pagination={false}
             size="small"
             tableLayout="fixed"
@@ -447,6 +505,19 @@ const ModuleOps: React.FC = () => {
           />}
         </div>
       </Card>
+      {snapshot && stopCandidate && <Modal open centered title="停止模块" width={440}
+        afterOpenChange={open => { if (open) cancelStop.current?.focus(); }}
+        onCancel={() => setStopCandidate(null)}
+        footer={[
+          <Button key="stop" type="primary" danger disabled={!connected || pending.has(moduleActionKey(snapshot.target, stopCandidate.module_name))}
+            onClick={() => operateModule(stopCandidate, '停止')}>停止模块</Button>,
+          <Button key="cancel" ref={cancelStop} autoFocus onClick={() => setStopCandidate(null)}>取消</Button>,
+        ]}>
+        <div className="module-ops-message">
+          <Typography.Paragraph>将停止{targetLabel(snapshot.target)} 上的模块 <Text strong>{stopCandidate.module_name}</Text>。</Typography.Paragraph>
+          依赖该模块的上游模块也会被级联停止，相关业务将中断。
+        </div>
+      </Modal>}
     </div>
   );
 };

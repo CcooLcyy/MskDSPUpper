@@ -16,13 +16,20 @@ const { chromium } = await (process.env.MSKDSP_PLAYWRIGHT_MODULE
   ? import(pathToFileURL(process.env.MSKDSP_PLAYWRIGHT_MODULE)) : import('playwright'));
 let component = root + '/src/pages/ModuleOps/index.tsx';
 if (process.env.MODULE_OPS_UI_BASELINE) {
-  const source = execFileSync('git', ['show', process.env.MODULE_OPS_UI_BASELINE + ':src/pages/ModuleOps/index.tsx'], { cwd: root, encoding: 'utf8' });
+  // 页面与连接栏共用目标选择接口，对比历史实现时两者取自同一版本。
+  const baselineSource = (file, panel) => {
+    const source = execFileSync('git', ['show', process.env.MODULE_OPS_UI_BASELINE + ':' + file], { cwd: root, encoding: 'utf8' });
+    return source.replace(/(['"])(\.{1,2}\/[^'"]+)\1/g, (_match, _quote, relative) => {
+      const base = path.resolve(root, path.dirname(file), relative).replaceAll('\\', '/');
+      if (panel && base === root + '/src/components/remote/RemoteAccessPanel') return JSON.stringify('/@fs/' + panel);
+      const target = path.extname(base) ? base : [base + '.ts', base + '.tsx', base + '/index.ts'].find(existsSync);
+      return JSON.stringify('/@fs/' + target);
+    });
+  };
+  const panel = path.join(output, 'baseline-panel.tsx').replaceAll('\\', '/');
   component = path.join(output, 'baseline.tsx').replaceAll('\\', '/');
-  await fs.writeFile(component, source.replace(/(['"])(\.{1,2}\/[^'"]+)\1/g, (_match, _quote, relative) => {
-    const base = path.resolve(root + '/src/pages/ModuleOps', relative).replaceAll('\\', '/');
-    const target = path.extname(base) ? base : [base + '.ts', base + '.tsx', base + '/index.ts'].find(existsSync);
-    return JSON.stringify('/@fs/' + target);
-  }));
+  await fs.writeFile(panel, baselineSource('src/components/remote/RemoteAccessPanel.tsx'));
+  await fs.writeFile(component, baselineSource('src/pages/ModuleOps/index.tsx', panel));
 }
 const entry = path.join(output, 'entry.tsx');
 const mockAdapter = path.join(output, 'adapter.ts').replaceAll('\\', '/');
@@ -31,7 +38,8 @@ export const resolveApiImplementation=()=>api;
 export const api={setManagerAddr:(addr,forceReconnect)=>invoke('set_manager_addr',{addr,forceReconnect}),
 getModuleInfo:()=>invoke('get_module_info'),getRunningModuleInfo:()=>invoke('get_running_module_info'),
 saveAppSetting:(key,value)=>invoke('save_app_setting',{key,value}),
-startModule:moduleInfo=>invoke('start_module',{moduleInfo}),stopModule:moduleInfo=>invoke('stop_module',{moduleInfo})};`);
+startModule:(moduleInfo,expectedGeneration)=>invoke('start_module',{moduleInfo,expectedGeneration}),
+stopModule:(moduleInfo,expectedGeneration)=>invoke('stop_module',{moduleInfo,expectedGeneration})};`);
 await fs.writeFile(entry, `import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {MemoryRouter} from 'react-router-dom';
@@ -55,6 +63,7 @@ function Fixture(){
     <FieldRelayMonitor />
     <Iec104FrameMonitorSession />
     <button onClick={()=>setShown(false)}>卸载测试页面</button>
+    {!shown&&<button onClick={()=>setShown(true)}>重挂测试页面</button>}
     <button onClick={()=>setMode('offline')}>测试进入离线工作区</button>
     <button onClick={()=>setMode('online')}>测试切回在线</button>
     <button onClick={()=>setExpires(value=>value+1)}>测试更新登录期限</button>
@@ -94,6 +103,8 @@ try {
   await page.addInitScript(() => {
     const state = window.__moduleOpsMock = {
       mode: 'success', name: '初始模块', pending: [], calls: [], addresses: [], remote: false, directId: '',
+      // 模拟 Rust 的 u64 字符串，保证经过 JS Number 转换而丢失精度时能被发现。
+      runtimeGeneration: '9007199254740993', running: true, savedAddresses: [], moduleReads: [], moduleActions: [],
       lookups: [], replies: [], progressQueries: [], backupQueries: [], deviceQueries: [], directoryQueries: [], frameSwitches: [],
       relaySwitches: [], relayState: 'relaying', platformWrites: [], revision: 1,
       coverage: { schema_version: 2, address_state: 'ready', device_state: 'ready' },
@@ -112,6 +123,8 @@ try {
       { device_id: 'retired', device_sn: '001', display_name: '原机', backup_count: 21, retired: true },
     ].map((device, i) => ({ ...device, last_backup_at_ms: 1730000000000 - i * 1000 }));
     const info = () => ({ module_name: state.name, version: { version: '0.0.1' }, lib_name: 'fixture.so', dependencies: [], outer_grpc_server: '192.0.2.1:17001', inner_grpc_server: '' });
+    const currentAddress = () => state.addresses.at(-1) ?? '127.0.0.1:17000';
+    state.nextSession = () => { state.runtimeGeneration = String(BigInt(state.runtimeGeneration) + 1n); };
     let next = 0;
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => ++next, unregisterCallback: () => {},
@@ -128,11 +141,26 @@ try {
         if (command === 'remote_connection_status') return {
           remote: state.remote, device_id: state.remote ? state.selected : null, active: state.remote,
           endpoint: state.remote ? 'http://60.208.15.90:50000' : null,
-          manager_addr: state.addresses.at(-1) ?? '127.0.0.1:17000',
+          manager_addr: currentAddress(), runtime_generation: state.runtimeGeneration,
         };
-        if (command === 'remote_select_device') { state.remote = true; state.selected = args.deviceId; }
-        if (command === 'remote_use_direct') state.remote = false;
-        if (command === 'set_manager_addr') state.addresses.push(args.addr);
+        if (command === 'remote_select_device') {
+          state.nextSession();
+          state.remote = true;
+          state.selected = args.deviceId;
+        }
+        if (command === 'remote_use_direct') {
+          state.nextSession();
+          state.remote = false;
+          state.addresses.push(args.address);
+        }
+        if (command === 'save_app_setting' && args.key === 'mskdsp_manager_addr') {
+          state.savedAddresses.push(args.value);
+          if (args.value === state.failSaveAddress) throw new Error('模拟直连地址保存失败');
+        }
+        if (command === 'set_manager_addr') {
+          if (args.forceReconnect || args.addr !== currentAddress()) state.nextSession();
+          state.addresses.push(args.addr);
+        }
         if (command === 'list_config_backup_devices') {
           state.deviceQueries.push(args.query);
           const { exclude_device_id, search, offset } = args.query;
@@ -238,11 +266,23 @@ try {
             network_applied: Boolean(state.network),
           };
         }
-        if (command === 'get_running_module_info') {
-          if (state.mode === 'pending') return new Promise((resolve, reject) => state.pending.push({ resolve, reject, value: [info()] }));
-          return [info()];
+        if (command === 'get_running_module_info' || command === 'get_module_info') {
+          state.moduleReads.push({ command, address: currentAddress(), generation: state.runtimeGeneration });
+          if (command === 'get_module_info') return [info()];
+          const value = state.running ? [info()] : [];
+          if (state.mode === 'pending') return new Promise((resolve, reject) => state.pending.push({ resolve, reject, value }));
+          return value;
         }
-        if (command === 'get_module_info') return [info()];
+        if (command === 'start_module' || command === 'stop_module') {
+          state.moduleActions.push({ command, name: args.moduleInfo.module_name, expectedGeneration: args.expectedGeneration });
+          if (args.expectedGeneration !== state.runtimeGeneration) throw new Error('模块操作的连接已变更');
+          if (state.deferModuleAction) return new Promise((resolve, reject) => {
+            state.finishModuleAction = error => {
+              delete state.finishModuleAction;
+              if (error) reject(error); else resolve();
+            };
+          });
+        }
         return null;
       },
     };
@@ -252,18 +292,35 @@ try {
     await page.getByText('初始模块', { exact: true }).waitFor();
   };
   const connect = () => page.getByRole('button', { name: /^连\s*接$/, exact: true });
+  const managerAddress = page.getByLabel('ModuleManager 地址', { exact: true });
+  const moduleCard = page.locator('.module-ops-list-card');
+  const moduleStart = moduleCard.getByRole('button', { name: /启动模块/ });
+  const moduleStop = moduleCard.getByRole('button', { name: /停止模块/ });
+  const stopDialog = page.getByRole('dialog', { name: /停止模块/ });
+  const moduleAlert = page.getByRole('alert').filter({ hasText: '模块列表读取失败' });
+  const refreshModules = page.getByRole('button', { name: /刷新模块/ });
+  const moduleActions = () => page.evaluate(() => window.__moduleOpsMock.moduleActions);
+  const runtimeGeneration = () => page.evaluate(() => window.__moduleOpsMock.runtimeGeneration);
+  const initialAddress = '127.0.0.1:17000';
   const startPending = async () => {
     await page.evaluate(() => { window.__moduleOpsMock.mode = 'pending'; });
     await connect().click();
     await page.waitForFunction(() => window.__moduleOpsMock.pending.length === 1);
   };
-  const settle = async (reject = false) => {
-    await page.evaluate(async reject => {
+  const settle = async (reject = false, reason = '已放弃的旧请求失败') => {
+    await page.evaluate(async ({ reject, reason }) => {
       const pending = window.__moduleOpsMock.pending[0];
-      if (reject) pending.reject('已放弃的旧请求失败'); else pending.resolve(pending.value);
+      if (reject) pending.reject(reason); else pending.resolve(pending.value);
       await new Promise(requestAnimationFrame);
       await new Promise(requestAnimationFrame);
-    }, reject);
+    }, { reject, reason });
+  };
+  const finishModuleAction = async error => {
+    await page.evaluate(async error => {
+      window.__moduleOpsMock.finishModuleAction(error);
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    }, error);
   };
   await open();
   await startPending();
@@ -275,10 +332,11 @@ try {
   await page.screenshot({ path: path.join(output, 'connecting.png'), fullPage: true });
   results.push('连接等待无遮罩，地址和平台切换保持可操作');
   // 不可达请求约五秒自行结束，旧数据必须标记过期且禁止启停。
-  await page.getByRole('alert').filter({ hasText: /无法连接或读取模块列表/ }).waitFor({ timeout: 7000 });
-  await page.getByText('上次读取，当前未连接', { exact: true }).waitFor();
+  await moduleAlert.filter({ hasText: '无法连接：现场连接或读取超时，请检查地址和网络后重试' }).waitFor({ timeout: 7000 });
+  await moduleCard.getByText('上次读取，当前未连接', { exact: true }).waitFor();
+  await moduleCard.getByText('上次读取自直连设备 ' + initialAddress).waitFor();
   assert.equal(await page.getByText('初始模块', { exact: true }).isVisible(), true);
-  assert.equal(await page.getByRole('button', { name: /停\s*止/ }).isDisabled(), true);
+  assert.equal(await moduleStop.isDisabled(), true);
   await settle(true);
   assert.equal(await page.locator('.ant-message').filter({ hasText: /已放弃的旧请求失败/ }).count(), 0);
   await page.screenshot({ path: path.join(output, 'timeout.png'), fullPage: true });
@@ -333,13 +391,13 @@ try {
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'success'; window.__moduleOpsMock.name = '重连成功模块'; });
   await connect().click();
   await page.getByText('重连成功模块', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: /停\s*止/ }).isEnabled(), true);
-  assert.equal(await page.getByRole('alert').filter({ hasText: /无法连接或读取模块列表/ }).count(), 0);
+  assert.equal(await moduleStop.isEnabled(), true);
+  assert.equal(await moduleAlert.count(), 0);
   results.push('主动重试成功后恢复最新数据和模块操作');
 
   await open();
   await startPending();
-  await page.getByLabel('ModuleManager 地址', { exact: true }).fill('192.0.2.2:17000');
+  await managerAddress.fill('192.0.2.2:17000');
   assert.equal(await page.getByRole('button', { name: /正在连接/ }).count(), 0);
   await page.evaluate(() => { window.__moduleOpsMock.mode = 'success'; window.__moduleOpsMock.name = '新地址模块'; });
   await connect().click();
@@ -354,6 +412,7 @@ try {
   await startPending();
   await page.getByText('平台远程', { exact: true }).click();
   await page.getByRole('button', { name: '连接所选设备', exact: true }).waitFor();
+  assert.equal(await refreshModules.isDisabled(), true, '仅切到平台面板不能刷新仍在生效的直连地址');
   assert.equal(await page.getByRole('button', { name: /正在连接/ }).count(), 0);
   await settle(true);
   assert.equal(await page.getByRole('alert').filter({ hasText: /已放弃的旧请求失败/ }).count(), 0);
@@ -361,12 +420,146 @@ try {
   results.push('切平台立即结束旧等待，迟到失败无提示');
 
   await open();
-  await page.getByLabel('ModuleManager 地址', { exact: true }).fill('192.0.2.3:17000');
+  await managerAddress.fill('192.0.2.3:17000');
   await page.evaluate(() => { window.__moduleOpsMock.name = '刷新输入地址模块'; });
-  await page.getByRole('button', { name: /刷新模块/ }).click();
+  await refreshModules.click();
   await page.getByText('刷新输入地址模块', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.addresses.at(-1)), '192.0.2.3:17000');
   results.push('手动刷新应用当前输入地址');
+
+  await open();
+  const newAddress = '192.0.2.4:17000';
+  const initialGeneration = await runtimeGeneration();
+  await moduleCard.getByText('当前直连设备 ' + initialAddress).waitFor();
+  await page.evaluate(address => {
+    Object.assign(window.__moduleOpsMock, { failSaveAddress: address, savedAddresses: [], moduleReads: [], name: '重连地址模块' });
+  }, newAddress);
+  await managerAddress.fill(newAddress);
+  await page.getByText('待连接地址', { exact: true }).waitFor();
+  await page.locator('.module-ops-connection-actions').getByText('当前直连地址 ' + initialAddress, { exact: true }).waitFor();
+  await connect().click();
+  const saveError = page.getByRole('alert').filter({ hasText: '直连失败' }).filter({ hasText: '模拟直连地址保存失败' });
+  await saveError.waitFor();
+  assert.ok((await saveError.innerText()).includes(newAddress));
+  assert.equal(await managerAddress.inputValue(), newAddress);
+  assert.equal(await moduleCard.getByText('初始模块', { exact: true }).count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.savedAddresses), [newAddress]);
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.moduleReads), [], '保存失败后不得沿用旧地址读取');
+  assert.equal(await runtimeGeneration(), initialGeneration);
+  assert.equal(await saveError.getByRole('button', { name: /重新读取/ }).count(), 0);
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { failSaveAddress: null, mode: 'pending' }); });
+  await saveError.getByRole('button', { name: /重新连接/ }).click();
+  await page.waitForFunction(() => window.__moduleOpsMock.pending.length === 1);
+  const newGeneration = await runtimeGeneration();
+  assert.notEqual(newGeneration, initialGeneration);
+  const runningRead = { command: 'get_running_module_info', address: newAddress, generation: newGeneration };
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.moduleReads), [runningRead]);
+  await settle(true, '模拟运行状态读取失败');
+  await moduleAlert.filter({ hasText: '模拟运行状态读取失败' }).waitFor();
+  const appliedAddresses = await page.evaluate(() => window.__moduleOpsMock.addresses);
+  assert.equal(appliedAddresses.at(-1), newAddress);
+  await page.evaluate(() => { window.__moduleOpsMock.mode = 'success'; });
+  await moduleAlert.getByRole('button', { name: /重新读取/ }).click();
+  await moduleCard.getByText('重连地址模块', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.savedAddresses), [newAddress, newAddress]);
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.addresses), appliedAddresses, '重新读取不应再次应用地址');
+  assert.deepEqual(await page.evaluate(() => window.__moduleOpsMock.moduleReads), [
+    runningRead, runningRead, { ...runningRead, command: 'get_module_info' },
+  ]);
+  await moduleCard.getByText('当前直连设备 ' + newAddress).waitFor();
+  assert.equal((await moduleCard.innerText()).includes(initialAddress), false);
+  assert.equal(await moduleStop.isEnabled(), true);
+  results.push('保存新地址失败后重新连接到新地址，随后读取失败仅重读该连接，列表标明实际地址');
+
+  await open();
+  await startPending();
+  // 地址不变，第一次读取尚未返回时已切到另一个运行会话。
+  await page.evaluate(() => {
+    const state = window.__moduleOpsMock;
+    state.nextSession();
+    state.name = '其他会话模块';
+  });
+  await settle();
+  await moduleAlert.filter({ hasText: '设备连接已变化或失效' }).waitFor();
+  assert.equal(await moduleCard.getByText('其他会话模块', { exact: true }).count(), 0);
+  assert.equal(await moduleCard.locator('button:enabled').filter({ hasText: /启动模块|停止模块/ }).count(), 0);
+  assert.deepEqual(await moduleActions(), []);
+  results.push('两次读取间同地址切换会话，不展示混合结果或解锁启停');
+
+  await open();
+  await moduleStop.click();
+  await stopDialog.locator('button:focus').filter({ hasText: /取\s*消/ }).waitFor();
+  await page.keyboard.press('Enter');
+  await stopDialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(await moduleActions(), [], '默认回车应取消停止');
+  await moduleStop.click();
+  await stopDialog.waitFor();
+  await page.evaluate(() => window.__moduleOpsMock.nextSession());
+  await stopDialog.getByRole('button', { name: '停止模块', exact: true }).click();
+  await moduleAlert.filter({ hasText: '设备连接已变化或失效' }).waitFor();
+  assert.deepEqual(await moduleActions(), [], '打开确认框后换代应在调用启停接口之前拦截');
+  assert.equal(await moduleStop.isDisabled(), true);
+  results.push('停止确认默认回车取消，确认期间同址重连不会发出旧命令');
+
+  await open();
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { running: false, deferModuleAction: true }); });
+  await refreshModules.click();
+  await moduleStart.waitFor();
+  const expectedGeneration = await runtimeGeneration();
+  const startCommand = { command: 'start_module', name: '初始模块', expectedGeneration };
+  // 同一帧连续触发两次，再覆盖 IPC 返回后、回读尚未开始和回读未完成的两个阶段。
+  await moduleStart.evaluate(button => { button.click(); button.click(); });
+  await page.waitForFunction(() => Boolean(window.__moduleOpsMock.finishModuleAction));
+  assert.equal(await moduleStart.isDisabled(), true);
+  assert.deepEqual(await moduleActions(), [startCommand]);
+  await page.getByRole('button', { name: '卸载测试页面' }).click();
+  await moduleCard.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '重挂测试页面' }).click();
+  await moduleStart.waitFor();
+  assert.equal(await runtimeGeneration(), expectedGeneration);
+  assert.equal(await moduleStart.isDisabled(), true, '回执返回前切页再回来，不能重复启动同一设备的同一模块');
+  await moduleStart.evaluate(button => button.click());
+  assert.deepEqual(await moduleActions(), [startCommand]);
+  await page.evaluate(() => { Object.assign(window.__moduleOpsMock, { running: true, mode: 'pending' }); });
+  await finishModuleAction();
+  assert.equal(await moduleStart.isDisabled(), true, '收到启动回执后等待回读时仍须锁定启停');
+  await moduleStart.evaluate(button => button.click());
+  await page.waitForFunction(() => window.__moduleOpsMock.pending.length === 1);
+  assert.equal(await moduleStart.isDisabled(), true);
+  await moduleStart.evaluate(button => button.click());
+  assert.deepEqual(await moduleActions(), [startCommand]);
+  await page.evaluate(() => { window.__moduleOpsMock.mode = 'success'; });
+  await settle();
+  await moduleStop.waitFor();
+  assert.equal(await moduleStop.isEnabled(), true);
+  assert.deepEqual(await moduleActions(), [startCommand]);
+  results.push('快速重复启动、切页返回和等待回读期间只提交一次，携带原始连接代次字符串');
+
+  await moduleStop.click();
+  await stopDialog.locator('button:focus').filter({ hasText: /取\s*消/ }).waitFor();
+  const stopText = await stopDialog.innerText();
+  assert.ok(stopText.includes(initialAddress) && stopText.includes('初始模块'));
+  assert.match(stopText, /依赖|级联/);
+  assert.deepEqual(await moduleActions(), [startCommand], '确认停止前不得发送命令');
+  await stopDialog.getByRole('button', { name: '停止模块', exact: true }).click();
+  await page.waitForFunction(() => Boolean(window.__moduleOpsMock.finishModuleAction));
+  await stopDialog.waitFor({ state: 'hidden' });
+  const stopCommand = { command: 'stop_module', name: '初始模块', expectedGeneration };
+  assert.deepEqual(await moduleActions(), [startCommand, stopCommand]);
+  await managerAddress.fill(newAddress);
+  await page.evaluate(() => { window.__moduleOpsMock.name = '切换后的模块'; });
+  await connect().click();
+  await moduleCard.getByText('切换后的模块', { exact: true }).waitFor();
+  assert.notEqual(await runtimeGeneration(), expectedGeneration);
+  const readsAfterSwitch = await page.evaluate(() => window.__moduleOpsMock.moduleReads.length);
+  await finishModuleAction('旧连接停止命令失败');
+  assert.equal(await page.getByText(/旧连接停止命令失败/).count(), 0);
+  assert.equal(await moduleAlert.count(), 0);
+  assert.equal(await moduleCard.getByText('切换后的模块', { exact: true }).isVisible(), true);
+  assert.equal(await moduleStop.isEnabled(), true);
+  assert.equal(await page.evaluate(() => window.__moduleOpsMock.moduleReads.length), readsAfterSwitch);
+  assert.deepEqual(await moduleActions(), [startCommand, stopCommand]);
+  results.push('停止确认标明设备、模块及影响且默认取消，切换设备后旧命令失败不干扰新列表');
 
   await open();
   const directSummary = page.locator('.device-platform-access-summary');
@@ -476,6 +669,7 @@ try {
   assert.equal(await page.evaluate(() => window.__moduleOpsMock.selected), 'fixture-device');
   await page.locator('.module-ops-connection-actions').getByText(/测试远程设备 · 00042-X/).waitFor();
   await page.locator('.module-ops-connection-actions').getByText(/上位机中继/).waitFor();
+  await moduleCard.getByText('当前远程设备 fixture-device').waitFor();
   results.push('按名称、铭牌编号和完整 ID 搜索，连接仍使用原设备 ID');
   await page.getByRole('button', { name: '配置备份', exact: true }).click();
   await drawer.getByText(/尚无首份备份/).first().waitFor();

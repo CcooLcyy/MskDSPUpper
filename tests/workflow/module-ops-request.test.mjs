@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createModuleOpsRequestScope } from '../../src/utils/module-ops-request.ts';
+import {
+  createModuleActionScope, createModuleOpsRequestScope, moduleActionKey, verifyModuleSession,
+} from '../../src/utils/module-ops-request.ts';
 
 const deferred = () => {
   let resolve, reject;
@@ -66,4 +68,81 @@ test('remote operation retains its own timeout policy', async context => {
   context.mock.timers.tick(6000);
   remote.resolve('远程列表');
   assert.deepEqual(await pending, { current: true, value: '远程列表' });
+});
+
+const direct = { remote: false, address: '192.0.2.1:17000' };
+const status = {
+  remote: false, manager_addr: direct.address, runtime_generation: '9007199254740993',
+  active: false, endpoint: null, device_id: null,
+};
+
+// 直连的 active 恒为 false。列表归属由实际地址与字符串代次共同确定。
+test('a direct list must belong to the requested address and one generation', () => {
+  const generation = verifyModuleSession(direct, status);
+  assert.equal(generation, '9007199254740993');
+  assert.equal(verifyModuleSession(direct, status, generation), generation);
+  assert.throws(() => verifyModuleSession({ ...direct, address: '192.0.2.2:17000' }, status), /设备连接/);
+  for (const value of [undefined, '', 12, '9007199254740992']) {
+    assert.throws(() => verifyModuleSession(direct, { ...status, runtime_generation: value }, generation), /设备连接/);
+  }
+  assert.throws(() => verifyModuleSession(direct, { ...status, runtime_generation: undefined }), /设备连接/);
+});
+
+// 跨平台的同名设备、失效隧道、保留在后台的直连地址都不能替代已选择的远程 DSP。
+test('a remote list requires its original active platform and device', () => {
+  const remote = { remote: true, endpoint: 'https://platform.example', deviceId: 'device-1' };
+  const live = { ...status, remote: true, active: true, endpoint: remote.endpoint, device_id: remote.deviceId };
+  assert.equal(verifyModuleSession(remote, live), status.runtime_generation);
+  assert.throws(() => verifyModuleSession(direct, live), /设备连接/);
+  for (const change of [{ remote: false }, { active: false }, { endpoint: 'https://other.example' }, { device_id: 'device-2' }]) {
+    assert.throws(() => verifyModuleSession(remote, { ...live, ...change }), /设备连接/);
+  }
+});
+
+// 只锁同一设备上的同一模块。回执和回读之间切页也不能重复执行。
+test('module actions stay exclusive through the active page readback', async () => {
+  const scope = createModuleActionScope();
+  const receipt = deferred();
+  const reading = deferred();
+  const readback = deferred();
+  const key = moduleActionKey(direct, 'AGC');
+  const calls = [];
+  const duplicate = () => scope.run({ ...direct }, 'AGC', async () => { calls.push('重复'); });
+  const unsubscribe = scope.subscribe(() => {});
+  const first = scope.run(direct, 'AGC', async () => { calls.push('启动'); await receipt.promise; });
+  await duplicate();
+  await scope.run(direct, 'AVC', async () => { calls.push('其他模块'); });
+  await scope.run({ ...direct, address: '192.0.2.2:17000' }, 'AGC', async () => { calls.push('其他设备'); });
+  unsubscribe();
+  const stop = scope.subscribe(async (keys, target) => {
+    if (!target) return;
+    assert.deepEqual(target, direct);
+    assert.ok(keys.has(key));
+    reading.resolve();
+    await readback.promise;
+  });
+  assert.ok(scope.snapshot().has(key));
+  receipt.resolve();
+  await reading.promise;
+  await duplicate();
+  assert.deepEqual(calls, ['启动', '其他模块', '其他设备']);
+  readback.resolve();
+  await first;
+  stop();
+  assert.equal(scope.snapshot().size, 0);
+  await scope.run(direct, 'AGC', async () => { calls.push('停止'); });
+  assert.equal(calls.at(-1), '停止');
+});
+
+test('a lost receipt triggers a status read without resending the command', async () => {
+  const scope = createModuleActionScope();
+  const calls = [];
+  const stop = scope.subscribe((_, target) => { if (target) calls.push('核对'); });
+  await assert.rejects(scope.run(direct, 'AGC', async () => {
+    calls.push('停止');
+    throw new Error('未确认');
+  }), /未确认/);
+  stop();
+  assert.deepEqual(calls, ['停止', '核对']);
+  assert.equal(scope.snapshot().size, 0);
 });

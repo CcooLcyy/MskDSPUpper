@@ -205,8 +205,10 @@ export const api = {
   },
   getModuleInfo: () => invoke<ModuleInfo[]>('get_module_info'),
   getRunningModuleInfo: () => invoke<ModuleRunningInfo[]>('get_running_module_info'),
-  startModule: (moduleInfo: ModuleInfo) => invoke<void>('start_module', { moduleInfo }),
-  stopModule: (moduleInfo: ModuleInfo) => invoke<void>('stop_module', { moduleInfo }),
+  startModule: (moduleInfo: ModuleInfo, expectedGeneration?: string) =>
+    invoke<void>('start_module', { moduleInfo, expectedGeneration }),
+  stopModule: (moduleInfo: ModuleInfo, expectedGeneration?: string) =>
+    invoke<void>('stop_module', { moduleInfo, expectedGeneration }),
 
   getAppVersion: () => getVersion(),
   checkAppUpdate: () => invoke<AppUpdateInfo | null>('check_app_update'),

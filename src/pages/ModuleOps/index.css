@@ -86,10 +86,6 @@
 }
 
 @container dsp-workspace (max-width: 680px) {
-  .module-ops-address-label {
-    display: none;
-  }
-
   .module-ops-connection-controls {
     flex-basis: 300px;
   }
@@ -121,6 +117,23 @@
 
 .module-ops-list-card .ant-card-head-title {
   white-space: normal;
+}
+
+.module-ops-list-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.module-ops-list-title .ant-typography,
+.module-ops-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.module-ops-list-title .ant-typography {
+  font-weight: normal;
 }
 
 .module-ops-list-card > .ant-card-body {

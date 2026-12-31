@@ -124,9 +124,7 @@ fn reject_uncontrolled_module(module_name: &str) -> Result<(), String> {
     if is_upper_controlled_module_name(module_name) {
         Ok(())
     } else {
-        Err(format!(
-            "Module {module_name} is not controlled by this upper app"
-        ))
+        Err(format!("上位机不支持启停模块「{module_name}」"))
     }
 }
 
@@ -279,13 +277,14 @@ pub async fn get_running_module_info(
 pub async fn start_module(
     state: State<'_, AppState>,
     module_info: ModuleInfoDto,
+    expected_generation: Option<String>,
 ) -> Result<(), String> {
     reject_uncontrolled_module(&module_info.module_name)?;
     let module_name = module_info.module_name.clone();
 
     let client = ModuleManagerClient::new(&state.conn_manager);
     client
-        .start_module(module_info.to_proto())
+        .start_module(module_info.to_proto(), expected_generation.as_deref())
         .await
         .map_err(|error| {
             tracing::error!(module = %module_name, error = %error, "启动模块失败");
@@ -300,13 +299,14 @@ pub async fn start_module(
 pub async fn stop_module(
     state: State<'_, AppState>,
     module_info: ModuleInfoDto,
+    expected_generation: Option<String>,
 ) -> Result<(), String> {
     reject_uncontrolled_module(&module_info.module_name)?;
     let module_name = module_info.module_name.clone();
 
     let client = ModuleManagerClient::new(&state.conn_manager);
     client
-        .stop_module(module_info.to_proto())
+        .stop_module(module_info.to_proto(), expected_generation.as_deref())
         .await
         .map_err(|error| {
             tracing::error!(module = %module_name, error = %error, "停止模块失败");
