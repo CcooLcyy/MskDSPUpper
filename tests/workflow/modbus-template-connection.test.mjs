@@ -148,6 +148,21 @@ test('单写、多写及线圈写均不参与分组，空表与仅写点表无�
   assert.deepEqual(writeOnly.points.map(p => p.readable), [false, false, false]);
 });
 
+test('AGC 绑定只核对数值写寄存器，非法写点不影响读取分组，修改写地址改变绑定定义', () => {
+  const { points: [read] } = make('a', ['p0']);
+  const write = { ...read, tag: '单写', function: 4, data_type: 2, reg_count: 1 };
+  const points = [read, write, { ...write, tag: '多写', function: 5, data_type: 5, reg_count: 2 },
+    { ...write, tag: '布尔', data_type: 1 }, { ...write, tag: '线圈', function: 6, data_type: 1 },
+    { ...write, tag: '数量错误', reg_count: 2 }, { ...write, tag: '倍率错误', scale_decimal: 'abc' }];
+  const [first, second] = resolveRouteOrigins([
+    sourceTable(1, '甲', points), sourceTable(2, '乙', [read, { ...write, address: write.address + 1 }]),
+  ]);
+  assert.ok(first.readTableKey);
+  assert.equal(first.readTableKey, second.readTableKey);
+  assert.deepEqual(first.points.map(p => !!p.writeSignature), [false, true, true, false, false, false, false]);
+  assert.notEqual(first.points[1].writeSignature, second.points[1].writeSignature);
+});
+
 // 手工首台不写入任何元数据，复制记录仅跟随副本，复制的复制不嵌套旧记录。
 for (const protocol of ['ModbusRTU', 'ModbusTCP']) {
   test(protocol + ' 保留首台复制记录，副本缺少或修改读点后按实际配置另分组', () => {

@@ -4,9 +4,10 @@ import type { Iec104Point } from '../../adapters';
 import { MAX_IOA } from './ioa-category';
 import type { PointRouteIndex } from './route-workspace';
 import {
-  emptySection, pointKind, referenceFields, sectionOffsets, sectionTitle, stationCatalog, stationRanges,
-  type MatchSection, type SectionKind, type StationMatch,
+  AGC_ECHO_FIELD, emptySection, pointKind, referenceFields, sectionOffsets, sectionTitle, stationCatalog, stationRanges,
+  type MatchSection, type SectionKind, type StationEchoScope, type StationMatch,
 } from './station-route-match';
+import StationAgcEchoPicker from './StationAgcEchoPicker';
 
 const groupsPerPage = 6;
 
@@ -17,9 +18,12 @@ interface Props {
   targets: Iec104Point[];
   index: PointRouteIndex;
   onChange: (section: MatchSection) => void;
+  echoBusy: boolean;
+  echoDisabled: boolean;
+  onEcho: (scope: StationEchoScope) => void;
 }
 
-export default function StationSectionEditor({ kind, match, points, targets, index, onChange }: Props) {
+export default function StationSectionEditor({ kind, match, points, targets, index, onChange, echoBusy, echoDisabled, onEcho }: Props) {
   const section = match.sections[kind];
   const { devices, manual } = match;
   const catalog = useMemo(() => stationCatalog({ devices, manual }), [devices, manual]);
@@ -91,12 +95,17 @@ export default function StationSectionEditor({ kind, match, points, targets, ind
               }}>清除本项</Button>
             </div>;
           }
-          const missing = value && group.positions.filter(i => !catalog.slots[i].sources.has(value)).length;
+          const echo = value === AGC_ECHO_FIELD;
+          const missing = value ? group.positions.filter(i => echo
+            ? !match.agcEcho?.get(devices[i].connection.conn_id)?.source : !catalog.slots[i].sources.has(value)).length : 0;
+          const options = echo ? [{
+            value: AGC_ECHO_FIELD, label: 'AGC 单机命令回显 · 可用 ' + (group.positions.length - missing) + '/' + group.positions.length + ' 台',
+          }, ...group.options] : group.options;
           return <div className="iec104-match-cell">
             <span>IOA {ioa} · {p && pointKind(p) === kind ? p.tag : '样例无对应点'}
               {p?.fixed_value_enabled ? '（固定上报）' : p && !selected.has(p.tag) ? '（未勾选）' : ''}</span>
             <Select<string> size="small" style={{ width: '100%' }} allowClear value={value}
-              showSearch={{ optionFilterProp: 'label' }} options={group.options} placeholder="选择来源点，留空跳过"
+              showSearch={{ optionFilterProp: 'label' }} options={options} placeholder="选择来源点，留空跳过"
               aria-label={label + ' 第 ' + (offset + 1) + ' 点的路由来源'}
               onChange={next => {
                 const nextFields = new Map(fields);
@@ -191,6 +200,9 @@ export default function StationSectionEditor({ kind, match, points, targets, ind
         <Typography.Text type="secondary">仅补入该设备所在组的空白字段</Typography.Text>
       </div>
       {hint && <Typography.Text role="status">{hint}</Typography.Text>}
+      {kind === 2 && !!catalog.groups.length && <StationAgcEchoPicker match={match} groups={catalog.groups}
+        starts={starts} widths={widths} offsets={offsets} byIoa={byIoa} busy={echoBusy} disabled={echoDisabled}
+        onMatch={scope => { setHint(''); onEcho(scope); }} />}
       {catalog.groups.length > groupsPerPage && <Pagination size="small" showSizeChanger={false}
         current={groupPage} pageSize={groupsPerPage} onChange={setGroupPage} total={catalog.groups.length}
         showTotal={(total, [first, last]) => '显示分组 ' + first + '–' + last + ' / ' + total + '，预览包含所有分组'} />}

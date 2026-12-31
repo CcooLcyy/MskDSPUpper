@@ -1,6 +1,9 @@
 import type { DcConnectionInfo, ModbusPoint, ModbusPointTable } from '../../adapters/types.ts';
 import { checkPointTable } from '../../components/protocol/point-page.ts';
-import { MODBUS_ADDRESS_BASE, MODBUS_FUNCTION, isExplicitReadFunction } from '../../pages/ModbusRTU/modbus-form-rules.ts';
+import {
+  getAllowedRegCountsForFunction, getDefaultRegCount, getMinimumAddress, isExplicitReadFunction,
+  MODBUS_ADDRESS_BASE, MODBUS_DATA_TYPE, MODBUS_FUNCTION,
+} from '../../pages/ModbusRTU/modbus-form-rules.ts';
 import { parseTemplateBindings, pointSignature } from './bindings.ts';
 import type { TemplateBindings } from './bindings.ts';
 
@@ -14,7 +17,7 @@ export interface OriginTable {
 export interface RouteOriginDevice {
   connection: DcConnectionInfo;
   linkSignature?: string;
-  points: { tag: string; readable: boolean; signature: string }[];
+  points: { tag: string; readable: boolean; signature: string; writeSignature?: string }[];
   revision?: string;
   /** 仅用于本次匹配，按完整的实际读取点定义精确比较。 */
   readTableKey?: string;
@@ -38,6 +41,22 @@ const validConnection = (c: DcConnectionInfo) => ['ModbusRTU', 'ModbusTCP'].incl
 const fieldSignature = (base: number, point: ModbusPoint) => base + ':' + pointSignature(point);
 const validAddressBase = (base: number) => base === MODBUS_ADDRESS_BASE.ZERO || base === MODBUS_ADDRESS_BASE.ONE;
 
+/** 只为 AGC 绑定核对数值写寄存器，缺少有效定义时仍可使用普通读取点。 */
+function numericWriteSignature(base: number, point: ModbusPoint) {
+  if (point.function !== MODBUS_FUNCTION.WRITE_SINGLE_REGISTER
+    && point.function !== MODBUS_FUNCTION.WRITE_MULTIPLE_REGISTERS) return;
+  const count = point.reg_count || getDefaultRegCount(point.data_type);
+  const address = point.address - getMinimumAddress(base);
+  if (point.data_type === MODBUS_DATA_TYPE.BOOL || !count || point.bit_index != null || point.enum_value != null
+    || !Number.isInteger(point.address) || address < 0 || address + count > 65536
+    || !getAllowedRegCountsForFunction(point.function, point.data_type).includes(count)) return;
+  try {
+    return fieldSignature(base, point);
+  } catch {
+    return undefined;
+  }
+}
+
 function readPoints({ connection, table, addressBase }: OriginTable, includeWriteSignatures = false): RouteOriginDevice['points'] {
   if (!validConnection(connection)) throw Error('连接标识无效');
   checkPointTable(table, connection.conn_name, true);
@@ -47,7 +66,9 @@ function readPoints({ connection, table, addressBase }: OriginTable, includeWrit
     if (!p.tag?.trim() || tags.has(p.tag)) throw Error('点表标签为空或重复');
     tags.add(p.tag);
     const readable = p.function === MODBUS_FUNCTION.READ_COILS || isExplicitReadFunction(p.function);
-    return { tag: p.tag, readable, signature: readable || includeWriteSignatures ? fieldSignature(addressBase, p) : '' };
+    const signature = readable || includeWriteSignatures ? fieldSignature(addressBase, p) : '';
+    const writeSignature = !includeWriteSignatures && !readable ? numericWriteSignature(addressBase, p) : undefined;
+    return writeSignature ? { tag: p.tag, readable, signature, writeSignature } : { tag: p.tag, readable, signature };
   });
 }
 

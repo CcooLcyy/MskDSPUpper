@@ -1,6 +1,7 @@
 import type { DcConnectionInfo, DcEndpoint, DcRoute, Iec104Point } from '../../adapters/types.ts';
 import type { RouteOriginDevice } from '../../features/modbus-templates/route-origin-core.ts';
 import { routeEndpoint } from '../DataBus/route-draft.ts';
+import type { AgcEchoDirectory, AgcEchoMatch } from './agc-echo-match.ts';
 import { getPointBusinessTypeByIoa, MAX_IOA } from './ioa-category.ts';
 import { canChangeSource, isRoutablePoint, sameRoutePoint, type RouteEdit } from './point-route-service.ts';
 import { sameSources, type PointRouteIndex, type RouteDraft } from './route-workspace.ts';
@@ -21,6 +22,8 @@ export interface StationMatch {
   devices: RouteOriginDevice[];
   manual: Map<number, string>;
   sections: Record<SectionKind, MatchSection>;
+  /** 本次从控制组、写入路由和登记标签核对的结果，以采集连接编号索引。 */
+  agcEcho?: AgcEchoDirectory;
 }
 export interface StationProposal {
   point: Iec104Point;
@@ -35,7 +38,9 @@ export interface StationPreview {
   before: DcRoute[];
   reason: string;
   proposal?: StationProposal;
+  echo?: AgcEchoMatch;
 }
+export const AGC_ECHO_FIELD = 'agc-command-echo';
 export const sectionKinds = [1, 2] as const;
 export const sectionTitle = (kind: SectionKind) => kind === 1 ? '遥信' : '遥测';
 export const pointKind = (p: Iec104Point) => p.business_type || getPointBusinessTypeByIoa(p.ioa);
@@ -225,6 +230,52 @@ export function sectionOffsets(match: StationMatch, kind: SectionKind, points: I
   return [...offsets].sort((a, b) => a - b);
 }
 
+/** 只操作明确选中的遥测位置。范围可跨分组、跨表格分页，仍按设备原序读取。 */
+export function stationEchoScope(match: StationMatch, offset: number, groupKey?: string) {
+  const section = match.sections[2];
+  const { widths, error } = stationRanges(match, 2);
+  const { groups, slots } = stationCatalog(match);
+  const eligible = groups.filter(group => !error && Number.isSafeInteger(offset) && offset >= 0
+    && offset < widths[group.positions[0]] && (groupKey === undefined || group.key === groupKey));
+  const keys = new Set(eligible.map(group => group.key));
+  const conflicts = eligible.filter(group => {
+    const fields = section.fields.get(group.key);
+    return fields && [...fields].some(([i, value]) =>
+      i === offset ? value !== AGC_ECHO_FIELD : value === AGC_ECHO_FIELD);
+  }).length;
+  const devices = match.devices.filter((_, i) => keys.has(slots[i].group?.key ?? ''));
+  return { offset, groups: eligible, devices, conflicts };
+}
+
+export type StationEchoScope = ReturnType<typeof stationEchoScope>;
+
+export function applyStationEcho(
+  match: StationMatch, scope: StationEchoScope, directory: AgcEchoDirectory,
+) {
+  const section = match.sections[2];
+  const fields = new Map(section.fields);
+  const agcEcho = new Map(match.agcEcho);
+  const warnings: string[] = [];
+  for (const { key, title, positions } of scope.groups) {
+    const values = new Map(fields.get(key));
+    const ids = positions.map(i => match.devices[i].connection.conn_id);
+    const occupied = values.has(scope.offset) || [...values.values()].includes(AGC_ECHO_FIELD);
+    if (occupied && !ids.some(id => directory.get(id)?.source)) {
+      const reasons = new Set(ids.map(id => directory.get(id)?.reason ?? '未找到 AGC 绑定'));
+      warnings.push(title + ' 未匹配到回显，保留原选择。' + [...reasons].join('、'));
+      continue;
+    }
+    // 同组重新选择位置时移动回显，其他组及本组其他采集字段原样保留。
+    for (const [i, value] of values) if (value === AGC_ECHO_FIELD) values.delete(i);
+    values.set(scope.offset, AGC_ECHO_FIELD);
+    fields.set(key, values);
+    for (const id of ids) agcEcho.set(id, directory.get(id) ?? { reason: '未找到 AGC 绑定' });
+  }
+  const next = warnings.length === scope.groups.length ? match
+    : { ...match, agcEcho, sections: { ...match.sections, 2: { ...section, fields } } };
+  return { match: next, warnings };
+}
+
 /** 样机引用只从当前设备到该点的明确单条路由读取，不跨设备借用。 */
 export function referenceFields(
   match: StationMatch, kind: SectionKind, position: number, points: Iec104Point[], index: PointRouteIndex,
@@ -280,8 +331,12 @@ export function planStationMatch(match: StationMatch, draft: RouteDraft, points:
         const ioa = start + offset;
         const point = addresses.get(ioa);
         const before = point ? index.get(point.tag) ?? [] : [];
+        const device = match.devices[position];
         const field = sources.get(key);
-        const row: StationPreview = { kind, ioa, position, point, before, reason: '' };
+        const echo: AgcEchoMatch | undefined = kind === 2 && key === AGC_ECHO_FIELD
+          ? match.agcEcho?.get(device.connection.conn_id) ?? { reason: '请重新匹配 AGC 回显' } : undefined;
+        const source = echo ? echo.source : field && routeEndpoint(device.connection, field.tag);
+        const row: StationPreview = { kind, ioa, position, point, before, reason: '', echo };
         rows.push(row);
         if (!point) row.reason = '缺少目标点';
         else if (pointKind(point) !== kind) row.reason = '业务类型不符';
@@ -293,9 +348,8 @@ export function planStationMatch(match: StationMatch, draft: RouteDraft, points:
         else if (draft.rows.get(point.tag)?.kind === 'manual') row.reason = '已逐点编辑';
         else if (before.length > 1) row.reason = '多个来源';
         else if (before.some(route => !canChangeSource(route))) row.reason = '受保护来源';
-        else if (!field) row.reason = '缺少来源点';
+        else if (!source) row.reason = echo?.reason ?? '缺少来源点';
         else {
-          const source = routeEndpoint(match.devices[position].connection, field.tag);
           if (sameSources(before.map(r => r.src), [source])) row.reason = '来源相同';
           else if (before.length && !section.replace) row.reason = '保留已有来源';
           else {
@@ -311,24 +365,48 @@ export function planStationMatch(match: StationMatch, draft: RouteDraft, points:
 }
 
 /** 提交前重新读取来源。手动组也必须核对选中点的实际配置，防止同标签被重新定义。 */
-export function checkMatchedSources(match: StationMatch, changes: RouteEdit[], latest: RouteOriginDevice[]) {
+export function checkMatchedSources(
+  match: StationMatch, changes: RouteEdit[], latest: RouteOriginDevice[], currentEcho?: AgcEchoDirectory,
+) {
   const old = stationCatalog(match);
   const next = stationCatalog({ devices: latest, manual: match.manual });
   const positions = new Map(match.devices.map((d, i) => [d.connection.conn_id, i]));
   const updated = new Map(latest.map((d, i) => [d.connection.conn_id, i]));
+  // 多台逆变器可以共用一个 AGC 连接。用已确认的目标位置找采集设备，不能拿 AGC 连接编号查逆变器。
+  const echoPositions = new Map<number, number>();
+  if (match.agcEcho) {
+    const { starts } = stationRanges(match, 2);
+    for (const [i, start] of starts.entries()) {
+      const group = old.slots[i].group;
+      if (!group) continue;
+      for (const [offset, key] of match.sections[2].fields.get(group.key) ?? []) {
+        if (key === AGC_ECHO_FIELD) echoPositions.set(start + offset, i);
+      }
+    }
+  }
   for (const { point, after } of changes) {
     const source = after[0];
-    const was = positions.get(source?.conn_id ?? -1);
-    const now = updated.get(source?.conn_id ?? -1);
+    const echo = source?.module_name === 'AGC';
+    const was = echo ? echoPositions.get(point.ioa) : positions.get(source?.conn_id ?? -1);
+    const id = was === undefined ? -1 : match.devices[was].connection.conn_id;
+    const now = updated.get(id);
     const stale = () => Error('「' + point.tag + '」的设备、分组或来源点已变化，请重新读取设备并重新匹配');
     if (after.length !== 1 || was === undefined || now === undefined
       || match.devices[was].linkSignature !== latest[now].linkSignature) throw stale();
     const prior = old.slots[was];
     const slot = next.slots[now];
+    if (!slot.group || slot.group.key !== prior.group?.key) throw stale();
+    if (echo) {
+      const before = match.agcEcho?.get(id);
+      const current = currentEcho?.get(id);
+      if (pointKind(point) !== 2 || !before?.source || !current?.source || before.signature !== current.signature
+        || !sameSources([source], [before.source]) || !sameSources([source], [current.source])) throw stale();
+      continue;
+    }
     const key = sourceKey(match.devices[was], source.tag);
     const entry = prior.sources.get(key);
     const field = slot.sources.get(key);
-    if (!entry || !field || !slot.group || slot.group.key !== prior.group?.key || field.signature !== entry.signature
+    if (!entry || !field || field.signature !== entry.signature
       || !sameSources([source], [routeEndpoint(latest[now].connection, field.tag)])) throw stale();
   }
 }

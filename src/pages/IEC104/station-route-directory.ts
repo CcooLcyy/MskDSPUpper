@@ -1,5 +1,7 @@
-import { loadRouteOriginDevices } from '../../features/modbus-templates/route-origin';
-import { collectDataCenterPages, queryConnectionPage } from '../../services/data-center-pages';
+import { api } from '../../adapters';
+import { captureModbusTarget, loadRouteOriginDevices, type RouteOriginDevice } from '../../features/modbus-templates/route-origin';
+import { collectDataCenterPages, queryConnectionPage, queryPointPage, queryRoutePage } from '../../services/data-center-pages';
+import { loadAgcEchoDirectory } from './agc-echo-directory';
 import type { RouteEdit, RouteTarget } from './point-route-service';
 import { canChooseRouteSource } from './route-source-readings';
 import { checkMatchedSources, type StationMatch } from './station-route-match';
@@ -16,9 +18,17 @@ export async function readStationDirectory(target: RouteTarget, current: () => b
   return devices;
 }
 
+export function readAgcEchoDirectory(devices: readonly RouteOriginDevice[], current: () => boolean) {
+  const target = captureModbusTarget();
+  return loadAgcEchoDirectory(devices, () => target() && current(), api, { queryConnectionPage, queryPointPage, queryRoutePage });
+}
+
 export async function verifyMatchSources(match: StationMatch, changes: RouteEdit[], current: () => boolean) {
   // 以保存前的实际读取点表核对生成草稿时的分组和来源。
   const latest = await loadRouteOriginDevices(match.devices.map(device => device.connection), current);
   if (!current()) throw Error('当前设备已切换，请重新核对来源');
-  checkMatchedSources(match, changes, latest);
+  const echoes = changes.some(edit => edit.after[0]?.module_name === 'AGC')
+    ? await readAgcEchoDirectory(latest, current) : undefined;
+  if (!current()) throw Error('当前设备已切换，请重新核对来源');
+  checkMatchedSources(match, changes, latest, echoes);
 }

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { resolveRouteOrigins } from '../../src/features/modbus-templates/route-origin-core.ts';
+import { matchAgcEchoes } from '../../src/pages/IEC104/agc-echo-match.ts';
 import {
-  checkMatchedSources, createStationMatch, parseDeviceOrder, planStationMatch, referenceFields,
-  refreshStationMatch, sectionOffsets, stationCatalog, stationRanges,
+  AGC_ECHO_FIELD, applyStationEcho, checkMatchedSources, createStationMatch, parseDeviceOrder, planStationMatch, referenceFields,
+  refreshStationMatch, sectionOffsets, stationCatalog, stationEchoScope, stationRanges,
 } from '../../src/pages/IEC104/station-route-match.ts';
 
 const connection = (id, name = '采集 ' + id) => ({ module_name: 'ModbusRTU', conn_name: name, conn_id: id });
@@ -262,4 +263,135 @@ test('保存前复核整组读取点，改写入点不影响，未选择的读�
   checkMatchedSources(match, edits, resolveRouteOrigins([table]));
   const altered = resolveRouteOrigins([inverter(1, 5000, '0.01')]);
   assert.throws(() => checkMatchedSources(match, edits, altered), /重新匹配/);
+});
+
+function memberEcho(id, delta = false) {
+  return {
+    source: { module_name: 'AGC', conn_name: '总控', conn_id: 901, tag: 'AGC单机命令回显/设点-' + id },
+    memberName: '成员-' + id, writeTag: '调节命令', delta, signature: '绑定-' + id,
+  };
+}
+
+test('一次匹配 134 台第七点的独立回显，不按成员次序、不改前六个采集来源或遥信', () => {
+  const tables = Array.from({ length: 134 }, (_, i) => inverter(134 - i, i < 63 ? 5000 : 6000));
+  const devices = resolveRouteOrigins(tables);
+  const initial = createStationMatch(devices);
+  const original = mapFirst(initial, 2, 16391, 7);
+  for (const fields of original.fields.values()) {
+    inverterTags.slice(0, 6).forEach((tag, offset) => fields.set(offset, 'tag:' + tag));
+  }
+  const members = [];
+  const routes = [];
+  const tags = [];
+  for (const { connection } of [...devices].reverse()) {
+    const id = connection.conn_id;
+    const { memberName, source, writeTag } = memberEcho(id);
+    const tag = '设点-' + id;
+    members.push({ member_name: memberName, controllable: true, p_set: { signal: { tag }, mode: id === 1 ? 2 : 1 } });
+    const src = { ...source, tag };
+    routes.push({ src, dst: { ...connection, tag: writeTag } });
+    tags.push(src, source);
+  }
+  const groups = [{ conn_id: 901, config: { group_name: '总控', members } }];
+  const directory = matchAgcEchoes(devices, groups, routes, tags);
+  const scope = stationEchoScope(initial, 6);
+  assert.equal(scope.devices.length, 134);
+  assert.equal(scope.conflicts, 0);
+  const { match } = applyStationEcho(initial, scope, directory);
+  assert.equal(match.sections[1], initial.sections[1]);
+  assert.deepEqual([...initial.sections[2].fields.values()].map(f => f.size), [6, 6]);
+  const points = Array.from({ length: 938 }, (_, i) => point(16391 + i, 2));
+  const plan = planStationMatch(match, draft(points), points, new Map());
+  assert.equal(plan.error, undefined);
+  assert.equal(plan.proposals.length, 938);
+  assert.equal(plan.rows.filter(r => r.echo).length, 134);
+  for (const [i, proposal] of plan.proposals.entries()) {
+    const id = 134 - Math.floor(i / 7);
+    assert.equal(proposal.point.ioa, 16391 + i);
+    if (i % 7 === 6) assert.deepEqual(proposal.source, memberEcho(id).source);
+    else {
+      assert.equal(proposal.source.conn_id, id);
+      assert.equal(proposal.source.tag, inverterTags[i % 7]);
+    }
+  }
+  assert.equal(plan.rows.at(-1).ioa, 17328);
+  assert.equal(plan.rows.at(-1).echo.delta, true);
+  const edits = plan.proposals.map(({ point, source, before }) => ({ point, before, after: [source] }));
+  checkMatchedSources(match, edits, [...devices].reverse(), directory);
+  tables[0].table.points.at(-1).address += 1;
+  const changed = resolveRouteOrigins(tables);
+  const rebound = matchAgcEchoes(changed, groups, routes, tags);
+  assert.throws(() => checkMatchedSources(match, edits, changed, rebound), /重新匹配/);
+});
+
+test('回显按组配置，不占该地址的组跳过，缺失的绑定不后移，逐点编辑和已有来源受保护', () => {
+  const devices = [device(7, '短'), ...[6, 5, 4, 3, 2, 1].map(id => device(id, '长'))];
+  const initial = createStationMatch(devices);
+  const section = mapFirst(initial, 2, 16391, 2);
+  section.widths.set('短', 1);
+  const scope = stationEchoScope(initial, 1);
+  assert.deepEqual(scope.devices.map(d => d.connection.conn_id), [6, 5, 4, 3, 2, 1]);
+  const directory = new Map(scope.devices.map(({ connection: c }) => [c.conn_id, memberEcho(c.conn_id)]));
+  directory.set(6, { reason: '设点绑定不唯一' });
+  const { match } = applyStationEcho(initial, scope, directory);
+  const points = Array.from({ length: 13 }, (_, i) => point(16391 + i, 2));
+  const index = new Map([
+    [point(16395).tag, [route(16395)]],
+    [point(16397).tag, [route(16397), route(16397, 53)]],
+  ]);
+  const selected = draft(points);
+  selected.rows.set(point(16399).tag, { kind: 'manual' });
+  selected.excluded = new Set([point(16401).tag]);
+  const plan = () => planStationMatch(match, selected, points, index).rows.filter(r => r.echo);
+  assert.deepEqual(plan().map(r => r.reason), ['设点绑定不唯一', '保留已有来源', '多个来源', '已逐点编辑', '已逐点撤销', '新增']);
+  assert.equal(plan().at(-1).proposal.source.tag, memberEcho(1).source.tag);
+  match.sections[2].replace = true;
+  assert.deepEqual(plan().map(r => r.reason), ['设点绑定不唯一', '替换', '多个来源', '已逐点编辑', '已逐点撤销', '新增']);
+  const short = stationEchoScope(match, 0, '短');
+  assert.equal(short.conflicts, 1);
+  const { match: both } = applyStationEcho(match, short, new Map([[7, memberEcho(7)]]));
+  assert.equal(both.sections[2].fields.get('短').get(0), AGC_ECHO_FIELD);
+  assert.equal(both.sections[2].fields.get('长').get(1), AGC_ECHO_FIELD);
+  assert.deepEqual(planStationMatch(both, selected, points, index).rows.at(-1).proposal.source, memberEcho(1).source);
+  assert.equal(refreshStationMatch(both, devices).sections[2].fields.get('长').has(1), false);
+});
+
+test('保存回显前对照原设备、IOA、写点和 AGC 绑定，旧设备或绑定变化不能退回设点', () => {
+  const devices = [device(5, '同组'), device(7, '同组')];
+  const initial = createStationMatch(devices);
+  Object.assign(initial.sections[2], { first: 16400, stride: 1 });
+  const directory = new Map([[5, memberEcho(5)], [7, memberEcho(7)]]);
+  const { match } = applyStationEcho(initial, stationEchoScope(initial, 0), directory);
+  const edits = [{ point: point(16400, 2), before: [], after: [memberEcho(5).source] }];
+  const verify = (next, latest = devices) => checkMatchedSources(match, edits, latest, next);
+  verify(directory);
+  verify(new Map([[5, memberEcho(5)]]));
+  assert.throws(() => verify(undefined), /重新匹配/);
+  assert.throws(() => verify(new Map([[5, { reason: '未登记' }]])), /重新匹配/);
+  assert.throws(() => verify(new Map([[5, { ...memberEcho(5), signature: '写地址改变' }]])), /重新匹配/);
+  assert.throws(() => verify(directory, [{ ...devices[0], linkSignature: '新串口' }, devices[1]]), /重新匹配/);
+  edits[0].after = [memberEcho(7).source];
+  assert.throws(() => verify(directory), /重新匹配/);
+  edits[0].after = [{ ...memberEcho(5).source, tag: '设点-5' }];
+  assert.throws(() => verify(directory), /重新匹配/);
+  const points = [point(16400, 2), point(16401, 2)];
+  const missing = planStationMatch({ ...match, agcEcho: undefined }, draft(points), points, new Map());
+  assert.equal(missing.proposals.length, 0);
+  assert.match(missing.rows[0].reason, /重新匹配/);
+});
+
+test('分组独立保留原选择，整组没找到回显时不清除寄存器或上次匹配', () => {
+  const initial = createStationMatch([device(1, 'A'), device(2, 'B')]);
+  mapFirst(initial, 2, 16400, 2, '功率');
+  const directory = new Map([[1, memberEcho(1)], [2, { reason: '缺少独立回显' }]]);
+  const { match, warnings } = applyStationEcho(initial, stationEchoScope(initial, 0), directory);
+  assert.equal(match.sections[2].fields.get('A').get(0), AGC_ECHO_FIELD);
+  assert.equal(match.sections[2].fields.get('B').get(0), 'tag:功率');
+  assert.match(warnings.join(''), /缺少独立回显/);
+  const retry = applyStationEcho(match, stationEchoScope(match, 0, 'A'), new Map([[1, { reason: '没有控制路由' }]]));
+  assert.equal(retry.match, match);
+  assert.match(retry.warnings.join(''), /没有控制路由/);
+  const moved = applyStationEcho(match, stationEchoScope(match, 1, 'A'), directory);
+  assert.deepEqual([...moved.match.sections[2].fields.get('A')], [[1, AGC_ECHO_FIELD]]);
+  assert.equal(match.sections[2].fields.get('A').get(0), AGC_ECHO_FIELD);
 });
